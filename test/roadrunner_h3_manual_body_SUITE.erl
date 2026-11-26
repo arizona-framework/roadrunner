@@ -44,7 +44,10 @@ picks what it does with the body.
     stop_sending_after_the_answer_changes_nothing/1,
     write_after_a_short_body_fails/1,
     stop_sending_drops_a_waiting_send/1,
-    connection_close_fails_a_waiting_send/1
+    connection_close_fails_a_waiting_send/1,
+    post_after_a_close_reports_it/1,
+    post_reports_a_close_while_its_body_waits/1,
+    post_reports_its_own_close/1
 ]).
 
 -define(H, roadrunner_manual_body_handler).
@@ -93,7 +96,10 @@ all() ->
         stop_sending_after_the_answer_changes_nothing,
         write_after_a_short_body_fails,
         stop_sending_drops_a_waiting_send,
-        connection_close_fails_a_waiting_send
+        connection_close_fails_a_waiting_send,
+        post_after_a_close_reports_it,
+        post_reports_a_close_while_its_body_waits,
+        post_reports_its_own_close
     ].
 
 init_per_suite(Config) ->
@@ -543,21 +549,46 @@ connection_close_fails_a_waiting_send(Config) ->
     Conn = ?config(conn, Config),
     StreamId = open(Conn, ~"/gated", []),
     ok = waiting_send(Conn, StreamId, binary:copy(~"x", 300000)),
-    Control = roadrunner_quic_test_conn:open_uni(Conn),
-    ok = roadrunner_quic_test_conn:send(
-        Conn,
-        Control,
-        [
-            roadrunner_quic_h3_frame:encode_stream_type(control),
-            roadrunner_quic_h3_frame:encode_settings(#{qpack_max_table_capacity => 0})
-        ],
-        false
-    ),
+    ok = second_control_stream(Conn),
     receive
         {quic_test_closed, Conn, Code} -> ?assertEqual(?H3_STREAM_CREATION_ERROR, Code)
     after 5000 -> ct:fail(not_closed)
     end,
     ?assertEqual({error, closed}, send_answer()).
+
+post_after_a_close_reports_it(Config) ->
+    %% A POST after the server closed the connection, its body more than the
+    %% credit a stream starts with, which nothing raises after a close: it
+    %% ends with the close at once, not with a send that waits it out.
+    Conn = ?config(conn, Config),
+    StreamId = open(Conn, ~"/gated", []),
+    ok = second_control_stream(Conn),
+    Closed = {error, {closed, ?H3_STREAM_CREATION_ERROR}},
+    ?assertEqual(Closed, roadrunner_quic_test_h3:collect(Conn, StreamId)),
+    ?assertEqual(
+        Closed, roadrunner_quic_test_h3:post(Conn, ~"/gated", binary:copy(~"x", 300000))
+    ).
+
+post_reports_a_close_while_its_body_waits(Config) ->
+    %% The server closes the connection while a POST's body waits for credit
+    %% (the gated handler reads none of it): the POST ends with the close, as
+    %% `collect/2` reports it.
+    Conn = ?config(conn, Config),
+    ok = when_blocked(Conn, fun() -> ok = second_control_stream(Conn) end),
+    ?assertEqual(
+        {error, {closed, ?H3_STREAM_CREATION_ERROR}},
+        roadrunner_quic_test_h3:post(Conn, ~"/gated", binary:copy(~"x", 300000))
+    ).
+
+post_reports_its_own_close(Config) ->
+    %% The client is closed from another process while a POST's body waits
+    %% for credit: with no close of the server's to report, the POST fails
+    %% with the send's own error rather than waiting out a response.
+    Conn = ?config(conn, Config),
+    ok = when_blocked(Conn, fun() -> ok = roadrunner_quic_test_h3:close(Conn) end),
+    ?assertEqual(
+        {error, closed}, roadrunner_quic_test_h3:post(Conn, ~"/gated", binary:copy(~"x", 300000))
+    ).
 
 %% =============================================================================
 %% Helpers
@@ -692,6 +723,38 @@ waiting_send(Conn, StreamId, Body) ->
     receive
         {quic_test_blocked, Conn, StreamId} -> ok
     after 5000 -> ct:fail(client_never_waited)
+    end.
+
+%% A second control stream, which the server closes the connection for
+%% (H3_STREAM_CREATION_ERROR, RFC 9114 §6.2.1).
+second_control_stream(Conn) ->
+    Control = roadrunner_quic_test_conn:open_uni(Conn),
+    roadrunner_quic_test_conn:send(
+        Conn,
+        Control,
+        [
+            roadrunner_quic_h3_frame:encode_stream_type(control),
+            roadrunner_quic_h3_frame:encode_settings(#{qpack_max_table_capacity => 0})
+        ],
+        false
+    ).
+
+%% Run `Fun` in another process once the client tells the test, its owner,
+%% that a send waits for credit. That process traces what the test process
+%% receives, from before this returns, so it sees the event however soon
+%% it comes (a process has one tracer: this needs the test process not
+%% traced already).
+when_blocked(Conn, Fun) ->
+    Test = self(),
+    _ = spawn_link(fun() ->
+        1 = erlang:trace(Test, true, ['receive']),
+        Test ! traced,
+        receive
+            {trace, Test, 'receive', {quic_test_blocked, Conn, _}} -> Fun()
+        end
+    end),
+    receive
+        traced -> ok
     end.
 
 %% What a `waiting_send/3` returned, well before its own 5 s timeout.

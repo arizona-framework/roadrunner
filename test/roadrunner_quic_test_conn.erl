@@ -22,8 +22,10 @@
 %% at the server's transport parameters and grow with its MAX_STREAM_DATA and
 %% MAX_DATA. A send that reaches a limit waits for more credit, with the later
 %% sends on its stream, and is answered once all its data is out, or once its
-%% stream or the connection ends first. The `ignore_credit` option turns this
-%% off, so a test can make the server see a client send past its limits.
+%% stream or the connection ends first; once the server has closed the
+%% connection, no credit comes, so such a send fails at once. The
+%% `ignore_credit` option turns this off, so a test can make the server see a
+%% client send past its limits.
 %%
 %% The client keeps the server's stateless reset tokens (the handshake id's
 %% from its transport parameters, the rest from NEW_CONNECTION_ID) and tells
@@ -185,7 +187,11 @@
     %% for credit, as `{quic_test_blocked, Conn, StreamId}` (the
     %% `blocked_events` connect option).
     ignore_credit = false :: boolean(),
-    blocked_events = false :: boolean()
+    blocked_events = false :: boolean(),
+    %% Whether the server closed the connection (its CONNECTION_CLOSE came):
+    %% no credit comes after that (RFC 9000 §10.2), so a send that would
+    %% wait for it fails at once.
+    server_closed = false :: boolean()
 }).
 
 %% A send waiting for credit: the stream, the data still to send, whether a
@@ -269,11 +275,12 @@ Send `Data` on `StreamId` in 1-RTT packets, with the FIN bit when `Fin`.
 Data past the server's flow-control limits waits for its credit (RFC 9000
 §4.1), so this returns `ok` once all of it is sent, or once the stream ends
 first: `reset_stream/3` or the server's STOP_SENDING drops what is left. It
-returns `{error, closed}` when the connection closes first, and
-`{error, timeout}` after 5 s still waiting, the rest still going out as
-credit comes. What a STOP_SENDING drops leaves the stream open, with no FIN
-or RESET_STREAM sent for it, and a send made after it still waits for
-credit. Received stream data is delivered to the connection owner as
+returns `{error, closed}` when the connection closes first, at once when
+the server had already closed it, and `{error, timeout}` after 5 s still
+waiting, the rest still going out as credit comes. What a STOP_SENDING
+drops leaves the stream open, with no FIN or RESET_STREAM sent for it, and
+a send made after it still waits for credit. Received stream data is
+delivered to the connection owner as
 `{quic_test_stream, Conn, StreamId, Data, Fin}`.
 """.
 -spec send(pid(), non_neg_integer(), iodata(), boolean()) -> ok | {error, timeout | closed}.
@@ -831,7 +838,9 @@ connected_loop(#conn{socket = Socket, unacked = Unacked} = Conn) ->
             connected_loop(Conn#conn{drop_fin = StreamId});
         {send, From, Ref, StreamId, Data, Fin} ->
             Send = {StreamId, iolist_to_binary(Data), Fin, From, Ref},
-            Conn1 = send_queued(Conn#conn{sends = queue:in(Send, Conn#conn.sends)}),
+            Conn1 = fail_sends_if_closed(
+                send_queued(Conn#conn{sends = queue:in(Send, Conn#conn.sends)})
+            ),
             ok = blocked_event(Conn1, StreamId, Ref),
             connected_loop(Conn1);
         {frame, From, Ref, Frame} ->
@@ -957,6 +966,14 @@ drop_sends(StreamId, #conn{sends = Sends} = Conn) ->
     ),
     _ = [From ! {Ref, ok} || {_Sid, _Bin, _Fin, From, Ref} <- Dropped],
     Conn#conn{sends = queue:from_list(Kept)}.
+
+%% A send made after the server closed the connection and left waiting for
+%% credit fails at once: none comes after a close (RFC 9000 §10.2).
+-spec fail_sends_if_closed(#conn{}) -> #conn{}.
+fail_sends_if_closed(#conn{server_closed = true} = Conn) ->
+    close_sends(Conn);
+fail_sends_if_closed(Conn) ->
+    Conn.
 
 %% The connection is closed: every send still waiting fails.
 -spec close_sends(#conn{}) -> #conn{}.
@@ -1164,7 +1181,7 @@ handle_app_frame({stop_sending, StreamId, ErrorCode}, #conn{owner = Owner} = Con
     drop_sends(StreamId, Conn);
 handle_app_frame({connection_close, _Domain, ErrorCode, _FrameType, _Reason}, Conn) ->
     _ = Conn#conn.owner ! {quic_test_closed, self(), ErrorCode},
-    close_sends(Conn);
+    close_sends(Conn#conn{server_closed = true});
 %% The server's credit for the client's sends only grows: a MAX_DATA or
 %% MAX_STREAM_DATA that would lower a limit is ignored (RFC 9000 §4.1).
 handle_app_frame({max_data, Max}, #conn{max_data = MaxData} = Conn) ->

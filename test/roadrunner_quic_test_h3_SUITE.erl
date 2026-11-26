@@ -9,6 +9,15 @@
 -export([native_client_get/1, native_client_post/1, native_client_waits_for_credit/1]).
 -export([quic_port_of_ephemeral_co_listener/1, quic_port_without_http3/1]).
 -export([ephemeral_pool_port_is_not_shared/1]).
+-export([
+    collect_reports_a_close/1,
+    collect_all_reports_a_close/1,
+    get_peer_settings_reports_a_close/1
+]).
+
+%% RFC 9114 §8.1.
+-define(H3_GENERAL_PROTOCOL_ERROR, 16#101).
+-define(H3_STREAM_CREATION_ERROR, 16#103).
 
 suite() ->
     [{timetrap, {seconds, 30}}].
@@ -20,7 +29,10 @@ all() ->
         native_client_waits_for_credit,
         quic_port_of_ephemeral_co_listener,
         quic_port_without_http3,
-        ephemeral_pool_port_is_not_shared
+        ephemeral_pool_port_is_not_shared,
+        collect_reports_a_close,
+        collect_all_reports_a_close,
+        get_peer_settings_reports_a_close
     ].
 
 init_per_suite(Config) ->
@@ -135,5 +147,72 @@ ephemeral_pool_port_is_not_shared(_Config) ->
     ?assertEqual([], Shared).
 
 %% =============================================================================
+%% A server close ends the client's wait
+%% =============================================================================
+
+%% The server closes the connection while a response is still to come: the
+%% wait for it ends with the close, not a timeout, and so does a later one.
+collect_reports_a_close(Config) ->
+    {Conn, StreamId} = closed_while_waiting(Config),
+    First = roadrunner_quic_test_h3:collect(Conn, StreamId),
+    Later = roadrunner_quic_test_h3:collect(Conn, StreamId),
+    ok = roadrunner_quic_test_h3:close(Conn),
+    ?assertEqual({error, {closed, ?H3_STREAM_CREATION_ERROR}}, First),
+    ?assertEqual({error, {closed, ?H3_STREAM_CREATION_ERROR}}, Later).
+
+%% The same for `collect_all/2`, after which the test still gets the close.
+collect_all_reports_a_close(Config) ->
+    {Conn, StreamId} = closed_while_waiting(Config),
+    Result = roadrunner_quic_test_h3:collect_all(Conn, StreamId),
+    Left =
+        receive
+            {quic_test_closed, Conn, Code} -> Code
+        after 0 -> none
+        end,
+    ok = roadrunner_quic_test_h3:close(Conn),
+    ?assertEqual({error, {closed, ?H3_STREAM_CREATION_ERROR}}, Result),
+    ?assertEqual(?H3_STREAM_CREATION_ERROR, Left).
+
+%% A client that allows no unidirectional stream leaves the server no room
+%% for its control stream (RFC 9114 §6.2), so it closes the connection
+%% before any SETTINGS: asking for them reports the close, every time.
+get_peer_settings_reports_a_close(Config) ->
+    {ok, Conn} = roadrunner_quic_test_h3:connect(
+        {127, 0, 0, 1}, ?config(port, Config), #{max_streams_uni => 0}
+    ),
+    First = roadrunner_quic_test_h3:get_peer_settings(Conn),
+    Later = roadrunner_quic_test_h3:get_peer_settings(Conn),
+    ok = roadrunner_quic_test_h3:close(Conn),
+    ?assertEqual({error, {closed, ?H3_GENERAL_PROTOCOL_ERROR}}, First),
+    ?assertEqual({error, {closed, ?H3_GENERAL_PROTOCOL_ERROR}}, Later).
+
+%% =============================================================================
 %% Helpers
 %% =============================================================================
+
+%% A POST whose body never comes, so no response either, then a second
+%% control stream, which the server closes the connection for (RFC 9114
+%% §6.2.1).
+closed_while_waiting(Config) ->
+    {ok, Conn} = roadrunner_quic_test_h3:connect({127, 0, 0, 1}, ?config(port, Config)),
+    {ok, StreamId} = roadrunner_quic_test_h3:open_request(
+        Conn,
+        [
+            {~":method", ~"POST"},
+            {~":scheme", ~"https"},
+            {~":authority", ~"localhost"},
+            {~":path", ~"/echo"}
+        ],
+        false
+    ),
+    Control = roadrunner_quic_test_conn:open_uni(Conn),
+    ok = roadrunner_quic_test_conn:send(
+        Conn,
+        Control,
+        [
+            roadrunner_quic_h3_frame:encode_stream_type(control),
+            roadrunner_quic_h3_frame:encode_settings(#{qpack_max_table_capacity => 0})
+        ],
+        false
+    ),
+    {Conn, StreamId}.
