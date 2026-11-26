@@ -497,16 +497,25 @@ deliver_disconnect(Handler, Push, State, Reason) ->
     ok.
 
 %% Push handed to the loop handler: empty data is a no-op (matches the
-%% h1/h2 contract), non-empty ships as one DATA frame (no FIN).
+%% h1/h2 contract), non-empty ships as one DATA frame (no FIN). A push once
+%% the connection is gone (from the handler's
+%% `{roadrunner_disconnect, conn_down}`, or one that races the close)
+%% returns `{error, closed}`, as on a closed HTTP/1.1 socket, instead of
+%% exiting the worker. The loop still learns of the close from its own
+%% monitor of the connection.
 -spec loop_push(pid(), non_neg_integer(), iodata()) -> ok | {error, term()}.
 loop_push(Conn, StreamId, Data) ->
     case iolist_size(Data) of
         0 ->
             ok;
         Len ->
-            roadrunner_quic:send_data(
-                Conn, StreamId, roadrunner_quic_h3_frame:encode_data(Data, Len), false
-            )
+            try
+                roadrunner_quic:send_data(
+                    Conn, StreamId, roadrunner_quic_h3_frame:encode_data(Data, Len), false
+                )
+            catch
+                exit:{quic_conn_down, _} -> {error, closed}
+            end
     end.
 
 %% The response field section as sent: `:status` + the handler's headers,

@@ -226,7 +226,8 @@ handle(Req) ->
 %% emit an SSE chunk, `push_empty` to exercise the empty-push no-op, and
 %% `stop` to terminate. On a client disconnect the framework delivers
 %% `{roadrunner_disconnect, _}`, surfaced to a test observer (if
-%% registered) so the reset path can be asserted.
+%% registered) so the reset path can be asserted. A push observer (if
+%% registered) gets what a push made from the disconnect returned.
 -spec handle_info(term(), roadrunner_handler:push_fun(), term()) ->
     {ok, term()} | {stop, term()}.
 handle_info({push, Data}, Push, N) ->
@@ -243,10 +244,15 @@ handle_info({roadrunner_drain, _Deadline}, Push, N) ->
     %% test can tell from the `bye(N)` the handler saw it exactly once.
     _ = Push(~"data: drain\n\n"),
     {ok, N + 1};
-handle_info({roadrunner_disconnect, Reason}, _Push, N) ->
+handle_info({roadrunner_disconnect, Reason}, Push, N) ->
     _ =
         case whereis(roadrunner_h3_loop_observer) of
             undefined -> ok;
             Observer -> Observer ! {handler_disconnect, Reason}
+        end,
+    _ =
+        case whereis(roadrunner_h3_loop_push_observer) of
+            undefined -> ok;
+            PushObserver -> PushObserver ! {disconnect_push, Reason, Push(~"data: late\n\n")}
         end,
     {stop, N}.
