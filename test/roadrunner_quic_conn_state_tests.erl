@@ -2899,6 +2899,55 @@ owner_close_before_connected_closes_silently_test() ->
     ?assertEqual(closed, ?M:phase(State1)),
     ?assertEqual([], sends(Effects)).
 
+shutdown_sends_application_close_before_replying_test() ->
+    %% The listener's shutdown call sends one application CONNECTION_CLOSE
+    %% with the given code and lingers in draining, as an owner close does,
+    %% but replies only after the close: the listener closes the socket
+    %% once answered. The owner did not make this close, so it is told.
+    {State, ApSecret} = connected_for_send(),
+    Ref = make_ref(),
+    {State1, Effects} = ?M:handle_call(self(), Ref, {shutdown, 16#0100}, ?NOW, State),
+    ?assertEqual(draining, ?M:phase(State1)),
+    ?assertMatch([{send, _}, {reply, _, Ref, ok} | _], Effects),
+    ?assertEqual([{emit, self(), {closed, {local, shutdown}}}], emits(Effects)),
+    ?assertEqual(
+        [{connection_close, application, 16#0100, undefined, <<>>}],
+        sent_app_frames(Effects, ApSecret)
+    ).
+
+shutdown_cuts_a_graceful_close_short_test() ->
+    %% A graceful close still held by an unsent response is overtaken by the
+    %% shutdown: its close goes out now, with the shutdown's code, and the
+    %% owner hears the shutdown's `{closed, _}`. Nothing more comes once
+    %% the drain window elapses.
+    {State, _ClientApSecret, ServerApSecret, _Largest} = held_response_closing(),
+    {State1, Effects} = ?M:handle_call(self(), make_ref(), {shutdown, 16#0100}, ?NOW, State),
+    ?assertEqual(draining, ?M:phase(State1)),
+    ?assertEqual(
+        [{connection_close, application, 16#0100, undefined, <<>>}],
+        close_frames(Effects, ServerApSecret)
+    ),
+    ?assertEqual([{emit, self(), {closed, {local, shutdown}}}], emits(Effects)),
+    {_State2, Drained} = ?M:handle_timeout(?NOW + 60000, drain, State1),
+    ?assertEqual([], emits(Drained)).
+
+shutdown_of_unestablished_or_closing_connection_only_replies_test() ->
+    %% Still handshaking there are no 1-RTT keys to seal a close with, and a
+    %% connection already closing sent its close: the call is just answered.
+    #{state0 := Handshaking} = connect(),
+    {Connected, _ApSecret} = connected_for_send(),
+    {Closing, _} = ?M:handle_call(self(), make_ref(), {close, 16#0100}, ?NOW, Connected),
+    [
+        begin
+            Ref = make_ref(),
+            ?assertEqual(
+                {State, [{reply, self(), Ref, ok}]},
+                ?M:handle_call(self(), Ref, {shutdown, 16#0100}, ?NOW, State)
+            )
+        end
+     || State <- [Handshaking, Closing]
+    ].
+
 send_data_without_fin_leaves_stream_open_test() ->
     %% A non-final send carries Fin = false (used for the control stream's
     %% SETTINGS, which keeps the stream open).

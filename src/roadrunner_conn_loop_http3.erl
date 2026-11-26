@@ -2524,11 +2524,13 @@ conn_error(State, ErrorCode, Reason) ->
     close_connection(State, ErrorCode, Reason, {protocol_error, ErrorCode}).
 
 %% The QUIC connection's own close: the graceful close of a drain once its
-%% last response went out, the peer's CONNECTION_CLOSE or stateless reset,
+%% last response went out, the close its listener's shutdown made (a stop,
+%% or the end of a drain), the peer's CONNECTION_CLOSE or stateless reset,
 %% the idle timeout, or a local transport failure.
 -spec closed_reason({peer, non_neg_integer() | stateless_reset} | {local, atom()} | drained) ->
     roadrunner_event_handler:close_reason().
 closed_reason(drained) -> drained;
+closed_reason({local, shutdown}) -> drained;
 closed_reason({peer, _ErrorCode}) -> peer_closed;
 closed_reason({local, idle_timeout}) -> keep_alive_timeout;
 closed_reason(Reason) -> {transport, Reason}.

@@ -132,7 +132,9 @@ Close the connection gracefully with an h3 error code and a reason phrase:
 the CONNECTION_CLOSE goes out once every response is sent, that is once no
 stream holds unsent bytes and every client request stream the peer started
 has its FIN on the wire or was reset. The owner then gets `{closed,
-drained}`. A connection already closing just answers `ok`.
+drained}`, or `{closed, {local, shutdown}}` if its listener shuts down
+first and closes it at once. A connection already closing just answers
+`ok`.
 """.
 -spec close_when_done(pid(), non_neg_integer(), binary()) -> ok.
 close_when_done(Conn, ErrorCode, Reason) ->

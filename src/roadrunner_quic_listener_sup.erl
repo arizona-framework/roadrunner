@@ -99,15 +99,31 @@ get_listeners(Sup) ->
 Stop the pool, bringing the supervisor down (which terminates every listener,
 freeing the shared port). Called by the pool's owner, the process that
 `start_link`ed it: this unlinks first so the supervisor's shutdown exit does
-not fell the owner, and returns once the supervisor is gone.
+not fell the owner, and returns once the supervisor is gone. First every
+listener tells its clients their connections are going away, all at once
+and within one deadline (`roadrunner_quic_listener:close_connections/1`),
+rather than one listener after another as the supervisor stops them. A
+pool already gone (killed, or past its restart intensity) took its
+listeners and their connections with it: there is no one left to tell.
 """.
 -spec stop(pid()) -> ok.
 stop(Sup) ->
+    ok = roadrunner_quic_listener:close_connections(live_listeners(Sup)),
     Mon = monitor(process, Sup),
     true = unlink(Sup),
     _ = exit(Sup, shutdown),
     receive
         {'DOWN', Mon, process, Sup, _Reason} -> ok
+    end.
+
+%% The pool's listeners, or none once the pool is gone, before or during
+%% the call.
+-spec live_listeners(pid()) -> [pid()].
+live_listeners(Sup) ->
+    try
+        get_listeners(Sup)
+    catch
+        exit:{_Reason, {gen_server, call, [Sup, which_children, _Timeout]}} -> []
     end.
 
 %% =============================================================================

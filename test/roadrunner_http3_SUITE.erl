@@ -42,6 +42,8 @@ process with its own listener, mirroring `roadrunner_http2_*_SUITE`.
     loop_conn_close_stops_worker/1,
     loop_push_after_conn_down_returns_error/1,
     loop_stop_after_conn_down_ends_normally/1,
+    stop_closes_connections_with_no_error/1,
+    stop_ends_the_loop_of_a_closed_connection/1,
     loop_stream_reset_delivers_disconnect/1,
     reset_cancels_the_response/1,
     stop_sending_cancels_the_response/1,
@@ -173,6 +175,8 @@ all() ->
         loop_conn_close_stops_worker,
         loop_push_after_conn_down_returns_error,
         loop_stop_after_conn_down_ends_normally,
+        stop_closes_connections_with_no_error,
+        stop_ends_the_loop_of_a_closed_connection,
         loop_stream_reset_delivers_disconnect,
         reset_cancels_the_response,
         stop_sending_cancels_the_response,
@@ -308,6 +312,7 @@ init_per_testcase(Case, Config) when
     Case =:= max_clients_refuse;
     Case =:= single_listener_ephemeral_port;
     Case =:= max_concurrent_requests_refuse;
+    Case =:= stop_ends_the_loop_of_a_closed_connection;
     Case =:= max_concurrent_requests_shed;
     Case =:= max_concurrent_requests_queue;
     Case =:= max_concurrent_requests_queue_expires;
@@ -684,6 +689,87 @@ loop_stop_after_conn_down_ends_normally(Config) ->
         ct:fail(loop_worker_did_not_exit)
     end,
     close(Conn).
+
+stop_closes_connections_with_no_error(Config) ->
+    %% Stopping the listener takes its QUIC connections down with it: each
+    %% tells its client first with a CONNECTION_CLOSE carrying H3_NO_ERROR
+    %% (RFC 9114 §5.2), rather than leaving it to its idle timeout. A
+    %% `{loop, ...}` response still running keeps the connection from
+    %% closing on its own as it winds down, so the close comes from the
+    %% stop.
+    Conn = connect(?config(port, Config)),
+    {ok, _StreamId} = roadrunner_quic_test_h3:open_request(Conn, headers(~"GET", ~"/loop")),
+    _Worker = wait_for_register(roadrunner_h3_loop_test, 1000),
+    ok = roadrunner_listener:stop(?config(listener, Config)),
+    ?assertEqual(16#0100, ll_await_close_code(Conn)),
+    close(Conn).
+
+stop_ends_the_loop_of_a_closed_connection(_Config) ->
+    %% A connection the stop closes tells its request loop, which ends then
+    %% instead of outliving the connection, its slot with it. The stop of a
+    %% listener with a request ceiling waits for every loop to be gone, so
+    %% one left behind would hold it forever. The loop is linked to its
+    %% connection, which, closed, ends normally once its drain window
+    %% elapses: the connection's own report is all that ends the loop. A
+    %% second connection that does not answer its close keeps the pool's
+    %% stop waiting long past that window, so the first connection is gone
+    %% before the pool takes the rest down.
+    Name = listener_name(stop_ends_the_loop_of_a_closed_connection),
+    {ok, Listener} = start_h3(Name, #{max_concurrent_requests => 10}),
+    true = unlink(Listener),
+    Port = roadrunner_listener:port(Name),
+    Held = connect(Port),
+    Stuck = connect(Port),
+    true = register(roadrunner_h3_loop_observer, self()),
+    try
+        {ok, _StreamId} = roadrunner_quic_test_h3:open_request(Held, headers(~"GET", ~"/loop")),
+        Worker = wait_for_register(roadrunner_h3_loop_test, 1000),
+        ?assertEqual({200, ~"ok"}, status_body(get(Stuck, ~"/"))),
+        %% Each loop is labelled with its QUIC connection, and the held
+        %% one monitors the worker it started.
+        Loops = [
+            {Loop, Conn}
+         || Loop <- processes(),
+            {roadrunner_conn_loop_http3, N, Conn} <- [proc_lib:get_label(Loop)],
+            N =:= Name
+        ],
+        [{HeldLoop, _HeldConn}] = [
+            L
+         || {Loop, _Conn} = L <- Loops,
+            {monitors, Monitors} <- [process_info(Loop, monitors)],
+            lists:member({process, Worker}, Monitors)
+        ],
+        [StuckConn] = [Conn || {Loop, Conn} <- Loops, Loop =/= HeldLoop],
+        LoopMon = monitor(process, HeldLoop),
+        WorkerMon = monitor(process, Worker),
+        ok = sys:suspend(StuckConn),
+        Test = self(),
+        Stopper = spawn(fun() -> Test ! {stopped, self(), roadrunner_listener:stop(Name)} end),
+        receive
+            {stopped, Stopper, Result} -> ?assertEqual(ok, Result)
+        after 15000 ->
+            ct:fail({stop_did_not_return, process_info(Listener, current_stacktrace)})
+        end,
+        receive
+            {'DOWN', LoopMon, process, HeldLoop, LoopReason} -> ?assertEqual(normal, LoopReason)
+        after 5000 -> ct:fail(loop_outlived_the_stop)
+        end,
+        %% The handler is told its connection went away, and ends.
+        receive
+            {handler_disconnect, Disconnect} -> ?assertEqual(conn_down, Disconnect)
+        after 5000 -> ct:fail(handler_not_told)
+        end,
+        receive
+            {'DOWN', WorkerMon, process, Worker, WorkerReason} ->
+                ?assertEqual(normal, WorkerReason)
+        after 5000 -> ct:fail(worker_outlived_the_stop)
+        end
+    after
+        true = unregister(roadrunner_h3_loop_observer),
+        close(Held),
+        close(Stuck),
+        exit(Listener, kill)
+    end.
 
 loop_stream_reset_delivers_disconnect(Config) ->
     %% A peer cancelling a live `{loop, _}` stream (RESET_STREAM) is routed

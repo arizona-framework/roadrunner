@@ -167,9 +167,10 @@ loop(State) ->
 
 %% Resume the loop, or exit normally once the pure core has moved to the
 %% `closed` phase. proc_lib treats a normal return as a clean process exit,
-%% and the owner already learned of the close via the {closed, _} emit. The
-%% only teardown left is the connection's routing rows: it removes its own,
-%% so the listener reaps a normal exit without scanning the registry.
+%% and the owner already knows of the close: it made it, or heard the
+%% {closed, _} emit as the connection began to close. The only teardown
+%% left is the connection's routing rows: it removes its own, so the
+%% listener reaps a normal exit without scanning the registry.
 -spec continue(#shell{}) -> ok | no_return().
 continue(#shell{conn = Conn, registry = Registry} = State) ->
     case roadrunner_quic_conn_state:phase(Conn) of

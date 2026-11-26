@@ -19,6 +19,10 @@ an outer guard. The pure routing decision (`classify/2`) is unit-tested in
     issued_connection_id_routes_through_listener/1,
     bind_failure_is_reported/1,
     stop_closes_listener/1,
+    parent_shutdown_closes_connections_first/1,
+    close_connections_closes_the_gate_and_keeps_the_listener/1,
+    parent_shutdown_after_close_connections_asks_no_more/1,
+    close_connections_takes_an_answered_connections_end_in_stride/1,
     unsupported_gen_call_replies_error/1,
     gen_cast_is_ignored/1,
     system_message_exposes_state/1,
@@ -46,6 +50,10 @@ all() ->
         issued_connection_id_routes_through_listener,
         bind_failure_is_reported,
         stop_closes_listener,
+        parent_shutdown_closes_connections_first,
+        close_connections_closes_the_gate_and_keeps_the_listener,
+        parent_shutdown_after_close_connections_asks_no_more,
+        close_connections_takes_an_answered_connections_end_in_stride,
         unsupported_gen_call_replies_error,
         gen_cast_is_ignored,
         system_message_exposes_state,
@@ -181,6 +189,189 @@ stop_closes_listener(_Config) ->
         {'DOWN', Mon, process, Listener, normal} -> ok
     after 2000 ->
         ct:fail(listener_did_not_stop)
+    end.
+
+%% Shut down by its parent, the listener asks every connection it links to
+%% close with H3_NO_ERROR before it closes its socket, and waits for each,
+%% until it answers, is gone, or the wait runs out, before exiting with its
+%% parent's reason. Stand-ins linked to it take the connections' place: one
+%% answers, one dies, one stays silent.
+parent_shutdown_closes_connections_first(_Config) ->
+    Test = self(),
+    Parent = spawn(fun() ->
+        {ok, L} = roadrunner_quic_listener:start_link(listener_opts(0, drain_handler())),
+        Test ! {listener, L},
+        receive
+            shutdown -> exit(L, shutdown)
+        end,
+        receive
+        after infinity -> ok
+        end
+    end),
+    Listener =
+        receive
+            {listener, L} -> L
+        end,
+    Mon = monitor(process, Listener),
+    Conns = [stand_in(Listener, Answer) || Answer <- [reply, die, silent]],
+    Parent ! shutdown,
+    ?assertEqual(
+        [{shutdown, 16#0100} || _ <- Conns],
+        [
+            receive
+                {asked, Conn, Request} -> Request
+            after 5000 -> ct:fail({not_asked, Conn})
+            end
+         || Conn <- Conns
+        ]
+    ),
+    receive
+        {'DOWN', Mon, process, Listener, Reason} -> ?assertEqual(shutdown, Reason)
+    after 5000 ->
+        ct:fail(listener_did_not_stop)
+    end.
+
+%% A pool about to stop has every listener close its connections at once:
+%% each closes the pool's accept gate, asks its connections to close, and
+%% answers, its socket still open. A listener without a gate (standalone)
+%% has none to close, and one already gone is skipped.
+close_connections_closes_the_gate_and_keeps_the_listener(_Config) ->
+    Gate = roadrunner_quic_listener:new_accept_gate(),
+    {ok, Gated} = roadrunner_quic_listener:start_link(
+        (listener_opts(0, drain_handler()))#{accept_gate => Gate}
+    ),
+    {Plain, _Port} = start_listener(drain_handler()),
+    Gone = spawn(fun() -> ok end),
+    GoneMon = monitor(process, Gone),
+    receive
+        {'DOWN', GoneMon, process, Gone, _} -> ok
+    end,
+    Conns = [stand_in(Gated, reply), stand_in(Plain, reply)],
+    ?assertEqual(ok, roadrunner_quic_listener:close_connections([Gated, Plain, Gone])),
+    ?assertEqual(
+        [{shutdown, 16#0100} || _ <- Conns],
+        [
+            receive
+                {asked, Conn, Request} -> Request
+            after 5000 -> ct:fail({not_asked, Conn})
+            end
+         || Conn <- Conns
+        ]
+    ),
+    ?assertEqual(1, atomics:get(Gate, 1)),
+    ?assert(is_integer(roadrunner_quic_listener:get_port(Gated))),
+    ?assert(is_integer(roadrunner_quic_listener:get_port(Plain))),
+    _ = [exit(Conn, kill) || Conn <- Conns],
+    ok = roadrunner_quic_listener:stop(Gated),
+    ok = roadrunner_quic_listener:stop(Plain).
+
+%% A pool stopped through `roadrunner_quic_listener_sup:stop/1` has its
+%% listeners ask their connections to close, all within one deadline, before
+%% the supervisor shuts them down one by one. A listener so asked does not
+%% ask (and wait) again as its parent shuts it down: a connection that did
+%% not answer the first time would otherwise hold each listener in turn.
+%% The stand-in counts the calls it gets until the listener's exit, which
+%% comes after any call the listener sent it.
+parent_shutdown_after_close_connections_asks_no_more(_Config) ->
+    Test = self(),
+    Parent = spawn(fun() ->
+        {ok, L} = roadrunner_quic_listener:start_link(listener_opts(0, drain_handler())),
+        Test ! {listener, L},
+        receive
+            shutdown -> exit(L, shutdown)
+        end,
+        receive
+        after infinity -> ok
+        end
+    end),
+    Listener =
+        receive
+            {listener, L} -> L
+        end,
+    Conn = spawn(fun() ->
+        _ = process_flag(trap_exit, true),
+        true = link(Listener),
+        Test ! {linked, self()},
+        count_calls(Test, Listener, 0)
+    end),
+    receive
+        {linked, Conn} -> ok
+    end,
+    ?assertEqual(ok, roadrunner_quic_listener:close_connections([Listener])),
+    Parent ! shutdown,
+    receive
+        {calls, Conn, Calls} -> ?assertEqual(1, Calls)
+    after 5000 ->
+        ct:fail(listener_did_not_stop)
+    end.
+
+%% A connection that answers and then ends, while another has yet to answer,
+%% sends its normal exit into the wait for the rest, which takes it in stride
+%% (as the listener's loop would) rather than leave it queued ahead of the
+%% answers still to come. A guard: a queued exit is only rescanned, so the
+%% wait ends the same either way.
+close_connections_takes_an_answered_connections_end_in_stride(_Config) ->
+    {Listener, _Port} = start_listener(drain_handler()),
+    Answered = stand_in(Listener, reply_and_end),
+    AnsweredMon = monitor(process, Answered),
+    Silent = stand_in(Listener, silent),
+    ?assertEqual(ok, roadrunner_quic_listener:close_connections([Listener])),
+    ?assertEqual(
+        [{shutdown, 16#0100}, {shutdown, 16#0100}],
+        [
+            receive
+                {asked, Conn, Request} -> Request
+            after 5000 -> ct:fail({not_asked, Conn})
+            end
+         || Conn <- [Answered, Silent]
+        ]
+    ),
+    receive
+        {'DOWN', AnsweredMon, process, Answered, Reason} -> ?assertEqual(normal, Reason)
+    after 5000 -> ct:fail(answered_did_not_end)
+    end,
+    ?assert(is_integer(roadrunner_quic_listener:get_port(Listener))),
+    true = exit(Silent, kill),
+    ok = roadrunner_quic_listener:stop(Listener).
+
+%% Count the control calls a silent stand-in gets, and report them once the
+%% listener is gone.
+count_calls(Test, Listener, Calls) ->
+    receive
+        {quic_call, _From, _Ref, {shutdown, _Code}} ->
+            count_calls(Test, Listener, Calls + 1);
+        {'EXIT', Listener, _Reason} ->
+            Test ! {calls, self(), Calls}
+    end.
+
+%% A process linked to `Listener` as a connection is, reporting the control
+%% call it gets and then answering it, dying, or staying silent.
+stand_in(Listener, Answer) ->
+    Test = self(),
+    Pid = spawn(fun() ->
+        true = link(Listener),
+        Test ! {linked, self()},
+        receive
+            {quic_call, From, Ref, Request} ->
+                Test ! {asked, self(), Request},
+                case Answer of
+                    reply ->
+                        From ! {quic_reply, Ref, ok};
+                    reply_and_end ->
+                        From ! {quic_reply, Ref, ok},
+                        exit(normal);
+                    die ->
+                        exit(gone);
+                    silent ->
+                        ok
+                end
+        end,
+        receive
+        after infinity -> ok
+        end
+    end),
+    receive
+        {linked, Pid} -> Pid
     end.
 
 %% A stray gen_server:call (anything but get_port/stop) is answered with

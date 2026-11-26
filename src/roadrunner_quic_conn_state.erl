@@ -531,8 +531,9 @@
 %% `closed` is the terminal event: `{peer, ErrorCode}` is a peer
 %% CONNECTION_CLOSE, `{peer, stateless_reset}` a client's stateless reset
 %% (RFC 9000 §10.3), `{local, Reason}` a connection error we detected
-%% (idle-timeout joins them later), and `drained` the owner's graceful close
-%% going out once every response was sent.
+%% (idle-timeout joins them later), `{local, shutdown}` the close its
+%% listener's shutdown made (`{shutdown, _}`), and `drained` the owner's
+%% graceful close going out once every response was sent.
 -type event() ::
     {connected, binary()}
     | {stream_opened, non_neg_integer()}
@@ -1077,7 +1078,8 @@ with async `{emit, _, _}` effects, so it never blocks on the owner.
         | {stop_sending, non_neg_integer(), non_neg_integer()}
         | {close, non_neg_integer()}
         | {close, non_neg_integer(), binary()}
-        | {close_when_done, non_neg_integer(), binary()}.
+        | {close_when_done, non_neg_integer(), binary()}
+        | {shutdown, non_neg_integer()}.
 handle_call(From, Ref, peername, _Now, #state{peer = Peer} = State) ->
     {State, [{reply, From, Ref, {ok, Peer}}]};
 handle_call(From, Ref, tls_info, _Now, #state{aead = Aead} = State) ->
@@ -1144,6 +1146,24 @@ handle_call(
     {State1, [{reply, From, Ref, ok} | Effects]};
 handle_call(From, Ref, {close_when_done, _ErrorCode, _Reason}, _Now, State) ->
     %% Already closing: the owner hears that close's own {closed, _}.
+    {State, [{reply, From, Ref, ok}]};
+handle_call(From, Ref, {shutdown, ErrorCode}, Now, #state{phase = connected} = State) ->
+    %% The listener is going away, and its socket and this connection with
+    %% it: the client is told with a CONNECTION_CLOSE rather than left to
+    %% time out. The reply comes after the close is sent, so the listener
+    %% knows the close went out on its socket before it closes it. The
+    %% owner did not ask for this close, so it is told, as of any close it
+    %% did not make: the connection ends normally once its drain window
+    %% elapses, which an owner linked to it would not otherwise see. A
+    %% graceful close still waiting on responses is cut short by this one.
+    {State1, [Close | Effects]} = send_owner_close(
+        ErrorCode, <<>>, Now, State#state{close_when_done = undefined}
+    ),
+    {State2, RevEmits} = take_emits(emit({closed, {local, shutdown}}, State1)),
+    {State2, [Close, {reply, From, Ref, ok} | lists:reverse(RevEmits, Effects)]};
+handle_call(From, Ref, {shutdown, _ErrorCode}, _Now, State) ->
+    %% Not established: no 1-RTT keys to seal a close with, or closing
+    %% already (a CONNECTION_CLOSE was sent or received).
     {State, [{reply, From, Ref, ok}]}.
 
 -doc """
@@ -3911,7 +3931,8 @@ handle_timeout(Now, ack, State) ->
     send_pass(Now, State);
 handle_timeout(_Now, drain, State) ->
     %% The drain window elapsed (RFC 9000 §10.2): become closed so the shell
-    %% tears the connection down. The owner already learned of the close on entry.
+    %% tears the connection down. The owner already knows of the close: it
+    %% made it, or heard `{closed, _}` as the connection began to close.
     {State#state{phase = closed}, []}.
 
 %% A probe timeout on the current path, while the address a failed

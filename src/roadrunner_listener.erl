@@ -4584,11 +4584,15 @@ tell_conns_of_stop(_Phase, Table) ->
     notify_conns(Table, erlang:monotonic_time(millisecond)).
 
 %% The HTTP/3 request loops registered for drain, watched as the QUIC pool
-%% stops: each is linked to its QUIC connection and goes down with it,
-%% without its exit path, and its slots are reclaimed once it is gone
-%% (`reclaim_dead_conns/1`). One told at the stop may end through its exit
-%% path first, which empties its cell or hands it to the slot keeper. Only
-%% a listener with a request ceiling has slots to give back.
+%% stops. An established connection that answers the pool's close in time
+%% tells its loop as it sends its close, and the loop then ends through its
+%% exit path, which empties its cell or hands it to the slot keeper, unless
+%% the pool's teardown reaches it first. Any other loop (its connection
+%% still handshaking, or too far behind to answer), or one the teardown
+%% reached first, goes down with its connection, through their link,
+%% without its exit path (or partway through it), and its slots are
+%% reclaimed once it is gone (`reclaim_dead_conns/1`). Only a listener with
+%% a request ceiling has slots to give back.
 -spec watch_http3_loops(pid() | undefined, roadrunner_conn:proto_opts()) -> [reference()].
 watch_http3_loops(undefined, _ProtoOpts) ->
     [];
@@ -4605,9 +4609,8 @@ watch_http3_loops(_QuicPool, #proto_opts{drain_table = Table}) ->
 is_http3_loop({roadrunner_conn_loop_http3, _ListenerName, _Conn}) -> true;
 is_http3_loop(_Label) -> false.
 
-%% Wait for each watched loop to go down, which it does with its QUIC
-%% connection, torn down by the pool's stop through their link, unless it
-%% ended on its own first.
+%% Wait for each watched loop to go down, told of its connection's close or
+%% torn down with it by the pool's stop.
 -spec await_http3_loops([reference()]) -> ok.
 await_http3_loops(Monitors) ->
     lists:foreach(
