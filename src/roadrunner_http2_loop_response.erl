@@ -59,7 +59,9 @@ info_loop(ConnPid, StreamId, Handler, Push, State) ->
     receive
         {'DOWN', _MonRef, process, ConnPid, _Reason} ->
             %% Connection gone — give the handler its disconnect and stop.
-            deliver_disconnect(Handler, Push, State, conn_down);
+            %% Its monitor is spent, so a push from the disconnect would
+            %% wait for an answer that never comes: it fails at once.
+            deliver_disconnect(Handler, fun closed_push/1, State, conn_down);
         {h2_stream_reset, StreamId, _Why} ->
             %% The conn reset this stream (peer RST_STREAM, or a protocol
             %% violation on the conn side) and already dropped it. Hand
@@ -98,6 +100,12 @@ deliver_disconnect(Handler, Push, State, Reason) ->
 %% keeps the two paths symmetric. Non-empty pushes ship as iodata;
 %% the conn fast-paths single-frame sends without materialising and
 %% only flattens when chunking across window/MAX_FRAME_SIZE.
+%%
+%% A push that finds the conn gone returns `{error, closed}`, as on a
+%% closed HTTP/1.1 socket, instead of exiting the worker. The wait for its
+%% ack took the conn's `DOWN`, so the conn is monitored again: dead, it
+%% answers at once with a fresh `DOWN`, and the loop still ends with the
+%% handler's `{roadrunner_disconnect, conn_down}`.
 -spec make_push(pid(), pos_integer()) -> roadrunner_handler:push_fun().
 make_push(ConnPid, StreamId) ->
     fun(Data) ->
@@ -105,6 +113,18 @@ make_push(ConnPid, StreamId) ->
             0 ->
                 ok;
             Size ->
-                roadrunner_http2_worker_sync:send_data(ConnPid, StreamId, Data, Size, false)
+                try
+                    roadrunner_http2_worker_sync:send_data(ConnPid, StreamId, Data, Size, false)
+                catch
+                    exit:conn_down ->
+                        _ = roadrunner_http2_worker_sync:monitor_conn(ConnPid),
+                        {error, closed}
+                end
         end
     end.
+
+%% The push a handler gets with `{roadrunner_disconnect, conn_down}`: the
+%% conn is gone, so nothing goes out.
+-spec closed_push(iodata()) -> {error, closed}.
+closed_push(_Data) ->
+    {error, closed}.
