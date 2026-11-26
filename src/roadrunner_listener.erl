@@ -1507,6 +1507,12 @@ neither tells nor kills them: the HTTP/1.1 and HTTP/2 ones still open at
 the deadline outlive it, as after `stop/1`; HTTP/3 ones close with its
 QUIC connections.
 
+A process added with `register_for_drain/2` gets the same message, and,
+when the drain runs out with conns still open, the same kill, whatever
+the listener's `graceful_drain`. The drain does not wait for it, though:
+it ends as soon as the conns are gone, and a drain that ends that way
+kills no such process.
+
 An idle HTTP/1.1 conn closes, and an HTTP/2 or HTTP/3 conn sends GOAWAY,
 refuses new requests and closes once its in-flight requests finish. On
 HTTP/2 the close takes two steps (RFC 9113 §6.8): a first GOAWAY that
@@ -1572,6 +1578,13 @@ connection processes register themselves; this is for a process that
 lives outside the conn lifecycle (a long-lived worker, say) and wants
 the same notification. Exits with `noproc` when no listener by that
 name is running.
+
+`drain/2` treats `Pid` as it treats a conn when it runs out with conns
+still open: if `Pid` is still alive then, it is killed with
+`exit(Pid, kill)`, which trapping exits does not stop. `drain/2` does not
+wait for `Pid`, so a drain that ends once its conns are gone leaves `Pid`
+running. Register only a process that may be killed with the listener's
+conns.
 """.
 -spec register_for_drain(Name :: atom(), pid()) -> ok.
 register_for_drain(Name, Pid) when is_atom(Name), is_pid(Pid) ->
