@@ -70,9 +70,11 @@
 %% held to `?PRE_SETTINGS_STREAMS`, or the advertised limit when that is
 %% higher, but no more handlers run at once than the advertised limit: a
 %% stream over it waits, decoded but not dispatched, and is dispatched as
-%% a running one ends, oldest first (`queued`). Once the ACK arrives, new
-%% streams over the advertised limit are refused, and the ones already
-%% open run to their end.
+%% a running one is done, oldest first (`queued`). A stream whose handler
+%% ended keeps its turn while flow control holds its response back, so the
+%% conn holds no more of those responses than the limit either. Once the
+%% ACK arrives, new streams over the advertised limit are refused, and the
+%% ones already open run to their end.
 %%
 %% Client header limit (RFC 9113 §6.5.2): a client that sent
 %% SETTINGS_MAX_HEADER_LIST_SIZE may treat a larger header section as
@@ -227,7 +229,7 @@
 %% recommends SETTINGS_MAX_CONCURRENT_STREAMS be no smaller than 100, so a
 %% client that starts sending before it has our SETTINGS typically allows
 %% itself 100 streams. Those over `max_concurrent_streams` wait for a
-%% running one to end (`queued`). A client that never acknowledges stays
+%% running one to be done (`queued`). A client that never acknowledges stays
 %% held to this many, and one that opens more is refused with the
 %% retry-safe REFUSED_STREAM (§8.7), so it bounds what a connection can
 %% hold.
@@ -524,11 +526,12 @@
     %% releases slots by processing its own workers' `DOWN` messages, so
     %% a blocked loop would wait on something only it can deliver.
     awaiting_slot = #{} :: #{stream_id() => roadrunner_req:request()},
-    %% Streams ready to dispatch that wait for a handler to end, oldest
+    %% Streams ready to dispatch that wait for a stream to be done, oldest
     %% first, with the body each is dispatched with: ones the client opened
     %% before it acknowledged our SETTINGS, over `max_concurrent_streams`
     %% (`dispatch_request/5`). They hold no worker and no in-flight slot;
-    %% `run_queued/1` dispatches them as handlers end.
+    %% `run_queued/1` dispatches them as handlers end and held responses
+    %% go out or are reset (`has_room/1`).
     queued = queue:new() :: queue:queue({stream_id(), {body, iodata()} | reader}),
     %% The monitor of the listener's queue process, set when a request
     %% first parks here, or `false`. A conn that parked exits through the
@@ -872,8 +875,9 @@ frame_loop(#loop{buffer = Buf} = State) ->
         {ok, Frame, Rest} ->
             handle_frame(Frame, State#loop{buffer = Rest});
         {more, _Need} ->
-            %% A request parked for an in-flight slot that the frames just
-            %% read dropped may leave room for a queued stream.
+            %% The frames just read may leave room for a queued stream: a
+            %% request parked for an in-flight slot they dropped, or a held
+            %% response that a window update let out or a reset ended.
             arm_and_recv(run_queued(State));
         {error, Reason} ->
             goaway_exit(State, parse_error_code(Reason))
@@ -932,7 +936,11 @@ recv_more(
         {roadrunner_skip_continue, StreamId} ->
             recv_more(skip_continue(State, StreamId));
         {roadrunner_cancel_stream, StreamId} ->
-            recv_more(maybe_exit_when_drained(cancel_stream(State, StreamId, deadline)));
+            %% A stream holding back its response may be the one reset, which
+            %% leaves room for a queued stream (`has_room/1`).
+            recv_more(
+                run_queued(maybe_exit_when_drained(cancel_stream(State, StreamId, deadline)))
+            );
         {'DOWN', QueueMon, process, _Queue, _Reason} ->
             recv_more(run_queued(maybe_exit_when_drained(queue_gone(State))));
         {'DOWN', MonRef, process, Pid, Reason} ->
@@ -1019,11 +1027,12 @@ recv_idle_expired(State) ->
 
 %% Whether the conn is still serving: a worker runs, or a request waits
 %% for a slot of the listener's in-flight ceiling (`awaiting_slot`; a
-%% stream waiting its turn in `queued` waits behind one of the two), and no
-%% stream holds sends that wait for the client's flow-control window. A
-%% request waiting for its slot is the server's to answer, not the
-%% client's: closing the conn under it with a GOAWAY that names it would
-%% leave the client no answer and no safe retry. A worker reading a
+%% stream waiting its turn in `queued` waits behind one of the two, or
+%% behind a held response), and no stream holds sends that wait for the
+%% client's flow-control window. A request waiting for its slot is the
+%% server's to answer, not the client's: closing the conn under it with a
+%% GOAWAY that names it would leave the client no answer and no safe
+%% retry. A worker reading a
 %% body waits on the client too, within its read's deadline, which the
 %% handler may have moved to never (`roadrunner_req:set_body_timeout/2`):
 %% the liveness PING is then all that ends a client gone quiet. A
@@ -1310,7 +1319,9 @@ handle_timer(State, _TRef, {connection_age, Grace}) ->
 handle_timer(State, _TRef, connection_age_grace) ->
     grace_expired(State);
 handle_timer(State, _TRef, send_stall) ->
-    maybe_exit_when_drained(reset_stalled(State#loop{stall_timer = undefined}));
+    %% The streams reset held their responses back, which leaves room for
+    %% queued streams (`has_room/1`).
+    run_queued(maybe_exit_when_drained(reset_stalled(State#loop{stall_timer = undefined})));
 handle_timer(State, _TRef, goaway_ping) ->
     State.
 
@@ -2508,7 +2519,7 @@ dispatch_reading(StreamId, ContinueOwed, #loop{streams = Streams} = State) ->
     end.
 
 %% Dispatch `Stream` (already in the state it is dispatched in), or queue
-%% it while the handlers running fill `max_concurrent_streams`
+%% it while the streams already dispatched fill `max_concurrent_streams`
 %% (`must_wait/1`): a stream the client opened before it acknowledged our
 %% SETTINGS, over the limit, waits for its turn instead of running at once
 %% (`run_queued/1`). Its body is `{body, _}` (buffered) or `reader`
@@ -2533,26 +2544,57 @@ dispatch_request(StreamId, Stream, Headers, Body, State) ->
 %% Whether a stream ready to dispatch waits in `queued`: behind the ones
 %% already there, or, before the client acknowledged our SETTINGS (the
 %% only time it may have more streams open than `max_concurrent_streams`),
-%% while the running handlers fill the limit. Workers count until their
-%% `DOWN`, reset ones included, as do requests parked for an in-flight slot,
-%% which start a handler once granted.
+%% while the streams it has going fill the limit. Workers count until their
+%% `DOWN`, reset ones included, as do requests parked for an in-flight
+%% slot, which start a handler once granted, and responses whose handler
+%% ended but whose DATA flow control still holds back (`has_room/1`).
 -spec must_wait(#loop{}) -> boolean().
 must_wait(#loop{cfg = #h2_cfg{max_concurrent_streams = Max}, stream_limit = Max, queued = Queued}) ->
     not queue:is_empty(Queued);
 must_wait(#loop{queued = Queued} = State) ->
     not queue:is_empty(Queued) orelse not has_room(State).
 
-%% Whether one more handler fits within `max_concurrent_streams`.
+%% Whether one more stream fits within `max_concurrent_streams`. A handler
+%% that answers with a buffered body ends at once, and the conn keeps what
+%% flow control holds back of that body for as long as the client grants
+%% no window (`finish_stream/3`). Counting only running handlers would let
+%% a client that never acknowledges our SETTINGS have its queued streams
+%% answered one after another, the bodies of its whole pre-acknowledgement
+%% allowance held at once instead of `max_concurrent_streams` of them.
 -spec has_room(#loop{}) -> boolean().
 has_room(#loop{
-    cfg = #h2_cfg{max_concurrent_streams = Max}, workers = Workers, awaiting_slot = Awaiting
+    cfg = #h2_cfg{max_concurrent_streams = Max},
+    workers = Workers,
+    awaiting_slot = Awaiting,
+    streams = Streams
 }) ->
-    map_size(Workers) + map_size(Awaiting) < Max.
+    case Max - map_size(Workers) - map_size(Awaiting) of
+        Room when Room > 0 -> held_below(maps:iterator(Streams), Room);
+        _Full -> false
+    end.
 
-%% Dispatch the queued streams, oldest first, while handlers fit. Called
-%% once a handler may have ended (a worker's `DOWN`, a parked request
-%% refused or withdrawn). A stream dispatched here may be refused (its
-%% rate, the in-flight ceiling), which may leave a draining conn done.
+%% Whether fewer than `Room` streams hold back the body of a response whose
+%% handler has ended: no worker, DATA still queued.
+-spec held_below(maps:iterator(stream_id(), #stream{}), pos_integer()) -> boolean().
+held_below(Iter, Room) ->
+    case maps:next(Iter) of
+        none ->
+            true;
+        {_StreamId, #stream{worker_ref = undefined, pending_sends = Pending}, Next} ->
+            case queue:is_empty(Pending) of
+                true -> held_below(Next, Room);
+                false -> Room > 1 andalso held_below(Next, Room - 1)
+            end;
+        {_StreamId, _Stream, Next} ->
+            held_below(Next, Room)
+    end.
+
+%% Dispatch the queued streams, oldest first, while they fit (`has_room/1`).
+%% Called once a stream may be done: a worker's `DOWN`, a parked request
+%% refused or withdrawn, a held response let out or reset (the frames read,
+%% the stall timer, a handler's deadline). A stream dispatched here may be
+%% refused (its rate, the in-flight ceiling), which may leave a draining
+%% conn done.
 -spec run_queued(#loop{}) -> #loop{}.
 run_queued(#loop{queued = Queued} = State) ->
     case queue:is_empty(Queued) of
