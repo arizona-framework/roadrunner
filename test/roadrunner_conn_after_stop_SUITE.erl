@@ -178,7 +178,8 @@ http2_stream_on_gone_routes_is_refused(_Config) ->
     %% The worker emits any event before the conn resets the stream on its
     %% exit: the refused request never started.
     receive
-        {[roadrunner, request, _] = Event, Events, _, _} -> ct:fail({event, Event})
+        {[roadrunner, request, _] = Event, Events, _, #{listener_name := ?MODULE}} ->
+            ct:fail({event, Event})
     after 0 -> ok
     end,
     ok = telemetry:detach(Events).
@@ -336,8 +337,11 @@ attach_conn_close() ->
     ok = telemetry:attach(
         Ref,
         [roadrunner, listener, conn_close],
-        fun(_Event, _Measurements, #{listener_name := ?MODULE}, _Config) ->
-            Self ! {conn_closed, Ref}
+        fun
+            (_Event, _Measurements, #{listener_name := ?MODULE}, _Config) ->
+                Self ! {conn_closed, Ref};
+            (_Event, _Measurements, _OtherListener, _Config) ->
+                ok
         end,
         undefined
     ),
@@ -354,7 +358,7 @@ conn_closed(Ref) ->
 -spec expect_event(reference(), start | stop) -> ok.
 expect_event(Events, Kind) ->
     receive
-        {[roadrunner, request, Kind], Events, _, _} -> ok
+        {[roadrunner, request, Kind], Events, _, #{listener_name := ?MODULE}} -> ok
     after 5000 -> ct:fail({no_event, Kind})
     end.
 

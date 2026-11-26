@@ -4542,9 +4542,10 @@ tell_conns_of_stop(_Phase, Table) ->
 
 %% The HTTP/3 request loops registered for drain, watched as the QUIC pool
 %% stops: each is linked to its QUIC connection and goes down with it,
-%% without its exit path (or, told at the stop, ends through it first), and
-%% its slots are reclaimed once it is gone (`reclaim_dead_conns/1`). Only a
-%% listener with a request ceiling has slots to give back.
+%% without its exit path, and its slots are reclaimed once it is gone
+%% (`reclaim_dead_conns/1`). One told at the stop may end through its exit
+%% path first, which empties its cell or hands it to the slot keeper. Only
+%% a listener with a request ceiling has slots to give back.
 -spec watch_http3_loops(pid() | undefined, roadrunner_conn:proto_opts()) -> [reference()].
 watch_http3_loops(undefined, _ProtoOpts) ->
     [];

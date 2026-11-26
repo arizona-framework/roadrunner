@@ -639,8 +639,8 @@ labelled_conn(Client) ->
 
 %% An HTTP/3 request loop goes down with its QUIC connection as the
 %% listener stops, without its exit path. The listener gives back the slots
-%% in its cell as it stops, as HTTP/2 connections that outlive it still
-%% count against them; the handler's own end gives back nothing more.
+%% in its cell as it stops, as connections that outlive it still count
+%% against them; the handler's own end gives back nothing more.
 http3_slots_are_released_as_the_listener_stops(Config) ->
     Name = start(Config, 2, refuse),
     Counter = counter(Name),
@@ -758,7 +758,7 @@ killed_conn_is_reclaimed_as_the_listener_stops(Config) ->
 %% A connection that is up before its listener stops, so it outlives it.
 %% The stop tells it to wind down: it still admits new streams until its
 %% client answers the PING of its first GOAWAY (RFC 9113 §6.8), which this
-%% client never does.
+%% client never does, or its idle timeout passes, far longer than a case.
 survivor(Config) ->
     {h2, Sock} = Client = connect(Config),
     ok = await_ping_ack(Sock),
