@@ -2680,7 +2680,8 @@ start_request(
                     %% Per-peer rate exceeded: 429 + RST(no_error) sent,
                     %% no worker spawned. 429 (not REFUSED_STREAM) so the
                     %% client backs off per Retry-After instead of
-                    %% retrying the stream immediately.
+                    %% retrying the stream immediately. Or the listener's
+                    %% bucket store is gone: REFUSED_STREAM sent.
                     remove_reset_stream(State1#loop{req_id_buffer = NewBuf}, StreamId);
                 ok ->
                     case
@@ -2902,6 +2903,10 @@ reset_worker_ended(#loop{reset_workers = Reset} = State, MonRef) ->
 -spec worker_ended(#loop{}, stream_id(), #{reference() => stream_id()}, term()) -> #loop{}.
 worker_ended(State, StreamId, Workers, normal) ->
     finish_stream(State, StreamId, Workers);
+worker_ended(State, StreamId, Workers, roadrunner_listener_gone) ->
+    %% The worker found the listener's routes gone before it ran anything
+    %% (`roadrunner_stream_worker:run/7`).
+    refuse_gone(abort_stream(State#loop{workers = Workers}, StreamId, refused_stream));
 worker_ended(State, StreamId, Workers, stream_reset) ->
     %% The worker wrote to a stream whose response had already ended (a
     %% stream fun sending after its `fin`): `stream_open/2` told it the
@@ -3657,9 +3662,10 @@ watch_queue(QueueMon, _Overload) ->
     QueueMon.
 
 %% The listener's queue process went down while this conn lives on: the
-%% listener stopped without draining its connections
-%% (`roadrunner_listener:stop/1`, or a drain that ran out with
-%% `graceful_drain => false`, which kills no conn at its deadline).
+%% listener stopped without waiting for its connections
+%% (`roadrunner_listener:stop/1`, which tells them to wind down, or a drain
+%% that ran out with `graceful_drain => false`, which kills no conn at its
+%% deadline).
 %% Nothing will answer what is parked here, and the count of parked
 %% requests it kept stays up, so every request here would park and hang
 %% from now on. Each parked request takes a slot if one is free, as a
@@ -3948,7 +3954,8 @@ throttle_stream(
 %% `RST_STREAM(NO_ERROR)` on the request stream (the rate was exceeded). 429
 %% (not `REFUSED_STREAM`) so the client honors `Retry-After` instead of
 %% retrying the stream immediately. The guard being off (`undefined`) or a
-%% missing peer IP proceeds.
+%% missing peer IP proceeds. A bucket store gone with the listener refuses
+%% the stream retry-safe (`refuse_gone/2`).
 -spec rate_limit_refused(#loop{}, stream_id(), roadrunner_req:request()) ->
     ok | {refused, #loop{}}.
 rate_limit_refused(
@@ -3960,8 +3967,23 @@ rate_limit_refused(
         allow ->
             ok;
         {deny, RetryAfter} ->
-            {refused, retry_later(State, StreamId, 429, RetryAfter)}
+            {refused, retry_later(State, StreamId, 429, RetryAfter)};
+        listener_gone ->
+            _ = send_rst_stream(State, StreamId, refused_stream),
+            {refused, refuse_gone(State)}
     end.
+
+%% A stream that found its listener's routes or rate-limit store gone: the
+%% conn outlived the listener (`roadrunner_listener:stop/1` does not wait
+%% for its connections) and read the stream before the stop's notice
+%% reached it, or was never told, the listener keeping no registry
+%% (`graceful_drain => false`). The stream was refused before any
+%% processing, `REFUSED_STREAM`, which the client may retry on another
+%% connection (RFC 9113 §8.7), and the conn winds down as on a drain: its
+%% next streams would find the same.
+-spec refuse_gone(#loop{}) -> #loop{}.
+refuse_gone(State) ->
+    start_drain(State, erlang:monotonic_time(millisecond)).
 
 %% A bodyless `429` (over the per-peer rate) or `503` (shed at the
 %% in-flight ceiling) with `Retry-After`, then `RST_STREAM(NO_ERROR)`: the

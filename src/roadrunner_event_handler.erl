@@ -289,7 +289,9 @@ Why a connection ended, as carried by `listener_conn_close`.
 - `connection_age_grace`: as `connection_age`, but the grace ran out
   first, and the requests still open were reset
 - `slow_client`: the client sent slower than `min_bytes_per_second`
-- `drained`: closed by `roadrunner_listener:drain/2`
+- `drained`: closed by `roadrunner_listener:drain/2`, or as its listener
+  stopped: told to wind down by `roadrunner_listener:stop/1`, or refused a
+  request that needed the listener once it was gone
 - `rejected`: an HTTP/1.1 request was refused before its handler ran
   (malformed, over a size limit, or over its `rate_limit`) and the
   connection closed with the error response

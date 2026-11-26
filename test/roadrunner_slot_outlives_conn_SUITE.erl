@@ -503,8 +503,8 @@ parked_then_queue_gone(Name, Config, End) ->
     ok = finish(Served, release),
     ?assertEqual(ok, await_ok(Client)).
 
-%% The connections that outlive a stopped listener still admit requests
-%% against its counter. One that closes after the keeper stopped, its
+%% The connections that outlive a stopped listener can still admit
+%% requests against its counter. One that closes after the keeper stopped, its
 %% handler still running, has no keeper to hand that slot to: it releases
 %% it, so the others still get the whole ceiling.
 hand_off_after_the_keeper_stopped_is_released(Config) ->
@@ -675,10 +675,23 @@ http3_slots_are_released_beside_a_surviving_http2_conn(Config) ->
     ok = roadrunner_listener:stop(Name),
     ?assertEqual(0, counters:get(Counter, 1)),
     ok = finish(Handler, release),
-    %% The HTTP/2 connection is still up: it answers a PING.
+    %% The HTTP/2 connection is still up: it answers a PING. Its stop
+    %% notice (a GOAWAY and a PING of its own) may come first.
     ok = ssl:send(Tls, roadrunner_http2_frame:encode({ping, 0, <<1, 2, 3, 4, 5, 6, 7, 8>>})),
-    {ok, _} = ssl:recv(Tls, 0, 5000),
+    ok = await_tls_ping_ack(Tls, <<1, 2, 3, 4, 5, 6, 7, 8>>, <<>>),
     ok = ssl:close(Tls).
+
+%% Read HTTP/2 frames off `Tls` until the ACK of the PING carrying `Opaque`.
+await_tls_ping_ack(Tls, Opaque, Buf) ->
+    case roadrunner_http2_frame:parse(Buf, 16384) of
+        {ok, {ping, 1, Opaque}, _Rest} ->
+            ok;
+        {ok, _Frame, Rest} ->
+            await_tls_ping_ack(Tls, Opaque, Rest);
+        {more, _} ->
+            {ok, Data} = ssl:recv(Tls, 0, 5000),
+            await_tls_ping_ack(Tls, Opaque, <<Buf/binary, Data/binary>>)
+    end.
 
 %% A guard: with `graceful_drain => false` no loop registers for drain, so
 %% the listener has none to watch as it stops, and the stop does not wait
@@ -743,6 +756,9 @@ killed_conn_is_reclaimed_as_the_listener_stops(Config) ->
     ?assertEqual(0, counters:get(Counter, 1)).
 
 %% A connection that is up before its listener stops, so it outlives it.
+%% The stop tells it to wind down: it still admits new streams until its
+%% client answers the PING of its first GOAWAY (RFC 9113 §6.8), which this
+%% client never does.
 survivor(Config) ->
     {h2, Sock} = Client = connect(Config),
     ok = await_ping_ack(Sock),

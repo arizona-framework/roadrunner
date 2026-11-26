@@ -1348,7 +1348,8 @@ handle_request_bytes(
 %% it away, and a shed listener's in-flight ceiling comes after that, the
 %% same way: a request over either is answered 503 before its body is read,
 %% any `100 Continue` is sent, or a handler runs. A request no route
-%% answers (404, 405) takes neither slot.
+%% answers (404, 405) takes neither slot. One that finds the listener's
+%% rate-limit store or routes gone with it is refused (`refuse_gone/2`).
 -spec read_body_phase(#loop_state{}, roadrunner_req:request(), integer()) -> no_return().
 read_body_phase(
     #loop_state{cfg = #h1_cfg{rate_limit = RateLimit, listener_name = ListenerName}} = S,
@@ -1359,7 +1360,9 @@ read_body_phase(
         allow ->
             route(S, Req, Deadline);
         {deny, RetryAfter} ->
-            refuse_retry_later(S, 429, RetryAfter, roadrunner_conn:body_framing(Req))
+            refuse_retry_later(S, 429, RetryAfter, roadrunner_conn:body_framing(Req));
+        listener_gone ->
+            refuse_gone(S, Req)
     end.
 
 %% Route the request, then take the slots it needs.
@@ -1369,8 +1372,26 @@ route(#loop_state{cfg = #h1_cfg{dispatch = Dispatch}} = S, Req, Deadline) ->
     case Resolved of
         {ok, _Handler, _Bindings, _Pipeline, _State, {_Body, Ceiling}} ->
             take_route_slot(S, Req, Deadline, Resolved, Ceiling);
+        listener_gone ->
+            refuse_gone(S, Req);
         _NoCeiling ->
             admit(S, Req, Deadline, Resolved)
+    end.
+
+%% A request that found its listener's routes or rate-limit store gone: the
+%% connection outlived the listener (`roadrunner_listener:stop/1` does not
+%% wait for its connections) and read the request before the stop's notice
+%% reached it, or was never told, the listener keeping no registry
+%% (`graceful_drain => false`). Nothing the request asks for is served any
+%% more, so it is answered 503 before any handler runs and the connection
+%% closes, as on a drain, lingering over a body the client may be sending.
+-spec refuse_gone(#loop_state{}, roadrunner_req:request()) -> no_return().
+refuse_gone(S, Req) ->
+    S1 = flush_out(S),
+    _ = roadrunner_conn:send_status(S1#loop_state.cfg#h1_cfg.socket, 503),
+    case roadrunner_conn:body_framing(Req) of
+        none -> exit_normal(S1, drained);
+        _ -> exit_lingering(S1, drained)
     end.
 
 %% A slot of the route's own `max_concurrent_requests`, waiting for one in

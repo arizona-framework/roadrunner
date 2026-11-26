@@ -18,7 +18,8 @@ ok = roadrunner_grpc_health:set_status(~"", not_serving).
 - `List` answers every status set
 - `Watch` sends a service's status at once and again at each change, until
   the client cancels; a service with no status is `SERVICE_UNKNOWN` until
-  it gets one. A listener that drains sends `NOT_SERVING` and ends it.
+  it gets one. A listener that drains or stops sends `NOT_SERVING` and
+  ends it.
 
 The statuses live in a process roadrunner supervises; should it restart,
 they start over (the server `serving`, the rest unset), and a `Watch` ends

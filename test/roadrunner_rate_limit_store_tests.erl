@@ -29,6 +29,14 @@ refills_after_time_test() ->
     ?assertEqual({deny, 1}, ?M:rate_limit_check(Table, ?IP, 2, cap(1, 1), cost(1), 1000)),
     ?assertEqual(allow, ?M:rate_limit_check(Table, ?IP, 2, cap(1, 1), cost(1), 1500)).
 
+gone_table_test() ->
+    %% The listener owns the store: once it is gone, so is the table.
+    Table = new_table(),
+    true = ets:delete(Table),
+    ?assertEqual(
+        listener_gone, ?M:rate_limit_check(Table, ?IP, 2, cap(2, 1), cost(1), 1000)
+    ).
+
 different_ips_are_independent_test() ->
     Table = new_table(),
     IP2 = {10, 0, 0, 9},

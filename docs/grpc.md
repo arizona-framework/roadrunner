@@ -341,7 +341,9 @@ message the call's process gets. End the call with
 `{error, unavailable, ~"server shutting down", Stream}`; gRPC clients
 treat `UNAVAILABLE` as safe to retry. A method that never waits on its
 own messages does not see the drain, and runs until it is done or the
-drain's timeout stops it.
+drain's timeout stops it. `roadrunner_listener:stop/1` tells the calls
+the same way, but with no timeout: a call it leaves running ends when it
+is done.
 
 ## Metadata, headers and trailers
 
@@ -904,7 +906,7 @@ The status is `serving`, `not_serving`, or `unknown` to forget it.
   changes, until the client cancels; a service with no status is
   `SERVICE_UNKNOWN` until it gets one
 
-When the listener drains, each `Watch` ends, first sending `NOT_SERVING`
+When the listener drains or stops, each `Watch` ends, first sending `NOT_SERVING`
 unless that was already its last status or its service has no status, so
 a load balancer moves away. The statuses live in a process roadrunner
 supervises: if it restarts, they start over (the server `serving`, the

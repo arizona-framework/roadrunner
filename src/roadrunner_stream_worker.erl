@@ -102,10 +102,11 @@ run(Worker, Protocol, Conn, StreamId, Req, Dispatch, HeapFloor0) ->
     %% route's `Pipeline` is a pre-composed `next()` fun (listener mws ++
     %% per-route mws, with `state` injected up front if attached, ending in
     %% `fun Handler:handle/1`), built once at compile / `reload_routes/2`
-    %% time — we just call it with the request, no per-request closure.
-    Span = roadrunner_event:request_start(Req),
+    %% time — we just call it with the request, no per-request closure. The
+    %% request starts (`request_start`) once it is routed, as on HTTP/1.1.
     case roadrunner_conn:resolve_handler(Dispatch, Req) of
         {ok, Handler, Bindings, Pipeline, _State, Limits} ->
+            Span = roadrunner_event:request_start(Req),
             case route_body(Limits, Req) of
                 #{} = Req1 ->
                     case route_slot(Limits, Protocol, Conn, StreamId) of
@@ -150,6 +151,7 @@ run(Worker, Protocol, Conn, StreamId, Req, Dispatch, HeapFloor0) ->
             %% Path matched but no route on it answers this method: 405 plus
             %% the `Allow` union, decided before any pipeline runs because the
             %% method gate is a routing decision rather than handler work.
+            Span = roadrunner_event:request_start(Req),
             ok = Worker:send_buffered(
                 Conn,
                 StreamId,
@@ -162,10 +164,19 @@ run(Worker, Protocol, Conn, StreamId, Req, Dispatch, HeapFloor0) ->
             ),
             ok = roadrunner_event:request_stop(Span, 405, buffered);
         not_found ->
+            Span = roadrunner_event:request_start(Req),
             ok = Worker:send_buffered(
                 Conn, StreamId, 404, [{~"content-type", ~"text/plain"}], ~"Not Found"
             ),
-            ok = roadrunner_event:request_stop(Span, 404, buffered)
+            ok = roadrunner_event:request_stop(Span, 404, buffered);
+        listener_gone ->
+            %% The connection outlived its listener, whose routes went with
+            %% it. Nothing ran, so the connection refuses the stream
+            %% retry-safe and winds down on this exit (`REFUSED_STREAM` on
+            %% HTTP/2, `H3_REQUEST_REJECTED` on HTTP/3), and the request
+            %% never started. The reason is one no handler code would
+            %% exit with: a refusal says the stream was not processed.
+            exit(roadrunner_listener_gone)
     end.
 
 %% A stream worker starts with a small heap and grows it over several

@@ -662,8 +662,9 @@ Optional middleware and timing knobs (durations in milliseconds):
   request slots stay counted until the listener restarts; asking for
   both is a configuration conflict.
 - `graceful_drain`: opt out of the per-conn drain registry
-  (`true` default; `false` trades drain notification for a little
-  less per-conn work on short-lived workloads).
+  (`true` default; `false` trades the notice `drain/2` and `stop/1`
+  send each conn for a little less per-conn work on short-lived
+  workloads).
 - `proxy_protocol`: `true` reads and strips the PROXY protocol header
   (HAProxy v1 / v2) an L4 balancer prepends, so `roadrunner_req:peer/1`
   is the real client. On TLS listeners the header is read before the
@@ -1490,13 +1491,35 @@ start_link(Name, Opts) when is_atom(Name), is_map(Opts) ->
     gen_server:start_link({local, Name}, ?MODULE, Opts, []).
 
 -doc """
-Stop a listener and release its port. In-flight conns are not waited on.
+Stop a listener and release its port, without waiting for its connections.
 
-An HTTP/2 connection lives on until it closes, as it does whenever its
-listener goes without draining it. In queue mode (`overload_mode`), as
-the listener goes, each request it had parked takes a slot if one is free
-and is refused otherwise, and from then on a request over the ceiling is
-refused instead of parked.
+The open connections wind down as on `drain/2`, but none is waited on or
+killed. An HTTP/1.1 connection closes once it has answered the requests
+it already read, and at once when it has none (idle, or still receiving
+one, which gets no answer). An HTTP/2 connection sends GOAWAY and closes
+once its running handlers finish. A `{loop, ...}` handler sees
+`{roadrunner_drain, Deadline}` in `handle_info/3`, and a WebSocket handler
+can wind down in `handle_drain/2`, the moment of the stop as the deadline;
+one that ignores it runs on. HTTP/3 connections close with the
+listener's QUIC sockets, so a loop handler still running on one gets
+`{roadrunner_disconnect, conn_down}` and ends, not always after the drain
+message. A listener's exit for any other reason (a crash
+its supervisor restarts it from, a supervisor shutdown) tells its
+connections the same way.
+
+A connection can still read a request once its listener is gone: one sent
+before the connection heard of the stop, or any on a `graceful_drain =>
+false` listener, which keeps no registry to tell its connections by. Such
+a request is refused before any handler runs if it needs the listener's
+routes or `rate_limit`: `503` and a close on HTTP/1.1, `REFUSED_STREAM`
+(safe to retry, RFC 9113 §8.7) and a GOAWAY on HTTP/2. An HTTP/2 request
+whose body was still arriving at the stop is refused this way once its
+body is in. One that needs neither (a single handler and no `rate_limit`)
+is served.
+
+In queue mode (`overload_mode`), as the listener goes, each request it had
+parked takes a slot if one is free and is refused otherwise, and from then
+on a request over the ceiling is refused instead of parked.
 """.
 -spec stop(Name :: atom()) -> ok.
 stop(Name) ->
@@ -1512,8 +1535,9 @@ a handler that traps exits (a WebSocket session does, if its handler
 turns `trap_exit` on) cannot turn into a message and outlive. A
 `graceful_drain => false` listener keeps no registry of its conns, so it
 neither tells nor kills them: the HTTP/1.1 and HTTP/2 ones still open at
-the deadline outlive it, as after `stop/1`; HTTP/3 ones close with its
-QUIC connections.
+the deadline outlive it, refusing a request that needs its routes or
+`rate_limit`, as after `stop/1`; HTTP/3 ones close with its QUIC
+connections.
 
 A process added with `register_for_drain/2` gets the same message, and,
 when the drain runs out with conns still open, the same kill, whatever
@@ -1521,7 +1545,8 @@ the listener's `graceful_drain`. The drain does not wait for it, though:
 it ends as soon as the conns are gone, and a drain that ends that way
 kills no such process.
 
-An idle HTTP/1.1 conn closes, and an HTTP/2 or HTTP/3 conn sends GOAWAY,
+An idle HTTP/1.1 conn closes, as does one still receiving a request,
+which gets no answer, and an HTTP/2 or HTTP/3 conn sends GOAWAY,
 refuses new requests and closes once its in-flight requests finish. On
 HTTP/2 the close takes two steps (RFC 9113 §6.8): a first GOAWAY that
 refuses nothing and a PING, then, once the client answers the PING (or
@@ -1580,9 +1605,10 @@ notify_drain(Name, Deadline) when is_atom(Name), is_integer(Deadline) ->
     gen_server:call(Name, {notify_drain, Deadline}).
 
 -doc """
-Register `Pid` in the listener's drain registry so `drain/2` and
-`notify_drain/2` reach it with `{roadrunner_drain, Deadline}`. The
-connection processes register themselves; this is for a process that
+Register `Pid` in the listener's drain registry so `drain/2`,
+`notify_drain/2` and `stop/1` reach it with `{roadrunner_drain, Deadline}`.
+Connections are registered as they start, unless `graceful_drain =>
+false`; this is for a process that
 lives outside the conn lifecycle (a long-lived worker, say) and wants
 the same notification. Exits with `noproc` when no listener by that
 name is running.
@@ -3123,17 +3149,17 @@ build_proto_opts(Opts, ListenerName) ->
     RequestsCounter = atomics:new(1, [{signed, false}]),
     RejectedCounter = atomics:new(1, [{signed, false}]),
     MaxClients = int_opt(max_clients, Opts, ?DEFAULT_MAX_CLIENTS, 1),
-    %% Per-listener drain registry: every conn inserts its own pid as it
-    %% starts and deletes it on exit, which is how `drain/2` and
-    %% `notify_drain/2` find the processes to notify. A `write_concurrency`
-    %% set owned by this process (it dies with the listener), so a join is
-    %% a lock-free insert rather than a call into a registry process: 512
+    %% Per-listener drain registry: every conn is inserted as it starts (by
+    %% its acceptor on HTTP/1.1 and HTTP/2, by itself on HTTP/3) and deletes
+    %% itself on exit, which is how `drain/2`, `notify_drain/2` and
+    %% `terminate/2` find the processes to notify. A `write_concurrency` set
+    %% owned by this process (it dies with the listener), so a join is a
+    %% lock-free insert rather than a call into a registry process: 512
     %% simultaneous connection starts queued 3-4 ms behind the single `pg`
     %% scope this replaces. The by-name entry points (`notify_drain/2`,
-    %% `register_for_drain/2`) go through this process
-    %% instead of a shared pointer: they are rare, and a call to a stopped
-    %% listener fails as `noproc` rather than reaching a table that died
-    %% with it.
+    %% `register_for_drain/2`) go through this process instead of a shared
+    %% pointer: they are rare, and a call to a stopped listener fails as
+    %% `noproc` rather than reaching a table that died with it.
     DrainTable = ets:new(roadrunner_drain, [set, public, {write_concurrency, true}]),
     %% `inflight_counter` is the live in-flight-request gauge (h2/h3 stream
     %% workers acquire before spawn, release on `DOWN`), same lock-free
@@ -4295,11 +4321,13 @@ finish_drain(Reply, #state{quic_listener = QuicListener, drain = #{waiters := Wa
     _ = [gen_server:reply(From, Reply) || From <- Waiters],
     {stop, normal, State#state{quic_listener = undefined, phase = stopped, drain = undefined}}.
 
-%% Best-effort broadcast to in-flight conns. Loop / SSE / WebSocket
-%% handlers can pattern-match on `{roadrunner_drain, Deadline}` in
-%% `handle_info/3` (an HTTP/2 or HTTP/3 conn passes it on to its stream
-%% workers); non-loop HTTP/1.1 conns ignore the message and fall through
-%% to the mailbox check at the next keep-alive boundary.
+%% Best-effort broadcast to in-flight conns. Loop / SSE handlers can
+%% pattern-match on `{roadrunner_drain, Deadline}` in `handle_info/3` (an
+%% HTTP/2 or HTTP/3 conn passes it on to its stream workers), and a
+%% WebSocket session hands it to its handler's `handle_drain/2`. An
+%% HTTP/1.1 conn that is idle or still reading a request closes at once;
+%% one running a non-loop handler sees it at the next keep-alive boundary,
+%% or at once, as `{error, drained}`, from a `manual` body read.
 -spec notify_conns(ets:table(), integer()) -> ok.
 notify_conns(Table, Deadline) ->
     _ = [Pid ! {roadrunner_drain, Deadline} || {Pid, _Cell} <- ets:tab2list(Table)],
@@ -4477,18 +4505,22 @@ reclaim_request_slots(Cell, #proto_opts{
 -doc false.
 -spec terminate(term(), #state{}) -> ok.
 terminate(_Reason, #state{
+    phase = Phase,
     listen_sockets = LSockets,
     unix_socket_file = UnixFile,
     quic_listener = QuicListener,
-    proto_opts = ProtoOpts,
+    proto_opts = #proto_opts{drain_table = Table} = ProtoOpts,
     route_keepers = RouteKeepers,
     route_stopping = RouteStopping
 }) ->
-    %% `drain/2` already closed the TCP sockets on its way out
+    %% No new connections, then the open ones are told to wind down, in the
+    %% order a drain takes, but not waited on: each would otherwise go on
+    %% serving without the routes, limits and registry that go with this
+    %% process. `drain/2` already closed the TCP sockets on its way out
     %% (`closed`), and an HTTP/3-only listener never had one (`none`).
-    %% Closed first, so no connection comes in while the rest stops.
     ok = close_tcp(LSockets, UnixFile),
-    erase_routes(ProtoOpts),
+    ok = tell_conns_of_stop(Phase, Table),
+    ok = erase_routes(ProtoOpts),
     Loops = watch_http3_loops(QuicListener, ProtoOpts),
     ok = stop_quic(QuicListener),
     ok = await_http3_loops(Loops),
@@ -4500,11 +4532,19 @@ terminate(_Reason, #state{
     _ = [exit(Pid, shutdown) || Pid := _Table <- RouteStopping],
     ok.
 
+%% A drain that ran to its end (`stopped`) told its connections as it
+%% began, and those still open then were killed.
+-spec tell_conns_of_stop(accepting | draining | stopped, ets:table()) -> ok.
+tell_conns_of_stop(stopped, _Table) ->
+    ok;
+tell_conns_of_stop(_Phase, Table) ->
+    notify_conns(Table, erlang:monotonic_time(millisecond)).
+
 %% The HTTP/3 request loops registered for drain, watched as the QUIC pool
 %% stops: each is linked to its QUIC connection and goes down with it,
-%% without its exit path, and its slots are reclaimed once it is gone
-%% (`reclaim_dead_conns/1`). Only a listener with a request ceiling has
-%% slots to give back.
+%% without its exit path (or, told at the stop, ends through it first), and
+%% its slots are reclaimed once it is gone (`reclaim_dead_conns/1`). Only a
+%% listener with a request ceiling has slots to give back.
 -spec watch_http3_loops(pid() | undefined, roadrunner_conn:proto_opts()) -> [reference()].
 watch_http3_loops(undefined, _ProtoOpts) ->
     [];
@@ -4522,7 +4562,8 @@ is_http3_loop({roadrunner_conn_loop_http3, _ListenerName, _Conn}) -> true;
 is_http3_loop(_Label) -> false.
 
 %% Wait for each watched loop to go down, which it does with its QUIC
-%% connection, torn down by the pool's stop through their link.
+%% connection, torn down by the pool's stop through their link, unless it
+%% ended on its own first.
 -spec await_http3_loops([reference()]) -> ok.
 await_http3_loops(Monitors) ->
     lists:foreach(
@@ -4535,8 +4576,8 @@ await_http3_loops(Monitors) ->
     ).
 
 %% One last reaper pass as the listener stops: no tick comes after it, and
-%% HTTP/2 connections that outlive the listener still admit requests
-%% against its counter. The slots of every registered conn that died
+%% connections that outlive the listener can still admit requests against
+%% its counter. The slots of every registered conn that died
 %% without its exit path (killed since the last tick, or an HTTP/3 loop
 %% gone with its QUIC connection) are given back. One that ran its exit
 %% path emptied its cell or handed it to the keeper, and each cell is
@@ -4560,7 +4601,7 @@ stop_quic(QuicPool) ->
 
 %% Stop the slot keeper, which gives back the slots it still counts as it
 %% goes (`roadrunner_overload_queue`): connections that outlive the
-%% listener still admit requests against its counter. The stop waits for
+%% listener can still admit requests against its counter. The stop waits for
 %% the keeper to finish what is in its mailbox, so it is never cut off
 %% between taking a slot and handing it on. A keeper already gone is what
 %% stopped us.

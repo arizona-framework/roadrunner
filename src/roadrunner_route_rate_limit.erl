@@ -48,6 +48,10 @@ init(#{rate_limit := RateLimit, path := Path, methods := Methods}) ->
 %% listener, whose clients have no address: there the requests `real_ip`
 %% resolves no client for share one bucket per route, as with the
 %% listener's limit.
+%%
+%% A request routed just before its listener stopped can find the bucket
+%% store gone with it: it is answered `503`, as a request that finds the
+%% routes gone is, rather than let through unlimited.
 -doc false.
 -spec call(roadrunner_req:request(), roadrunner_middleware:next(), state()) ->
     roadrunner_handler:result().
@@ -57,19 +61,26 @@ call(#{listener_name := Name} = Req, Next, State) ->
             Next(Req);
         {deny, RetryAfter} ->
             Headers = [{~"content-length", ~"0"}, {~"retry-after", integer_to_binary(RetryAfter)}],
-            {{429, Headers, ~""}, Req}
+            {{429, Headers, ~""}, Req};
+        listener_gone ->
+            {{503, [{~"content-length", ~"0"}], ~""}, Req}
     end.
 
--spec check(roadrunner_req:client_ip(), atom(), state()) -> allow | {deny, pos_integer()}.
+-spec check(roadrunner_req:client_ip(), atom(), state()) ->
+    allow | {deny, pos_integer()} | listener_gone.
 check(IP, Name, {_Path, _Methods, {Rate, Cap, Cost}} = RouteKey) ->
-    {Table, Counter, Unix} = persistent_term:get({roadrunner_route_rate_limit, Name}),
-    case client_key(IP, Unix) of
+    case persistent_term:get({roadrunner_route_rate_limit, Name}, undefined) of
+        {Table, Counter, Unix} ->
+            case client_key(IP, Unix) of
+                undefined ->
+                    allow;
+                ClientKey ->
+                    roadrunner_conn:rate_limit_spend(
+                        Table, {RouteKey, ClientKey}, Rate, Cap, Cost, Counter, Name
+                    )
+            end;
         undefined ->
-            allow;
-        ClientKey ->
-            roadrunner_conn:rate_limit_spend(
-                Table, {RouteKey, ClientKey}, Rate, Cap, Cost, Counter, Name
-            )
+            listener_gone
     end.
 
 %% The bucket a request spends from: its client's, the one `local` bucket of

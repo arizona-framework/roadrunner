@@ -43,6 +43,8 @@ all() ->
 init_per_testcase(Case, Config) ->
     {ok, _} = roadrunner_listener:start_link(?MODULE, #{
         port => 0,
+        %% A connection the stop does not tell outlives its listener.
+        graceful_drain => Case =/= goaway_after_the_listener_stopped_then_clean_close,
         protocols => [{http2, http2_opts(Case)}],
         routes => [{~"/stream", ?MODULE}, {~"/", roadrunner_hello_handler}]
     }),

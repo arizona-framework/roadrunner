@@ -242,7 +242,7 @@ handle_info(_Other, _Push, State) ->
 
 Keep a catch-all clause: Roadrunner also sends the handler
 `{roadrunner_disconnect, Reason}` when the client goes away and
-`{roadrunner_drain, Deadline}` when the listener drains.
+`{roadrunner_drain, Deadline}` when the listener drains or stops.
 
 ### NDJSON
 

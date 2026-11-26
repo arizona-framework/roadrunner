@@ -310,7 +310,7 @@ park(Pid, Token, Cell, Timeout, #state{order = Order, parked = Parked, conns = C
     }.
 
 %% Its listener stops it (`roadrunner_listener`), and connections that
-%% outlive the listener still admit requests against its counter: the
+%% outlive the listener can still admit requests against its counter: the
 %% slots it counts are given back, so they don't shrink the ceiling those
 %% connections see for good. That is each worker it watches, still running
 %% or not, and each hand-off still in its mailbox, whose workers no one

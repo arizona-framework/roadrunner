@@ -70,9 +70,10 @@ expects before sending its first frame).
 
 The optional `handle_info/2` callback receives any Erlang message
 delivered to the session process that is not a transport
-`active`-mode tuple (data/closed/error). Use it for pubsub /
-asynchronous push patterns where the handler subscribes to topics
-in `init/1` or `handle_frame/2` and forwards inbound messages to
+`active`-mode tuple (data/closed/error) or the listener's
+`{roadrunner_drain, _}`, which goes to `handle_drain/2` instead. Use it
+for pubsub / asynchronous push patterns where the handler subscribes to
+topics in `init/1` or `handle_frame/2` and forwards inbound messages to
 the WebSocket peer. Handlers that don't export this callback have
 unknown messages dropped silently.
 
@@ -145,7 +146,8 @@ never reach this callback.
 
 -doc """
 Optional. Receives any Erlang message delivered to the session
-process that isn't a transport `active`-mode event. Use for
+process that isn't a transport `active`-mode event or the listener's
+`{roadrunner_drain, _}` (see `handle_drain/2`). Use for
 pubsub / asynchronous push patterns. Returns the same shape as
 `handle_frame/2`. Handlers that don't export this callback have
 unknown messages dropped silently.
@@ -155,21 +157,25 @@ unknown messages dropped silently.
 -doc """
 Optional. Fires when the listener broadcasts `{roadrunner_drain,
 Deadline}` (typically during a deploy via
-`roadrunner_listener:drain/2` or `roadrunner_listener:notify_drain/2`).
-The session pid is auto-joined into the listener's pg drain group at
-upgrade time, so every WS session sees the broadcast.
+`roadrunner_listener:drain/2` or `roadrunner_listener:notify_drain/2`,
+and as it stops, `roadrunner_listener:stop/1`). The session runs in
+its connection's process, which is in the listener's drain registry
+(unless `graceful_drain => false`), so every WS session sees the
+broadcast.
 
-`Deadline` is the integer monotonic-time millisecond after which the
-listener will hard-kill conns that haven't wound down. Handlers can
-subtract `erlang:monotonic_time(millisecond)` to compute remaining
-grace.
+`Deadline` is an integer monotonic-time millisecond: on `drain/2` the
+moment the listener kills the conns that haven't wound down, on
+`notify_drain/2` the caller's value, on `stop/1` the moment of the stop.
+Handlers can subtract `erlang:monotonic_time(millisecond)` to compute
+remaining grace.
 
 Returns the same shape as `handle_frame/2`: push final frames, keep
 the session open, or close gracefully (typically `{close, 1000, ~"",
 NewState}` so the client reconnects to the new server version).
 Handlers that don't export this callback let the session keep
-running until the deadline expires; the listener then kills the
-connection with `exit(Pid, kill)`.
+running: `drain/2` kills the connection with `exit(Pid, kill)` once its
+deadline expires, while after `notify_drain/2` or `stop/1`, which kill
+nothing, the session runs on until it ends.
 """.
 -callback handle_drain(Deadline :: integer(), State :: term()) -> result().
 
@@ -181,7 +187,7 @@ Why a session ended, as `terminate/2` gets it:
   status code and a (possibly empty) UTF-8 reason.
 - `remote` — the client sent a close frame without a status code.
 - `shutdown` — the handler closed it from `handle_drain/2`, as the
-  listener drains.
+  listener drains or stops.
 - `timeout` — the client sent nothing for the session's `idle_timeout`
   (`t:upgrade_opts/0`).
 - `{error, Reason}` — the connection or the client failed: `closed`

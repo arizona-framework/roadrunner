@@ -1481,7 +1481,8 @@ What `Message`, one the method's process received, means for the call:
 - `{eof, Stream}`: the client's requests have ended
 - `cancelled`: the client cancelled the call or its connection went away,
   as `cancelled/2` tells; return, as there is no one left to answer
-- `drain`: the listener is draining (`roadrunner_listener:drain/2`); a
+- `drain`: the listener is draining or stopping
+  (`roadrunner_listener:drain/2`, `stop/1`); a
   call that would go on for long should end, with
   `{error, unavailable, ~"server shutting down", Stream}` for its client
   to call again elsewhere

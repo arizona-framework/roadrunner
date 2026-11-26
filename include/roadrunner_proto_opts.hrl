@@ -103,7 +103,7 @@
     listener_name = undefined :: atom(),
     %% When `false`, conns skip registering in the listener's drain registry
     %% (`drain_table`). The registry is the mechanism
-    %% `roadrunner_listener:drain/2` uses to broadcast
+    %% `roadrunner_listener:drain/2` and `stop/1` use to broadcast
     %% `{roadrunner_drain, Deadline}` to in-flight conns; loop / SSE /
     %% WebSocket handlers depend on it. Short-lived h1 workloads can opt out
     %% to skip the insert and delete per conn.

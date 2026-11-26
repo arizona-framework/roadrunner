@@ -148,12 +148,14 @@
 -type close_opts() :: {counters:counters_ref(), ets:table() | undefined}.
 
 %% A request's routing outcome (`resolve_handler/2`): the handler, its
-%% bindings, pipeline and state, and the matched route's limits.
+%% bindings, pipeline and state, and the matched route's limits, or
+%% `listener_gone` when the listener's routes went with it.
 -type resolved() ::
     {ok, module(), roadrunner_router:bindings(), roadrunner_middleware:next(), term(),
         roadrunner_router:limits()}
     | {method_not_allowed, [binary()]}
-    | not_found.
+    | not_found
+    | listener_gone.
 
 -on_load(init_patterns/0).
 
@@ -268,8 +270,8 @@ start(Socket, #proto_opts{} = ProtoOpts) ->
 
 -doc """
 Register connection process `Pid` in its listener's drain
-registry so `roadrunner_listener:drain/2` and `notify_drain/2` can send
-it `{roadrunner_drain, Deadline}`. A lock-free ETS insert, so
+registry so `roadrunner_listener:drain/2`, `notify_drain/2` and `stop/1`
+can send it `{roadrunner_drain, Deadline}`. A lock-free ETS insert, so
 connection starts never queue behind a registry process. Skipped when
 the listener opted out with `graceful_drain => false`, or when the
 proto_opts carry no registry (requests built by hand in tests).
@@ -445,13 +447,14 @@ resolve_real_ip(#proto_opts{real_ip = RealIp}, Peer) ->
 
 %% The per-peer rate-limit gate every protocol runs before it dispatches a
 %% request: `allow`, or `{deny, RetryAfterSecs}` once the throttle is counted
-%% and its telemetry emitted, leaving the protocol to send its own 429. The
+%% and its telemetry emitted, leaving the protocol to send its own 429, or
+%% `listener_gone` when the bucket store went with the listener. The
 %% guard being off (`undefined`, which also covers a connection with no peer
 %% IP) always allows. The bucket is the request's resolved client IP behind a
 %% trusted proxy (`real_ip`), else the peer's, baked into the state.
 -doc false.
 -spec rate_limit(rate_limit_state(), roadrunner_req:request(), atom()) ->
-    allow | {deny, pos_integer()}.
+    allow | {deny, pos_integer()} | listener_gone.
 rate_limit(undefined, _Req, _ListenerName) ->
     allow;
 rate_limit({Rate, Cap, Cost, Table, Counter, PeerKey}, Req, ListenerName) ->
@@ -465,9 +468,10 @@ rate_limit_key(_Req, PeerKey) -> PeerKey.
 
 %% Spend one request from the bucket under `Key` in `Table` now: `allow`, or
 %% `{deny, RetryAfterSecs}` once the throttle is counted in `Counter` and its
-%% telemetry emitted. The listener's per-peer limit (`rate_limit/3`) and a
-%% route's own (`roadrunner_route_rate_limit`) both spend through it, each
-%% from its own store.
+%% telemetry emitted, or `listener_gone` (`rate_limit_check/6`). The
+%% listener's per-peer limit (`rate_limit/3`) and a route's own
+%% (`roadrunner_route_rate_limit`) both spend through it, each from its own
+%% store.
 -doc false.
 -spec rate_limit_spend(
     ets:table(),
@@ -477,7 +481,7 @@ rate_limit_key(_Req, PeerKey) -> PeerKey.
     pos_integer(),
     atomics:atomics_ref(),
     atom()
-) -> allow | {deny, pos_integer()}.
+) -> allow | {deny, pos_integer()} | listener_gone.
 rate_limit_spend(Table, Key, Rate, Cap, Cost, Counter, ListenerName) ->
     NowMs = erlang:monotonic_time(millisecond),
     maybe
@@ -496,6 +500,10 @@ when the bucket is empty. The read-refill-write is last-write-wins: concurrent
 connections from one IP can overshoot the bucket by a bounded amount, the same
 contract `try_acquire_request_slot/2` documents.
 
+`listener_gone` when `Table` no longer exists: the listener owns it, and a
+connection can outlive the listener (`roadrunner_listener:stop/1` does not
+wait for its connections).
+
 `NowMs` is `erlang:monotonic_time(millisecond)` (passed in so the bucket math is
 deterministically testable).
 """.
@@ -507,29 +515,36 @@ deterministically testable).
     pos_integer(),
     integer()
 ) ->
-    allow | {deny, pos_integer()}.
+    allow | {deny, pos_integer()} | listener_gone.
 rate_limit_check(Table, Key, Rate, Cap, Cost, NowMs) ->
     %% `Cap` (bucket capacity) and `Cost` (units per request) are resolved once
     %% per connection (see `resolve_rate_limit/2`), not per request. A
     %% never-seen peer starts at a full bucket (`Cap`) and needs no refill; an
     %% existing one is refilled for the elapsed time in place (no intermediate
     %% tuple).
-    Refilled =
-        case ets:lookup(Table, Key) of
-            [{Key, Units, LastMs}] ->
-                roadrunner_rate_limit:refill(Units, LastMs, NowMs, Rate, Cap);
-            [] ->
-                Cap
-        end,
-    case roadrunner_rate_limit:spend(Refilled, Cost) of
-        denied ->
-            %% Nothing spent, so the bucket stays as it is: a refill from its
-            %% stored level and time reaches the same level later, and a key
-            %% is only denied once it has a row (a new one starts full).
-            {deny, roadrunner_rate_limit:retry_after_secs(Refilled, Rate, Cost)};
-        Remaining ->
-            true = ets:insert(Table, {Key, Remaining, NowMs}),
-            allow
+    try
+        Refilled =
+            case ets:lookup(Table, Key) of
+                [{Key, Units, LastMs}] ->
+                    roadrunner_rate_limit:refill(Units, LastMs, NowMs, Rate, Cap);
+                [] ->
+                    Cap
+            end,
+        case roadrunner_rate_limit:spend(Refilled, Cost) of
+            denied ->
+                %% Nothing spent, so the bucket stays as it is: a refill from
+                %% its stored level and time reaches the same level later, and
+                %% a key is only denied once it has a row (a new one starts
+                %% full).
+                {deny, roadrunner_rate_limit:retry_after_secs(Refilled, Rate, Cost)};
+            Remaining ->
+                true = ets:insert(Table, {Key, Remaining, NowMs}),
+                allow
+        end
+    catch
+        %% The table went with the listener (only the ETS calls here raise
+        %% `badarg`, and only on a table that no longer exists).
+        error:badarg -> listener_gone
     end.
 
 -doc """
@@ -779,7 +794,7 @@ cell itself, and whichever of the two empties it first takes the slots.
 So does a connection whose keeper is gone without setting the flag
 (killed, with its listener or on its own).
 Its workers then stop counting: the connections left from before the stop
-still admit requests against the listener's counter, and a slot nothing
+can still admit requests against the listener's counter, and a slot nothing
 will release would shrink their ceiling for good. No new connection comes
 to run more handlers on the slots let go early.
 """.
@@ -1249,9 +1264,19 @@ resolve_handler({handler, Mod, Pipeline, State}, _Req) ->
 resolve_handler({router, ListenerName}, Req) ->
     %% Routes are stored in `persistent_term` by `roadrunner_listener` so
     %% the lookup is O(1) and `roadrunner_listener:reload_routes/2` can
-    %% atomically swap the table without bouncing the listener.
-    Compiled = persistent_term:get({roadrunner_routes, ListenerName}),
-    roadrunner_router:resolve(roadrunner_req:method(Req), roadrunner_req:path(Req), Compiled).
+    %% atomically swap the table without bouncing the listener. The
+    %% listener erases them as it stops, and a connection can outlive it
+    %% (`roadrunner_listener:stop/1` does not wait for its connections):
+    %% the request then finds them gone. A lookup with a default costs what
+    %% one without does.
+    case persistent_term:get({roadrunner_routes, ListenerName}, undefined) of
+        undefined ->
+            listener_gone;
+        Compiled ->
+            roadrunner_router:resolve(
+                roadrunner_req:method(Req), roadrunner_req:path(Req), Compiled
+            )
+    end.
 
 %% The body cap of a resolved request: its route's `max_content_length` when
 %% the route sets one, else the listener's `Default`.
@@ -1274,18 +1299,27 @@ body_cap(_Resolved, Default) ->
 %% listener without routes, or a section missing either field, which
 %% dispatch then rejects). Those connections otherwise leave routing to the
 %% stream worker, so this runs only when a body would outgrow `Default` or
-%% an `Expect: 100-continue` request needs its answer now.
+%% an `Expect: 100-continue` request needs its answer now. Routes gone with
+%% the listener leave `Default` too: the stream worker then refuses the
+%% request (`resolve_handler/2`), its body held to the listener's cap
+%% until then.
 -doc false.
 -spec route_body_cap(dispatch(), roadrunner_http:headers(), non_neg_integer()) ->
     roadrunner_router:body_limit().
 route_body_cap({router, ListenerName}, Headers, Default) ->
     case {lists:keyfind(~":method", 1, Headers), lists:keyfind(~":path", 1, Headers)} of
         {{_, Method}, {_, Target}} ->
-            Compiled = persistent_term:get({roadrunner_routes, ListenerName}),
-            body_cap(
-                roadrunner_router:resolve(Method, roadrunner_req:target_path(Target), Compiled),
-                Default
-            );
+            case persistent_term:get({roadrunner_routes, ListenerName}, undefined) of
+                undefined ->
+                    Default;
+                Compiled ->
+                    body_cap(
+                        roadrunner_router:resolve(
+                            Method, roadrunner_req:target_path(Target), Compiled
+                        ),
+                        Default
+                    )
+            end;
         _ ->
             Default
     end;
