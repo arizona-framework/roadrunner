@@ -135,8 +135,11 @@ refusal_is_reported_as_a_request(Config) ->
     ok = telemetry:attach(
         HandlerId,
         [roadrunner, request, stop],
-        fun(_Event, _Measurements, #{listener_name := ?MODULE, status := Status}, _) ->
-            Self ! {request_stop, Status}
+        fun
+            (_Event, _Measurements, #{listener_name := ?MODULE, status := Status}, _) ->
+                Self ! {request_stop, Status};
+            (_Event, _Measurements, _OtherListener, _) ->
+                ok
         end,
         undefined
     ),

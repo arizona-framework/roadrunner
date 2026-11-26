@@ -65,7 +65,12 @@ init_per_testcase(Case, Config) ->
     ok = telemetry:attach(
         HandlerId,
         [roadrunner, listener, accept_error],
-        fun(_Event, _Measure, Meta, _Cfg) -> Self ! {accept_error, Meta} end,
+        fun
+            (_Event, _Measure, #{listener_name := ?MODULE} = Meta, _Cfg) ->
+                Self ! {accept_error, Meta};
+            (_Event, _Measure, _OtherListener, _Cfg) ->
+                ok
+        end,
         undefined
     ),
     [{handler_id, HandlerId} | Config].

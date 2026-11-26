@@ -201,7 +201,7 @@ case_opts(_Case) ->
 %% --- shed ---
 
 shed_answers_503_and_keeps_the_connection(Config) ->
-    Throttled = attach(throttled),
+    Throttled = attach(throttled, Config),
     Holder = connect(Config),
     ok = gen_tcp:send(Holder, get_request(~"/slow")),
     First = expect_handler(),
@@ -314,7 +314,7 @@ route_slot_comes_before_the_listener_slot(Config) ->
     %% A second `/slow` is turned away by the route, taking no listener
     %% slot; `/cheap` by the listener; a 404 by neither.
     Name = ?config(listener, Config),
-    Throttled = attach(throttled),
+    Throttled = attach(throttled, Config),
     Holder = connect(Config),
     ok = gen_tcp:send(Holder, get_request(~"/slow")),
     First = expect_handler(),
@@ -323,7 +323,7 @@ route_slot_comes_before_the_listener_slot(Config) ->
     {503, SlowHeaders, _} = recv_response(Slow),
     ?assertEqual(~"5", header(~"retry-after", SlowHeaders)),
     ?assertEqual(route_max_concurrent_requests, throttled_reason(Throttled)),
-    Throttled1 = attach(throttled),
+    Throttled1 = attach(throttled, Config),
     ok = gen_tcp:send(Slow, get_request(~"/cheap")),
     {503, CheapHeaders, _} = recv_response(Slow),
     ?assertEqual(~"9", header(~"retry-after", CheapHeaders)),
@@ -514,7 +514,7 @@ wait_does_not_eat_the_body_deadline(Config) ->
 %% --- HTTP/2 ---
 
 h2_shed_answers_503(Config) ->
-    Throttled = attach(throttled),
+    Throttled = attach(throttled, Config),
     Sock = h2_connect(Config),
     ok = h2_get(Sock, 1, ~"/slow"),
     First = expect_handler(),
@@ -697,7 +697,7 @@ h2_connection_gone_leaves_the_queue(Config) ->
 %% --- HTTP/3 ---
 
 h3_shed_answers_503(Config) ->
-    Throttled = attach(throttled),
+    Throttled = attach(throttled, Config),
     Conn = h3_connect(Config),
     {ok, Holding} = h3_get(Conn, ~"/slow"),
     First = expect_handler(),
@@ -1165,14 +1165,22 @@ handler_started() ->
     after 0 -> none
     end.
 
-attach(Event) ->
+%% Another listener's event (a connection left from an earlier case, say)
+%% is ignored: a handler that crashed on it would be detached.
+attach(Event, Config) ->
     Self = self(),
     Ref = make_ref(),
+    Listener = ?config(listener, Config),
     ok = telemetry:attach(
         Ref,
         [roadrunner, request, Event],
-        fun(_Event, _Measurements, #{reason := Reason}, _Config) ->
-            Self ! {Ref, Reason}
+        fun
+            (_Event, _Measurements, #{listener_name := Name, reason := Reason}, _) when
+                Name =:= Listener
+            ->
+                Self ! {Ref, Reason};
+            (_Event, _Measurements, _Metadata, _) ->
+                ok
         end,
         undefined
     ),

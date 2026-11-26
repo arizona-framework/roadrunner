@@ -60,7 +60,12 @@ init_per_testcase(Case, Config) ->
     ok = telemetry:attach_many(
         HandlerId,
         [[roadrunner, listener, accept], [roadrunner, listener, accept_error]],
-        fun(Event, _Measure, Meta, _Cfg) -> Self ! {lists:last(Event), Meta} end,
+        fun
+            (Event, _Measure, #{listener_name := ?MODULE} = Meta, _Cfg) ->
+                Self ! {lists:last(Event), Meta};
+            (_Event, _Measure, _OtherListener, _Cfg) ->
+                ok
+        end,
         undefined
     ),
     [{handler_id, HandlerId} | Config].
