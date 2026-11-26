@@ -423,7 +423,13 @@ Optional middleware and timing knobs (durations in milliseconds):
   signal that the cap is the binding limit. For HTTP/2 and HTTP/3 the
   worst-case live-handler count is `max_clients × max_concurrent_streams`;
   bound it with `max_concurrent_requests` (default `infinity`) if heavy
-  multiplexing memory is a concern.
+  multiplexing memory is a concern. This cap and `max_concurrent_requests`
+  count for one run of the listener: after `stop/1`, or a crash its
+  supervisor restarts it from, the connections still open from that run
+  count against it, not against a listener started again under the same
+  name. For a hard connection ceiling across a restart, stop it with a
+  `drain/2` that returns `{ok, drained}` (with `graceful_drain` on) before
+  starting it again.
 - `max_concurrent_requests`: cap on concurrent in-flight requests
   (live handler processes) across the whole listener, for the
   multiplexed protocols (HTTP/2 and HTTP/3). Default `infinity` (off).
