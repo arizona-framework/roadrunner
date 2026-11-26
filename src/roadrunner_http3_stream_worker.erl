@@ -480,10 +480,17 @@ info_loop(Conn, StreamId, Handler, Push, State) ->
                 {ok, NewState} ->
                     info_loop(Conn, StreamId, Handler, Push, NewState);
                 {stop, _NewState} ->
-                    %% Close the stream with an empty DATA frame + FIN.
-                    _ = roadrunner_quic:send_data(
-                        Conn, StreamId, roadrunner_quic_h3_frame:encode_data(<<>>, 0), true
-                    ),
+                    %% Close the stream with an empty DATA frame + FIN. A
+                    %% connection gone by now has nothing to finish: the loop
+                    %% ends as it would have.
+                    _ =
+                        try
+                            roadrunner_quic:send_data(
+                                Conn, StreamId, roadrunner_quic_h3_frame:encode_data(<<>>, 0), true
+                            )
+                        catch
+                            exit:{quic_conn_down, _} -> ok
+                        end,
                     ok
             end
     end.

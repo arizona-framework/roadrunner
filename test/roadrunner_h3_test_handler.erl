@@ -239,6 +239,17 @@ handle_info(push_empty, Push, N) ->
 handle_info(stop, Push, N) ->
     _ = Push([~"data: bye(", integer_to_binary(N), ~")\n\n"]),
     {stop, N};
+handle_info({hold, To}, Push, N) ->
+    %% Wait for `release`, then push until a push fails (the connection
+    %% gone), report it, and stop.
+    To ! {holding, self()},
+    receive
+        release -> ok
+    after 5000 -> ok
+    end,
+    Failed = push_until_failed(Push),
+    To ! {push_failed, Failed},
+    {stop, N};
 handle_info({roadrunner_drain, _Deadline}, Push, N) ->
     %% A listener drain, passed on by the conn. Counted like a push, so a
     %% test can tell from the `bye(N)` the handler saw it exactly once.
@@ -256,3 +267,9 @@ handle_info({roadrunner_disconnect, Reason}, Push, N) ->
             PushObserver -> PushObserver ! {disconnect_push, Reason, Push(~"data: late\n\n")}
         end,
     {stop, N}.
+
+push_until_failed(Push) ->
+    case Push(~"data: x\n\n") of
+        ok -> push_until_failed(Push);
+        Failed -> Failed
+    end.

@@ -138,7 +138,9 @@ chunks via `Send` and returns when the stream is complete.
 
 -doc """
 The push callback handed to a `{loop, _, _, State}` handler via
-`handle_info/3`. Each call writes one chunk to the wire.
+`handle_info/3`. Each call writes one chunk to the wire, and returns
+`{error, closed}` once the connection is gone; a `{stop, NewState}` after
+that ends the loop normally.
 """.
 -type push_fun() :: fun((iodata()) -> ok | {error, term()}).
 

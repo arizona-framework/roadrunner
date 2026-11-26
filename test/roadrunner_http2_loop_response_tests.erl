@@ -20,10 +20,22 @@ handle_info(go, _Push, [stop | _]) ->
 handle_info({roadrunner_disconnect, Reason}, _Push, Probe) when is_pid(Probe) ->
     Probe ! {handler_got_disconnect, Reason},
     {ok, Probe};
-%% Push tests report what each push returned, and keep looping.
+%% Push tests report what each push returned, and keep looping, or stop
+%% once a push failed.
 handle_info(Info, Push, {report_pushes, Probe} = State) ->
     Probe ! {pushed, Info, Push(~"x")},
-    {ok, State}.
+    {ok, State};
+handle_info(Info, Push, {report_empty_pushes, Probe} = State) ->
+    Probe ! {pushed, Info, Push(<<>>)},
+    {ok, State};
+handle_info(Info, Push, {stop_on_error, Probe} = State) ->
+    case Push(~"x") of
+        ok ->
+            {ok, State};
+        Error ->
+            Probe ! {pushed, Info, Error},
+            {stop, State}
+    end.
 
 %% --- empty push is a no-op ---
 
@@ -121,6 +133,35 @@ push_from_conn_down_disconnect_returns_error_test_() ->
         WorkerMon = monitor(process, Worker),
         exit(FakeConn, kill),
         ?assertEqual({{roadrunner_disconnect, conn_down}, {error, closed}}, recv_push()),
+        ?assertEqual(normal, recv_down(WorkerMon))
+    end}.
+
+%% An empty push from that disconnect is a no-op, as ever.
+empty_push_from_conn_down_disconnect_is_ok_test_() ->
+    {spawn, fun() ->
+        {FakeConn, Worker} = spawn_loop_with_state({report_empty_pushes, self()}),
+        ok = wait_until_looping(Worker),
+        WorkerMon = monitor(process, Worker),
+        exit(FakeConn, kill),
+        ?assertEqual({{roadrunner_disconnect, conn_down}, ok}, recv_push()),
+        ?assertEqual(normal, recv_down(WorkerMon))
+    end}.
+
+%% A handler that stops once a push found the conn gone ends normally,
+%% with nothing left to finish on the wire.
+stop_after_failed_push_ends_normally_test_() ->
+    {spawn, fun() ->
+        Self = self(),
+        FakeConn = spawn(fun() -> fake_conn_dies_on_data(Self) end),
+        Worker = spawn(fun() ->
+            roadrunner_http2_loop_response:run(
+                FakeConn, 1, 200, [], {?MODULE, {stop_on_error, Self}}
+            )
+        end),
+        ok = wait_until_looping(Worker),
+        WorkerMon = monitor(process, Worker),
+        Worker ! go,
+        ?assertEqual({go, {error, closed}}, recv_push()),
         ?assertEqual(normal, recv_down(WorkerMon))
     end}.
 

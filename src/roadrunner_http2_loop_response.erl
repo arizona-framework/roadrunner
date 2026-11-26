@@ -81,7 +81,13 @@ info_loop(ConnPid, StreamId, Handler, Push, State) ->
                 {ok, NewState} ->
                     info_loop(ConnPid, StreamId, Handler, Push, NewState);
                 {stop, _NewState} ->
-                    roadrunner_http2_worker_sync:send_data(ConnPid, StreamId, <<>>, 0, true)
+                    %% A conn gone by now (a push may have found it so) has
+                    %% nothing to finish: the loop ends as it would have.
+                    try
+                        roadrunner_http2_worker_sync:send_data(ConnPid, StreamId, <<>>, 0, true)
+                    catch
+                        exit:conn_down -> ok
+                    end
             end
     end.
 
@@ -124,7 +130,10 @@ make_push(ConnPid, StreamId) ->
     end.
 
 %% The push a handler gets with `{roadrunner_disconnect, conn_down}`: the
-%% conn is gone, so nothing goes out.
--spec closed_push(iodata()) -> {error, closed}.
-closed_push(_Data) ->
-    {error, closed}.
+%% conn is gone, so nothing goes out. Empty data is a no-op, as always.
+-spec closed_push(iodata()) -> ok | {error, closed}.
+closed_push(Data) ->
+    case iolist_size(Data) of
+        0 -> ok;
+        _ -> {error, closed}
+    end.
