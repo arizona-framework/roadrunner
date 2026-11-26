@@ -27,6 +27,9 @@ each route's state picks what it does with the body.
     body_over_the_cap_fails_the_read/1,
     route_cap_holds_the_read/1,
     stream_window_waits_for_the_reader/1,
+    window_comes_back_for_padding/1,
+    window_comes_back_for_padding_between_reads/1,
+    first_read_grants_no_window/1,
     content_length_overrun_resets/1,
     content_length_shortfall_resets/1,
     malformed_content_length_resets/1,
@@ -62,6 +65,9 @@ all() ->
         body_over_the_cap_fails_the_read,
         route_cap_holds_the_read,
         stream_window_waits_for_the_reader,
+        window_comes_back_for_padding,
+        window_comes_back_for_padding_between_reads,
+        first_read_grants_no_window,
         content_length_overrun_resets,
         content_length_shortfall_resets,
         malformed_content_length_resets,
@@ -106,6 +112,8 @@ end_per_testcase(_Case, _Config) ->
     ok = roadrunner_listener:stop(?MODULE).
 
 extra(read_times_out) -> #{request_timeout => 100};
+%% The default windows: a 16 MB stream peak, refilled below half of it.
+extra(first_read_grants_no_window) -> #{protocols => [http2]};
 extra(_Case) -> #{}.
 
 routes(TestPid) ->
@@ -119,6 +127,7 @@ routes(TestPid) ->
         {~"/report", ?H, {report, TestPid}},
         {~"/retimed", ?H, {retimed, TestPid}},
         {~"/gated-report", ?H, {gated_report, ?GATED, TestPid}},
+        {~"/piece-held", ?H, {piece_then_held_report, TestPid}},
         {~"/answer-first", ?H, {answer_first, ?GATED, TestPid}},
         {~"/stream-echo", ?H, stream_echo},
         {~"/read-then-stream", ?H, read_then_stream},
@@ -248,6 +257,57 @@ stream_window_waits_for_the_reader(Config) ->
     end),
     C4 = send_data(C3, 1, <<>>, true),
     ?assertMatch({[200], ~"40000", end_stream, _}, response(C4, 1)).
+
+window_comes_back_for_padding(Config) ->
+    %% DATA carrying only padding (RFC 9113 §6.1) takes all of the stream's
+    %% window before the handler reads. With nothing to deliver, the read
+    %% gives that window back, or the client could never send the body.
+    C0 = send_headers(open(Config), 1, ~"/gated", [], false),
+    {_, C1} = ping_sync(send_padding(C0, 1, 65535)),
+    ok = go(),
+    {_, C2} = until(C1, fun
+        ({window_update, 1, _}) -> true;
+        (_) -> false
+    end),
+    C3 = send_data(C2, 1, ~"hello", true),
+    ?assertMatch({[200], ~"5", end_stream, _}, response(C3, 1)).
+
+window_comes_back_for_padding_between_reads(Config) ->
+    %% The handler reads a first piece and holds; DATA carrying only padding
+    %% then takes the rest of the stream's window. Its next read gives that
+    %% window back.
+    C0 = send_headers(open(Config), 1, ~"/piece-held", [], false),
+    C1 = send_data(C0, 1, ~"0123456789", false),
+    Handler =
+        receive
+            {held, Pid} -> Pid
+        after 5000 -> ct:fail(never_held)
+        end,
+    {_, C2} = ping_sync(send_padding(C1, 1, 65535 - 10)),
+    Handler ! go,
+    {_, C3} = until(C2, fun
+        ({window_update, 1, _}) -> true;
+        (_) -> false
+    end),
+    C4 = send_data(C3, 1, ~"hello", true),
+    ?assertMatch({[200], ~"ok", end_stream, _}, response(C4, 1)),
+    ?assertEqual({ok, 5}, read_result()).
+
+first_read_grants_no_window(Config) ->
+    %% A stream opens at the RFC's 65535 (§6.9.2), below the default 16 MB
+    %% peak. A read before any DATA arrives (the 100 shows it is waiting)
+    %% grants nothing, before the 100 or after it.
+    C0 = send_headers(open(Config), 1, ~"/read", [{~"expect", ~"100-continue"}], false),
+    {Before, C1} = until(C0, fun
+        ({headers, 1, _, _}) -> true;
+        (_) -> false
+    end),
+    {headers, 1, _, Interim} = lists:last(Before),
+    ?assertEqual({~":status", ~"100"}, lists:keyfind(~":status", 1, Interim)),
+    {After, C2} = ping_sync(C1),
+    ?assertEqual([], [F || {window_update, 1, _} = F <- Before ++ After]),
+    C3 = send_data(C2, 1, ~"hello", true),
+    ?assertMatch({[200], ~"5", end_stream, _}, response(C3, 1)).
 
 content_length_overrun_resets(Config) ->
     C0 = send_headers(open(Config), 1, ~"/read", [{~"content-length", ~"3"}], false),
@@ -386,6 +446,21 @@ data_frames(StreamId, Bin, EndStream) ->
             false -> 0
         end,
     [roadrunner_http2_frame:encode({data, StreamId, Flags, Bin})].
+
+%% DATA frames carrying only padding (RFC 9113 §6.1) that take `N` bytes of
+%% the stream's window: each a pad-length byte and up to 255 bytes of
+%% padding.
+send_padding(#{sock := Sock} = C, StreamId, N) ->
+    ok = gen_tcp:send(Sock, padding_frames(StreamId, N)),
+    C.
+
+padding_frames(StreamId, N) when N > 256 ->
+    [padded(StreamId, 255) | padding_frames(StreamId, N - 256)];
+padding_frames(StreamId, N) ->
+    [padded(StreamId, N - 1)].
+
+padded(StreamId, Pad) ->
+    roadrunner_http2_frame:encode({data, StreamId, 16#08, <<Pad, 0:(Pad * 8)>>}).
 
 send_rst(#{sock := Sock} = C, StreamId) ->
     ok = gen_tcp:send(Sock, roadrunner_http2_frame:encode({rst_stream, StreamId, cancel})),

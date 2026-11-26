@@ -2253,17 +2253,24 @@ deliver(
     ok = roadrunner_conn:send_body(Reader, StreamId, Body, Ended),
     State1 = update_stream(State, StreamId, Stream#stream{body = [], reader = undefined}),
     case Ended of
-        true ->
-            State1;
-        false ->
-            case build_stream_refill(State1, StreamId) of
-                {[], State2} ->
-                    State2;
-                {Frame, State2} ->
-                    _ = send_frame(State2, Frame),
-                    State2
-            end
+        true -> State1;
+        false -> refill_stream_window(State1, StreamId)
     end.
+
+%% A worker asks with nothing to read yet and waits for the next DATA
+%% (`body_in/3`). DATA carrying only padding (RFC 9113 §6.1) that came
+%% before this read, or between two reads, took window and left nothing to
+%% deliver, so no delivery gives it back (`deliver/3`): the read does, as a
+%% delivery would once the window is below its refill threshold, or a
+%% client whose padding took all of it could never send the DATA the worker
+%% waits for. A window of 65535 or more, what every stream opens with,
+%% still lets the client send that much, so a read before any DATA arrives
+%% grants nothing, leaving any refill to the deliveries.
+-spec reader_waits(#loop{}, stream_id(), #stream{}) -> #loop{}.
+reader_waits(State, StreamId, #stream{recv_window = W} = Stream) when W < ?INITIAL_WINDOW ->
+    refill_stream_window(update_stream(State, StreamId, Stream), StreamId);
+reader_waits(State, StreamId, Stream) ->
+    update_stream(State, StreamId, Stream).
 
 %% A manual-mode stream whose response went out before its client finished
 %% the body is closed both ways once it does, so it stops counting toward
@@ -2296,8 +2303,9 @@ withdraw_body_demand(#loop{streams = Streams} = State, Worker, StreamId) ->
 %% (`roadrunner_conn:stream_body_reader/5`). The first ask sends a 100
 %% Continue the client is holding its body back for. It gets what has
 %% arrived, the body's end once it came, or, with nothing yet, the next
-%% DATA as it arrives (`body_in/3`). A body over its cap fails the read, and
-%% a stream that is gone, or whose response already went out, ends it.
+%% DATA as it arrives (`reader_waits/3`). A body over its cap fails the
+%% read, and a stream that is gone, or whose response already went out,
+%% ends it.
 -spec handle_body_demand(#loop{}, pid(), stream_id()) -> #loop{}.
 handle_body_demand(#loop{streams = Streams} = State, Worker, StreamId) ->
     case Streams of
@@ -2314,7 +2322,7 @@ handle_body_demand(#loop{streams = Streams} = State, Worker, StreamId) ->
             #stream{body = Body, end_stream_seen = Ended} = Stream1,
             case Ended orelse iolist_size(Body) > 0 of
                 true -> deliver(State1, StreamId, Stream1#stream{reader = Worker});
-                false -> update_stream(State1, StreamId, Stream1#stream{reader = Worker})
+                false -> reader_waits(State1, StreamId, Stream1#stream{reader = Worker})
             end;
         #{StreamId := #stream{manual = true, body_error = Reason}} when Reason =/= undefined ->
             ok = roadrunner_conn:send_body_error(Worker, StreamId, Reason),
@@ -2362,6 +2370,16 @@ skip_continue(#loop{streams = Streams} = State, StreamId) ->
 -spec refill_conn_window(#loop{}) -> #loop{}.
 refill_conn_window(State) ->
     case build_conn_refill(State) of
+        {[], State1} ->
+            State1;
+        {Frame, State1} ->
+            _ = send_frame(State1, Frame),
+            State1
+    end.
+
+-spec refill_stream_window(#loop{}, stream_id()) -> #loop{}.
+refill_stream_window(State, StreamId) ->
+    case build_stream_refill(State, StreamId) of
         {[], State1} ->
             State1;
         {Frame, State1} ->
