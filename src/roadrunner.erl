@@ -26,9 +26,12 @@ cannot be opened.
 `Opts` is a `t:roadrunner_listener:opts/0` map — see that type for
 the full set of keys, per-key defaults, and tuning rationale.
 
-The supervisor restarts a listener that crashes. The connections of the
-listener that crashed wind down as after `roadrunner_listener:stop/1`, so
-their clients reconnect to the new one. A listener stopped by
+The supervisor restarts a listener that crashes. With `graceful_drain` on
+(the default), the connections of the listener that crashed are told to
+wind down, as after `roadrunner_listener:stop/1`, and their clients
+reconnect to the new one. With it off, or when the listener was killed
+outright (`exit(Pid, kill)`), they are not told, and go on as after
+`stop/1` followed by a restart under the same name. A listener stopped by
 `roadrunner_listener:drain/2` stays down; calling `start_listener/2`
 again with the same name starts it fresh.
 """.
@@ -57,8 +60,8 @@ start_listener(Name, Opts) when is_atom(Name), is_map(Opts) ->
 
 -doc """
 Stop a previously started listener and remove it from the supervision tree.
-Its connections wind down as after `roadrunner_listener:stop/1`, without
-being waited on.
+Its connections are handled as after `roadrunner_listener:stop/1`,
+without being waited on.
 
 Returns `ok` on success or `{error, not_found}` if no listener is
 registered under `Name`.

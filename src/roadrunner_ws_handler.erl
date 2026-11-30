@@ -173,9 +173,9 @@ Returns the same shape as `handle_frame/2`: push final frames, keep
 the session open, or close gracefully (typically `{close, 1000, ~"",
 NewState}` so the client reconnects to the new server version).
 Handlers that don't export this callback let the session keep
-running: `drain/2` kills the connection with `exit(Pid, kill)` once its
-deadline expires, while after `notify_drain/2` or `stop/1`, which kill
-nothing, the session runs on until it ends.
+running: with `graceful_drain` on, `drain/2` kills the connection with
+`exit(Pid, kill)` once its deadline expires, while after `notify_drain/2`
+or `stop/1`, which kill nothing, the session runs on until it ends.
 """.
 -callback handle_drain(Deadline :: integer(), State :: term()) -> result().
 

@@ -330,11 +330,12 @@ all read already, so each one arrives in the mailbox at once.
 
 ### When the server shuts down
 
-When the listener drains (`roadrunner_listener:drain/2`), new calls are
-refused and the calls running are left to finish until the drain's
-timeout. On HTTP/2 a call the client started before it saw the server's
-GOAWAY is still served: the server sends a GOAWAY that refuses nothing and
-a PING first, and refuses new calls only once the client has answered.
+When the listener drains (`roadrunner_listener:drain/2`), with
+`graceful_drain` on (the default), new calls are refused and the calls
+running are left to finish until the drain's timeout. On HTTP/2 a call
+the client started before it saw the server's GOAWAY is still served:
+the server sends a GOAWAY that refuses nothing and a PING first, and
+refuses new calls only once the client has answered.
 A long streaming call should end early instead, so its client can call
 again on another server: `info/2` returns `drain` for the
 message the call's process gets. End the call with
@@ -342,8 +343,14 @@ message the call's process gets. End the call with
 treat `UNAVAILABLE` as safe to retry. A method that never waits on its
 own messages does not see the drain, and runs until it is done or the
 drain's timeout stops it. `roadrunner_listener:stop/1` tells the calls
-the same way, but with no timeout: a call it leaves running ends when it
-is done.
+the same way, but with no timeout: a call it leaves running on HTTP/2
+ends when it is done. A listener with `graceful_drain => false` keeps no
+registry of its connections, so it tells no call either way: until it is
+gone, an open HTTP/2 connection still takes new calls, and its running
+calls go on until they are done. On HTTP/3, whatever `graceful_drain`
+says, the connections close with the listener's QUIC sockets as it
+stops or at the end of a drain, and a call still running then never
+completes for its client.
 
 ## Metadata, headers and trailers
 
@@ -906,9 +913,12 @@ The status is `serving`, `not_serving`, or `unknown` to forget it.
   changes, until the client cancels; a service with no status is
   `SERVICE_UNKNOWN` until it gets one
 
-When the listener drains or stops, each `Watch` ends, first sending `NOT_SERVING`
-unless that was already its last status or its service has no status, so
-a load balancer moves away. The statuses live in a process roadrunner
+When the listener drains, or stops on HTTP/2, with the default
+`graceful_drain`, each `Watch` ends, first sending `NOT_SERVING` unless
+that was already its last status or its service has no status, so a load
+balancer moves away. On HTTP/3, `stop/1` closes the connections right
+after telling them, so the `NOT_SERVING` can be lost: drain first when it
+must reach the client. The statuses live in a process roadrunner
 supervises: if it restarts, they start over (the server `serving`, the
 rest unset), and each `Watch` ends with `UNAVAILABLE` so its client
 watches again.

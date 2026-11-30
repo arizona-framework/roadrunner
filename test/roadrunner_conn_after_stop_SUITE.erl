@@ -8,7 +8,10 @@ a loop handler hears it, an HTTP/2 one sends GOAWAY. One it cannot reach
 (`graceful_drain => false`) finds the listener's routes and `rate_limit`
 gone at its next request, which is refused before any handler runs (`503`
 and a close on HTTP/1.1, `REFUSED_STREAM` and a GOAWAY on HTTP/2) instead
-of crashing the connection.
+of crashing the connection. After a restart under the same name, its own
+run's `rate_limit` still refuses its request; without one, a request that
+needs the routes goes through the new run's routes, if that run has any,
+while one on a single handler keeps being served by it.
 """.
 
 -behaviour(ct_suite).
@@ -16,7 +19,9 @@ of crashing the connection.
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
 
--export([suite/0, all/0, init_per_suite/1, end_per_suite/1, end_per_testcase/2]).
+-export([
+    suite/0, all/0, init_per_suite/1, end_per_suite/1, init_per_testcase/2, end_per_testcase/2
+]).
 -export([
     http1_idle_conn_closes_at_stop/1,
     http1_loop_handler_hears_the_stop/1,
@@ -25,6 +30,7 @@ of crashing the connection.
     http1_request_on_gone_rate_limit_gets_503/1,
     http1_restart_routes_old_conns_through_the_new_run/1,
     http1_restart_refuses_old_conns_their_own_rate_limit/1,
+    http1_restart_leaves_old_single_handler_conns_on_it/1,
     http2_idle_conn_goes_away_at_stop/1,
     http2_stream_sent_after_stop_is_refused/1,
     http2_stream_on_gone_routes_is_refused/1,
@@ -45,6 +51,7 @@ all() ->
         http1_request_on_gone_rate_limit_gets_503,
         http1_restart_routes_old_conns_through_the_new_run,
         http1_restart_refuses_old_conns_their_own_rate_limit,
+        http1_restart_leaves_old_single_handler_conns_on_it,
         http2_idle_conn_goes_away_at_stop,
         http2_stream_sent_after_stop_is_refused,
         http2_stream_on_gone_routes_is_refused,
@@ -59,55 +66,66 @@ init_per_suite(Config) ->
 end_per_suite(_Config) ->
     ok.
 
-end_per_testcase(_Case, _Config) ->
-    case whereis(?MODULE) of
+init_per_testcase(Case, Config) ->
+    %% A listener name of its own: an event of another case's listener, such
+    %% as the close of a connection it left open, never stands in for one of
+    %% this case's.
+    [{listener, listener_name(Case)} | Config].
+
+end_per_testcase(_Case, Config) ->
+    Name = ?config(listener, Config),
+    case whereis(Name) of
         undefined -> ok;
-        _Pid -> roadrunner_listener:stop(?MODULE)
+        _Pid -> roadrunner_listener:stop(Name)
     end.
 
 %% =============================================================================
 %% HTTP/1.1
 %% =============================================================================
 
-http1_idle_conn_closes_at_stop(_Config) ->
+http1_idle_conn_closes_at_stop(Config) ->
     %% A single handler reads nothing of the listener per request, so only
     %% the stop telling the connection ends it: idle, it closes at once.
-    Sock = http1_connect(#{routes => roadrunner_keepalive_handler}),
+    Name = ?config(listener, Config),
+    Sock = http1_connect(Name, #{routes => roadrunner_keepalive_handler}),
     ?assertMatch({200, _}, http1_get(Sock, ~"/")),
-    ok = roadrunner_listener:stop(?MODULE),
+    ok = roadrunner_listener:stop(Name),
     ?assertEqual({error, closed}, gen_tcp:recv(Sock, 0, 5000)).
 
-http1_loop_handler_hears_the_stop(_Config) ->
+http1_loop_handler_hears_the_stop(Config) ->
     %% A `{loop, ...}` handler gets `{roadrunner_drain, _}` as the listener
     %% stops. This one ends its response then, which closes the connection
     %% it owns.
-    Sock = http1_connect(#{routes => [{~"/loop", roadrunner_drain_handler, #{}}]}),
+    Name = ?config(listener, Config),
+    Sock = http1_connect(Name, #{routes => [{~"/loop", roadrunner_drain_handler, #{}}]}),
     ok = gen_tcp:send(Sock, ~"GET /loop HTTP/1.1\r\nhost: x\r\n\r\n"),
     ok = recv_until(Sock, ~"started", <<>>),
-    ok = roadrunner_listener:stop(?MODULE),
+    ok = roadrunner_listener:stop(Name),
     ?assertEqual(closed, recv_to_close(Sock)).
 
-http1_request_on_gone_routes_gets_503(_Config) ->
+http1_request_on_gone_routes_gets_503(Config) ->
     %% No registry, so the connection is not told: its next request finds
     %% the routes gone with the listener.
-    Sock = http1_connect(#{
+    Name = ?config(listener, Config),
+    Sock = http1_connect(Name, #{
         graceful_drain => false, routes => [{~"/", roadrunner_keepalive_handler}]
     }),
     ?assertMatch({200, _}, http1_get(Sock, ~"/")),
-    ok = roadrunner_listener:stop(?MODULE),
+    ok = roadrunner_listener:stop(Name),
     {503, Headers} = http1_get(Sock, ~"/"),
     ?assertEqual({~"connection", ~"close"}, lists:keyfind(~"connection", 1, Headers)),
     ?assertEqual({error, closed}, gen_tcp:recv(Sock, 0, 5000)).
 
-http1_upload_on_gone_routes_gets_503(_Config) ->
+http1_upload_on_gone_routes_gets_503(Config) ->
     %% A request with a body is refused before its body is read, as any
     %% refusal ahead of the read is, and the close lingers over the body.
-    Sock = http1_connect(#{
+    Name = ?config(listener, Config),
+    Sock = http1_connect(Name, #{
         graceful_drain => false, routes => [{~"/", roadrunner_keepalive_handler}]
     }),
     ?assertMatch({200, _}, http1_get(Sock, ~"/")),
-    ok = roadrunner_listener:stop(?MODULE),
-    Closed = attach_conn_close(),
+    ok = roadrunner_listener:stop(Name),
+    Closed = attach_conn_close(Name, Sock),
     ok = gen_tcp:send(Sock, ~"POST / HTTP/1.1\r\nhost: x\r\ncontent-length: 4\r\n\r\n"),
     ?assertMatch({503, _}, http1_response(Sock, <<>>)),
     ?assertEqual({error, closed}, gen_tcp:recv(Sock, 0, 5000)),
@@ -115,29 +133,31 @@ http1_upload_on_gone_routes_gets_503(_Config) ->
     %% reported, which a conn crashing in it would never do.
     ok = conn_closed(Closed).
 
-http1_request_on_gone_rate_limit_gets_503(_Config) ->
+http1_request_on_gone_rate_limit_gets_503(Config) ->
     %% The listener's `rate_limit` buckets live in a table it owns.
-    Sock = http1_connect(#{
+    Name = ?config(listener, Config),
+    Sock = http1_connect(Name, #{
         graceful_drain => false,
         rate_limit => #{rate => 1000},
         routes => roadrunner_keepalive_handler
     }),
     ?assertMatch({200, _}, http1_get(Sock, ~"/")),
-    ok = roadrunner_listener:stop(?MODULE),
+    ok = roadrunner_listener:stop(Name),
     ?assertMatch({503, _}, http1_get(Sock, ~"/")),
     ?assertEqual({error, closed}, gen_tcp:recv(Sock, 0, 5000)).
 
-http1_restart_routes_old_conns_through_the_new_run(_Config) ->
+http1_restart_routes_old_conns_through_the_new_run(Config) ->
     %% Routes and their `rate_limit` store are found by the listener's name:
     %% a connection left from the stopped run goes through the new run's
     %% routes and spends from its buckets, shared with its connections. A
     %% guard for the documented behaviour, which main has too.
-    Old = http1_connect(#{
+    Name = ?config(listener, Config),
+    Old = http1_connect(Name, #{
         graceful_drain => false, routes => [{~"/old", roadrunner_keepalive_handler}]
     }),
     ?assertMatch({200, _}, http1_get(Old, ~"/old")),
-    ok = roadrunner_listener:stop(?MODULE),
-    New = http1_connect(#{
+    ok = roadrunner_listener:stop(Name),
+    New = http1_connect(Name, #{
         graceful_drain => false,
         routes => [
             #{
@@ -151,32 +171,60 @@ http1_restart_routes_old_conns_through_the_new_run(_Config) ->
     ?assertMatch({429, _}, http1_get(New, ~"/new")),
     ?assertMatch({404, _}, http1_get(Old, ~"/old")).
 
-http1_restart_refuses_old_conns_their_own_rate_limit(_Config) ->
+http1_restart_refuses_old_conns_their_own_rate_limit(Config) ->
     %% The listener's own `rate_limit` is not found by name: a connection
     %% left from the stopped run still checks that run's buckets, gone with
     %% it, and is refused, while the new run serves its own connections.
+    Name = ?config(listener, Config),
     Opts = #{
         graceful_drain => false,
         rate_limit => #{rate => 1000},
         routes => roadrunner_keepalive_handler
     },
-    Old = http1_connect(Opts),
+    Old = http1_connect(Name, Opts),
     ?assertMatch({200, _}, http1_get(Old, ~"/")),
-    ok = roadrunner_listener:stop(?MODULE),
-    New = http1_connect(Opts),
+    ok = roadrunner_listener:stop(Name),
+    New = http1_connect(Name, Opts),
     ?assertMatch({503, _}, http1_get(Old, ~"/")),
     ?assertEqual({error, closed}, gen_tcp:recv(Old, 0, 5000)),
     ?assertMatch({200, _}, http1_get(New, ~"/")).
+
+http1_restart_leaves_old_single_handler_conns_on_it(Config) ->
+    %% A connection keeps the dispatch of its own run: on a single handler,
+    %% it goes on being served by it after a restart under the same name,
+    %% apart from the new run's routes and their `rate_limit`s. A guard for
+    %% the documented behaviour, which main has too.
+    Name = ?config(listener, Config),
+    Old = http1_connect(Name, #{
+        graceful_drain => false, routes => roadrunner_keepalive_handler
+    }),
+    ?assertMatch({200, _}, http1_get(Old, ~"/")),
+    ok = roadrunner_listener:stop(Name),
+    New = http1_connect(Name, #{
+        graceful_drain => false,
+        routes => [
+            #{
+                path => ~"/new",
+                handler => roadrunner_keepalive_handler,
+                rate_limit => #{rate => 1, burst => 1, period => 3600}
+            }
+        ]
+    }),
+    %% Its own handler answers, and the new run's bucket is still full.
+    ?assertMatch({200, _}, http1_get(Old, ~"/new")),
+    ?assertMatch({200, _}, http1_get(New, ~"/new")),
+    ?assertMatch({429, _}, http1_get(New, ~"/new")).
 
 %% =============================================================================
 %% HTTP/2
 %% =============================================================================
 
-http2_idle_conn_goes_away_at_stop(_Config) ->
-    Sock = http2_connect(#{routes => roadrunner_keepalive_handler}),
+http2_idle_conn_goes_away_at_stop(Config) ->
+    Name = ?config(listener, Config),
+    Sock = http2_connect(Name, #{routes => roadrunner_keepalive_handler}),
     {200, Buf} = http2_get(Sock, 1, <<>>),
-    Closed = attach_conn_close(),
-    ok = roadrunner_listener:stop(?MODULE),
+    Closed = attach_conn_close(Name, Sock),
+    ok = roadrunner_listener:stop(Name),
     %% The graceful close of a drain (RFC 9113 §6.8): the GOAWAY, then the
     %% close once the client has answered its PING.
     {{goaway, _Last, no_error, _Debug}, Rest} = http2_until(Sock, fun is_goaway/1, Buf),
@@ -185,15 +233,16 @@ http2_idle_conn_goes_away_at_stop(_Config) ->
     %% reported, which a conn crashing in it would never do.
     ok = conn_closed(Closed).
 
-http2_stream_sent_after_stop_is_refused(_Config) ->
+http2_stream_sent_after_stop_is_refused(Config) ->
     %% Told of the stop, the connection sends its GOAWAY before it reads the
     %% stream, and still takes the streams the client sends before it reads
     %% that (RFC 9113 §6.8). The routes are gone by the time `stop/1`
     %% returns, so such a stream is refused, safe to retry on another
     %% connection.
-    Sock = http2_connect(#{routes => [{~"/", roadrunner_keepalive_handler}]}),
+    Name = ?config(listener, Config),
+    Sock = http2_connect(Name, #{routes => [{~"/", roadrunner_keepalive_handler}]}),
     {200, Buf} = http2_get(Sock, 1, <<>>),
-    ok = roadrunner_listener:stop(?MODULE),
+    ok = roadrunner_listener:stop(Name),
     ok = http2_send_get(Sock, 3),
     {First, Rest} = http2_until(
         Sock, fun(Frame) -> is_goaway(Frame) orelse is_reset(Frame) end, Buf
@@ -202,18 +251,19 @@ http2_stream_sent_after_stop_is_refused(_Config) ->
     {Reset, _Rest} = http2_until(Sock, fun is_reset/1, Rest),
     ?assertEqual({rst_stream, 3, refused_stream}, Reset).
 
-http2_stream_on_gone_routes_is_refused(_Config) ->
+http2_stream_on_gone_routes_is_refused(Config) ->
+    Name = ?config(listener, Config),
     Events = telemetry_test:attach_event_handlers(self(), [
         [roadrunner, request, start], [roadrunner, request, stop]
     ]),
-    Sock = http2_connect(#{
+    Sock = http2_connect(Name, #{
         graceful_drain => false, routes => [{~"/", roadrunner_keepalive_handler}]
     }),
     {200, Buf} = http2_get(Sock, 1, <<>>),
     %% The first request's events are in.
-    ok = expect_event(Events, start),
-    ok = expect_event(Events, stop),
-    ok = roadrunner_listener:stop(?MODULE),
+    ok = expect_event(Name, Events, start),
+    ok = expect_event(Name, Events, stop),
+    ok = roadrunner_listener:stop(Name),
     ok = http2_send_get(Sock, 3),
     %% Refused before any processing, so the client may retry it (RFC 9113
     %% §8.7), and the connection goes away.
@@ -223,20 +273,21 @@ http2_stream_on_gone_routes_is_refused(_Config) ->
     %% The worker emits any event before the conn resets the stream on its
     %% exit: the refused request never started.
     receive
-        {[roadrunner, request, _] = Event, Events, _, #{listener_name := ?MODULE}} ->
+        {[roadrunner, request, _] = Event, Events, _, #{listener_name := Name}} ->
             ct:fail({event, Event})
     after 0 -> ok
     end,
     ok = telemetry:detach(Events).
 
-http2_stream_on_gone_rate_limit_is_refused(_Config) ->
-    Sock = http2_connect(#{
+http2_stream_on_gone_rate_limit_is_refused(Config) ->
+    Name = ?config(listener, Config),
+    Sock = http2_connect(Name, #{
         graceful_drain => false,
         rate_limit => #{rate => 1000},
         routes => roadrunner_keepalive_handler
     }),
     {200, Buf} = http2_get(Sock, 1, <<>>),
-    ok = roadrunner_listener:stop(?MODULE),
+    ok = roadrunner_listener:stop(Name),
     ok = http2_send_get(Sock, 3),
     {Reset, Buf1} = http2_until(Sock, fun is_reset/1, Buf),
     ?assertEqual({rst_stream, 3, refused_stream}, Reset),
@@ -246,14 +297,18 @@ http2_stream_on_gone_rate_limit_is_refused(_Config) ->
 %% Helpers
 %% =============================================================================
 
--spec start(roadrunner_listener:opts()) -> inet:port_number().
-start(Opts) ->
-    {ok, _} = roadrunner_listener:start_link(?MODULE, Opts#{port => 0}),
-    roadrunner_listener:port(?MODULE).
+-spec listener_name(atom()) -> atom().
+listener_name(Case) ->
+    list_to_atom("rr_after_stop_" ++ atom_to_list(Case)).
 
--spec http1_connect(roadrunner_listener:opts()) -> gen_tcp:socket().
-http1_connect(Opts) ->
-    {ok, Sock} = gen_tcp:connect({127, 0, 0, 1}, start(Opts), [binary, {active, false}]),
+-spec start(atom(), roadrunner_listener:opts()) -> inet:port_number().
+start(Name, Opts) ->
+    {ok, _} = roadrunner_listener:start_link(Name, Opts#{port => 0}),
+    roadrunner_listener:port(Name).
+
+-spec http1_connect(atom(), roadrunner_listener:opts()) -> gen_tcp:socket().
+http1_connect(Name, Opts) ->
+    {ok, Sock} = gen_tcp:connect({127, 0, 0, 1}, start(Name, Opts), [binary, {active, false}]),
     Sock.
 
 %% Send a GET for `Path` and read its response.
@@ -312,9 +367,9 @@ http1_skip(Sock, Left) ->
     {ok, _} = gen_tcp:recv(Sock, Left, 5000),
     ok.
 
--spec http2_connect(roadrunner_listener:opts()) -> gen_tcp:socket().
-http2_connect(Opts) ->
-    Port = start(Opts#{protocols => [http2]}),
+-spec http2_connect(atom(), roadrunner_listener:opts()) -> gen_tcp:socket().
+http2_connect(Name, Opts) ->
+    Port = start(Name, Opts#{protocols => [http2]}),
     {ok, Sock} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}]),
     ok = gen_tcp:send(Sock, [?PREFACE, roadrunner_http2_frame:encode({settings, 0, []})]),
     Sock.
@@ -374,18 +429,24 @@ http2_answer(Sock, {ping, 0, Opaque}) ->
 http2_answer(_Sock, _Frame) ->
     ok.
 
-%% Hear the next `listener_conn_close` event of this suite's listener.
--spec attach_conn_close() -> reference().
-attach_conn_close() ->
+%% Hear the `listener_conn_close` event of the connection behind `Sock`,
+%% known by its listener's name and its client port: the close of another
+%% connection, of this case's listener or of another's, cannot stand in for
+%% it.
+-spec attach_conn_close(atom(), gen_tcp:socket()) -> reference().
+attach_conn_close(Name, Sock) ->
+    {ok, {_Address, Port}} = inet:sockname(Sock),
     Self = self(),
     Ref = make_ref(),
     ok = telemetry:attach(
         Ref,
         [roadrunner, listener, conn_close],
         fun
-            (_Event, _Measurements, #{listener_name := ?MODULE}, _Config) ->
+            (_Event, _Measurements, #{listener_name := Listener, peer := {_, Peer}}, _Config) when
+                Listener =:= Name, Peer =:= Port
+            ->
                 Self ! {conn_closed, Ref};
-            (_Event, _Measurements, _OtherListener, _Config) ->
+            (_Event, _Measurements, _OtherConn, _Config) ->
                 ok
         end,
         undefined
@@ -400,10 +461,10 @@ conn_closed(Ref) ->
     end.
 
 %% Wait for the request event `Kind` (`start` or `stop`).
--spec expect_event(reference(), start | stop) -> ok.
-expect_event(Events, Kind) ->
+-spec expect_event(atom(), reference(), start | stop) -> ok.
+expect_event(Name, Events, Kind) ->
     receive
-        {[roadrunner, request, Kind], Events, _, #{listener_name := ?MODULE}} -> ok
+        {[roadrunner, request, Kind], Events, _, #{listener_name := Name}} -> ok
     after 5000 -> ct:fail({no_event, Kind})
     end.
 

@@ -1505,7 +1505,8 @@ listener's QUIC sockets, so a loop handler still running on one gets
 `{roadrunner_disconnect, conn_down}` and ends, not always after the drain
 message. A listener's exit for any other reason (a crash
 its supervisor restarts it from, a supervisor shutdown) tells its
-connections the same way.
+connections the same way, unless it is killed outright
+(`exit(Pid, kill)`): that runs no cleanup and tells none.
 
 A connection can still read a request once its listener is gone: one sent
 before the connection heard of the stop, or any on a `graceful_drain =>
@@ -1515,10 +1516,13 @@ routes or `rate_limit`: `503` and a close on HTTP/1.1, `REFUSED_STREAM`
 (safe to retry, RFC 9113 §8.7) and a GOAWAY on HTTP/2. An HTTP/2 request
 whose body was still arriving at the stop is refused this way once its
 body is in. One that needs neither (a single handler and no `rate_limit`)
-is served. After a restart under the same name, such a request goes
-through the new run's routes, and spends from their `rate_limit`s, which
-are found by that name; the old run's own `rate_limit` still refuses it
-as above, its buckets gone with that run.
+is served. After a restart under the same name, the old run's own
+`rate_limit` still refuses such a request as above, its buckets gone with
+that run. Without one, a request that needs the routes goes through the
+new run's routes, and spends from their `rate_limit`s, found by that
+name, or is refused as above when the new run has none; one on a single
+handler keeps being served by it. The new run's own `rate_limit` applies
+to neither.
 
 In queue mode (`overload_mode`), as the listener goes, each request it had
 parked takes a slot if one is free and is refused otherwise, and from then
@@ -1538,9 +1542,8 @@ a handler that traps exits (a WebSocket session does, if its handler
 turns `trap_exit` on) cannot turn into a message and outlive. A
 `graceful_drain => false` listener keeps no registry of its conns, so it
 neither tells nor kills them: the HTTP/1.1 and HTTP/2 ones still open at
-the deadline outlive it, refusing a request that needs its routes or
-`rate_limit`, as after `stop/1`; HTTP/3 ones close with its QUIC
-connections.
+the deadline outlive it, and their requests are handled as after
+`stop/1`; HTTP/3 ones close with its QUIC connections.
 
 A process added with `register_for_drain/2` gets the same message, and,
 when the drain runs out with conns still open, the same kill, whatever
@@ -1568,8 +1571,8 @@ a `{loop, ...}` handler sees it in `handle_info/3` (see
 
 Returns `{ok, drained}` when the counter reached zero before the
 deadline, or `{timeout, Remaining}` with the count that was still
-alive when the timeout fired (those processes are torn down before
-returning).
+alive when the timeout fired (with `graceful_drain` on, those processes
+are torn down before returning).
 
 While it drains, the listener still answers calls: `status/1` returns
 `draining`, `info/1` counts the connections still open, and another
