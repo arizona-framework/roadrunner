@@ -151,7 +151,12 @@ attach_conn_close() ->
     ok = telemetry:attach(
         Ref,
         [roadrunner, listener, conn_close],
-        fun(_Event, _Measurements, #{reason := Reason}, _Config) -> Self ! {Ref, Reason} end,
+        fun
+            (_Event, _Measurements, #{listener_name := ?MODULE, reason := Reason}, _Config) ->
+                Self ! {Ref, Reason};
+            (_Event, _Measurements, _OtherListener, _Config) ->
+                ok
+        end,
         undefined
     ),
     Ref.

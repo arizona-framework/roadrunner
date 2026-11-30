@@ -202,8 +202,10 @@ end_per_testcase(_Case, Config) ->
     end.
 
 %% Runs in the process emitting the event: the call's own.
-forward(Event, Measurements, Metadata, Test) ->
-    Test ! {grpc_event, self(), Event, Measurements, Metadata}.
+forward(Event, Measurements, #{listener_name := ?MODULE} = Metadata, Test) ->
+    Test ! {grpc_event, self(), Event, Measurements, Metadata};
+forward(_Event, _Measurements, _OtherListener, _Test) ->
+    ok.
 
 %% --- HTTP/2 ---
 

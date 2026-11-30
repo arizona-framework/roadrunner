@@ -158,8 +158,11 @@ init_per_testcase(Case, Config) ->
     ok = telemetry:attach_many(
         Case,
         Events,
-        fun(Event, _Measurements, #{listener_name := ?MODULE} = Metadata, _) ->
-            Self ! {telemetry_event, Event, Metadata}
+        fun
+            (Event, _Measurements, #{listener_name := ?MODULE} = Metadata, _) ->
+                Self ! {telemetry_event, Event, Metadata};
+            (_Event, _Measurements, _OtherListener, _) ->
+                ok
         end,
         []
     ),

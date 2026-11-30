@@ -483,10 +483,18 @@ crash_500(Config) ->
     {ok, _} = roadrunner_test_event_handler:start(),
     Self = self(),
     HandlerId = make_ref(),
+    Listener = ?config(listener, Config),
     ok = telemetry:attach(
         HandlerId,
         [roadrunner, request, exception],
-        fun(_Event, _Measurements, Metadata, _) -> Self ! {HandlerId, Metadata} end,
+        fun
+            (_Event, _Measurements, #{listener_name := Name} = Metadata, _) when
+                Name =:= Listener
+            ->
+                Self ! {HandlerId, Metadata};
+            (_Event, _Measurements, _OtherListener, _) ->
+                ok
+        end,
         undefined
     ),
     try

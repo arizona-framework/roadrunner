@@ -70,7 +70,7 @@ case_opts(_Case) -> #{}.
 
 h1_request_over_the_ceiling_gets_503(Config) ->
     true = register(?COLLECTOR, self()),
-    Throttled = attach(throttled),
+    Throttled = attach(throttled, Config),
     Holder = connect(Config),
     ok = gen_tcp:send(Holder, get_request()),
     First = expect_handler(),
@@ -177,7 +177,7 @@ h2_stream_over_the_ceiling_gets_503(Config) ->
     %% Stream 1 holds the slot; stream 3 is answered 503 + Retry-After on
     %% its own stream (not REFUSED_STREAM), then reset with NO_ERROR.
     true = register(?COLLECTOR, self()),
-    Throttled = attach(throttled),
+    Throttled = attach(throttled, Config),
     Sock = h2_connect(Config),
     ok = h2_request(Sock, 1),
     First = expect_handler(),
@@ -232,14 +232,22 @@ handler_started() ->
     after 0 -> none
     end.
 
-attach(Event) ->
+%% Another listener's event (a connection left from an earlier case, say)
+%% is ignored: a handler that crashed on it would be detached.
+attach(Event, Config) ->
     Self = self(),
     Ref = make_ref(),
+    Listener = ?config(listener, Config),
     ok = telemetry:attach(
         Ref,
         [roadrunner, request, Event],
-        fun(_Event, _Measurements, #{reason := Reason}, _Config) ->
-            Self ! {Ref, Reason}
+        fun
+            (_Event, _Measurements, #{listener_name := Name, reason := Reason}, _) when
+                Name =:= Listener
+            ->
+                Self ! {Ref, Reason};
+            (_Event, _Measurements, _Metadata, _) ->
+                ok
         end,
         undefined
     ),

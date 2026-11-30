@@ -139,8 +139,10 @@ opts(_Case) ->
 active_n(http1) -> {http1, #{active => 2}};
 active_n(Protocol) -> Protocol.
 
-forward(Event, _Measurements, Metadata, Pid) ->
+forward(Event, _Measurements, #{listener_name := ?MODULE} = Metadata, Pid) ->
     Pid ! {Event, self(), Metadata},
+    ok;
+forward(_Event, _Measurements, _OtherListener, _Pid) ->
     ok.
 
 %% =============================================================================
