@@ -40,6 +40,8 @@ process with its own listener, mirroring `roadrunner_http2_*_SUITE`.
     loop_response/1,
     loop_filters_otp/1,
     loop_conn_close_stops_worker/1,
+    loop_push_after_conn_down_returns_error/1,
+    loop_stop_after_conn_down_ends_normally/1,
     loop_stream_reset_delivers_disconnect/1,
     reset_cancels_the_response/1,
     stop_sending_cancels_the_response/1,
@@ -167,6 +169,8 @@ all() ->
         loop_response,
         loop_filters_otp,
         loop_conn_close_stops_worker,
+        loop_push_after_conn_down_returns_error,
+        loop_stop_after_conn_down_ends_normally,
         loop_stream_reset_delivers_disconnect,
         reset_cancels_the_response,
         stop_sending_cancels_the_response,
@@ -616,6 +620,60 @@ loop_conn_close_stops_worker(Config) ->
     ok = roadrunner_listener:stop(Name),
     receive
         {'DOWN', WorkerRef, process, Worker, _} -> ok
+    after 5000 ->
+        ct:fail(loop_worker_did_not_exit)
+    end,
+    close(Conn).
+
+loop_push_after_conn_down_returns_error(Config) ->
+    %% A push once the connection is gone returns `{error, closed}`, as on
+    %% HTTP/1.1, rather than exiting the worker: the handler pushes from its
+    %% `{roadrunner_disconnect, conn_down}`, which comes only once the QUIC
+    %% connection is down (stopping the listener takes it down).
+    Name = ?config(listener, Config),
+    Conn = connect(?config(port, Config)),
+    {ok, _StreamId} = roadrunner_quic_test_h3:open_request(Conn, headers(~"GET", ~"/loop")),
+    Worker = wait_for_register(roadrunner_h3_loop_test, 1000),
+    true = register(roadrunner_h3_loop_push_observer, self()),
+    WorkerRef = monitor(process, Worker),
+    ok = roadrunner_listener:stop(Name),
+    receive
+        {disconnect_push, Reason, Result} ->
+            ?assertEqual({conn_down, {error, closed}}, {Reason, Result})
+    after 5000 ->
+        ct:fail(no_disconnect_push)
+    end,
+    receive
+        {'DOWN', WorkerRef, process, Worker, ExitReason} -> ?assertEqual(normal, ExitReason)
+    after 5000 ->
+        ct:fail(loop_worker_did_not_exit)
+    end,
+    true = unregister(roadrunner_h3_loop_push_observer),
+    close(Conn).
+
+loop_stop_after_conn_down_ends_normally(Config) ->
+    %% A handler busy in `handle_info/3` as the listener stops pushes until a
+    %% push fails with the connection gone, then stops: the worker ends
+    %% normally, nothing left to finish on the wire.
+    Name = ?config(listener, Config),
+    Conn = connect(?config(port, Config)),
+    {ok, _StreamId} = roadrunner_quic_test_h3:open_request(Conn, headers(~"GET", ~"/loop")),
+    Worker = wait_for_register(roadrunner_h3_loop_test, 1000),
+    WorkerRef = monitor(process, Worker),
+    Worker ! {hold, self()},
+    receive
+        {holding, Worker} -> ok
+    after 5000 -> ct:fail(not_holding)
+    end,
+    ok = roadrunner_listener:stop(Name),
+    Worker ! release,
+    receive
+        {push_failed, Failed} -> ?assertEqual({error, closed}, Failed)
+    after 5000 ->
+        ct:fail(no_failed_push)
+    end,
+    receive
+        {'DOWN', WorkerRef, process, Worker, Reason} -> ?assertEqual(normal, Reason)
     after 5000 ->
         ct:fail(loop_worker_did_not_exit)
     end,

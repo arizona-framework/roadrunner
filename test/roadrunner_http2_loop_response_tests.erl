@@ -19,7 +19,23 @@ handle_info(go, _Push, [stop | _]) ->
 %% Disconnect tests run the loop with the probe pid as state.
 handle_info({roadrunner_disconnect, Reason}, _Push, Probe) when is_pid(Probe) ->
     Probe ! {handler_got_disconnect, Reason},
-    {ok, Probe}.
+    {ok, Probe};
+%% Push tests report what each push returned, and keep looping, or stop
+%% once a push failed.
+handle_info(Info, Push, {report_pushes, Probe} = State) ->
+    Probe ! {pushed, Info, Push(~"x")},
+    {ok, State};
+handle_info(Info, Push, {report_empty_pushes, Probe} = State) ->
+    Probe ! {pushed, Info, Push(<<>>)},
+    {ok, State};
+handle_info(Info, Push, {stop_on_error, Probe} = State) ->
+    case Push(~"x") of
+        ok ->
+            {ok, State};
+        Error ->
+            Probe ! {pushed, Info, Error},
+            {stop, State}
+    end.
 
 %% --- empty push is a no-op ---
 
@@ -107,6 +123,68 @@ loop_monitors_the_conn_test_() ->
         ?assertEqual(conn_down, recv_disconnect())
     end}.
 
+%% A push from the handler's `{roadrunner_disconnect, conn_down}` returns
+%% `{error, closed}` at once instead of waiting forever on an ack from a
+%% conn that is gone.
+push_from_conn_down_disconnect_returns_error_test_() ->
+    {spawn, fun() ->
+        {FakeConn, Worker} = spawn_loop_with_state({report_pushes, self()}),
+        ok = wait_until_looping(Worker),
+        WorkerMon = monitor(process, Worker),
+        exit(FakeConn, kill),
+        ?assertEqual({{roadrunner_disconnect, conn_down}, {error, closed}}, recv_push()),
+        ?assertEqual(normal, recv_down(WorkerMon))
+    end}.
+
+%% An empty push from that disconnect is a no-op, as ever.
+empty_push_from_conn_down_disconnect_is_ok_test_() ->
+    {spawn, fun() ->
+        {FakeConn, Worker} = spawn_loop_with_state({report_empty_pushes, self()}),
+        ok = wait_until_looping(Worker),
+        WorkerMon = monitor(process, Worker),
+        exit(FakeConn, kill),
+        ?assertEqual({{roadrunner_disconnect, conn_down}, ok}, recv_push()),
+        ?assertEqual(normal, recv_down(WorkerMon))
+    end}.
+
+%% A handler that stops once a push found the conn gone ends normally,
+%% with nothing left to finish on the wire.
+stop_after_failed_push_ends_normally_test_() ->
+    {spawn, fun() ->
+        Self = self(),
+        FakeConn = spawn(fun() -> fake_conn_dies_on_data(Self) end),
+        Worker = spawn(fun() ->
+            roadrunner_http2_loop_response:run(
+                FakeConn, 1, 200, [], {?MODULE, {stop_on_error, Self}}
+            )
+        end),
+        ok = wait_until_looping(Worker),
+        WorkerMon = monitor(process, Worker),
+        Worker ! go,
+        ?assertEqual({go, {error, closed}}, recv_push()),
+        ?assertEqual(normal, recv_down(WorkerMon))
+    end}.
+
+%% A push that finds the conn gone mid-send returns `{error, closed}`
+%% instead of exiting the worker, and the loop still ends with the
+%% handler's disconnect.
+push_to_gone_conn_returns_error_test_() ->
+    {spawn, fun() ->
+        Self = self(),
+        FakeConn = spawn(fun() -> fake_conn_dies_on_data(Self) end),
+        Worker = spawn(fun() ->
+            roadrunner_http2_loop_response:run(
+                FakeConn, 1, 200, [], {?MODULE, {report_pushes, Self}}
+            )
+        end),
+        ok = wait_until_looping(Worker),
+        WorkerMon = monitor(process, Worker),
+        Worker ! go,
+        ?assertEqual({go, {error, closed}}, recv_push()),
+        ?assertEqual({{roadrunner_disconnect, conn_down}, {error, closed}}, recv_push()),
+        ?assertEqual(normal, recv_down(WorkerMon))
+    end}.
+
 %% --- OTP messages are answered, not delivered to the handler ---
 
 loop_answers_otp_messages_test() ->
@@ -149,6 +227,28 @@ spawn_loop_with_state(State) ->
 wait_until_looping(Worker) ->
     _ = sys:get_state(Worker, 1000),
     ok.
+
+recv_push() ->
+    receive
+        {pushed, Info, Result} -> {Info, Result}
+    after 1000 -> error(no_push_reported)
+    end.
+
+recv_down(Mon) ->
+    receive
+        {'DOWN', Mon, process, _, Reason} -> Reason
+    after 1000 -> error(worker_did_not_exit)
+    end.
+
+%% A conn that acks the response HEADERS, then dies on the first DATA.
+fake_conn_dies_on_data(Reporter) ->
+    receive
+        {h2_send_headers, From, Ref, _StreamId, _Status, _Headers, _EndStream} ->
+            From ! {h2_send_ack, Ref},
+            fake_conn_dies_on_data(Reporter);
+        {h2_send_data, _From, _Ref, _StreamId, _Bin, _Size, _EndStream} ->
+            exit(gone)
+    end.
 
 recv_disconnect() ->
     receive

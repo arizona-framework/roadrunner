@@ -226,7 +226,8 @@ handle(Req) ->
 %% emit an SSE chunk, `push_empty` to exercise the empty-push no-op, and
 %% `stop` to terminate. On a client disconnect the framework delivers
 %% `{roadrunner_disconnect, _}`, surfaced to a test observer (if
-%% registered) so the reset path can be asserted.
+%% registered) so the reset path can be asserted. A push observer (if
+%% registered) gets what a push made from the disconnect returned.
 -spec handle_info(term(), roadrunner_handler:push_fun(), term()) ->
     {ok, term()} | {stop, term()}.
 handle_info({push, Data}, Push, N) ->
@@ -238,15 +239,37 @@ handle_info(push_empty, Push, N) ->
 handle_info(stop, Push, N) ->
     _ = Push([~"data: bye(", integer_to_binary(N), ~")\n\n"]),
     {stop, N};
+handle_info({hold, To}, Push, N) ->
+    %% Wait for `release`, then push until a push fails (the connection
+    %% gone), report it, and stop.
+    To ! {holding, self()},
+    receive
+        release -> ok
+    after 5000 -> ok
+    end,
+    Failed = push_until_failed(Push),
+    To ! {push_failed, Failed},
+    {stop, N};
 handle_info({roadrunner_drain, _Deadline}, Push, N) ->
     %% A listener drain, passed on by the conn. Counted like a push, so a
     %% test can tell from the `bye(N)` the handler saw it exactly once.
     _ = Push(~"data: drain\n\n"),
     {ok, N + 1};
-handle_info({roadrunner_disconnect, Reason}, _Push, N) ->
+handle_info({roadrunner_disconnect, Reason}, Push, N) ->
     _ =
         case whereis(roadrunner_h3_loop_observer) of
             undefined -> ok;
             Observer -> Observer ! {handler_disconnect, Reason}
         end,
+    _ =
+        case whereis(roadrunner_h3_loop_push_observer) of
+            undefined -> ok;
+            PushObserver -> PushObserver ! {disconnect_push, Reason, Push(~"data: late\n\n")}
+        end,
     {stop, N}.
+
+push_until_failed(Push) ->
+    case Push(~"data: x\n\n") of
+        ok -> push_until_failed(Push);
+        Failed -> Failed
+    end.
