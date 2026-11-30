@@ -1515,7 +1515,10 @@ routes or `rate_limit`: `503` and a close on HTTP/1.1, `REFUSED_STREAM`
 (safe to retry, RFC 9113 §8.7) and a GOAWAY on HTTP/2. An HTTP/2 request
 whose body was still arriving at the stop is refused this way once its
 body is in. One that needs neither (a single handler and no `rate_limit`)
-is served.
+is served. After a restart under the same name, such a request goes
+through the new run's routes, and spends from their `rate_limit`s, which
+are found by that name; the old run's own `rate_limit` still refuses it
+as above, its buckets gone with that run.
 
 In queue mode (`overload_mode`), as the listener goes, each request it had
 parked takes a slot if one is free and is refused otherwise, and from then

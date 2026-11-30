@@ -23,6 +23,8 @@ of crashing the connection.
     http1_request_on_gone_routes_gets_503/1,
     http1_upload_on_gone_routes_gets_503/1,
     http1_request_on_gone_rate_limit_gets_503/1,
+    http1_restart_routes_old_conns_through_the_new_run/1,
+    http1_restart_refuses_old_conns_their_own_rate_limit/1,
     http2_idle_conn_goes_away_at_stop/1,
     http2_stream_sent_after_stop_is_refused/1,
     http2_stream_on_gone_routes_is_refused/1,
@@ -41,6 +43,8 @@ all() ->
         http1_request_on_gone_routes_gets_503,
         http1_upload_on_gone_routes_gets_503,
         http1_request_on_gone_rate_limit_gets_503,
+        http1_restart_routes_old_conns_through_the_new_run,
+        http1_restart_refuses_old_conns_their_own_rate_limit,
         http2_idle_conn_goes_away_at_stop,
         http2_stream_sent_after_stop_is_refused,
         http2_stream_on_gone_routes_is_refused,
@@ -122,6 +126,47 @@ http1_request_on_gone_rate_limit_gets_503(_Config) ->
     ok = roadrunner_listener:stop(?MODULE),
     ?assertMatch({503, _}, http1_get(Sock, ~"/")),
     ?assertEqual({error, closed}, gen_tcp:recv(Sock, 0, 5000)).
+
+http1_restart_routes_old_conns_through_the_new_run(_Config) ->
+    %% Routes and their `rate_limit` store are found by the listener's name:
+    %% a connection left from the stopped run goes through the new run's
+    %% routes and spends from its buckets, shared with its connections. A
+    %% guard for the documented behaviour, which main has too.
+    Old = http1_connect(#{
+        graceful_drain => false, routes => [{~"/old", roadrunner_keepalive_handler}]
+    }),
+    ?assertMatch({200, _}, http1_get(Old, ~"/old")),
+    ok = roadrunner_listener:stop(?MODULE),
+    New = http1_connect(#{
+        graceful_drain => false,
+        routes => [
+            #{
+                path => ~"/new",
+                handler => roadrunner_keepalive_handler,
+                rate_limit => #{rate => 1, burst => 1, period => 3600}
+            }
+        ]
+    }),
+    ?assertMatch({200, _}, http1_get(Old, ~"/new")),
+    ?assertMatch({429, _}, http1_get(New, ~"/new")),
+    ?assertMatch({404, _}, http1_get(Old, ~"/old")).
+
+http1_restart_refuses_old_conns_their_own_rate_limit(_Config) ->
+    %% The listener's own `rate_limit` is not found by name: a connection
+    %% left from the stopped run still checks that run's buckets, gone with
+    %% it, and is refused, while the new run serves its own connections.
+    Opts = #{
+        graceful_drain => false,
+        rate_limit => #{rate => 1000},
+        routes => roadrunner_keepalive_handler
+    },
+    Old = http1_connect(Opts),
+    ?assertMatch({200, _}, http1_get(Old, ~"/")),
+    ok = roadrunner_listener:stop(?MODULE),
+    New = http1_connect(Opts),
+    ?assertMatch({503, _}, http1_get(Old, ~"/")),
+    ?assertEqual({error, closed}, gen_tcp:recv(Old, 0, 5000)),
+    ?assertMatch({200, _}, http1_get(New, ~"/")).
 
 %% =============================================================================
 %% HTTP/2
