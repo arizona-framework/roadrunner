@@ -2,7 +2,7 @@
 
 -include_lib("eunit/include/eunit.hrl").
 
-%% `roadrunner_ws_session:start/7` must check the handler **before** the
+%% `roadrunner_ws_session:start/6` must check the handler **before** the
 %% 101 upgrade response is written. A module that cannot serve a session
 %% (here an unknown one) must never see a 101 on the wire: a 500 goes out
 %% instead, with `rejected` telling the caller there is no session to run.
@@ -10,14 +10,14 @@ start_with_unloadable_handler_sends_500_and_no_101_test() ->
     Tag = make_ref(),
     Self = self(),
     Sink = spawn_send_log_sink(Self, Tag),
+    Req = upgrade_req(),
     rejected = roadrunner_ws_session:start(
         {fake, Sink},
-        upgrade_req(),
+        Req,
         this_module_does_not_exist_xyz_42,
         undefined,
-        #{},
-        <<>>,
-        ws_proto_opts()
+        roadrunner_ws_session:handshake(Req, #{}, ws_proto_opts()),
+        <<>>
     ),
     Sent = iolist_to_binary(collect_sends(Tag, 100)),
     Sink ! stop,
@@ -37,7 +37,12 @@ start_with_bad_handshake_still_returns_400_test() ->
         request_id => undefined
     },
     rejected = roadrunner_ws_session:start(
-        {fake, Sink}, Req, roadrunner_ws_echo_handler, undefined, #{}, <<>>, ws_proto_opts()
+        {fake, Sink},
+        Req,
+        roadrunner_ws_echo_handler,
+        undefined,
+        roadrunner_ws_session:handshake(Req, #{}, ws_proto_opts()),
+        <<>>
     ),
     Sent = iolist_to_binary(collect_sends(Tag, 100)),
     Sink ! stop,
@@ -59,7 +64,12 @@ start_with_unsupported_version_sends_426_test() ->
         )
     },
     rejected = roadrunner_ws_session:start(
-        {fake, Sink}, Req, roadrunner_ws_echo_handler, undefined, #{}, <<>>, ws_proto_opts()
+        {fake, Sink},
+        Req,
+        roadrunner_ws_echo_handler,
+        undefined,
+        roadrunner_ws_session:handshake(Req, #{}, ws_proto_opts()),
+        <<>>
     ),
     Sent = iolist_to_binary(collect_sends(Tag, 100)),
     Sink ! stop,
@@ -1005,7 +1015,7 @@ handle_drain_drops_when_handler_does_not_export_test() ->
     ok = stop_ws_session(Pid).
 
 start_hands_back_a_session_the_caller_runs_test() ->
-    %% `start/7`'s contract: the 101 is on the wire and the caller holds
+    %% `start/6`'s contract: the 101 is on the wire and the caller holds
     %% the session to run in its own process (`start_upgrade/7` plays the
     %% conn). A drain sent to that process dispatches handle_drain/2,
     %% whose `{close, _, _, _}` return ends the session through the
@@ -3068,7 +3078,7 @@ loop_sys_handles_system_and_gen_messages_test() ->
 %% (`{ws_finished, Pid}`) and exits normally, so a test sees the session
 %% end through its finish as that message then a `normal` 'DOWN'. The process waits for
 %% `socket_ready` before it starts, so a test can queue messages (a drain,
-%% a sys request) ahead of the session. The 101 is `start/7`'s, covered
+%% a sys request) ahead of the session. The 101 is `start/6`'s, covered
 %% through `start_upgrade/7`; here the handler is assumed valid and no 101
 %% is written, so a test's expected sends are the session's alone.
 start_ws_session(
@@ -3082,7 +3092,7 @@ start_ws_session(
             receive
                 socket_ready -> ok
             end,
-            %% `start/7` loads the handler when it checks it; `serve/2`
+            %% `start/6` loads the handler when it checks it; `serve/2`
             %% relies on that to see the optional callbacks.
             {module, Mod} = code:ensure_loaded(Mod),
             Span = roadrunner_event:ws_upgrade(ListenerName, Peer, RequestId, Mod),
@@ -3099,13 +3109,14 @@ start_ws_session(
     ),
     {ok, Pid}.
 
-%% `start/7` in a process of its own, standing in for the conn: answer the
-%% upgrade and, when it is accepted, run the session there. Hands back the
-%% `{session, MonitorRef, Pid}` a test waits on.
+%% `handshake/3` and `start/6` in a process of its own, standing in for the
+%% conn: answer the upgrade and, when it is accepted, run the session
+%% there. Hands back the `{session, MonitorRef, Pid}` a test waits on.
 start_upgrade(Socket, Req, Mod, State, Opts, Buffered, ProtoOpts) ->
     Self = self(),
     {Pid, Ref} = spawn_monitor(fun() ->
-        case roadrunner_ws_session:start(Socket, Req, Mod, State, Opts, Buffered, ProtoOpts) of
+        Handshake = roadrunner_ws_session:handshake(Req, Opts, ProtoOpts),
+        case roadrunner_ws_session:start(Socket, Req, Mod, State, Handshake, Buffered) of
             {upgrade, Run} ->
                 Self ! {upgraded, self()},
                 Run(fun() -> exit(normal) end);
@@ -3132,7 +3143,7 @@ stop_ws_session(Pid) ->
 ws_ctx() ->
     {probe_ws, undefined, undefined}.
 
-%% Wait for the session's 'DOWN' the way the conn does after `start/7`.
+%% Wait for the session's 'DOWN' the way the conn does after `start/6`.
 await_down(Ref, Pid) ->
     receive
         {'DOWN', Ref, process, Pid, _Reason} -> ok
@@ -3140,7 +3151,7 @@ await_down(Ref, Pid) ->
     end.
 
 %% A request map carrying a valid upgrade handshake, for tests driving
-%% the full `start/7` entry.
+%% the full `handshake/3` and `start/6` entry.
 upgrade_req() ->
     #{
         headers => [

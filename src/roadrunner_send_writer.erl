@@ -24,9 +24,10 @@
 }).
 
 %% The response so far: `undefined` before a final response, `emitting`
-%% while the protocol writes one, `{open, ...}` while a stream is not
-%% ended, `{sent, ...}` once the final response is complete. One response
-%% runs at a time per process, and `run/5` clears it.
+%% while the protocol writes one (not an upgrade, see `final/3`),
+%% `{open, ...}` while a stream is not ended, `{sent, ...}` once the final
+%% response is complete. One response runs at a time per process, and
+%% `run/5` clears it.
 -define(KEY, '$roadrunner_send').
 
 -opaque writer() :: #writer{}.
@@ -130,9 +131,12 @@ final(websocket, Op, #{send := #writer{emit = Emit, owner = Owner}} = Req) when
     Owner =:= self()
 ->
     %% A 101 carries the upgrade options' headers, never the tuple's: the
-    %% middlewares leave a returned `{websocket, ...}` alone too.
+    %% middlewares leave a returned `{websocket, ...}` alone too. An upgrade
+    %% is answered in one write (the 101, a refusal, or the 501 of HTTP/2
+    %% and HTTP/3) after anything that raises, such as an option HTTP/1.1
+    %% cannot run a session with. So it is not marked `emitting`: its crash
+    %% comes before any response, and is answered 500.
     ok = unsent(),
-    _ = put(?KEY, emitting),
     {Result, Status, Session} = Emit(Op, Req),
     record(websocket, Result, Status, Session);
 final(Kind, Op0, #{send := #writer{emit = Emit, headers = Extra, owner = Owner}} = Req) when
@@ -267,7 +271,8 @@ run(Handler, Fun, Headers, Req, Emit) ->
         exit:{shutdown, _} = Reason:Stack ->
             %% The OTP way to stop on purpose: the response is finished as
             %% far as it went, nothing is logged, and the request reports a
-            %% stop. Inside the protocol's writer it stays a crash.
+            %% stop. Inside the protocol's writer, which may have sent part
+            %% of the response, it stays a crash.
             case erase(?KEY) of
                 emitting -> {crashed, exit, Reason, Stack, open};
                 Sent -> {closed, closed(Sent, Emit, Req)}

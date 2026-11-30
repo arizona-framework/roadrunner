@@ -79,6 +79,33 @@ shutdown_inside_the_protocol_writer_is_a_crash_test() ->
         roadrunner_send_writer:run(?MODULE, Fun, [], #{method => ~"GET"}, Emit)
     ).
 
+websocket_writer_crash_is_before_the_response_test() ->
+    %% An upgrade is answered in one write, after anything that raises (an
+    %% option HTTP/1.1 cannot run a session with): its crash comes before
+    %% any response, so the fun is answered 500, or can still answer.
+    Emit = fun
+        ({websocket, _Mod, _State, _Opts}, _Req) -> error(invalid_opts);
+        ({reply, Status, Headers, _Body}, _Req) -> {ok, Status, Headers}
+    end,
+    Upgrade = fun(Req) ->
+        ok = roadrunner_send:websocket(?MODULE, undefined, #{}, Req),
+        Req
+    end,
+    ?assertMatch(
+        {crashed, error, invalid_opts, _, none},
+        roadrunner_send_writer:run(?MODULE, Upgrade, [], #{method => ~"GET"}, Emit)
+    ),
+    Recover = fun(Req) ->
+        ?assertError(invalid_opts, roadrunner_send:websocket(?MODULE, undefined, #{}, Req)),
+        ?assertEqual(none, roadrunner_send:status(Req)),
+        ok = roadrunner_send:reply(400, [], ~"no upgrade", Req),
+        Req
+    end,
+    ?assertMatch(
+        {done, {buffered, 400, []}, _},
+        roadrunner_send_writer:run(?MODULE, Recover, [], #{method => ~"GET"}, Emit)
+    ).
+
 caught_writer_crash_is_a_handler_bug_test() ->
     %% A fun that swallows the writer's crash and returns leaves a response
     %% in an unknown state: the caller crashes, which cuts it.

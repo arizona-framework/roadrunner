@@ -174,7 +174,9 @@ State, Opts}` response does. On HTTP/1.1 it sends the `101` and the
 session takes the connection; the request ends when the session does.
 Returns `ok` once the session runs, or `{error, Reason}` when the upgrade
 was refused: an invalid handshake (answered `400` or `426`), or HTTP/2 and
-HTTP/3, which answer `501`.
+HTTP/3, which answer `501`. On HTTP/1.1, options the session cannot run
+with raise before anything is sent, so the fun crashes before a final
+response and is answered `500`.
 """.
 -spec websocket(module(), term(), roadrunner_ws_handler:upgrade_opts(), roadrunner_req:request()) ->
     ok | {error, term()}.

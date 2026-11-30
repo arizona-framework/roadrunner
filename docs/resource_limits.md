@@ -96,9 +96,10 @@ Notes:
   otherwise refuses to start. Set only `max_frame_size`, and
   `max_message_size` rises to match it. A session's own options
   (`t:roadrunner_ws_handler:upgrade_opts/0`) follow the same rise, and a
-  size cap there outside `0..16#7FFFFFFF` fails the upgrade before its
-  `101`; they are not checked for `>=`, so an upgrade that sets only a
-  smaller `max_message_size` closes frames over it with 1009
+  size cap there outside `0..16#7FFFFFFF` fails the upgrade as a handler
+  crash, answered `500` before any `101`; they are not checked for `>=`,
+  so an upgrade that sets only a smaller `max_message_size` closes frames
+  over it with 1009
 - a fragmented message is held in about as many bytes as it has
   received, so the most one connection holds for an unfinished message
   is close to `max_message_size`. Plan memory for connections ×

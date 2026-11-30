@@ -2,7 +2,8 @@
 -moduledoc """
 Per-upgrade WebSocket options (`t:roadrunner_ws_handler:upgrade_opts/0`)
 and the listener `ws` options they fall back to: compression, the idle
-timeout, size caps and the session process's GC settings. The handler is
+timeout, size caps and the session process's GC settings, and an upgrade
+whose options the session cannot run with. The handler is
 `roadrunner_ws_opts_handler`; each route's state carries the options.
 """.
 
@@ -10,6 +11,8 @@ timeout, size caps and the session process's GC settings. The handler is
 -include_lib("stdlib/include/assert.hrl").
 
 -export([suite/0, all/0, init_per_testcase/2, end_per_testcase/2]).
+%% The logger handler `invalid_upgrade_reports_a_crash` adds.
+-export([log/2]).
 -export([
     compress_off_by_default/1,
     listener_accepts_compression/1,
@@ -29,6 +32,11 @@ timeout, size caps and the session process's GC settings. The handler is
     default_message_cap/1,
     upgrade_frame_cap_raises_message_cap/1,
     upgrade_rejects_infinite_frame_cap/1,
+    upgrade_rejects_unsafe_headers/1,
+    invalid_upgrade_after_a_pipelined_request/1,
+    invalid_upgrade_reports_a_crash/1,
+    invalid_upgrade_frees_its_slot/1,
+    invalid_session_setting_frees_its_connection/1,
     upgrade_gc_settings/1,
     every_option_accepted/1
 ]).
@@ -58,6 +66,11 @@ all() ->
         default_message_cap,
         upgrade_frame_cap_raises_message_cap,
         upgrade_rejects_infinite_frame_cap,
+        upgrade_rejects_unsafe_headers,
+        invalid_upgrade_after_a_pipelined_request,
+        invalid_upgrade_reports_a_crash,
+        invalid_upgrade_frees_its_slot,
+        invalid_session_setting_frees_its_connection,
         upgrade_gc_settings,
         every_option_accepted
     ].
@@ -65,16 +78,78 @@ all() ->
 init_per_testcase(Case, Config) ->
     {ok, _} = roadrunner_listener:start_link(
         ?MODULE,
-        maps:merge(listener_tls(Case), #{
+        maps:merge(maps:merge(listener_tls(Case), listener_slots(Case)), #{
             port => 0,
             ws => listener_ws(Case),
-            routes => [{~"/ws", ?H, #{report => self(), opts => upgrade_opts(Case)}}]
+            routes => [
+                {~"/ws", ?H, #{report => self(), opts => upgrade_opts(Case)}},
+                {~"/ok", roadrunner_keepalive_handler, undefined}
+            ]
         })
     ),
-    [{port, roadrunner_listener:port(?MODULE)} | Config].
+    [{port, roadrunner_listener:port(?MODULE)} | watch(Case, Config)].
 
-end_per_testcase(_Case, _Config) ->
+end_per_testcase(Case, Config) ->
+    ok = unwatch(Case, Config),
     ok = roadrunner_listener:stop(?MODULE).
+
+%% The crash case watches the listener's request events and the
+%% handler-crash log, which the test config's `critical` level would drop.
+watch(invalid_upgrade_reports_a_crash = Case, Config) ->
+    {ok, _} = roadrunner_test_event_handler:start(),
+    Self = self(),
+    ok = telemetry:attach_many(
+        Case,
+        [
+            [roadrunner, request, start],
+            [roadrunner, request, stop],
+            [roadrunner, request, exception]
+        ],
+        fun
+            (Event, _Measurements, #{listener_name := ?MODULE} = Metadata, _) ->
+                Self ! {telemetry_event, Event, Metadata};
+            (_Event, _Measurements, _OtherListener, _) ->
+                ok
+        end,
+        []
+    ),
+    #{level := Level} = logger:get_primary_config(),
+    ok = logger:set_primary_config(level, error),
+    ok = logger:add_handler(?MODULE, ?MODULE, #{config => #{report => Self}}),
+    [{logger_level, Level} | Config];
+watch(_Case, Config) ->
+    Config.
+
+unwatch(invalid_upgrade_reports_a_crash = Case, Config) ->
+    ok = logger:remove_handler(?MODULE),
+    ok = logger:set_primary_config(level, ?config(logger_level, Config)),
+    telemetry:detach(Case);
+unwatch(_Case, _Config) ->
+    ok.
+
+%% A handler-crash report goes to the test, with the peer of the request
+%% it was logged for; anything else logged is dropped.
+log(
+    #{msg := {report, #{msg := "roadrunner handler crashed"} = Report}, meta := #{peer := Peer}},
+    #{config := #{report := Pid}}
+) ->
+    Pid ! {crash_log, Peer, Report},
+    ok;
+log(_Event, _Config) ->
+    ok.
+
+%% One request, or one connection, at a time, the next one refused while
+%% it lasts, and no reaper to give back a slot a crashed connection kept.
+listener_slots(invalid_upgrade_frees_its_slot) ->
+    #{
+        max_concurrent_requests => 1,
+        overload_mode => {shed, #{}},
+        slot_reconciliation => disabled
+    };
+listener_slots(invalid_session_setting_frees_its_connection) ->
+    #{max_clients => 1, slot_reconciliation => disabled};
+listener_slots(_Case) ->
+    #{}.
 
 listener_tls(Case) when
     Case =:= tls_idle_session_closes;
@@ -118,8 +193,17 @@ upgrade_opts(upgrade_frame_cap) ->
     #{max_frame_size => 4};
 upgrade_opts(upgrade_frame_cap_raises_message_cap) ->
     #{max_frame_size => 2097152};
-upgrade_opts(upgrade_rejects_infinite_frame_cap) ->
+upgrade_opts(Case) when
+    Case =:= upgrade_rejects_infinite_frame_cap;
+    Case =:= invalid_upgrade_after_a_pipelined_request;
+    Case =:= invalid_upgrade_reports_a_crash;
+    Case =:= invalid_upgrade_frees_its_slot
+->
     #{max_frame_size => infinity};
+upgrade_opts(upgrade_rejects_unsafe_headers) ->
+    #{headers => [{~"x-a", ~"a\r\nb"}]};
+upgrade_opts(invalid_session_setting_frees_its_connection) ->
+    #{fullsweep_after => -1};
 upgrade_opts(upgrade_gc_settings) ->
     #{fullsweep_after => 7, max_heap_size => 1000000};
 upgrade_opts(every_option_accepted) ->
@@ -352,22 +436,6 @@ upgrade_frame_cap_raises_message_cap(Config) ->
     ok = gen_tcp:send(Sock, masked(16#81, ~"hi")),
     ?assertEqual(<<16#81, 2, "hi">>, recv_frame(Sock, 5000)).
 
-upgrade_rejects_infinite_frame_cap(Config) ->
-    %% A size cap outside `limit()` is a handler bug: the session refuses
-    %% it before the 101, so no frame is ever read under no cap at all.
-    {ok, Sock} = gen_tcp:connect(
-        {127, 0, 0, 1}, ?config(port, Config), [binary, {active, false}], 5000
-    ),
-    ok = gen_tcp:send(Sock, upgrade_request([])),
-    ?assertEqual(nomatch, binary:match(recv_all(Sock, <<>>), ~"101 Switching")).
-
-%% Everything the server sends until it closes.
-recv_all(Sock, Acc) ->
-    case gen_tcp:recv(Sock, 0, 5000) of
-        {ok, Data} -> recv_all(Sock, <<Acc/binary, Data/binary>>);
-        {error, closed} -> Acc
-    end.
-
 upgrade_gc_settings(Config) ->
     {_Sock, _Head, Pid} = upgrade(Config, []),
     ?assertEqual(
@@ -383,17 +451,124 @@ every_option_accepted(Config) ->
     ?assertEqual(<<16#81, 2, "hi">>, recv_frame(Sock, 1000)).
 
 %% =============================================================================
+%% Invalid upgrades
+%% =============================================================================
+
+upgrade_rejects_infinite_frame_cap(Config) ->
+    %% A size cap outside `limit()` is a handler bug, answered before any
+    %% 101 as a handler crash is: a 500 that closes the connection, so no
+    %% frame is ever read under no cap at all.
+    Sock = connect(Config),
+    ok = gen_tcp:send(Sock, upgrade_request([])),
+    ?assertEqual([{500, ~"close"}], responses(recv_all(Sock, <<>>))).
+
+upgrade_rejects_unsafe_headers(Config) ->
+    %% A 101 header with a CR, LF or NUL cannot go on the wire. It is found
+    %% as the answer to the upgrade is worked out, before anything is sent,
+    %% and answered as the size cap above is.
+    Sock = connect(Config),
+    ok = gen_tcp:send(Sock, upgrade_request([])),
+    ?assertEqual([{500, ~"close"}], responses(recv_all(Sock, <<>>))).
+
+invalid_upgrade_after_a_pipelined_request(Config) ->
+    %% The response queued for a request pipelined ahead of the upgrade goes
+    %% out once, then the 500.
+    Sock = connect(Config),
+    ok = gen_tcp:send(Sock, [~"GET /ok HTTP/1.1\r\nHost: x\r\n\r\n", upgrade_request([])]),
+    ?assertEqual([{200, undefined}, {500, ~"close"}], responses(recv_all(Sock, <<>>))).
+
+invalid_upgrade_reports_a_crash(Config) ->
+    %% Reported as a handler crash: `request_exception`, no `request_stop`,
+    %% and the handler-crash log, all before the connection closes. Only
+    %% this connection's are read: a session an earlier case left open can
+    %% still end under the same listener name.
+    Sock = connect(Config),
+    {ok, {_, Port}} = inet:sockname(Sock),
+    ok = gen_tcp:send(Sock, upgrade_request([])),
+    _ = recv_all(Sock, <<>>),
+    Reason = {invalid_ws_upgrade_opt, max_frame_size, infinity},
+    ?assertMatch({[roadrunner, request, start], _}, request_event(Port)),
+    ?assertMatch(
+        {[roadrunner, request, exception], #{kind := error, reason := Reason}},
+        request_event(Port)
+    ),
+    ?assertMatch(#{handler := ?H, class := error, reason := Reason}, crash_log(Port)),
+    %% Each of them fired before the close the client read.
+    receive
+        {telemetry_event, Event, #{peer := {_, Port}}} -> ct:fail({unexpected, Event})
+    after 0 -> ok
+    end.
+
+invalid_upgrade_frees_its_slot(Config) ->
+    %% The refused upgrade's request slot is back once its connection
+    %% closes: the next connection's request is served, not shed.
+    Sock = connect(Config),
+    ok = gen_tcp:send(Sock, upgrade_request([])),
+    _ = recv_all(Sock, <<>>),
+    Next = connect(Config),
+    ok = gen_tcp:send(Next, ~"GET /ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+    ?assertMatch([{200, _}], responses(recv_all(Next, <<>>))).
+
+invalid_session_setting_frees_its_connection(Config) ->
+    %% A setting the runtime refuses only as the session starts, after the
+    %% 101, ends the session as a crash in it does: the connection's slot is
+    %% back once it closes, so the next connection is served.
+    Sock = connect(Config),
+    ok = gen_tcp:send(Sock, upgrade_request([])),
+    ?assertMatch(<<"HTTP/1.1 101", _/binary>>, recv_all(Sock, <<>>)),
+    Next = connect(Config),
+    ok = gen_tcp:send(Next, ~"GET /ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
+    ?assertMatch([{200, _}], responses(recv_all(Next, <<>>))).
+
+%% =============================================================================
 %% Helpers
 %% =============================================================================
 
 deflate_offer() ->
     [~"Sec-WebSocket-Extensions: permessage-deflate\r\n"].
 
-%% Upgrade and return the socket, the 101's head and the session pid.
-upgrade(Config, Extra) ->
+connect(Config) ->
     {ok, Sock} = gen_tcp:connect(
         {127, 0, 0, 1}, ?config(port, Config), [binary, {active, false}], 5000
     ),
+    Sock.
+
+%% Everything the server sends until it closes.
+recv_all(Sock, Acc) ->
+    case gen_tcp:recv(Sock, 0, 5000) of
+        {ok, Data} -> recv_all(Sock, <<Acc/binary, Data/binary>>);
+        {error, closed} -> Acc
+    end.
+
+%% Each response in `Bytes`, in order: its status and its `connection`
+%% header (`undefined` without one).
+responses(<<>>) ->
+    [];
+responses(Bytes) ->
+    [Head, Rest] = binary:split(Bytes, ~"\r\n\r\n"),
+    [<<"HTTP/1.1 ", Code:3/binary, _/binary>> | Lines] = binary:split(Head, ~"\r\n", [global]),
+    Fields = [list_to_tuple(binary:split(Line, ~": ")) || Line <- Lines],
+    Length = binary_to_integer(proplists:get_value(~"content-length", Fields, ~"0")),
+    <<_Body:Length/binary, Next/binary>> = Rest,
+    [{binary_to_integer(Code), proplists:get_value(~"connection", Fields)} | responses(Next)].
+
+%% The next request event of the connection from the client's `Port`.
+request_event(Port) ->
+    receive
+        {telemetry_event, Event, #{peer := {_, Port}} = Metadata} -> {Event, Metadata}
+    after 5000 -> ct:fail(no_request_event)
+    end.
+
+%% The handler-crash report logged for the connection from `Port`.
+crash_log(Port) ->
+    receive
+        {crash_log, {_, Port}, Report} -> Report
+    after 5000 -> ct:fail(no_crash_log)
+    end.
+
+%% Upgrade and return the socket, the 101's head and the session pid.
+upgrade(Config, Extra) ->
+    Sock = connect(Config),
     ok = gen_tcp:send(Sock, upgrade_request(Extra)),
     Head = recv_head(Sock, <<>>),
     ?assertMatch(<<"HTTP/1.1 101", _/binary>>, Head),

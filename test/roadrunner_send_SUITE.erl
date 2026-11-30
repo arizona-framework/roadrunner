@@ -48,6 +48,8 @@ fun does.
     skips_interims_for_http10/1,
     upgrades_from_the_fun/1,
     refused_upgrade_answers/1,
+    invalid_upgrade_options_are_500/1,
+    caught_invalid_upgrade_keeps_the_connection/1,
     upgrade_is_not_supported/1,
     within_the_client_limit_is_sent/1,
     inform_over_the_client_limit_is_not_sent/1,
@@ -114,7 +116,9 @@ http1() ->
         signals_close_at_the_keep_alive_ceiling,
         skips_interims_for_http10,
         upgrades_from_the_fun,
-        refused_upgrade_answers
+        refused_upgrade_answers,
+        invalid_upgrade_options_are_500,
+        caught_invalid_upgrade_keeps_the_connection
     ].
 
 multiplexed() ->
@@ -182,6 +186,7 @@ listener_opts(http3) ->
 extra(signals_close_at_the_keep_alive_ceiling) -> #{max_keep_alive_requests => 1};
 extra(reply_before_reading_sends_no_continue) -> #{body_buffering => manual};
 extra(continue_goes_before_a_reply_after_reading) -> #{body_buffering => manual};
+extra(caught_invalid_upgrade_keeps_the_connection) -> #{protocols => [{http1, #{active => 4}}]};
 extra(_Case) -> #{}.
 
 routes(TestPid, File) ->
@@ -217,6 +222,8 @@ routes(TestPid, File) ->
         {~"/cancel-after", ?H, {report, TestPid, cancel_after}},
         {~"/monitor-connection", ?H, {report, TestPid, monitor_connection}},
         {~"/upgrade", ?H, {report, TestPid, upgrade}},
+        {~"/bad-upgrade", ?H, bad_upgrade},
+        {~"/bad-upgrade-caught", ?H, bad_upgrade_caught},
         {~"/missing-file", ?H, {report, TestPid, {file, {missing_file(File), 0, 4}}}},
         {~"/short-file", ?H, {report, TestPid, {file, {File, 6, 4}}}},
         {~"/empty-device", ?H, {report, TestPid, {file, {"/dev/null", 0, 4}}}}
@@ -416,6 +423,34 @@ refused_upgrade_answers(Config) ->
     %% Without the handshake headers the upgrade is refused with a 400.
     ?assertMatch({[400], _, _, complete}, get(Config, ~"/upgrade")),
     ?assertEqual({error, rejected}, result()).
+
+invalid_upgrade_options_are_500(Config) ->
+    %% Options the session cannot run with raise in the call, before
+    %% anything is sent: the fun crashes before a final response, so it is
+    %% answered 500, and the connection closes.
+    Sock = h1_connect(Config),
+    ok = gen_tcp:send(Sock, [
+        ~"GET /bad-upgrade HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n",
+        ~"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    ]),
+    {[500], Headers, _, complete} = h1_parse(h1_recv_all(Sock), ~"GET"),
+    ?assertEqual(~"close", proplists:get_value(~"connection", Headers)),
+    ?assertEqual({invalid_ws_upgrade_opt, max_frame_size, infinity}, crashed()).
+
+caught_invalid_upgrade_keeps_the_connection(Config) ->
+    %% A header the 101 cannot carry raises in the call, before anything is
+    %% sent and with the socket as it was: a fun that catches it and answers
+    %% itself keeps the connection for the next request, here one reading
+    %% with `{active, N}`.
+    Sock = h1_connect(Config),
+    ok = gen_tcp:send(Sock, [
+        ~"GET /bad-upgrade-caught HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n",
+        ~"Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        ~"Sec-WebSocket-Version: 13\r\n\r\n"
+    ]),
+    ?assertMatch({[400], _, ~"caught", complete}, h1_parse(h1_recv_one(Sock, <<>>), ~"GET")),
+    ok = gen_tcp:send(Sock, h1_request(~"GET", ~"/reply", [{~"connection", ~"close"}], <<>>)),
+    ?assertMatch({[200], _, ~"replied", complete}, h1_parse(h1_recv_all(Sock), ~"GET")).
 
 %% =============================================================================
 %% HTTP/2 and HTTP/3
@@ -685,6 +720,21 @@ h1_request(Method, Path, Extra, Body) ->
 
 h1_recv_all(Sock) ->
     h1_recv_all(Sock, <<>>).
+
+%% One response with a `content-length` body, off a connection that stays
+%% open.
+h1_recv_one(Sock, Acc) ->
+    maybe
+        [Head, Body] ?= binary:split(Acc, ~"\r\n\r\n"),
+        {match, [Length]} ?=
+            re:run(Head, ~"content-length: ([0-9]+)", [{capture, all_but_first, binary}]),
+        true ?= byte_size(Body) >= binary_to_integer(Length),
+        Acc
+    else
+        _ ->
+            {ok, Data} = gen_tcp:recv(Sock, 0, 5000),
+            h1_recv_one(Sock, <<Acc/binary, Data/binary>>)
+    end.
 
 h1_recv_all(Sock, Acc) ->
     case gen_tcp:recv(Sock, 0, 5000) of
