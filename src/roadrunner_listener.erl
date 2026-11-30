@@ -423,7 +423,13 @@ Optional middleware and timing knobs (durations in milliseconds):
   signal that the cap is the binding limit. For HTTP/2 and HTTP/3 the
   worst-case live-handler count is `max_clients × max_concurrent_streams`;
   bound it with `max_concurrent_requests` (default `infinity`) if heavy
-  multiplexing memory is a concern.
+  multiplexing memory is a concern. This cap and `max_concurrent_requests`
+  count for one run of the listener: after `stop/1`, or a crash its
+  supervisor restarts it from, the connections still open from that run
+  count against it, not against a listener started again under the same
+  name. For a hard connection ceiling across a restart, stop it with a
+  `drain/2` that returns `{ok, drained}` (with `graceful_drain` on) before
+  starting it again.
 - `max_concurrent_requests`: cap on concurrent in-flight requests
   (live handler processes) across the whole listener, for the
   multiplexed protocols (HTTP/2 and HTTP/3). Default `infinity` (off).
@@ -1507,6 +1513,12 @@ neither tells nor kills them: the HTTP/1.1 and HTTP/2 ones still open at
 the deadline outlive it, as after `stop/1`; HTTP/3 ones close with its
 QUIC connections.
 
+A process added with `register_for_drain/2` gets the same message, and,
+when the drain runs out with conns still open, the same kill, whatever
+the listener's `graceful_drain`. The drain does not wait for it, though:
+it ends as soon as the conns are gone, and a drain that ends that way
+kills no such process.
+
 An idle HTTP/1.1 conn closes, and an HTTP/2 or HTTP/3 conn sends GOAWAY,
 refuses new requests and closes once its in-flight requests finish. On
 HTTP/2 the close takes two steps (RFC 9113 §6.8): a first GOAWAY that
@@ -1572,6 +1584,13 @@ connection processes register themselves; this is for a process that
 lives outside the conn lifecycle (a long-lived worker, say) and wants
 the same notification. Exits with `noproc` when no listener by that
 name is running.
+
+`drain/2` treats `Pid` as it treats a conn when it runs out with conns
+still open: if `Pid` is still alive then, it is killed with
+`exit(Pid, kill)`, which trapping exits does not stop. `drain/2` does not
+wait for `Pid`, so a drain that ends once its conns are gone leaves `Pid`
+running. Register only a process that may be killed with the listener's
+conns.
 """.
 -spec register_for_drain(Name :: atom(), pid()) -> ok.
 register_for_drain(Name, Pid) when is_atom(Name), is_pid(Pid) ->
