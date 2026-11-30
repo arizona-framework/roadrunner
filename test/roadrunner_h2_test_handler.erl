@@ -249,8 +249,8 @@ handle(#{target := ~"/stream/big-trailers"} = Req) ->
         Req
     };
 handle(#{target := ~"/bad-body"} = Req) ->
-    %% A buffered body that is not iodata: the worker crashes sizing it,
-    %% before anything reaches the conn.
+    %% A buffered body that is not iodata: the worker crashes flattening
+    %% it, before anything reaches the conn.
     {{200, [], not_iodata}, Req};
 handle(#{target := ~"/stream/bad-fin"} = Req) ->
     %% The same for a stream's final chunk, after the 200 HEADERS.
@@ -283,6 +283,10 @@ handle(#{target := ~"/large50k"} = Req) ->
     {{200, [], binary:copy(<<"x">>, 50_000)}, Req};
 handle(#{target := ~"/large100k"} = Req) ->
     {{200, [], binary:copy(<<"x">>, 100_000)}, Req};
+handle(#{target := ~"/iolist"} = Req) ->
+    %% 2000 bytes in 1000 pieces, as an encoder's output comes: under one
+    %% DATA frame, and many times that on a heap as an iolist.
+    {{200, [], [~"ab" || _ <- lists:seq(1, 1000)]}, Req};
 handle(Req) ->
     {{200, [{~"content-type", ~"text/plain"}], ~"ok"}, Req}.
 

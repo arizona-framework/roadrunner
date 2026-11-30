@@ -22,7 +22,7 @@
 %% Worker → Conn: {h2_send_headers, Worker, Ref, StreamId, Status, Headers, EndStream}
 %% Conn   → Worker: {h2_send_ack, Ref}                       %% frame written
 %%
-%% Worker → Conn: {h2_send_data, Worker, Ref, StreamId, Data, EndStream}
+%% Worker → Conn: {h2_send_data, Worker, Ref, StreamId, Data, Size, EndStream}
 %% Conn   → Worker: {h2_send_ack, Ref}                       %% frame written
 %%                   %% (delayed if the conn or stream send window was
 %%                   %% closed — drained on the next WINDOW_UPDATE)
@@ -84,9 +84,6 @@
 %% SETTINGS_MAX_HEADER_LIST_SIZE and the conn's `alt-svc` value (both
 %% needed to size a response's field section), absent when it set none.
 -define(PEER_LIMIT_KEY, '$roadrunner_http2_peer_max_header_list_size').
-%% RFC 9113 §6.5.2 default `MAX_FRAME_SIZE`, the largest DATA frame the conn
-%% sends (`roadrunner_conn_loop_http2`).
--define(MAX_FRAME_SIZE, 16384).
 
 -doc """
 Spawn a new worker for `StreamId`, monitored by the calling conn
@@ -323,7 +320,7 @@ emit(ConnPid, StreamId, _Handler, {sendfile, Status, Headers, {File, Offset, Len
 
 %% File-read block per worker->conn round-trip. Decoupled from the
 %% wire frame size: the conn (`send_data_chunks/8`) splits each block
-%% into ?MAX_FRAME_SIZE (16384) DATA frames and emits them in one
+%% into `MAX_FRAME_SIZE` (16384) DATA frames and emits them in one
 %% transport send, so a larger read here means fewer worker->conn
 %% round-trips and fewer ssl:send calls, with byte-identical wire
 %% output. Kept to 4 frames' worth (≈ the default 65535 send window)
@@ -390,25 +387,21 @@ send_buffered(ConnPid, StreamId, Status, Headers, Body) ->
     pid(), non_neg_integer(), roadrunner_http:status(), roadrunner_http:headers(), iodata()
 ) -> ok.
 send_response(ConnPid, StreamId, Status, Headers, Body) ->
-    %% Sized here, in the worker: a handler's non-iodata body crashes this
-    %% worker, so the conn resets just its stream instead of crashing on it
-    %% with every stream it carries, and the conn reads the size instead of
-    %% walking the body again.
-    case iolist_size(Body) of
-        Size when Size > ?MAX_FRAME_SIZE ->
-            %% A body over one DATA frame is cut into frames from one
-            %% binary, so make that binary here: the message then carries
-            %% it by reference instead of copying an iolist (which can take
-            %% many times its byte size, a JSON encoding say) onto the
-            %% conn's heap, where it waits as long as flow control holds it.
-            _ =
-                (ConnPid !
-                    {h2_send_response, StreamId, Status, Headers, iolist_to_binary(Body), Size}),
-            ok;
-        Size ->
-            _ = (ConnPid ! {h2_send_response, StreamId, Status, Headers, Body, Size}),
-            ok
-    end.
+    %% Flattened here, in the worker: a handler's non-iodata body crashes
+    %% this worker, so the conn resets just its stream instead of crashing
+    %% on it with every stream it carries. As one binary the body is shared
+    %% with the conn by reference (any over 64 bytes) instead of copied
+    %% onto its heap as an iolist, which can take many times its byte size
+    %% (a JSON encoding, say), and the conn reads its size without walking
+    %% it. The conn cuts a body over one DATA frame into frames from it,
+    %% and keeps one that flow control holds back as it: a copied iolist
+    %% would stay on the conn's heap until the conn next collects, which a
+    %% conn whose client grants no window may not do for a long time. The
+    %% cost is a copy here of a body made of a few large binaries, which
+    %% would otherwise reach the socket by reference.
+    Bin = iolist_to_binary(Body),
+    _ = (ConnPid ! {h2_send_response, StreamId, Status, Headers, Bin, byte_size(Bin)}),
+    ok.
 
 %% Trailers over the client's header limit (RFC 9113 §6.5.2) go out after
 %% the status, so they cannot become a 500: crash, so the conn resets the

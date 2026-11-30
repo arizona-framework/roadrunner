@@ -1531,11 +1531,11 @@ unsafe_trailer_resets_stream() ->
     cleanup(Pid, Ref).
 
 non_iodata_body_resets_only_its_stream() ->
-    %% A body that is not iodata is a handler bug. The worker sizes every
-    %% body before handing it over, so it crashes there and the conn
-    %% resets just that stream (RST_STREAM, frame type 3), buffered or at
-    %% a stream's final chunk, instead of crashing on it with every stream
-    %% it carries.
+    %% A body that is not iodata is a handler bug. The worker flattens a
+    %% buffered body and sizes a stream's chunk before handing it over, so
+    %% it crashes there and the conn resets just that stream (RST_STREAM,
+    %% frame type 3), buffered or at a stream's final chunk, instead of
+    %% crashing on it with every stream it carries.
     {Pid1, Ref1} = run_stream_request(~"/bad-body"),
     ?assertMatch([{other, 3, 1, false}], collect_response_frames()),
     ?assert(is_process_alive(Pid1)),
