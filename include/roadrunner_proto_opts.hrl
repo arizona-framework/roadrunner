@@ -20,8 +20,8 @@
     %% `ws_max_message_size` bounds a reassembled message (the running sum
     %% of fragment payloads, and the decompressed size under
     %% permessage-deflate).
-    ws_max_frame_size = 10485760 :: non_neg_integer(),
-    ws_max_message_size = 10485760 :: non_neg_integer(),
+    ws_max_frame_size = 1048576 :: non_neg_integer(),
+    ws_max_message_size = 1048576 :: non_neg_integer(),
     %% inet `buffer` for a WebSocket session: a fixed size,
     %% `{adaptive, Base, Max}` (the listener's default: from `Base`, its
     %% `idle_recv_buffer`, up to `Max`, its `recv_buffer`), or `undefined`

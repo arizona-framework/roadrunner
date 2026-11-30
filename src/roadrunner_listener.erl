@@ -223,8 +223,11 @@ least one must have needed to raise it (`min`).
 %% heap-size ladder, about 20 KB. Small messages (a timer, a presence
 %% ping) leave the floor; building a sizeable push raises it.
 -define(DEFAULT_WS_HEAP_FLOOR_MIN, 2586).
--define(DEFAULT_WS_MAX_FRAME_SIZE, 10485760).
--define(DEFAULT_WS_MAX_MESSAGE_SIZE, 10485760).
+%% WebSocket size caps. An unfinished message stays on a long-lived
+%% connection, so its cap is also what each connection can be made to
+%% hold: 1 MB, not the request body's 10 MB.
+-define(DEFAULT_WS_MAX_FRAME_SIZE, 1048576).
+-define(DEFAULT_WS_MAX_MESSAGE_SIZE, 1048576).
 %% Per-connection concurrent client-initiated request (bidirectional)
 %% stream cap advertised to HTTP/3 peers. Set explicitly so the bound
 %% (and the memory it implies: streams × `max_content_length`) is
@@ -302,7 +305,7 @@ Optional middleware and timing knobs (durations in milliseconds):
 - `ws`: WebSocket session tunables as a nested map (see
   `t:ws_opts/0`): `max_frame_size` (per-frame payload cap) and
   `max_message_size` (reassembled + decompressed message cap), both
-  defaulting to 10 MB with over-cap closing the connection with code
+  defaulting to 1 MB with over-cap closing the connection with code
   1009, plus `recv_buffer` (per-session inet `buffer`, which bounds
   per-connection memory at high WebSocket concurrency; adapts between
   the listener's `idle_recv_buffer` and `recv_buffer` when unset),
@@ -1326,11 +1329,12 @@ WebSocket session tunables (under `ws` in the listener opts).
 
 - `max_frame_size` — per-frame payload cap in bytes. An inbound
   frame declaring more than this closes the connection with code
-  1009 before the payload is buffered. Default 10 MB.
+  1009 before the payload is buffered. Default 1 MB.
 - `max_message_size` — cap on a reassembled message in bytes: the
   running fragment total, and the decompressed size when
   permessage-deflate is negotiated. Over-cap closes with 1009. Must
-  be `>= max_frame_size`. Default 10 MB.
+  be `>= max_frame_size`. Default 1 MB, or `max_frame_size` when only
+  that is set and is larger.
 - `recv_buffer` — inet `buffer` (user-space receive buffer, bytes)
   applied to the socket when a connection upgrades to a WebSocket
   session — the session-level override of the top-level
@@ -3948,7 +3952,9 @@ ws_defaults() ->
 %% and out-of-range values (mirroring `validate_http2_opts/2`). A
 %% reassembled message is built from frames, so a single unfragmented
 %% frame is also a whole message: `max_message_size` below
-%% `max_frame_size` is contradictory and rejected at startup.
+%% `max_frame_size` is contradictory and rejected at startup. Left out,
+%% `max_message_size` follows a larger `max_frame_size`, so raising the
+%% frame cap alone still starts.
 -spec validate_ws_opts(term()) ->
     #{
         max_frame_size := non_neg_integer(),
@@ -3973,9 +3979,14 @@ validate_ws_opts(Opts) when is_map(Opts) ->
         Opts
     ),
     #{max_frame_size := Frame, max_message_size := Msg} = Resolved,
-    Msg >= Frame orelse
-        error({listener_opt_conflict, ws, Opts, max_message_size_below_max_frame_size}),
-    Resolved;
+    case Opts of
+        #{max_message_size := _} ->
+            Msg >= Frame orelse
+                error({listener_opt_conflict, ws, Opts, max_message_size_below_max_frame_size}),
+            Resolved;
+        #{} ->
+            Resolved#{max_message_size := max(Frame, Msg)}
+    end;
 validate_ws_opts(Other) ->
     error({invalid_listener_opt, ws, Other}).
 

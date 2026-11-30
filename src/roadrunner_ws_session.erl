@@ -377,7 +377,23 @@ start(Socket, Req, Mod, State, Opts, Buffered, ListenerOpts) ->
 session_opts(Opts, ListenerOpts) when map_size(Opts) =:= 0 ->
     ListenerOpts;
 session_opts(Opts, ListenerOpts) ->
-    maps:fold(fun session_opt/3, ListenerOpts, Opts).
+    message_cap(Opts, maps:fold(fun session_opt/3, ListenerOpts, Opts)).
+
+%% An upgrade that sets `max_frame_size` but not `max_message_size` takes
+%% the message cap up to the frame cap, as the listener's `ws` option does,
+%% so a frame the session accepts is never over its message cap. An
+%% `infinity` frame cap leaves the message cap as it is: lifting a frame's
+%% limit never lifts the message's.
+-spec message_cap(roadrunner_ws_handler:upgrade_opts(), roadrunner_conn:proto_opts()) ->
+    roadrunner_conn:proto_opts().
+message_cap(#{max_message_size := _}, ProtoOpts) ->
+    ProtoOpts;
+message_cap(#{max_frame_size := Frame}, #proto_opts{ws_max_message_size = Msg} = ProtoOpts) when
+    is_integer(Frame)
+->
+    ProtoOpts#proto_opts{ws_max_message_size = max(Frame, Msg)};
+message_cap(#{}, ProtoOpts) ->
+    ProtoOpts.
 
 -spec session_opt(atom(), term(), roadrunner_conn:proto_opts()) -> roadrunner_conn:proto_opts().
 session_opt(headers, _Headers, Opts) ->

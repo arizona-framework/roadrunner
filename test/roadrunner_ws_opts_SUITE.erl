@@ -25,6 +25,10 @@ timeout, size caps and the session process's GC settings. The handler is
     tcp_echo_past_active_window/1,
     tls_closed_before_arm_exits_cleanly/1,
     upgrade_frame_cap/1,
+    default_frame_cap/1,
+    default_message_cap/1,
+    upgrade_frame_cap_raises_message_cap/1,
+    upgrade_infinite_frame_cap_keeps_message_cap/1,
     upgrade_gc_settings/1,
     every_option_accepted/1
 ]).
@@ -50,6 +54,10 @@ all() ->
         tcp_echo_past_active_window,
         tls_closed_before_arm_exits_cleanly,
         upgrade_frame_cap,
+        default_frame_cap,
+        default_message_cap,
+        upgrade_frame_cap_raises_message_cap,
+        upgrade_infinite_frame_cap_keeps_message_cap,
         upgrade_gc_settings,
         every_option_accepted
     ].
@@ -108,6 +116,10 @@ upgrade_opts(tcp_echo_past_active_window) ->
     #{active => 4};
 upgrade_opts(upgrade_frame_cap) ->
     #{max_frame_size => 4};
+upgrade_opts(upgrade_frame_cap_raises_message_cap) ->
+    #{max_frame_size => 2097152};
+upgrade_opts(upgrade_infinite_frame_cap_keeps_message_cap) ->
+    #{max_frame_size => infinity};
 upgrade_opts(upgrade_gc_settings) ->
     #{fullsweep_after => 7, max_heap_size => 1000000};
 upgrade_opts(every_option_accepted) ->
@@ -316,6 +328,38 @@ upgrade_frame_cap(Config) ->
     ?assertEqual(<<16#88, 2, 1009:16>>, recv_frame(Sock, 1000)),
     ?assertEqual({terminated, {error, max_frame_size}}, terminated()).
 
+default_frame_cap(Config) ->
+    %% A frame declaring one byte over 1 MB closes on its header.
+    {Sock, _Head, _Pid} = upgrade(Config, []),
+    ok = gen_tcp:send(Sock, <<16#82, (16#80 bor 127), 1048577:64, 1, 2, 3, 4>>),
+    ?assertEqual(<<16#88, 2, 1009:16>>, recv_frame(Sock, 5000)),
+    ?assertEqual({terminated, {error, max_frame_size}}, terminated()).
+
+default_message_cap(Config) ->
+    %% Two fragments, each under the frame cap, close once their total
+    %% passes 1 MB: on the continuation's header, before its payload.
+    {Sock, _Head, _Pid} = upgrade(Config, []),
+    ok = gen_tcp:send(Sock, masked64(16#02, binary:copy(~"a", 614400))),
+    ok = gen_tcp:send(Sock, <<16#80, (16#80 bor 127), 614400:64, 1, 2, 3, 4>>),
+    ?assertEqual(<<16#88, 2, 1009:16>>, recv_frame(Sock, 5000)),
+    ?assertEqual({terminated, {error, max_message_size}}, terminated()).
+
+upgrade_frame_cap_raises_message_cap(Config) ->
+    %% An upgrade raising only `max_frame_size` above the listener's
+    %% message cap takes a single frame up to it.
+    {Sock, _Head, _Pid} = upgrade(Config, []),
+    ok = gen_tcp:send(Sock, masked64(16#82, binary:copy(~"a", 1572864))),
+    ok = gen_tcp:send(Sock, masked(16#81, ~"hi")),
+    ?assertEqual(<<16#81, 2, "hi">>, recv_frame(Sock, 5000)).
+
+upgrade_infinite_frame_cap_keeps_message_cap(Config) ->
+    %% An upgrade lifting only the frame cap to `infinity` keeps the
+    %% listener's 1 MB message cap: a 1.5 MB frame still closes 1009.
+    {Sock, _Head, _Pid} = upgrade(Config, []),
+    ok = gen_tcp:send(Sock, masked64(16#82, binary:copy(~"a", 1572864))),
+    ?assertEqual(<<16#88, 2, 1009:16>>, recv_frame(Sock, 5000)),
+    ?assertEqual({terminated, {error, max_message_size}}, terminated()).
+
 upgrade_gc_settings(Config) ->
     {_Sock, _Head, Pid} = upgrade(Config, []),
     ?assertEqual(
@@ -388,6 +432,14 @@ masked16(OpByte, Payload) ->
     KeyBin = binary:copy(Key, (byte_size(Payload) div 4) + 1),
     <<KeySlice:(byte_size(Payload))/binary, _/binary>> = KeyBin,
     <<OpByte, (16#80 bor 126), (byte_size(Payload)):16, Key/binary,
+        (crypto:exor(Payload, KeySlice))/binary>>.
+
+%% A masked client frame with a 64-bit payload length.
+masked64(OpByte, Payload) ->
+    Key = <<1, 2, 3, 4>>,
+    KeyBin = binary:copy(Key, (byte_size(Payload) div 4) + 1),
+    <<KeySlice:(byte_size(Payload))/binary, _/binary>> = KeyBin,
+    <<OpByte, (16#80 bor 127), (byte_size(Payload)):64, Key/binary,
         (crypto:exor(Payload, KeySlice))/binary>>.
 
 masked(OpByte, Payload) ->

@@ -619,6 +619,9 @@ Notable differences:
   `headers` adds headers to the `101` (a `sec-websocket-protocol` or a
   cookie); `compress`, `idle_timeout`, `max_frame_size`, `max_message_size`
   and the rest override the listener's `ws` options for this session
+- Cowboy's `max_frame_size` is `infinity` by default; roadrunner closes
+  with 1009 a frame or a message over 1 MB, so raise `max_frame_size`
+  (the message cap follows it) where clients send more
 - `permessage-deflate` is off by default, as in Cowboy; set `compress` to
   `true`, or to a map of zlib settings, to accept a client's offer
 - An optional `handle_drain/2` callback runs when the listener drains or

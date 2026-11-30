@@ -222,7 +222,9 @@ name (`t:roadrunner_listener:ws_opts/0`):
   a listener-wide one for this session.
 - `max_frame_size`, `max_message_size`, `recv_buffer`,
   `hibernate_after`, `active` — as the listener's (`hibernate_after` also takes
-  `infinity`, to turn the listener's off for this session).
+  `infinity`, to turn the listener's off for this session). A
+  `max_frame_size` set without `max_message_size` raises the message cap
+  to it when the listener's is smaller.
 - `fullsweep_after`, `min_heap_size`, `max_heap_size` — the session's
   garbage collection settings. The session runs in its connection's
   process, which takes them for the session's lifetime

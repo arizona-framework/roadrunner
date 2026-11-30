@@ -1248,6 +1248,56 @@ listener_rejects_ws_message_cap_below_frame_cap_test() ->
         R
     ).
 
+listener_ws_size_caps_default_to_1mb_test() ->
+    Name = listener_test_ws_caps_default,
+    {ok, ListenerPid} = roadrunner_listener:start_link(Name, #{
+        port => 0,
+        routes => roadrunner_hello_handler
+    }),
+    ProtoOpts = roadrunner_test_proto_opts:to_map(element(4, sys:get_state(ListenerPid))),
+    ?assertMatch(#{ws_max_frame_size := 1048576, ws_max_message_size := 1048576}, ProtoOpts),
+    ok = roadrunner_listener:stop(Name).
+
+listener_ws_frame_cap_alone_raises_message_cap_test() ->
+    %% A config that sets only a frame cap above the default message cap
+    %% still starts: the message cap follows it.
+    Name = listener_test_ws_frame_cap_alone,
+    {ok, ListenerPid} = roadrunner_listener:start_link(Name, #{
+        port => 0,
+        ws => #{max_frame_size => 4194304},
+        routes => roadrunner_hello_handler
+    }),
+    ProtoOpts = roadrunner_test_proto_opts:to_map(element(4, sys:get_state(ListenerPid))),
+    ?assertMatch(#{ws_max_frame_size := 4194304, ws_max_message_size := 4194304}, ProtoOpts),
+    ok = roadrunner_listener:stop(Name).
+
+listener_ws_small_frame_cap_keeps_message_cap_test() ->
+    %% A frame cap below the default message cap leaves the message cap
+    %% at its default.
+    Name = listener_test_ws_small_frame_cap,
+    {ok, ListenerPid} = roadrunner_listener:start_link(Name, #{
+        port => 0,
+        ws => #{max_frame_size => 65536},
+        routes => roadrunner_hello_handler
+    }),
+    ProtoOpts = roadrunner_test_proto_opts:to_map(element(4, sys:get_state(ListenerPid))),
+    ?assertMatch(#{ws_max_frame_size := 65536, ws_max_message_size := 1048576}, ProtoOpts),
+    ok = roadrunner_listener:stop(Name).
+
+listener_rejects_ws_message_cap_below_default_frame_cap_test() ->
+    %% An explicit message cap is never raised: below the default frame
+    %% cap it still rejects.
+    process_flag(trap_exit, true),
+    R = roadrunner_listener:start_link(listener_test_ws_msg_below_default, #{
+        port => 0,
+        ws => #{max_message_size => 65536},
+        routes => roadrunner_hello_handler
+    }),
+    ?assertMatch(
+        {error, {{listener_opt_conflict, ws, _, max_message_size_below_max_frame_size}, _Stack}},
+        R
+    ).
+
 listener_accepts_infinity_ws_idle_opts_test() ->
     %% `infinity`, the default of both, may be set too, as an upgrade can.
     Name = listener_test_ws_idle_infinity,

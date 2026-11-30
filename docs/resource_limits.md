@@ -65,18 +65,20 @@ alone.
 
 ## WebSocket limits
 
-A WebSocket message is the WS analog of a request body, so its caps
-default to the same value as `max_content_length`. Both are enforced
-before the payload reaches the handler, and crossing either closes the
-connection with RFC 6455 code 1009 (message too big).
+A WebSocket message is the WS analog of a request body, but it lives on
+a long-lived connection, and an unfinished one stays there until the
+client sends the rest. So its caps default to 1 MB, below
+`max_content_length`'s 10 MB. Both are enforced before the payload
+reaches the handler, and crossing either closes the connection with
+RFC 6455 code 1009 (message too big).
 
 These are configured under the `ws` listener option as a nested map,
 e.g. `ws => #{max_frame_size => N, max_message_size => N}`.
 
 | Limit | Default | What it bounds |
 |---|---|---|
-| `ws.max_frame_size` | 10 MB | one frame's declared payload, checked on the frame header before the body is buffered |
-| `ws.max_message_size` | 10 MB | a reassembled message: the running total across fragments, and the decompressed size when permessage-deflate is negotiated |
+| `ws.max_frame_size` | 1 MB | one frame's declared payload, checked on the frame header before the body is buffered |
+| `ws.max_message_size` | 1 MB, or `max_frame_size` when only that is set and larger | a reassembled message: the running total across fragments, and the decompressed size when permessage-deflate is negotiated |
 | `ws.active` | `once` on plain TCP, 16 on TLS | unread socket reads a session can hold in its mailbox |
 | `ws.recv_buffer` | adaptive, `idle_recv_buffer` up to `recv_buffer`, on plain TCP | bytes one socket read can carry, and what each connection holds for it |
 | `ws.compress` | `false` | whether a client's permessage-deflate offer is accepted; a compressed connection holds zlib state for its lifetime, about 290 KB with `true` and about 50 KB with `#{server_window_bits => 12, client_window_bits => 12, mem_level => 4}` |
@@ -91,13 +93,18 @@ Notes:
   one read. On TLS, whose records run up to 16 KB, or with a size set, the
   buffer is fixed
 - `max_message_size` must be `>= max_frame_size`; a listener configured
-  otherwise refuses to start
+  otherwise refuses to start. Set only `max_frame_size`, and
+  `max_message_size` rises to match it. A session's own options
+  (`t:roadrunner_ws_handler:upgrade_opts/0`) follow the same rise, except
+  that an `infinity` frame cap leaves the message cap as it is; they are
+  not checked for `>=`, so an upgrade that sets only a smaller
+  `max_message_size` closes frames over it with 1009
 - a fragmented message is held in about as many bytes as it has
   received, so the most one connection holds for an unfinished message
   is close to `max_message_size`. Plan memory for connections ×
-  `max_message_size` (10 MB × 1,000 connections is 10 GB), or lower the
-  cap when messages are small: 1 MB or less suits most chat and
-  live-update traffic
+  `max_message_size` (1 MB × 1,000 connections is 1 GB), and lower the
+  cap further when messages are small; raise it only for routes that
+  need larger messages, through the upgrade's own options
 - a continuation frame that would take its message over
   `max_message_size` closes the connection on its header, before its
   payload is read
@@ -750,6 +757,7 @@ What one connection can hold, layer by layer, at the defaults:
 | Read buffer (inet `buffer`) | `idle_recv_buffer` (4 KB) while waiting; 16 KB after a large request head; `recv_buffer` (64 KB) once a large body comes in, and from the start on TLS | `idle_recv_buffer`, `recv_buffer` |
 | Request head | the header caps: up to `max_header_block` (10 KB) plus the request line | `{http1, #{...}}`, `{http2, #{...}}`, `{http3, #{...}}` |
 | Request body | up to `max_content_length` (10 MB) when the listener reads it whole (`body_buffering => auto`) | `max_content_length`, per-route `max_content_length` |
+| WebSocket message | an unfinished fragmented message, up to `ws.max_message_size` (1 MB); `max_concurrent_requests` does not bound it, since an upgrade holds its slot only until the `101` | `ws.max_message_size`, a session's own `max_message_size` |
 | Lingering close | the read buffer plus what the client pushed since the last collection, and for a WebSocket session its process heap, for up to `linger_timeout` (1 s) | `max_lingering`, `linger_timeout` |
 | Handler | whatever the handler builds from the request: a decoded JSON document, a parsed form, a response | your code, bounded by the caps on its input |
 
