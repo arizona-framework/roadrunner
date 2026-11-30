@@ -522,28 +522,34 @@ rate_limit_check(Table, Key, Rate, Cap, Cost, NowMs) ->
     %% never-seen peer starts at a full bucket (`Cap`) and needs no refill; an
     %% existing one is refilled for the elapsed time in place (no intermediate
     %% tuple).
-    try
-        Refilled =
-            case ets:lookup(Table, Key) of
-                [{Key, Units, LastMs}] ->
-                    roadrunner_rate_limit:refill(Units, LastMs, NowMs, Rate, Cap);
-                [] ->
-                    Cap
-            end,
-        case roadrunner_rate_limit:spend(Refilled, Cost) of
-            denied ->
-                %% Nothing spent, so the bucket stays as it is: a refill from
-                %% its stored level and time reaches the same level later, and
-                %% a key is only denied once it has a row (a new one starts
-                %% full).
-                {deny, roadrunner_rate_limit:retry_after_secs(Refilled, Rate, Cost)};
-            Remaining ->
-                true = ets:insert(Table, {Key, Remaining, NowMs}),
-                allow
-        end
+    %%
+    %% Only the ETS calls are guarded: each raises `badarg` on a table that
+    %% no longer exists, the one gone with its listener. The bucket math
+    %% runs outside the `try`, in its `of` part.
+    try ets:lookup(Table, Key) of
+        Found ->
+            Refilled =
+                case Found of
+                    [{Key, Units, LastMs}] ->
+                        roadrunner_rate_limit:refill(Units, LastMs, NowMs, Rate, Cap);
+                    [] ->
+                        Cap
+                end,
+            case roadrunner_rate_limit:spend(Refilled, Cost) of
+                denied ->
+                    %% Nothing spent, so the bucket stays as it is: a refill
+                    %% from its stored level and time reaches the same level
+                    %% later, and a key is only denied once it has a row (a
+                    %% new one starts full).
+                    {deny, roadrunner_rate_limit:retry_after_secs(Refilled, Rate, Cost)};
+                Remaining ->
+                    try ets:insert(Table, {Key, Remaining, NowMs}) of
+                        true -> allow
+                    catch
+                        error:badarg -> listener_gone
+                    end
+            end
     catch
-        %% The table went with the listener (only the ETS calls here raise
-        %% `badarg`, and only on a table that no longer exists).
         error:badarg -> listener_gone
     end.
 
