@@ -323,6 +323,10 @@
 %% Small messages in a row after which a grown adaptive buffer goes back to
 %% its base (`arm_after_message/3`).
 -define(BUF_SHRINK_AFTER, 16).
+%% The largest size cap an upgrade may set, the listener's `limit()`
+%% (`0..16#7FFFFFFF`), checked here because upgrade options are not
+%% validated before they reach the session.
+-define(WS_SIZE_LIMIT, 16#7FFFFFFF).
 -define(BUF_SMALL_RUN, '$roadrunner_ws_buf_small_run').
 -define(HEAP_FLOOR_LEFT, '$roadrunner_ws_heap_floor_left').
 
@@ -381,16 +385,12 @@ session_opts(Opts, ListenerOpts) ->
 
 %% An upgrade that sets `max_frame_size` but not `max_message_size` takes
 %% the message cap up to the frame cap, as the listener's `ws` option does,
-%% so a frame the session accepts is never over its message cap. An
-%% `infinity` frame cap leaves the message cap as it is: lifting a frame's
-%% limit never lifts the message's.
+%% so a frame the session accepts is never over its message cap.
 -spec message_cap(roadrunner_ws_handler:upgrade_opts(), roadrunner_conn:proto_opts()) ->
     roadrunner_conn:proto_opts().
 message_cap(#{max_message_size := _}, ProtoOpts) ->
     ProtoOpts;
-message_cap(#{max_frame_size := Frame}, #proto_opts{ws_max_message_size = Msg} = ProtoOpts) when
-    is_integer(Frame)
-->
+message_cap(#{max_frame_size := Frame}, #proto_opts{ws_max_message_size = Msg} = ProtoOpts) ->
     ProtoOpts#proto_opts{ws_max_message_size = max(Frame, Msg)};
 message_cap(#{}, ProtoOpts) ->
     ProtoOpts.
@@ -402,10 +402,14 @@ session_opt(compress, V, Opts) ->
     Opts#proto_opts{ws_compress = roadrunner_ws:compress_config(V)};
 session_opt(idle_timeout, V, Opts) ->
     Opts#proto_opts{ws_idle_timeout = V};
-session_opt(max_frame_size, V, Opts) ->
+session_opt(max_frame_size, V, Opts) when is_integer(V), V >= 0, V =< ?WS_SIZE_LIMIT ->
     Opts#proto_opts{ws_max_frame_size = V};
-session_opt(max_message_size, V, Opts) ->
+session_opt(max_message_size, V, Opts) when is_integer(V), V >= 0, V =< ?WS_SIZE_LIMIT ->
     Opts#proto_opts{ws_max_message_size = V};
+session_opt(Cap, V, _Opts) when Cap =:= max_frame_size; Cap =:= max_message_size ->
+    %% A size cap outside `limit()` (`infinity` among them) would let a
+    %% frame's payload be read in full before any cap is checked.
+    error({invalid_ws_upgrade_opt, Cap, V});
 session_opt(recv_buffer, V, Opts) ->
     Opts#proto_opts{ws_buffer = V};
 session_opt(active, V, Opts) ->

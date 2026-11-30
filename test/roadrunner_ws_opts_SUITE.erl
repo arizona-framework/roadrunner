@@ -28,7 +28,7 @@ timeout, size caps and the session process's GC settings. The handler is
     default_frame_cap/1,
     default_message_cap/1,
     upgrade_frame_cap_raises_message_cap/1,
-    upgrade_infinite_frame_cap_keeps_message_cap/1,
+    upgrade_rejects_infinite_frame_cap/1,
     upgrade_gc_settings/1,
     every_option_accepted/1
 ]).
@@ -57,7 +57,7 @@ all() ->
         default_frame_cap,
         default_message_cap,
         upgrade_frame_cap_raises_message_cap,
-        upgrade_infinite_frame_cap_keeps_message_cap,
+        upgrade_rejects_infinite_frame_cap,
         upgrade_gc_settings,
         every_option_accepted
     ].
@@ -118,7 +118,7 @@ upgrade_opts(upgrade_frame_cap) ->
     #{max_frame_size => 4};
 upgrade_opts(upgrade_frame_cap_raises_message_cap) ->
     #{max_frame_size => 2097152};
-upgrade_opts(upgrade_infinite_frame_cap_keeps_message_cap) ->
+upgrade_opts(upgrade_rejects_infinite_frame_cap) ->
     #{max_frame_size => infinity};
 upgrade_opts(upgrade_gc_settings) ->
     #{fullsweep_after => 7, max_heap_size => 1000000};
@@ -352,13 +352,21 @@ upgrade_frame_cap_raises_message_cap(Config) ->
     ok = gen_tcp:send(Sock, masked(16#81, ~"hi")),
     ?assertEqual(<<16#81, 2, "hi">>, recv_frame(Sock, 5000)).
 
-upgrade_infinite_frame_cap_keeps_message_cap(Config) ->
-    %% An upgrade lifting only the frame cap to `infinity` keeps the
-    %% listener's 1 MB message cap: a 1.5 MB frame still closes 1009.
-    {Sock, _Head, _Pid} = upgrade(Config, []),
-    ok = gen_tcp:send(Sock, masked64(16#82, binary:copy(~"a", 1572864))),
-    ?assertEqual(<<16#88, 2, 1009:16>>, recv_frame(Sock, 5000)),
-    ?assertEqual({terminated, {error, max_message_size}}, terminated()).
+upgrade_rejects_infinite_frame_cap(Config) ->
+    %% A size cap outside `limit()` is a handler bug: the session refuses
+    %% it before the 101, so no frame is ever read under no cap at all.
+    {ok, Sock} = gen_tcp:connect(
+        {127, 0, 0, 1}, ?config(port, Config), [binary, {active, false}], 5000
+    ),
+    ok = gen_tcp:send(Sock, upgrade_request([])),
+    ?assertEqual(nomatch, binary:match(recv_all(Sock, <<>>), ~"101 Switching")).
+
+%% Everything the server sends until it closes.
+recv_all(Sock, Acc) ->
+    case gen_tcp:recv(Sock, 0, 5000) of
+        {ok, Data} -> recv_all(Sock, <<Acc/binary, Data/binary>>);
+        {error, closed} -> Acc
+    end.
 
 upgrade_gc_settings(Config) ->
     {_Sock, _Head, Pid} = upgrade(Config, []),
