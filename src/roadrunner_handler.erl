@@ -236,13 +236,13 @@ When the listener drains (`roadrunner_listener:drain/2` or
 default), the handler gets `{roadrunner_drain, Deadline}` through this
 callback on every protocol, so a long-lived loop (an SSE stream, say)
 can finish on its own terms, for example by pushing a last event and
-returning `{stop, NewState}`, before the deadline closes it.
-`Deadline` is in `erlang:monotonic_time(millisecond)` units. On HTTP/2
-and HTTP/3 it arrives once per connection, even when the listener
-broadcasts again; on HTTP/1.1 each broadcast reaches the handler. A handler that ignores it
-keeps running until `drain/2` kills its connection at the deadline, or,
-after `notify_drain/2` or `stop/1`, which kill nothing, until it ends.
-On HTTP/3, `stop/1` closes the connection with the listener's QUIC
+returning `{stop, NewState}`, before the deadline closes it. `Deadline`
+is in `erlang:monotonic_time(millisecond)` units. On HTTP/2 and HTTP/3
+it arrives once per connection, even when the listener broadcasts again;
+on HTTP/1.1 each broadcast reaches the handler. A handler that ignores
+it keeps running until `drain/2` kills its connection at the deadline,
+or, after `notify_drain/2` or `stop/1`, which kill nothing, until it
+ends. On HTTP/3, `stop/1` closes the connection with the listener's QUIC
 sockets: the handler gets `{roadrunner_disconnect, conn_down}` and ends,
 not always after the drain message.
 """.

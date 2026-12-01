@@ -13,7 +13,8 @@ run's `rate_limit` still refuses its request; without one, a request that
 needs the routes goes through the new run's routes, if that run has any,
 while one on a single handler keeps being served by it. A listener killed
 outright tells none, and its routes stay published until a later start
-under its name gets as far as its own routes.
+under its name gets as far as its own routes; a start that fails on an
+option, or on a certificate it cannot load, publishes nothing.
 """.
 
 -behaviour(ct_suite).
@@ -34,6 +35,7 @@ under its name gets as far as its own routes.
     http1_restart_refuses_old_conns_their_own_rate_limit/1,
     http1_restart_leaves_old_single_handler_conns_on_it/1,
     http1_restart_after_a_kill_takes_its_routes_down/1,
+    http1_failed_start_publishes_no_routes/1,
     http2_idle_conn_goes_away_at_stop/1,
     http2_restart_after_a_kill_takes_its_routes_down/1,
     http2_stream_sent_after_stop_is_refused/1,
@@ -57,6 +59,7 @@ all() ->
         http1_restart_refuses_old_conns_their_own_rate_limit,
         http1_restart_leaves_old_single_handler_conns_on_it,
         http1_restart_after_a_kill_takes_its_routes_down,
+        http1_failed_start_publishes_no_routes,
         http2_idle_conn_goes_away_at_stop,
         http2_restart_after_a_kill_takes_its_routes_down,
         http2_stream_sent_after_stop_is_refused,
@@ -238,6 +241,60 @@ http1_restart_after_a_kill_takes_its_routes_down(Config) ->
     ?assertEqual(undefined, persistent_term:get({roadrunner_route_rate_limit, Name}, undefined)),
     {503, Headers} = http1_get(Old, ~"/"),
     ?assertEqual({~"connection", ~"close"}, lists:keyfind(~"connection", 1, Headers)).
+
+http1_failed_start_publishes_no_routes(Config) ->
+    %% A start that fails on an option fails before it publishes its routes,
+    %% so a connection left from the stopped run still finds them gone. One
+    %% case per check that once ran only after the routes were published.
+    Name = ?config(listener, Config),
+    Routes = [{~"/", roadrunner_keepalive_handler}],
+    %% The failed starts exit, linked to this process.
+    _ = process_flag(trap_exit, true),
+    lists:foreach(
+        fun({Bad, Reason}) ->
+            Old = http1_connect(Name, #{graceful_drain => false, routes => Routes}),
+            ?assertMatch({200, _}, http1_get(Old, ~"/")),
+            ok = roadrunner_listener:stop(Name),
+            {error, Error} = roadrunner_listener:start_link(
+                Name, maps:merge(#{port => 0, graceful_drain => false, routes => Routes}, Bad)
+            ),
+            ?assertEqual(Reason, reason_of(Error)),
+            ?assertMatch({503, _}, http1_get(Old, ~"/")),
+            ok = gen_tcp:close(Old)
+        end,
+        [
+            {#{slot_reconciliation => #{interval => 1000}}, listener_opt_conflict},
+            {#{kernel_recv_buffer => 0}, {invalid_listener_opt, kernel_recv_buffer, 0}},
+            {#{send_timeout => 0}, {invalid_listener_opt, send_timeout, 0}},
+            {#{max_unsent_bytes => 0}, {invalid_listener_opt, max_unsent_bytes, 0}},
+            {
+                #{
+                    protocols => [http1, http3],
+                    tls => [{certfile, "/nonexistent/cert.pem"}, {keyfile, "/nonexistent/key.pem"}]
+                },
+                {badmatch, {error, enoent}}
+            },
+            %% An HTTP/3-only pool on port 0 binds a probe first; an `ip`
+            %% the host does not have fails that bind.
+            {
+                #{
+                    protocols => [http3],
+                    ip => {192, 0, 2, 1},
+                    tls => roadrunner_test_certs:server_opts()
+                },
+                {listen_failed, eaddrnotavail}
+            }
+        ]
+    ).
+
+%% What a failed start raised, without the parts that vary between runs.
+-spec reason_of(term()) -> term().
+reason_of({listen_failed, _} = Reason) ->
+    Reason;
+reason_of({{listener_opt_conflict, slot_reconciliation, _, no_drain_registry}, _Stack}) ->
+    listener_opt_conflict;
+reason_of({Raised, _Stack}) ->
+    Raised.
 
 %% =============================================================================
 %% HTTP/2
