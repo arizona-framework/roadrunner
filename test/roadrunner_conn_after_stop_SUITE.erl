@@ -11,7 +11,9 @@ and a close on HTTP/1.1, `REFUSED_STREAM` and a GOAWAY on HTTP/2) instead
 of crashing the connection. After a restart under the same name, its own
 run's `rate_limit` still refuses its request; without one, a request that
 needs the routes goes through the new run's routes, if that run has any,
-while one on a single handler keeps being served by it.
+while one on a single handler keeps being served by it. A listener killed
+outright tells none, and its routes stay published until a later start
+under its name gets as far as its own routes.
 """.
 
 -behaviour(ct_suite).
@@ -31,7 +33,9 @@ while one on a single handler keeps being served by it.
     http1_restart_routes_old_conns_through_the_new_run/1,
     http1_restart_refuses_old_conns_their_own_rate_limit/1,
     http1_restart_leaves_old_single_handler_conns_on_it/1,
+    http1_restart_after_a_kill_takes_its_routes_down/1,
     http2_idle_conn_goes_away_at_stop/1,
+    http2_restart_after_a_kill_takes_its_routes_down/1,
     http2_stream_sent_after_stop_is_refused/1,
     http2_stream_on_gone_routes_is_refused/1,
     http2_stream_on_gone_rate_limit_is_refused/1
@@ -52,7 +56,9 @@ all() ->
         http1_restart_routes_old_conns_through_the_new_run,
         http1_restart_refuses_old_conns_their_own_rate_limit,
         http1_restart_leaves_old_single_handler_conns_on_it,
+        http1_restart_after_a_kill_takes_its_routes_down,
         http2_idle_conn_goes_away_at_stop,
+        http2_restart_after_a_kill_takes_its_routes_down,
         http2_stream_sent_after_stop_is_refused,
         http2_stream_on_gone_routes_is_refused,
         http2_stream_on_gone_rate_limit_is_refused
@@ -215,6 +221,24 @@ http1_restart_leaves_old_single_handler_conns_on_it(Config) ->
     ?assertMatch({200, _}, http1_get(New, ~"/new")),
     ?assertMatch({429, _}, http1_get(New, ~"/new")).
 
+http1_restart_after_a_kill_takes_its_routes_down(Config) ->
+    %% A listener killed outright runs no cleanup and tells no connection,
+    %% so its routes, and their bucket store, stay published. A run started
+    %% under its name without routes takes them down: a request that needs
+    %% them, on a connection of the killed run, is refused as after a stop.
+    Name = ?config(listener, Config),
+    Old = http1_connect(Name, #{
+        routes => [
+            #{path => ~"/", handler => roadrunner_keepalive_handler, rate_limit => #{rate => 1000}}
+        ]
+    }),
+    ?assertMatch({200, _}, http1_get(Old, ~"/")),
+    ok = kill_listener(Name),
+    _Port = start(Name, #{routes => roadrunner_keepalive_handler}),
+    ?assertEqual(undefined, persistent_term:get({roadrunner_route_rate_limit, Name}, undefined)),
+    {503, Headers} = http1_get(Old, ~"/"),
+    ?assertEqual({~"connection", ~"close"}, lists:keyfind(~"connection", 1, Headers)).
+
 %% =============================================================================
 %% HTTP/2
 %% =============================================================================
@@ -232,6 +256,20 @@ http2_idle_conn_goes_away_at_stop(Config) ->
     %% Its linger ran to its end with the listener gone: the close is
     %% reported, which a conn crashing in it would never do.
     ok = conn_closed(Closed).
+
+http2_restart_after_a_kill_takes_its_routes_down(Config) ->
+    %% As on HTTP/1.1: once a run without routes starts under the killed
+    %% one's name, a stream that needs the routes is refused, safe to retry,
+    %% and the connection goes away.
+    Name = ?config(listener, Config),
+    Sock = http2_connect(Name, #{routes => [{~"/", roadrunner_keepalive_handler}]}),
+    {200, Buf} = http2_get(Sock, 1, <<>>),
+    ok = kill_listener(Name),
+    _Port = start(Name, #{routes => roadrunner_keepalive_handler}),
+    ok = http2_send_get(Sock, 3),
+    {Reset, Buf1} = http2_until(Sock, fun is_reset/1, Buf),
+    ?assertEqual({rst_stream, 3, refused_stream}, Reset),
+    ?assertMatch({{goaway, _, no_error, _}, _}, http2_until(Sock, fun is_goaway/1, Buf1)).
 
 http2_stream_sent_after_stop_is_refused(Config) ->
     %% Told of the stop, the connection sends its GOAWAY before it reads the
@@ -305,6 +343,18 @@ listener_name(Case) ->
 start(Name, Opts) ->
     {ok, _} = roadrunner_listener:start_link(Name, Opts#{port => 0}),
     roadrunner_listener:port(Name).
+
+%% Kill the listener outright, as `exit(Pid, kill)` does: no cleanup runs.
+%% Unlinked first, so the kill does not reach this process.
+-spec kill_listener(atom()) -> ok.
+kill_listener(Name) ->
+    Listener = whereis(Name),
+    true = unlink(Listener),
+    Mon = monitor(process, Listener),
+    true = exit(Listener, kill),
+    receive
+        {'DOWN', Mon, process, Listener, killed} -> ok
+    end.
 
 -spec http1_connect(atom(), roadrunner_listener:opts()) -> gen_tcp:socket().
 http1_connect(Name, Opts) ->

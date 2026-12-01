@@ -1493,8 +1493,8 @@ start_link(Name, Opts) when is_atom(Name), is_map(Opts) ->
 -doc """
 Stop a listener and release its port, without waiting for its connections.
 
-The open connections wind down as on `drain/2`, but none is waited on or
-killed. An HTTP/1.1 connection closes once it has answered the requests
+With `graceful_drain` on (the default), the open connections wind down
+as on `drain/2`, but none is waited on or killed. An HTTP/1.1 connection closes once it has answered the requests
 it already read, and at once when it has none (idle, or still receiving
 one, which gets no answer). An HTTP/2 connection sends GOAWAY and closes
 once its running handlers finish. A `{loop, ...}` handler sees
@@ -1506,7 +1506,10 @@ listener's QUIC sockets, so a loop handler still running on one gets
 message. A listener's exit for any other reason (a crash
 its supervisor restarts it from, a supervisor shutdown) tells its
 connections the same way, unless it is killed outright
-(`exit(Pid, kill)`): that runs no cleanup and tells none.
+(`exit(Pid, kill)`): that runs no cleanup and tells none, and its routes
+stay published until a later start under its name gets as far as its own
+routes (one that fails before then, on a bad option or route, leaves
+them).
 
 A connection can still read a request once its listener is gone: one sent
 before the connection heard of the stop, or any on a `graceful_drain =>
@@ -2364,7 +2367,11 @@ publish_routes(ListenerName, #{routes := Routes} = Opts, ProtoOpts) when is_list
         end,
     persistent_term:put({roadrunner_routes, ListenerName}, Compiled),
     {RouteBuckets, Keepers, [Key || {Key, _Max, _Mode} <- Specs]};
-publish_routes(_ListenerName, _Opts, _ProtoOpts) ->
+publish_routes(ListenerName, _Opts, _ProtoOpts) ->
+    %% A run killed before this one, which ran no cleanup, may have left its
+    %% routes and their bucket store published under the name.
+    _ = persistent_term:erase({roadrunner_routes, ListenerName}),
+    _ = persistent_term:erase({roadrunner_route_rate_limit, ListenerName}),
     {undefined, #{}, []}.
 
 %% The routes' ceilings, with a queue's `timeout` defaulting to the
