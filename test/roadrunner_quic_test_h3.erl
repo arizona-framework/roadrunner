@@ -91,7 +91,14 @@ post(Conn, Path, Body) ->
 -doc """
 Issue a request with the given full header list (pseudo-headers included)
 and body, collecting the response. An empty body finishes the stream on the
-HEADERS frame; a non-empty body finishes on the trailing DATA.
+HEADERS frame; a non-empty body finishes on the trailing DATA. A server that
+closes the connection, even while the body is still going out, ends it as
+it ends `collect/2`. A body that waits for credit when the connection
+closes, or would wait after it, ends it at once: with what `collect/2`
+would return, or with `{error, closed}` when no `quic_test_closed` is left
+for it (the client's own close while the body waits, or one the test
+took). A body still waiting for credit after 5 s ends it with
+`{error, timeout}`.
 """.
 -spec request(pid(), headers(), binary()) -> response() | timeout | {error, term()}.
 request(Conn, Headers, <<>>) ->
@@ -101,7 +108,20 @@ request(Conn, Headers, Body) ->
     {ok, StreamId} = open_request(Conn, Headers, false),
     case send_data(Conn, StreamId, Body, true) of
         ok -> collect(Conn, StreamId);
-        {error, _} = Error -> Error
+        {error, closed} -> collect_closed(Conn, StreamId);
+        {error, timeout} = Error -> Error
+    end.
+
+%% The body's send failed for a closed connection. The client process hands
+%% the owner the stream's data and the server's close before it answers the
+%% send, so whatever came of the request is already in the mailbox: the
+%% response, the close, or neither (the client closed it, or the test took
+%% the close).
+-spec collect_closed(pid(), non_neg_integer()) -> response() | {error, term()}.
+collect_closed(Conn, StreamId) ->
+    case collect(Conn, StreamId, <<>>, 0) of
+        timeout -> {error, closed};
+        Result -> Result
     end.
 
 -doc "Open a request stream and send its HEADERS, finishing the stream.".
@@ -137,16 +157,21 @@ cancel(Conn, StreamId) ->
 -doc """
 Collect the response on `StreamId`: accumulate its bytes until FIN, then
 decode the h3 response. Returns `{error, {stream_reset, Code}}` if the server
-resets the stream. Stream data for other streams stays in the mailbox.
+resets the stream, `{error, {closed, Code}}` if it closes the connection
+first, and `timeout` once 5 s pass with nothing new on the stream. The
+close goes back to the end of the mailbox, so every later wait on the
+connection ends with it too, and a test can still receive it. Stream data
+for other streams stays in the mailbox.
 """.
 -spec collect(pid(), non_neg_integer()) -> response() | timeout | {error, term()}.
 collect(Conn, StreamId) ->
-    collect(Conn, StreamId, <<>>).
+    collect(Conn, StreamId, <<>>, ?COLLECT_TIMEOUT).
 
 -doc """
 Collect the response on `StreamId` as `{HeaderBlocks, Body}`: every
 HEADERS frame decoded, in order (the response headers, then any trailers),
-and the DATA bytes.
+and the DATA bytes. A reset stream, a closed connection and a timeout end
+it as they end `collect/2`.
 """.
 -spec collect_all(pid(), non_neg_integer()) -> {[headers()], binary()} | timeout | {error, term()}.
 collect_all(Conn, StreamId) ->
@@ -172,7 +197,9 @@ collect_bytes(Conn, StreamId, Acc) ->
         {quic_test_stream, Conn, StreamId, Data, false} ->
             collect_bytes(Conn, StreamId, <<Acc/binary, Data/binary>>);
         {quic_test_stream_reset, Conn, StreamId, ErrorCode} ->
-            {error, {stream_reset, ErrorCode}}
+            {error, {stream_reset, ErrorCode}};
+        {quic_test_closed, Conn, ErrorCode} ->
+            closed(Conn, ErrorCode)
     after ?COLLECT_TIMEOUT ->
         timeout
     end.
@@ -183,16 +210,21 @@ collect_bytes(Conn, StreamId, Acc) ->
 
 -doc """
 Read the server's SETTINGS off its control stream (the server unidirectional
-stream whose type prefix is `control`), returning the decoded settings map.
+stream whose type prefix is `control`) and return the decoded settings map,
+`{error, {closed, Code}}` if the server closes the connection first (the
+close goes back to the end of the mailbox, as for `collect/2`), or `#{}`
+once 5 s pass with nothing new on the server's unidirectional streams.
 """.
--spec get_peer_settings(pid()) -> map().
+-spec get_peer_settings(pid()) -> map() | {error, {closed, non_neg_integer()}}.
 get_peer_settings(Conn) ->
     receive
         {quic_test_stream, Conn, StreamId, Data, _Fin} when StreamId rem 4 =:= 3 ->
             case control_settings(Data) of
                 {ok, Settings} -> Settings;
                 more -> get_peer_settings(Conn)
-            end
+            end;
+        {quic_test_closed, Conn, ErrorCode} ->
+            closed(Conn, ErrorCode)
     after ?COLLECT_TIMEOUT ->
         #{}
     end.
@@ -204,18 +236,29 @@ get_peer_settings(Conn) ->
 -type headers() :: [{binary(), binary()}].
 -type response() :: {non_neg_integer(), headers(), binary()}.
 
--spec collect(pid(), non_neg_integer(), binary()) -> response() | timeout | {error, term()}.
-collect(Conn, StreamId, Acc) ->
+-spec collect(pid(), non_neg_integer(), binary(), timeout()) ->
+    response() | timeout | {error, term()}.
+collect(Conn, StreamId, Acc, Timeout) ->
     receive
         {quic_test_stream, Conn, StreamId, Data, true} ->
             decode_response(<<Acc/binary, Data/binary>>);
         {quic_test_stream, Conn, StreamId, Data, false} ->
-            collect(Conn, StreamId, <<Acc/binary, Data/binary>>);
+            collect(Conn, StreamId, <<Acc/binary, Data/binary>>, Timeout);
         {quic_test_stream_reset, Conn, StreamId, ErrorCode} ->
-            {error, {stream_reset, ErrorCode}}
-    after ?COLLECT_TIMEOUT ->
+            {error, {stream_reset, ErrorCode}};
+        {quic_test_closed, Conn, ErrorCode} ->
+            closed(Conn, ErrorCode)
+    after Timeout ->
         timeout
     end.
+
+%% The server closed the connection with `ErrorCode`: the close goes back to
+%% the end of the mailbox, so every later wait on the connection ends with
+%% it too.
+-spec closed(pid(), non_neg_integer()) -> {error, {closed, non_neg_integer()}}.
+closed(Conn, ErrorCode) ->
+    _ = self() ! {quic_test_closed, Conn, ErrorCode},
+    {error, {closed, ErrorCode}}.
 
 -spec decode_response(binary()) -> response().
 decode_response(Bytes) ->

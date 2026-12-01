@@ -27,7 +27,8 @@ all_test_() ->
     H3 = [
         fun h3_get_returns_200/0,
         fun h3_post_echoes_body/0,
-        fun h3_keepalive_n_requests/0
+        fun h3_keepalive_n_requests/0,
+        fun h3_request_after_a_close_errors/0
     ],
     [{spawn, F} || F <- Fast] ++ [{timeout, 60, {spawn, F}} || F <- H3].
 
@@ -118,6 +119,22 @@ h3_get_returns_200() ->
         ok = roadrunner_bench_client:close(Conn1)
     after
         stop_listener(client_h3_get)
+    end.
+
+h3_request_after_a_close_errors() ->
+    %% The drain closes the idle connection (H3_NO_ERROR, RFC 9114 §5.2)
+    %% before the request: it comes back as an error, not a crash.
+    Port = start_h3_listener(client_h3_close, roadrunner_keepalive_handler),
+    try
+        {ok, Conn0} = roadrunner_bench_client:open(~"127.0.0.1", Port, h3),
+        {ok, drained} = roadrunner_listener:drain(client_h3_close, 5000),
+        ?assertEqual(
+            {error, {closed, 16#100}},
+            roadrunner_bench_client:request(Conn0, ~"GET", ~"/", [], <<>>)
+        ),
+        ok = roadrunner_bench_client:close(Conn0)
+    after
+        stop_listener(client_h3_close)
     end.
 
 h3_post_echoes_body() ->

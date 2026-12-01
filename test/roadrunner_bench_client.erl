@@ -242,7 +242,8 @@ request(#h3_conn{conn = Conn, authority = Auth} = C, Method, Path, Headers, Body
     ],
     case roadrunner_quic_test_h3:request(Conn, AllHeaders, Body) of
         {Status, RespHeaders, RespBody} -> {ok, Status, RespHeaders, RespBody, C};
-        timeout -> {error, timeout}
+        timeout -> {error, timeout};
+        {error, _} = E -> E
     end.
 
 -doc "Close the underlying TCP / TLS socket.".
