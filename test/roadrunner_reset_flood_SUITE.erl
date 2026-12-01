@@ -33,6 +33,9 @@ ignoring the reset, so each one stands for work a client abandons.
     h2_queued_stream_gets_its_body/1,
     h2_queued_manual_stream_reads_its_body/1,
     h2_drain_serves_queued_streams/1,
+    h2_held_responses_keep_their_turn/1,
+    h2_stalled_response_gives_its_turn/1,
+    h2_cancelled_response_gives_its_turn/1,
     h3_reset_handlers_hold_the_stream_credit/1,
     h3_credit_frees_when_a_reset_handler_ends/1,
     h3_reset_at_a_normal_rate_is_served/1,
@@ -46,6 +49,12 @@ ignoring the reset, so each one stands for work a client abandons.
 %% `roadrunner_conn_loop_http2`).
 -define(PRE_SETTINGS_STREAMS, 100).
 -define(COLLECTOR, roadrunner_h2_slot_collector).
+%% RFC 9113 §6.5.2 SETTINGS_INITIAL_WINDOW_SIZE.
+-define(INITIAL_WINDOW_SIZE, 4).
+%% How long a held response waits for the client's window before it is
+%% reset (`send_stall_timeout`), and the deadline the cancelling handler
+%% sets on its stream (`roadrunner_cancel_then_answer_handler`).
+-define(STALL_MS, 100).
 %% RFC 9114 §8.1 H3_REQUEST_CANCELLED.
 -define(H3_REQUEST_CANCELLED, 16#010C).
 %% RFC 9000 §20.1 STREAM_LIMIT_ERROR.
@@ -70,6 +79,9 @@ all() ->
         h2_queued_stream_gets_its_body,
         h2_queued_manual_stream_reads_its_body,
         h2_drain_serves_queued_streams,
+        h2_held_responses_keep_their_turn,
+        h2_stalled_response_gives_its_turn,
+        h2_cancelled_response_gives_its_turn,
         h3_reset_handlers_hold_the_stream_credit,
         h3_credit_frees_when_a_reset_handler_ends,
         h3_reset_at_a_normal_rate_is_served,
@@ -117,6 +129,17 @@ listener_opts(h2_queued_manual_stream_reads_its_body, http2) ->
             {~"/echo", roadrunner_manual_body_handler, read}
         ]
     };
+listener_opts(h2_stalled_response_gives_its_turn, http2) ->
+    Opts = listener_opts(any, http2),
+    Opts#{
+        protocols => [
+            {http2, #{
+                max_concurrent_streams => ?MAX_STREAMS,
+                ping_policy => false,
+                send_stall_timeout => ?STALL_MS
+            }}
+        ]
+    };
 listener_opts(_Case, http2) ->
     #{
         port => 0,
@@ -126,7 +149,8 @@ listener_opts(_Case, http2) ->
         routes => [
             {~"/", roadrunner_h2_slot_handler},
             {~"/answered", roadrunner_answer_then_hold_handler},
-            {~"/echo", roadrunner_echo_body_handler}
+            {~"/echo", roadrunner_echo_body_handler},
+            {~"/cancel-then-answer", roadrunner_cancel_then_answer_handler, ?STALL_MS}
         ]
     };
 listener_opts(_Case, http3) ->
@@ -372,6 +396,80 @@ h2_drain_serves_queued_streams(Config) ->
     #{buf := <<>>} = serve_in_turn(C2, Ids),
     ?assertEqual({error, closed}, gen_tcp:recv(Sock, 0, 5000)).
 
+h2_held_responses_keep_their_turn(Config) ->
+    %% A client that grants no window (SETTINGS_INITIAL_WINDOW_SIZE 0) and
+    %% has not acknowledged our SETTINGS: each running handler of its burst
+    %% answers and ends, and flow control holds its response back in the
+    %% connection. A stream keeps its turn while its response waits, so no
+    %% more than the limit are answered and held at once and the rest wait:
+    %% one takes its turn as a held response goes out, and one as the client
+    %% resets a held stream.
+    Ids = stream_ids(1, 2 * ?MAX_STREAMS),
+    [Drained, Reset | _] = Ids,
+    C0 = settings_burst(Config, [{Id, ~"/"} || Id <- Ids], [{?INITIAL_WINDOW_SIZE, 0}]),
+    Handlers = handlers_started(?MAX_STREAMS),
+    Conn = conn_of(hd(Handlers)),
+    _ = erlang:trace(Conn, true, ['receive']),
+    Refs = [monitor(process, H) || H <- Handlers],
+    release(Handlers),
+    ok = await_down(Refs),
+    ok = downs_taken(Conn, Handlers),
+    ok = untrace(Conn),
+    %% The connection handles what it receives in order: by the ACK of a
+    %% PING sent now it has handled those `DOWN`s, and started no waiting
+    %% stream for them.
+    {Held, C1} = ping_sync(C0),
+    ?assertEqual(
+        lists:sort(lists:sublist(Ids, ?MAX_STREAMS)),
+        lists:sort([Id || {headers, Id, _, _} <- Held])
+    ),
+    workers_running(0),
+    C2 = window_update(C1, Drained, 2),
+    [Next] = handlers_started(1),
+    workers_running(1),
+    _ = send_rst(C2, Reset),
+    [Last] = handlers_started(1),
+    ok = stop(Next),
+    ok = stop(Last).
+
+h2_stalled_response_gives_its_turn(Config) ->
+    %% A held response the client grants no window for is reset at the
+    %% `send_stall_timeout`, which gives its turn to a waiting stream: no
+    %% frame of the client's has to come for the waiting one to start.
+    Ids = stream_ids(1, ?MAX_STREAMS + 1),
+    {Held, [Waiting]} = lists:split(?MAX_STREAMS, Ids),
+    C0 = settings_burst(Config, [{Id, ~"/"} || Id <- Ids], [{?INITIAL_WINDOW_SIZE, 0}]),
+    release(handlers_started(?MAX_STREAMS)),
+    {Frames, C1} = resets(C0, length(Held)),
+    ?assertEqual([{rst_stream, Id, cancel} || Id <- Held], lists:sort(Frames)),
+    [Handler] = handlers_started(1),
+    %% The window first, taken in before the answer is: an answer held back
+    %% would wait on a timer of its own.
+    {_, C2} = ping_sync(window_update(C1, Waiting, 2)),
+    Handler ! release,
+    ?assertMatch({200, ~"ok", _}, response(C2, Waiting)).
+
+h2_cancelled_response_gives_its_turn(Config) ->
+    %% A held response whose handler set a deadline on its stream
+    %% (`roadrunner_send_writer:cancel_after/2`) is reset at it, which gives
+    %% its turn to a waiting stream: no frame of the client's has to come
+    %% for the waiting one to start.
+    Held = stream_ids(1, ?MAX_STREAMS),
+    Waiting = 2 * ?MAX_STREAMS + 1,
+    C0 = settings_burst(
+        Config,
+        [{Id, ~"/cancel-then-answer"} || Id <- Held] ++ [{Waiting, ~"/"}],
+        [{?INITIAL_WINDOW_SIZE, 0}]
+    ),
+    {Frames, C1} = resets(C0, length(Held)),
+    ?assertEqual([{rst_stream, Id, cancel} || Id <- Held], lists:sort(Frames)),
+    [Handler] = handlers_started(1),
+    %% The window first, taken in before the answer is: an answer held back
+    %% would wait on a timer of its own.
+    {_, C2} = ping_sync(window_update(C1, Waiting, 2)),
+    Handler ! release,
+    ?assertMatch({200, ~"ok", _}, response(C2, Waiting)).
+
 %% =============================================================================
 %% HTTP/3
 %% =============================================================================
@@ -599,6 +697,17 @@ burst(Config, Ids, Reset) ->
     ok = gen_tcp:send(Sock, [preface(), Frames]),
     C.
 
+%% `burst/3` of GETs to each `{Id, Path}`, the client's SETTINGS carrying
+%% `Settings`.
+settings_burst(Config, Requests, Settings) ->
+    {Frames, #{sock := Sock} = C} = lists:mapfoldl(
+        fun({Id, Path}, C0) -> headers_frame(C0, Id, Path) end,
+        connect(Config),
+        Requests
+    ),
+    ok = gen_tcp:send(Sock, [preface(Settings), Frames]),
+    C.
+
 connect(Config) ->
     {ok, Sock} = gen_tcp:connect(
         {127, 0, 0, 1}, ?config(port, Config), [binary, {active, false}], 5000
@@ -611,7 +720,10 @@ connect(Config) ->
     }.
 
 preface() ->
-    [~"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", roadrunner_http2_frame:encode({settings, 0, []})].
+    preface([]).
+
+preface(Settings) ->
+    [~"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", roadrunner_http2_frame:encode({settings, 0, Settings})].
 
 %% Read the server's SETTINGS and acknowledge them (RFC 9113 §6.5.3).
 settings_ack(#{sock := Sock} = C0) ->
@@ -669,6 +781,55 @@ echoed(C, StreamId) ->
 send_rst(#{sock := Sock} = C, StreamId) ->
     ok = gen_tcp:send(Sock, roadrunner_http2_frame:encode({rst_stream, StreamId, cancel})),
     C.
+
+%% Grant `Increment` bytes of window on stream `StreamId`.
+window_update(#{sock := Sock} = C, StreamId, Increment) ->
+    ok = gen_tcp:send(Sock, roadrunner_http2_frame:encode({window_update, StreamId, Increment})),
+    C.
+
+%% The next `Count` RST_STREAM frames, whatever comes between them.
+resets(C, 0) ->
+    {[], C};
+resets(C0, Count) ->
+    case next_frame(C0) of
+        {{rst_stream, _, _} = Frame, C1} ->
+            {Frames, C2} = resets(C1, Count - 1),
+            {[Frame | Frames], C2};
+        {_Other, C1} ->
+            resets(C1, Count)
+    end.
+
+%% The connection serving `Handler`'s stream: the one process that monitors
+%% the stream worker the handler runs in.
+conn_of(Handler) ->
+    {monitored_by, [Conn]} = process_info(Handler, monitored_by),
+    Conn.
+
+%% Wait until `Conn` has taken in the `'DOWN'` of each of `Workers`, as the
+%% `receive` trace (`erlang:trace/3`) reports it.
+downs_taken(_Conn, []) ->
+    ok;
+downs_taken(Conn, Workers) ->
+    receive
+        {trace, Conn, 'receive', {'DOWN', _, process, Pid, _}} ->
+            downs_taken(Conn, lists:delete(Pid, Workers))
+    after 5000 -> ct:fail({downs_not_taken, Workers})
+    end.
+
+%% Stop tracing `Conn` and drop the trace messages it already sent.
+untrace(Conn) ->
+    _ = erlang:trace(Conn, false, ['receive']),
+    Ref = erlang:trace_delivered(Conn),
+    receive
+        {trace_delivered, Conn, Ref} -> ok
+    end,
+    flush_traces(Conn).
+
+flush_traces(Conn) ->
+    receive
+        {trace, Conn, _, _} -> flush_traces(Conn)
+    after 0 -> ok
+    end.
 
 %% Send a PING and collect every frame up to its ACK: the server handles
 %% frames in order, so what it does about the frames sent before the PING

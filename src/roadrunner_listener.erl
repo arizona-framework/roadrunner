@@ -1106,7 +1106,9 @@ HTTP/2 listener tunables (under `{http2, ThisMap}` in `protocols`).
   9113 §6.5.2), and those over the limit wait their turn instead of all
   running, so at most the limit run at once while any wait (a handler
   still finishing after its response may briefly go past it, as at any
-  time). Default `100`.
+  time). A stream whose response waits for the client's flow-control
+  window keeps its turn until the response is out or the stream is
+  reset. Default `100`.
 - `max_header_block` — cumulative cap on a request's assembled
   HEADERS+CONTINUATION block; an over-cap request gets `431` +
   `RST_STREAM(NO_ERROR)` and the connection serves on. A block over the
