@@ -278,9 +278,12 @@ parse2_trigger_after_count_test() ->
     ?assertEqual(4097, length(Pairs)),
     ?assertEqual({~"k", ~"x y"}, lists:last(Pairs)).
 
-%% Every string of up to 7 bytes from `a=&+%2` (`%2` is a bad percent
-%% sequence, kept raw): `parse/2` takes the pairs `parse/1` does, or
-%% returns `too_many_pairs` past `max_pairs`.
+%% Every string of up to 7 bytes from `a=&+%`, one byte of each kind the
+%% parsers tell apart (`a` is a plain byte and a hex digit too, so with `%`
+%% it makes good percent sequences, `%aa`, and bad ones, `%a`): `parse/2`
+%% takes the pairs `parse/1` does, or returns `too_many_pairs` past
+%% `max_pairs`. Seven bytes is the shortest string `parse/2` splits into
+%% windows at all three caps (windows of 2, 4 and 6 bytes).
 parse2_agrees_with_parse1_test() ->
     Strings = lists:append([strings(N) || N <- lists:seq(0, 7)]),
     lists:foreach(
@@ -293,7 +296,9 @@ parse2_agrees_with_parse1_test() ->
                             true -> {ok, Pairs};
                             false -> {error, too_many_pairs}
                         end,
-                    ?assertEqual(Expected, roadrunner_qs:parse(Qs, #{max_pairs => Max}))
+                    ?assertEqual(
+                        Expected, roadrunner_qs:parse(Qs, #{max_pairs => Max}), {Qs, Max}
+                    )
                 end,
                 [1, 2, 3]
             )
@@ -302,4 +307,4 @@ parse2_agrees_with_parse1_test() ->
     ).
 
 strings(0) -> [<<>>];
-strings(N) -> [<<S/binary, C>> || S <- strings(N - 1), C <- "a=&+%2"].
+strings(N) -> [<<S/binary, C>> || S <- strings(N - 1), C <- "a=&+%"].
