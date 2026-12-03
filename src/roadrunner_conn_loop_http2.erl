@@ -3032,8 +3032,9 @@ encode_and_send_headers(
     end.
 
 %% HEADERS + DATA (END_STREAM) packed into ONE `ssl:send/2`. Body
-%% is iodata; the frame encoder accepts it and the transport
-%% `writev()`s the assembled iolist so no flatten happens here.
+%% is a binary (a worker flattens a handler's body before handing it
+%% over); the frame encoder takes it as is and the transport
+%% `writev()`s the assembled iolist, so nothing is copied here.
 %% Caller has already verified `BodyLen` fits in a single DATA
 %% frame AND in the current send window. Consumes the window by
 %% `BodyLen` and marks the stream's send side closed.
