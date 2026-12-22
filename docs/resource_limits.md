@@ -139,6 +139,10 @@ every pair: a query string is already bounded by the request-line limit.
 A handler that gets one of these errors answers as it sees fit, usually
 with a 400 or 413.
 
+These caps bound one form. To bound how many forms are parsed at once,
+give the route that parses them a ceiling of its own (see
+[A ceiling per route](#a-ceiling-per-route)).
+
 ## gRPC limits
 
 `roadrunner_grpc` adds a per-message cap on top of the body cap. Both are
@@ -786,7 +790,10 @@ For a small box (say 1-2 GB) facing the internet:
 ```erlang
 roadrunner:start_listener(api, #{
     port => 8080,
-    routes => my_handler,
+    routes => [
+        #{path => ~"/api/import", handler => import_handler, max_concurrent_requests => 16},
+        {~"/api/*rest", api_handler}
+    ],
     max_clients => 8192,
     max_content_length => 1_048_576,
     max_concurrent_requests => 256,
@@ -796,10 +803,12 @@ roadrunner:start_listener(api, #{
 ```
 
 Then the request side is bounded by about 256 bodies of 1 MB plus the
-handlers working on them, the lingering side by 128 connections, and the
-idle side by `max_clients` times the small read buffer, the kernel buffer
-and the connection process. Only if the connections are many and their
-requests small, add `kernel_recv_buffer` to cap the kernel side too.
+handlers working on them, with at most 16 of them on the import route
+whose handler decodes what it receives, the lingering side by 128
+connections, and the idle side by `max_clients` times the small read
+buffer, the kernel buffer and the connection process. Only if the
+connections are many and their requests small, add `kernel_recv_buffer`
+to cap the kernel side too.
 
 Watch `roadrunner_listener:info/1` to see which bound is working:
 `rejected` counts connections turned away at `max_clients`, `throttled`
@@ -820,8 +829,8 @@ Give the expensive route a ceiling of its own instead, in its map form:
 ```erlang
 routes => [
     #{
-        path => ~"/parse",
-        handler => parse_handler,
+        path => ~"/api/import",
+        handler => import_handler,
         max_content_length => 1_048_576,
         max_concurrent_requests => 16
     },
@@ -830,7 +839,7 @@ routes => [
 ]
 ```
 
-At most 16 requests to `/parse` run at once; the others are not counted
+At most 16 requests to `/api/import` run at once; the others are not counted
 against it. Size it from the memory you can give the route:
 
     max_concurrent_requests × (max_content_length + what the handler builds)
