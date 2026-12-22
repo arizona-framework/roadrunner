@@ -401,6 +401,60 @@ acceptor pool's design.
 
 **Scope:** medium.
 
+### A drain that reaches a connection before its handoff — small
+
+**What:** an acceptor hands a new socket to its connection process with
+`controlling_process`. A drain broadcast can reach the connection in the
+microseconds before that call, and the handoff can then fail, so the
+acceptor exits and takes the listener with it. A connection told to
+drain before it owns its socket should wait for the handoff first.
+
+**Why deferred:** found by reading the code, not reproduced; the window
+is a few microseconds at a drain's start.
+
+**Scope:** small.
+
+### Routes and route rate limits scoped to one listener run — medium
+
+**What:** a listener publishes its routes and their `rate_limit` stores
+under its name, so a connection that outlives its listener reaches a
+restarted listener's state through that name. Scoping both to the run
+that accepted the connection would let each connection keep its own
+run's routes until it closes, with nothing shared across restarts.
+
+**Why deferred:** today's behaviour is defined and documented (old
+connections use the new run's routes, or are refused when it has none);
+the change touches how every request finds its routes.
+
+**Scope:** medium.
+
+### A free rate-limit check once its listener is gone — medium
+
+**What:** a `rate_limit` check guards its ETS calls with a `try`, so a
+connection that outlives its listener is refused with `503` instead of
+crashing. A process that inherits the store at the stop (an ETS heir)
+would let the check read it with no guard at all. Before that, it has
+to cover HTTP/3 with `graceful_drain => false`, drain registrations that
+keep old tables alive, a stream worker that outlives its connection,
+and an heir killed with the store.
+
+**Why deferred:** the guard covers only the two ETS calls and costs a
+few nanoseconds a check; the heir only removes it.
+
+**Scope:** medium.
+
+### Cheaper decoding of tiny request body chunks — small
+
+**What:** a chunked request body costs about 0.7 µs to decode for each
+chunk, whatever its size, so a client sending one-byte chunks keeps a
+connection busy for little data. Decoding runs of small chunks in one
+pass would cut that.
+
+**Why deferred:** `max_content_length` and the body read timeout already
+bound such a client.
+
+**Scope:** small.
+
 ## Per-route framework knobs the map shape unlocks
 
 The map-shape route entry (`#{path => ..., handler => ..., state =>
