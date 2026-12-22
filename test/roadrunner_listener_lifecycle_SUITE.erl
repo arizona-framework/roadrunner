@@ -17,8 +17,13 @@ and a drained listener stays down until started again.
     normal_exit_of_a_linked_process_is_ignored/1,
     drained_listener_stays_down/1,
     drained_listener_starts_again/1,
-    draining_listener_answers_calls/1
+    draining_listener_answers_calls/1,
+    stopped_listener_tells_its_registry/1,
+    drained_listener_tells_its_registry_once/1,
+    stop_erases_routes_before_the_quic_pool_goes/1
 ]).
+%% Started by the QUIC pool in `stop_erases_routes_before_the_quic_pool_goes`.
+-export([start_order_probe/2, order_probe/3]).
 
 suite() ->
     [{timetrap, {seconds, 30}}].
@@ -31,7 +36,10 @@ all() ->
         normal_exit_of_a_linked_process_is_ignored,
         drained_listener_stays_down,
         drained_listener_starts_again,
-        draining_listener_answers_calls
+        draining_listener_answers_calls,
+        stopped_listener_tells_its_registry,
+        drained_listener_tells_its_registry_once,
+        stop_erases_routes_before_the_quic_pool_goes
     ].
 
 init_per_suite(Config) ->
@@ -134,6 +142,63 @@ draining_listener_answers_calls(_Config) ->
     ?assertEqual(undefined, whereis(lifecycle_draining)),
     ok = gen_tcp:close(Sock).
 
+stopped_listener_tells_its_registry(_Config) ->
+    %% A process in the drain registry hears of a stop as of a drain, the
+    %% stop's moment as the deadline: no one waits for it.
+    {ok, _} = roadrunner:start_listener(lifecycle_told, opts(0)),
+    ok = roadrunner_listener:register_for_drain(lifecycle_told, self()),
+    Before = erlang:monotonic_time(millisecond),
+    ok = roadrunner:stop_listener(lifecycle_told),
+    receive
+        {roadrunner_drain, Deadline} ->
+            ?assert(Deadline >= Before),
+            ?assert(Deadline =< erlang:monotonic_time(millisecond))
+    after 0 -> ct:fail(not_told)
+    end.
+
+drained_listener_tells_its_registry_once(_Config) ->
+    %% A drain tells the registry as it begins; the listener's exit at its
+    %% end tells no one again.
+    {ok, _} = roadrunner:start_listener(lifecycle_once, opts(0)),
+    ok = roadrunner_listener:register_for_drain(lifecycle_once, self()),
+    ?assertEqual({ok, drained}, roadrunner_listener:drain(lifecycle_once, 1000)),
+    receive
+        {roadrunner_drain, _} -> ok
+    after 0 -> ct:fail(not_told)
+    end,
+    receive
+        {roadrunner_drain, _} = Again -> ct:fail({told_again, Again})
+    after 0 -> ok
+    end,
+    ok = roadrunner:stop_listener(lifecycle_once).
+
+stop_erases_routes_before_the_quic_pool_goes(_Config) ->
+    %% The published terms go before the QUIC pool: should the pool hold the
+    %% stop past the listener's shutdown timeout under `roadrunner_sup`,
+    %% nothing is left published. A child added to the pool reports what is
+    %% published as the pool stops it.
+    {ok, _} = application:ensure_all_started(ssl),
+    {ok, Pid} = roadrunner:start_listener(lifecycle_order, #{
+        port => 0,
+        protocols => [http3],
+        tls => roadrunner_test_certs:server_opts(),
+        routes => [
+            #{path => ~"/", handler => roadrunner_h3_test_handler, rate_limit => #{rate => 1000}}
+        ]
+    }),
+    ?assertEqual(2, length(published(lifecycle_order))),
+    {ok, _} = supervisor:start_child(quic_pool(Pid), #{
+        id => order_probe,
+        start => {?MODULE, start_order_probe, [self(), lifecycle_order]},
+        restart => temporary,
+        shutdown => 1000
+    }),
+    ok = roadrunner:stop_listener(lifecycle_order),
+    receive
+        {published_as_the_pool_stops, Published} -> ?assertEqual([], Published)
+    after 0 -> ct:fail(no_report)
+    end.
+
 %% --- helpers ---
 
 wait_for_draining(Name) ->
@@ -164,4 +229,28 @@ acceptor_label(Pid) ->
     case proc_lib:get_label(Pid) of
         {roadrunner_acceptor, _, _} -> true;
         _ -> false
+    end.
+
+%% The QUIC pool a listener links to.
+quic_pool(ListenerPid) ->
+    {links, Links} = process_info(ListenerPid, links),
+    [Pool] = [
+        P
+     || P <- Links,
+        is_pid(P),
+        proc_lib:translate_initial_call(P) =:= {supervisor, roadrunner_quic_listener_sup, 1}
+    ],
+    Pool.
+
+%% A child of the QUIC pool that tells `Case` what of `Name` is still
+%% published when the pool stops it.
+start_order_probe(Case, Name) ->
+    proc_lib:start_link(?MODULE, order_probe, [self(), Case, Name]).
+
+order_probe(Parent, Case, Name) ->
+    _ = process_flag(trap_exit, true),
+    ok = proc_lib:init_ack(Parent, {ok, self()}),
+    receive
+        {'EXIT', Parent, _Reason} ->
+            Case ! {published_as_the_pool_stops, published(Name)}
     end.

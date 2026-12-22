@@ -738,6 +738,17 @@ route_body_cap_test() ->
             [{~":method", ~"POST"}, {~":path", ~"/up"}],
             8
         )
+    ),
+    %% Routes gone with their listener: the listener's cap, as the stream
+    %% worker refuses the request anyway.
+    ?assertEqual(8, Cap([{~":method", ~"POST"}, {~":path", ~"/up"}])).
+
+resolve_handler_after_the_listener_is_gone_test() ->
+    ?assertEqual(
+        listener_gone,
+        roadrunner_conn:resolve_handler({router, resolve_gone}, #{
+            method => ~"GET", target => ~"/"
+        })
     ).
 
 dummy_req() ->

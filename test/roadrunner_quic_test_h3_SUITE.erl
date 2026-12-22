@@ -139,7 +139,7 @@ ephemeral_pool_port_is_not_shared(_Config) ->
     Shared = [
         Port
      || _ <- lists:seq(1, 300),
-        {Port, Probe} <- [roadrunner_listener:resolve_quic_port(0, 8, #{})],
+        {ok, Port, Probe} <- [roadrunner_listener:resolve_quic_port(0, 8, #{})],
         ok =:= gen_udp:close(Probe),
         sets:is_element(Port, HeldPorts)
     ],

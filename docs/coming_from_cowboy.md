@@ -110,6 +110,11 @@ Notable differences:
   `applications` list so releases include it
 - To stop gracefully, `roadrunner_listener:drain/2` stops accepting, lets open
   requests finish up to a deadline, then stops the listener
+- With the default `graceful_drain`, `roadrunner:stop_listener/1` tells the
+  open connections to wind down, as a drain does, and returns without
+  waiting for them, and `roadrunner_listener:drain/2` with a timeout of `0`
+  ends the ones still open at once; HTTP/3 connections close with the
+  listener's QUIC sockets
 - Every option is listed in `t:roadrunner_listener:opts/0`
 
 ## Routing
@@ -412,9 +417,9 @@ handle_info(_Msg, _Push, State) ->
 
 The status and headers go out when the loop starts. Keep a catch-all clause:
 Roadrunner also sends `{roadrunner_disconnect, Reason}` when the client goes
-away and `{roadrunner_drain, Deadline}` when the listener drains, so a
-long-lived response can end cleanly. `roadrunner_sse` builds Server-Sent
-Events frames for `Push`.
+away and `{roadrunner_drain, Deadline}` when the listener drains or stops (with
+the default `graceful_drain`), so a long-lived response can end cleanly.
+`roadrunner_sse` builds Server-Sent Events frames for `Push`.
 
 ### Sending files
 
@@ -616,7 +621,8 @@ Notable differences:
   and the rest override the listener's `ws` options for this session
 - `permessage-deflate` is off by default, as in Cowboy; set `compress` to
   `true`, or to a map of zlib settings, to accept a client's offer
-- An optional `handle_drain/2` callback runs when the listener drains
+- An optional `handle_drain/2` callback runs when the listener drains or
+  stops (with the default `graceful_drain`)
 - The upgrade runs over HTTP/1.1
 
 ## Static files

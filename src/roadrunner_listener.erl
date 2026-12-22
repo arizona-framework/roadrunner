@@ -86,6 +86,9 @@ to the handler.
 """.
 -type body_buffering() :: auto | manual.
 
+%% The HTTP/3 certificate (DER), its chain and its private key.
+-type quic_cert() :: {binary(), [binary()], public_key:private_key()}.
+
 -doc """
 A timeout in milliseconds, up to `16#FFFFFFFF` (about 49 days), the
 longest a `receive` waits.
@@ -662,8 +665,9 @@ Optional middleware and timing knobs (durations in milliseconds):
   request slots stay counted until the listener restarts; asking for
   both is a configuration conflict.
 - `graceful_drain`: opt out of the per-conn drain registry
-  (`true` default; `false` trades drain notification for a little
-  less per-conn work on short-lived workloads).
+  (`true` default; `false` trades the notice `drain/2` and `stop/1`
+  send each conn for a little less per-conn work on short-lived
+  workloads).
 - `proxy_protocol`: `true` reads and strips the PROXY protocol header
   (HAProxy v1 / v2) an L4 balancer prepends, so `roadrunner_req:peer/1`
   is the real client. On TLS listeners the header is read before the
@@ -1490,13 +1494,46 @@ start_link(Name, Opts) when is_atom(Name), is_map(Opts) ->
     gen_server:start_link({local, Name}, ?MODULE, Opts, []).
 
 -doc """
-Stop a listener and release its port. In-flight conns are not waited on.
+Stop a listener and release its port, without waiting for its connections.
 
-An HTTP/2 connection lives on until it closes, as it does whenever its
-listener goes without draining it. In queue mode (`overload_mode`), as
-the listener goes, each request it had parked takes a slot if one is free
-and is refused otherwise, and from then on a request over the ceiling is
-refused instead of parked.
+With `graceful_drain` on (the default), the open connections wind down
+as on `drain/2`, but none is waited on or killed. An HTTP/1.1 connection
+closes once it has answered the requests it already read, and at once
+when it has none (idle, or still receiving one, which gets no answer).
+An HTTP/2 connection sends GOAWAY and closes once its running handlers
+finish. A `{loop, ...}` handler sees `{roadrunner_drain, Deadline}` in
+`handle_info/3`, and a WebSocket handler can wind down in
+`handle_drain/2`, the moment of the stop as the deadline; one that
+ignores it runs on. HTTP/3 connections close with the listener's QUIC
+sockets, so a loop handler still running on one gets
+`{roadrunner_disconnect, conn_down}` and ends, not always after the
+drain message. A listener's exit for any other reason (a crash its
+supervisor restarts it from, a supervisor shutdown) tells its
+connections the same way, unless it is killed outright (`exit(Pid,
+kill)`): that runs no cleanup and tells none, and its routes stay
+published until a later start under its name gets as far as its own
+routes (one that fails before then, on a bad option or route, leaves
+them).
+
+A connection can still read a request once its listener is gone: one sent
+before the connection heard of the stop, or any on a `graceful_drain =>
+false` listener, which keeps no registry to tell its connections by. Such
+a request is refused before any handler runs if it needs the listener's
+routes or `rate_limit`: `503` and a close on HTTP/1.1, `REFUSED_STREAM`
+(safe to retry, RFC 9113 §8.7) and a GOAWAY on HTTP/2. An HTTP/2 request
+whose body was still arriving at the stop is refused this way once its
+body is in. One that needs neither (a single handler and no `rate_limit`)
+is served. After a restart under the same name, the old run's own
+`rate_limit` still refuses such a request as above, its buckets gone with
+that run. Without one, a request that needs the routes goes through the
+new run's routes, and spends from their `rate_limit`s, found by that
+name, or is refused as above when the new run has none; one on a single
+handler keeps being served by it. The new run's own `rate_limit` applies
+to neither.
+
+In queue mode (`overload_mode`), as the listener goes, each request it had
+parked takes a slot if one is free and is refused otherwise, and from then
+on a request over the ceiling is refused instead of parked.
 """.
 -spec stop(Name :: atom()) -> ok.
 stop(Name) ->
@@ -1512,8 +1549,8 @@ a handler that traps exits (a WebSocket session does, if its handler
 turns `trap_exit` on) cannot turn into a message and outlive. A
 `graceful_drain => false` listener keeps no registry of its conns, so it
 neither tells nor kills them: the HTTP/1.1 and HTTP/2 ones still open at
-the deadline outlive it, as after `stop/1`; HTTP/3 ones close with its
-QUIC connections.
+the deadline outlive it, and their requests are handled as after
+`stop/1`; HTTP/3 ones close with its QUIC connections.
 
 A process added with `register_for_drain/2` gets the same message, and,
 when the drain runs out with conns still open, the same kill, whatever
@@ -1521,7 +1558,8 @@ the listener's `graceful_drain`. The drain does not wait for it, though:
 it ends as soon as the conns are gone, and a drain that ends that way
 kills no such process.
 
-An idle HTTP/1.1 conn closes, and an HTTP/2 or HTTP/3 conn sends GOAWAY,
+An idle HTTP/1.1 conn closes, as does one still receiving a request,
+which gets no answer, and an HTTP/2 or HTTP/3 conn sends GOAWAY,
 refuses new requests and closes once its in-flight requests finish. On
 HTTP/2 the close takes two steps (RFC 9113 §6.8): a first GOAWAY that
 refuses nothing and a PING, then, once the client answers the PING (or
@@ -1540,8 +1578,8 @@ a `{loop, ...}` handler sees it in `handle_info/3` (see
 
 Returns `{ok, drained}` when the counter reached zero before the
 deadline, or `{timeout, Remaining}` with the count that was still
-alive when the timeout fired (those processes are torn down before
-returning).
+alive when the timeout fired (with `graceful_drain` on, those processes
+are torn down before returning).
 
 While it drains, the listener still answers calls: `status/1` returns
 `draining`, `info/1` counts the connections still open, and another
@@ -1580,9 +1618,10 @@ notify_drain(Name, Deadline) when is_atom(Name), is_integer(Deadline) ->
     gen_server:call(Name, {notify_drain, Deadline}).
 
 -doc """
-Register `Pid` in the listener's drain registry so `drain/2` and
-`notify_drain/2` reach it with `{roadrunner_drain, Deadline}`. The
-connection processes register themselves; this is for a process that
+Register `Pid` in the listener's drain registry so `drain/2`,
+`notify_drain/2` and `stop/1` reach it with `{roadrunner_drain, Deadline}`.
+Connections are registered as they start, unless `graceful_drain =>
+false`; this is for a process that
 lives outside the conn lifecycle (a long-lived worker, say) and wants
 the same notification. Exits with `noproc` when no listener by that
 name is running.
@@ -1756,9 +1795,15 @@ init(#{port := Port} = Opts) ->
     ok = ensure_ssl_started(Opts),
     ListenerName = listener_name(),
     ProtoOpts = build_proto_opts(Opts, ListenerName),
+    %% Checked, its timer armed, before anything is published: a start that
+    %% fails on it leaves no routes behind.
+    Reconciliation = setup_reconciliation(Opts),
+    #proto_opts{protocols = Protocols} = ProtoOpts,
+    %% Read before anything is published too: a certificate that cannot
+    %% be loaded raises here, leaving no routes behind.
+    QuicCert = quic_cert(Protocols, Opts),
     {RouteBuckets, RouteKeepers, RouteCeilings} = publish_routes(ListenerName, Opts, ProtoOpts),
     proc_lib:set_label({roadrunner_listener, ListenerName, Port}),
-    #proto_opts{protocols = Protocols} = ProtoOpts,
     %% TCP (`http1`/`http2`) and QUIC (`http3`) are independent
     %% transports that co-listen on the same port number. Bring up
     %% whichever the `protocols` list selects; an `http3`-only listener
@@ -1767,9 +1812,8 @@ init(#{port := Port} = Opts) ->
     case start_tcp(Port, Opts, Protocols, ProtoOpts) of
         {ok, LSockets} ->
             UnixFile = unix_socket_file(Opts),
-            case start_quic(Port, Opts, Protocols, ProtoOpts, QuicAcceptGate) of
+            case start_quic(Port, QuicCert, Opts, ProtoOpts, QuicAcceptGate) of
                 {ok, QuicListener} ->
-                    Reconciliation = setup_reconciliation(Opts),
                     ok = setup_rate_limit_sweep(ProtoOpts),
                     {ok, #state{
                         listen_sockets = LSockets,
@@ -1994,6 +2038,17 @@ probe_bind(Probe, Family, Ip, Port, Opts) ->
         socket:bind(Probe, #{family => Family, addr => Ip, port => Port})
     end.
 
+%% The HTTP/3 certificate, chain and key, when the listener serves HTTP/3.
+-spec quic_cert([protocol(), ...], opts()) -> quic_cert() | undefined.
+quic_cert(Protocols, Opts) ->
+    case lists:member(http3, Protocols) of
+        false ->
+            undefined;
+        true ->
+            #{tls := UserTlsOpts} = Opts,
+            quic_cert_key(UserTlsOpts)
+    end.
+
 %% Start the native QUIC listener pool roadrunner owns when `http3` is
 %% requested. `roadrunner_quic_listener_sup` is a self-contained supervisor
 %% (no OTP application to boot; `crypto` + `ssl` are already up as roadrunner's
@@ -2004,60 +2059,57 @@ probe_bind(Probe, Family, Ip, Port, Opts) ->
 %% validated to require `tls`, the `tls` opt is always present here.
 -spec start_quic(
     inet:port_number(),
+    quic_cert() | undefined,
     opts(),
-    [protocol(), ...],
     roadrunner_conn:proto_opts(),
     roadrunner_quic_listener:accept_gate()
 ) -> {ok, pid() | undefined} | {error, term()}.
-start_quic(Port, Opts, Protocols, ProtoOpts, AcceptGate) ->
-    case lists:member(http3, Protocols) of
-        false ->
-            {ok, undefined};
-        true ->
-            #{tls := UserTlsOpts} = Opts,
-            {Cert, CertChain, Key} = quic_cert_key(UserTlsOpts),
-            Handler = fun(ConnPid) -> roadrunner_conn_loop_http3:start(ConnPid, ProtoOpts) end,
-            %% Start a POOL of reuseport listeners (the native pool sup enables
-            %% SO_REUSEPORT when there is more than one listener and shares one
-            %% connection registry across them) so inbound demux parallelizes
-            %% across cores rather than funnelling through one listener process.
-            %% `roadrunner_quic_listener_sup:start_link` links the pool supervisor to
-            %% this gen_server for shared fate; an `init`-time bind failure
-            %% comes back as `{error, _}` from the synchronous start (so
-            %% `init/1` can still close the already-opened TCP socket).
-            %% A reuseport pool needs a CONCRETE port: binding port 0 on
-            %% each listener would hand out a different ephemeral port. So
-            %% when asked for an ephemeral port, hold a reuseport probe
-            %% socket to pin a free port, start the pool on it, then drop
-            %% the probe (the pool listeners keep the port via reuseport).
-            #proto_opts{
-                http3_listeners = Listeners,
-                http3_max_streams_bidi = MaxStreamsBidi,
-                keep_alive_timeout = KeepAliveTimeout
-            } = ProtoOpts,
-            {QuicPort, Probe} = resolve_quic_port(Port, Listeners, Opts),
-            PoolOpts = #{
-                cert => Cert,
-                key => Key,
-                cert_chain => CertChain,
-                alpn => [~"h3"],
-                max_streams_bidi => MaxStreamsBidi,
-                %% As on HTTP/2, at least 1 s: 0 means "no keep-alive wait" on
-                %% HTTP/1.1, but a QUIC max_idle_timeout of 0 means no limit.
-                max_idle_timeout => max(KeepAliveTimeout, ?MIN_QUIC_IDLE_TIMEOUT),
-                connection_handler => Handler,
-                pool_size => Listeners - 1,
-                %% In manual body mode a request stream's credit is granted
-                %% as its handler reads the body, not as the body arrives.
-                stream_credit => stream_credit(ProtoOpts),
-                accept_gate => AcceptGate
-            },
-            %% Bind the QUIC pool like the TCP socket when `ip` and
-            %% `ipv6_v6only` are set, so an h3 listener honors them too.
-            PoolOptsIp = maps:merge(PoolOpts, maps:with([ip, ipv6_v6only], Opts)),
-            Res = start_quic_pool(QuicPort, with_quic_secret(Opts, PoolOptsIp)),
-            ok = close_quic_probe(Probe),
-            Res
+start_quic(_Port, undefined, _Opts, _ProtoOpts, _AcceptGate) ->
+    {ok, undefined};
+start_quic(Port, {Cert, CertChain, Key}, Opts, ProtoOpts, AcceptGate) ->
+    Handler = fun(ConnPid) -> roadrunner_conn_loop_http3:start(ConnPid, ProtoOpts) end,
+    %% Start a POOL of reuseport listeners (the native pool sup enables
+    %% SO_REUSEPORT when there is more than one listener and shares one
+    %% connection registry across them) so inbound demux parallelizes
+    %% across cores rather than funnelling through one listener process.
+    %% `roadrunner_quic_listener_sup:start_link` links the pool supervisor to
+    %% this gen_server for shared fate; an `init`-time bind failure
+    %% comes back as `{error, _}` from the synchronous start (so
+    %% `init/1` can still close the already-opened TCP socket).
+    %% A reuseport pool needs a CONCRETE port: binding port 0 on
+    %% each listener would hand out a different ephemeral port. So
+    %% when asked for an ephemeral port, hold a reuseport probe
+    %% socket to pin a free port, start the pool on it, then drop
+    %% the probe (the pool listeners keep the port via reuseport).
+    #proto_opts{
+        http3_listeners = Listeners,
+        http3_max_streams_bidi = MaxStreamsBidi,
+        keep_alive_timeout = KeepAliveTimeout
+    } = ProtoOpts,
+    maybe
+        {ok, QuicPort, Probe} ?= resolve_quic_port(Port, Listeners, Opts),
+        PoolOpts = #{
+            cert => Cert,
+            key => Key,
+            cert_chain => CertChain,
+            alpn => [~"h3"],
+            max_streams_bidi => MaxStreamsBidi,
+            %% As on HTTP/2, at least 1 s: 0 means "no keep-alive wait" on
+            %% HTTP/1.1, but a QUIC max_idle_timeout of 0 means no limit.
+            max_idle_timeout => max(KeepAliveTimeout, ?MIN_QUIC_IDLE_TIMEOUT),
+            connection_handler => Handler,
+            pool_size => Listeners - 1,
+            %% In manual body mode a request stream's credit is granted
+            %% as its handler reads the body, not as the body arrives.
+            stream_credit => stream_credit(ProtoOpts),
+            accept_gate => AcceptGate
+        },
+        %% Bind the QUIC pool like the TCP socket when `ip` and
+        %% `ipv6_v6only` are set, so an h3 listener honors them too.
+        PoolOptsIp = maps:merge(PoolOpts, maps:with([ip, ipv6_v6only], Opts)),
+        Res = start_quic_pool(QuicPort, with_quic_secret(Opts, PoolOptsIp)),
+        ok = close_quic_probe(Probe),
+        Res
     end.
 
 %% The `{http3, #{secret := _}}` secret (validated with the rest of the
@@ -2097,19 +2149,23 @@ start_quic_pool(Port, PoolOpts) ->
 %% given a port another reuseport socket holds, so two pools could share
 %% one port; a plain socket is never given a port in use. Should another
 %% socket take the port between the two binds, the probe's bind fails and
-%% the listener does not start, rather than sharing it.
+%% the listener does not start, rather than sharing it. A bind that fails
+%% (that race, or an `ip` the host does not have) comes back as an error,
+%% so the start takes down the routes it published.
 -doc false.
 -spec resolve_quic_port(inet:port_number(), pos_integer(), opts()) ->
-    {inet:port_number(), gen_udp:socket() | undefined}.
+    {ok, inet:port_number(), gen_udp:socket() | undefined} | {error, inet:posix()}.
 resolve_quic_port(0, Listeners, Opts) when Listeners > 1 ->
     IpOpts = bind_opts(Opts, []),
-    {ok, Picker} = gen_udp:open(0, IpOpts),
-    {ok, Port} = inet:port(Picker),
-    ok = gen_udp:close(Picker),
-    {ok, Probe} = gen_udp:open(Port, [{reuseport, true} | IpOpts]),
-    {Port, Probe};
+    maybe
+        {ok, Picker} ?= gen_udp:open(0, IpOpts),
+        {ok, Port} = inet:port(Picker),
+        ok = gen_udp:close(Picker),
+        {ok, Probe} ?= gen_udp:open(Port, [{reuseport, true} | IpOpts]),
+        {ok, Port, Probe}
+    end;
 resolve_quic_port(Port, _Listeners, _Opts) ->
-    {Port, undefined}.
+    {ok, Port, undefined}.
 
 -spec close_quic_probe(gen_udp:socket() | undefined) -> ok.
 close_quic_probe(undefined) -> ok;
@@ -2202,8 +2258,7 @@ remove_unix_socket(undefined) ->
 %% may bundle the chain, e.g. a Let's Encrypt `fullchain.pem`), and
 %% OTP's modern `{certs_keys, [...]}` form — so a TLS config that works
 %% on the TCP listener also works on h3.
--spec quic_cert_key([ssl:tls_server_option()]) ->
-    {binary(), [binary()], public_key:private_key()}.
+-spec quic_cert_key([ssl:tls_server_option()]) -> quic_cert().
 quic_cert_key(TlsOpts) ->
     Source = certs_keys_source(TlsOpts),
     [Leaf | Chain] = cert_chain(Source),
@@ -2332,7 +2387,11 @@ publish_routes(ListenerName, #{routes := Routes} = Opts, ProtoOpts) when is_list
         end,
     persistent_term:put({roadrunner_routes, ListenerName}, Compiled),
     {RouteBuckets, Keepers, [Key || {Key, _Max, _Mode} <- Specs]};
-publish_routes(_ListenerName, _Opts, _ProtoOpts) ->
+publish_routes(ListenerName, _Opts, _ProtoOpts) ->
+    %% A run killed before this one, which ran no cleanup, may have left its
+    %% routes and their bucket store published under the name.
+    _ = persistent_term:erase({roadrunner_routes, ListenerName}),
+    _ = persistent_term:erase({roadrunner_route_rate_limit, ListenerName}),
     {undefined, #{}, []}.
 
 %% The routes' ceilings, with a queue's `timeout` defaulting to the
@@ -3000,21 +3059,31 @@ graceful_drain(Opts) ->
 %% The options the listen sockets and the acceptors are made from, checked
 %% before the listener publishes anything, since they are read only once
 %% the routes are up: `port`, `ip`, `tls`, `num_acceptors`,
-%% `num_listen_sockets` and `socket_backlog`.
+%% `num_listen_sockets`, `socket_backlog`, `send_timeout`,
+%% `max_unsent_bytes` and `kernel_recv_buffer`. The last three are checked
+%% by the functions that read them as the sockets open, which raise on a
+%% bad value; on a listener without TCP this is their only check.
 -spec validate_socket_opts(unchecked_opts()) -> ok.
 validate_socket_opts(Opts) ->
-    maybe
-        ok ?= valid_socket_opt(port, Opts, fun is_port_number/1),
-        ok ?= valid_socket_opt(ip, Opts, fun is_socket_address/1),
-        ok ?= valid_socket_opt(tls, Opts, fun is_list/1),
-        ok ?= valid_socket_opt(num_acceptors, Opts, fun is_pos_integer/1),
-        ok ?= valid_socket_opt(num_listen_sockets, Opts, fun is_auto_or_pos_integer/1),
-        ok ?= valid_socket_opt(socket_backlog, Opts, fun is_pos_integer/1),
-        ok ?= unix_socket_port(Opts)
-    else
-        {conflict, Port} -> error({listener_opt_conflict, port, Port, unix_socket_needs_port_0});
-        {Key, Bad} -> error({invalid_listener_opt, Key, Bad})
-    end.
+    ok =
+        maybe
+            ok ?= valid_socket_opt(port, Opts, fun is_port_number/1),
+            ok ?= valid_socket_opt(ip, Opts, fun is_socket_address/1),
+            ok ?= valid_socket_opt(tls, Opts, fun is_list/1),
+            ok ?= valid_socket_opt(num_acceptors, Opts, fun is_pos_integer/1),
+            ok ?= valid_socket_opt(num_listen_sockets, Opts, fun is_auto_or_pos_integer/1),
+            ok ?= valid_socket_opt(socket_backlog, Opts, fun is_pos_integer/1),
+            ok ?= unix_socket_port(Opts)
+        else
+            {conflict, Port} ->
+                error({listener_opt_conflict, port, Port, unix_socket_needs_port_0});
+            {Key, Bad} ->
+                error({invalid_listener_opt, Key, Bad})
+        end,
+    _ = send_timeout(Opts),
+    _ = max_unsent_bytes(Opts),
+    _ = kernel_recv_buffer(Opts, []),
+    ok.
 
 %% A Unix domain socket has no port: `gen_tcp` binds one only with port 0.
 -spec unix_socket_port(unchecked_opts()) -> ok | {conflict, pos_integer()}.
@@ -3123,17 +3192,17 @@ build_proto_opts(Opts, ListenerName) ->
     RequestsCounter = atomics:new(1, [{signed, false}]),
     RejectedCounter = atomics:new(1, [{signed, false}]),
     MaxClients = int_opt(max_clients, Opts, ?DEFAULT_MAX_CLIENTS, 1),
-    %% Per-listener drain registry: every conn inserts its own pid as it
-    %% starts and deletes it on exit, which is how `drain/2` and
-    %% `notify_drain/2` find the processes to notify. A `write_concurrency`
-    %% set owned by this process (it dies with the listener), so a join is
-    %% a lock-free insert rather than a call into a registry process: 512
+    %% Per-listener drain registry: every conn is inserted as it starts (by
+    %% its acceptor on HTTP/1.1 and HTTP/2, by itself on HTTP/3) and deletes
+    %% itself on exit, which is how `drain/2`, `notify_drain/2` and
+    %% `terminate/2` find the processes to notify. A `write_concurrency` set
+    %% owned by this process (it dies with the listener), so a join is a
+    %% lock-free insert rather than a call into a registry process: 512
     %% simultaneous connection starts queued 3-4 ms behind the single `pg`
     %% scope this replaces. The by-name entry points (`notify_drain/2`,
-    %% `register_for_drain/2`) go through this process
-    %% instead of a shared pointer: they are rare, and a call to a stopped
-    %% listener fails as `noproc` rather than reaching a table that died
-    %% with it.
+    %% `register_for_drain/2`) go through this process instead of a shared
+    %% pointer: they are rare, and a call to a stopped listener fails as
+    %% `noproc` rather than reaching a table that died with it.
     DrainTable = ets:new(roadrunner_drain, [set, public, {write_concurrency, true}]),
     %% `inflight_counter` is the live in-flight-request gauge (h2/h3 stream
     %% workers acquire before spawn, release on `DOWN`), same lock-free
@@ -4295,11 +4364,13 @@ finish_drain(Reply, #state{quic_listener = QuicListener, drain = #{waiters := Wa
     _ = [gen_server:reply(From, Reply) || From <- Waiters],
     {stop, normal, State#state{quic_listener = undefined, phase = stopped, drain = undefined}}.
 
-%% Best-effort broadcast to in-flight conns. Loop / SSE / WebSocket
-%% handlers can pattern-match on `{roadrunner_drain, Deadline}` in
-%% `handle_info/3` (an HTTP/2 or HTTP/3 conn passes it on to its stream
-%% workers); non-loop HTTP/1.1 conns ignore the message and fall through
-%% to the mailbox check at the next keep-alive boundary.
+%% Best-effort broadcast to in-flight conns. Loop / SSE handlers can
+%% pattern-match on `{roadrunner_drain, Deadline}` in `handle_info/3` (an
+%% HTTP/2 or HTTP/3 conn passes it on to its stream workers), and a
+%% WebSocket session hands it to its handler's `handle_drain/2`. An
+%% HTTP/1.1 conn that is idle or still reading a request closes at once;
+%% one running a non-loop handler sees it at the next keep-alive boundary,
+%% or at once, as `{error, drained}`, from a `manual` body read.
 -spec notify_conns(ets:table(), integer()) -> ok.
 notify_conns(Table, Deadline) ->
     _ = [Pid ! {roadrunner_drain, Deadline} || {Pid, _Cell} <- ets:tab2list(Table)],
@@ -4477,18 +4548,22 @@ reclaim_request_slots(Cell, #proto_opts{
 -doc false.
 -spec terminate(term(), #state{}) -> ok.
 terminate(_Reason, #state{
+    phase = Phase,
     listen_sockets = LSockets,
     unix_socket_file = UnixFile,
     quic_listener = QuicListener,
-    proto_opts = ProtoOpts,
+    proto_opts = #proto_opts{drain_table = Table} = ProtoOpts,
     route_keepers = RouteKeepers,
     route_stopping = RouteStopping
 }) ->
-    %% `drain/2` already closed the TCP sockets on its way out
+    %% No new connections, then the open ones are told to wind down, in the
+    %% order a drain takes, but not waited on: each would otherwise go on
+    %% serving without the routes, limits and registry that go with this
+    %% process. `drain/2` already closed the TCP sockets on its way out
     %% (`closed`), and an HTTP/3-only listener never had one (`none`).
-    %% Closed first, so no connection comes in while the rest stops.
     ok = close_tcp(LSockets, UnixFile),
-    erase_routes(ProtoOpts),
+    ok = tell_conns_of_stop(Phase, Table),
+    ok = erase_routes(ProtoOpts),
     Loops = watch_http3_loops(QuicListener, ProtoOpts),
     ok = stop_quic(QuicListener),
     ok = await_http3_loops(Loops),
@@ -4500,11 +4575,20 @@ terminate(_Reason, #state{
     _ = [exit(Pid, shutdown) || Pid := _Table <- RouteStopping],
     ok.
 
+%% A drain that ran to its end (`stopped`) told its connections as it
+%% began, and those still open then were killed.
+-spec tell_conns_of_stop(accepting | draining | stopped, ets:table()) -> ok.
+tell_conns_of_stop(stopped, _Table) ->
+    ok;
+tell_conns_of_stop(_Phase, Table) ->
+    notify_conns(Table, erlang:monotonic_time(millisecond)).
+
 %% The HTTP/3 request loops registered for drain, watched as the QUIC pool
 %% stops: each is linked to its QUIC connection and goes down with it,
 %% without its exit path, and its slots are reclaimed once it is gone
-%% (`reclaim_dead_conns/1`). Only a listener with a request ceiling has
-%% slots to give back.
+%% (`reclaim_dead_conns/1`). One told at the stop may end through its exit
+%% path first, which empties its cell or hands it to the slot keeper. Only
+%% a listener with a request ceiling has slots to give back.
 -spec watch_http3_loops(pid() | undefined, roadrunner_conn:proto_opts()) -> [reference()].
 watch_http3_loops(undefined, _ProtoOpts) ->
     [];
@@ -4522,7 +4606,8 @@ is_http3_loop({roadrunner_conn_loop_http3, _ListenerName, _Conn}) -> true;
 is_http3_loop(_Label) -> false.
 
 %% Wait for each watched loop to go down, which it does with its QUIC
-%% connection, torn down by the pool's stop through their link.
+%% connection, torn down by the pool's stop through their link, unless it
+%% ended on its own first.
 -spec await_http3_loops([reference()]) -> ok.
 await_http3_loops(Monitors) ->
     lists:foreach(
@@ -4535,8 +4620,8 @@ await_http3_loops(Monitors) ->
     ).
 
 %% One last reaper pass as the listener stops: no tick comes after it, and
-%% HTTP/2 connections that outlive the listener still admit requests
-%% against its counter. The slots of every registered conn that died
+%% connections that outlive the listener can still admit requests against
+%% its counter. The slots of every registered conn that died
 %% without its exit path (killed since the last tick, or an HTTP/3 loop
 %% gone with its QUIC connection) are given back. One that ran its exit
 %% path emptied its cell or handed it to the keeper, and each cell is
@@ -4560,7 +4645,7 @@ stop_quic(QuicPool) ->
 
 %% Stop the slot keeper, which gives back the slots it still counts as it
 %% goes (`roadrunner_overload_queue`): connections that outlive the
-%% listener still admit requests against its counter. The stop waits for
+%% listener can still admit requests against its counter. The stop waits for
 %% the keeper to finish what is in its mailbox, so it is never cut off
 %% between taking a slot and handing it on. A keeper already gone is what
 %% stopped us.

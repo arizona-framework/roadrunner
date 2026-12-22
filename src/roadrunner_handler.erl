@@ -232,14 +232,19 @@ that does not match it explicitly falls through to its catch-all clause;
 the loop still ends.
 
 When the listener drains (`roadrunner_listener:drain/2` or
-`notify_drain/2`), the handler gets `{roadrunner_drain, Deadline}`
-through this callback on every protocol, so a long-lived loop (an SSE
-stream, say) can finish on its own terms, for example by pushing a last
-event and returning `{stop, NewState}`, before the deadline closes it.
-`Deadline` is in `erlang:monotonic_time(millisecond)` units. On HTTP/2
-and HTTP/3 it arrives once per connection, even when the listener
-broadcasts again; on HTTP/1.1 each broadcast reaches the handler. A
-handler that ignores it keeps running until the deadline.
+`notify_drain/2`) or stops (`stop/1`), with `graceful_drain` on (the
+default), the handler gets `{roadrunner_drain, Deadline}` through this
+callback on every protocol, so a long-lived loop (an SSE stream, say)
+can finish on its own terms, for example by pushing a last event and
+returning `{stop, NewState}`, before the deadline closes it. `Deadline`
+is in `erlang:monotonic_time(millisecond)` units. On HTTP/2 and HTTP/3
+it arrives once per connection, even when the listener broadcasts again;
+on HTTP/1.1 each broadcast reaches the handler. A handler that ignores
+it keeps running until `drain/2` kills its connection at the deadline,
+or, after `notify_drain/2` or `stop/1`, which kill nothing, until it
+ends. On HTTP/3, `stop/1` closes the connection with the listener's QUIC
+sockets: the handler gets `{roadrunner_disconnect, conn_down}` and ends,
+not always after the drain message.
 """.
 -callback handle_info(Info :: term(), Push :: push_fun(), State :: term()) ->
     {ok, NewState :: term()} | {stop, NewState :: term()}.

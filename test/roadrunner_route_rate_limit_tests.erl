@@ -79,6 +79,16 @@ call_test() ->
         persistent_term:erase({roadrunner_route_rate_limit, route_rl_call})
     end.
 
+call_after_the_listener_is_gone_test() ->
+    %% A request routed just before its listener stopped finds no store: it
+    %% is refused rather than let through with no limit.
+    State = ?M:init(stage(~"/login", 1, 60)),
+    Next = fun(_Req) -> error(must_not_run) end,
+    ?assertMatch(
+        {{503, [{~"content-length", ~"0"}], ~""}, _},
+        ?M:call(#{listener_name => route_rl_gone, peer => {?IP, 5000}}, Next, State)
+    ).
+
 %% --- helpers ---
 
 stage(Path, Rate, Period) ->

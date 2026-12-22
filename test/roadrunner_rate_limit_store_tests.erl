@@ -29,6 +29,38 @@ refills_after_time_test() ->
     ?assertEqual({deny, 1}, ?M:rate_limit_check(Table, ?IP, 2, cap(1, 1), cost(1), 1000)),
     ?assertEqual(allow, ?M:rate_limit_check(Table, ?IP, 2, cap(1, 1), cost(1), 1500)).
 
+gone_table_test() ->
+    %% The listener owns the store: once it is gone, so is the table.
+    Table = new_table(),
+    true = ets:delete(Table),
+    ?assertEqual(
+        listener_gone, ?M:rate_limit_check(Table, ?IP, 2, cap(2, 1), cost(1), 1000)
+    ).
+
+gone_before_the_write_test() ->
+    %% The table can go between the read and the write. A table this
+    %% process can read but not write stands in for it: another process
+    %% owns it, `protected`, so the insert raises `badarg` as on a table
+    %% gone.
+    Self = self(),
+    Owner = spawn(fun() ->
+        Self ! {table, ets:new(rate_limit, [set, protected])},
+        receive
+            stop -> ok
+        end
+    end),
+    Table =
+        receive
+            {table, Created} -> Created
+        end,
+    try
+        ?assertEqual(
+            listener_gone, ?M:rate_limit_check(Table, ?IP, 2, cap(2, 1), cost(1), 1000)
+        )
+    after
+        Owner ! stop
+    end.
+
 different_ips_are_independent_test() ->
     Table = new_table(),
     IP2 = {10, 0, 0, 9},

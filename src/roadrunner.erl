@@ -26,7 +26,12 @@ cannot be opened.
 `Opts` is a `t:roadrunner_listener:opts/0` map — see that type for
 the full set of keys, per-key defaults, and tuning rationale.
 
-The supervisor restarts a listener that crashes. A listener stopped by
+The supervisor restarts a listener that crashes. With `graceful_drain` on
+(the default), the connections of the listener that crashed are told to
+wind down, as after `roadrunner_listener:stop/1`, and their clients
+reconnect to the new one. With it off, or when the listener was killed
+outright (`exit(Pid, kill)`), they are not told, and go on as after
+`stop/1` followed by a restart under the same name. A listener stopped by
 `roadrunner_listener:drain/2` stays down; calling `start_listener/2`
 again with the same name starts it fresh.
 """.
@@ -55,6 +60,8 @@ start_listener(Name, Opts) when is_atom(Name), is_map(Opts) ->
 
 -doc """
 Stop a previously started listener and remove it from the supervision tree.
+Its connections are handled as after `roadrunner_listener:stop/1`,
+without being waited on.
 
 Returns `ok` on success or `{error, not_found}` if no listener is
 registered under `Name`.
@@ -88,17 +95,18 @@ listeners() ->
 Emit the `drain_acknowledged` event for the current request, signalling
 to the `roadrunner_event_handler` that a long-running handler
 (`{loop, ...}` or WebSocket) has observed and is honoring an in-flight
-`roadrunner_listener:drain/2` broadcast. Handlers should call this from their `handle_info/3` (loop)
-or `handle_frame/2` (websocket) when they pattern-match on
-`{roadrunner_drain, _}` and decide to wind down.
+`roadrunner_listener:drain/2` (or `stop/1`) broadcast. Handlers should
+call this when they decide to wind down: from `handle_info/3` (loop) on
+`{roadrunner_drain, _}`, or from `handle_drain/2` (WebSocket).
 
-`Req` is the request map the handler received. Returns `ok`. Calling
-this when no drain is in flight is harmless (the event handler sees a
-stray event), but the documented usage is post-drain-receipt.
+`Req` is the request map the handler received (a WebSocket handler
+passes the one its upgrade came with, kept in its state). Returns `ok`.
+Calling this when no drain is in flight is harmless (the event handler
+sees a stray event), but the documented usage is post-drain-receipt.
 
 For SREs computing "how much grace did the handler use," see
-`acknowledge_drain/2` which threads the `Deadline` from the
-`{roadrunner_drain, Deadline}` message into the event.
+`acknowledge_drain/2` which threads the drain's `Deadline` into the
+event.
 """.
 -spec acknowledge_drain(roadrunner_req:request()) -> ok.
 acknowledge_drain(Req) when is_map(Req) ->
@@ -106,10 +114,11 @@ acknowledge_drain(Req) when is_map(Req) ->
 
 -doc """
 Same as `acknowledge_drain/1` but threads the drain `Deadline`
-(in milliseconds, the second element of the `{roadrunner_drain, Deadline}`
-message a handler received) into the event so the event handler
-can compute `Deadline - erlang:monotonic_time(millisecond)` for the
-remaining grace period.
+(in milliseconds: the second element of the `{roadrunner_drain, Deadline}`
+a loop handler received, or the argument `handle_drain/2` got) into the
+event so the event handler can compute
+`Deadline - erlang:monotonic_time(millisecond)` for the remaining grace
+period.
 """.
 -spec acknowledge_drain(roadrunner_req:request(), integer()) -> ok.
 acknowledge_drain(Req, Deadline) when is_map(Req), is_integer(Deadline) ->

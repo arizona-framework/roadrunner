@@ -136,6 +136,8 @@ process with its own listener, mirroring `roadrunner_http2_*_SUITE`.
     drain_reaches_loop_handler/1,
     drain_reaches_loop_worker_once/1,
     drain_reaches_workers_started_after_it/1,
+    request_refused_once_routes_are_gone/1,
+    request_refused_once_rate_limit_table_is_gone/1,
     crashed_worker_frees_its_slot/1
 ]).
 
@@ -265,6 +267,8 @@ all() ->
         drain_reaches_loop_handler,
         drain_reaches_loop_worker_once,
         drain_reaches_workers_started_after_it,
+        request_refused_once_routes_are_gone,
+        request_refused_once_rate_limit_table_is_gone,
         crashed_worker_frees_its_slot
     ].
 
@@ -291,6 +295,8 @@ init_per_testcase(Case, Config) when
     Case =:= route_body_cap_lowers;
     Case =:= route_body_cap_expect_continue;
     Case =:= route_rate_limit_refuses;
+    Case =:= request_refused_once_routes_are_gone;
+    Case =:= request_refused_once_rate_limit_table_is_gone;
     Case =:= protocols_tuple_form;
     Case =:= certfile_keyfile;
     Case =:= certs_keys_form;
@@ -2476,6 +2482,44 @@ drain_with_held_response(Config) ->
     Rejected = ll_send(Conn, request_frame(~"/"), true),
     ?assertEqual(16#10b, ll_await_reset(Conn, Rejected)),
     {Conn, StreamId}.
+
+request_refused_once_routes_are_gone(_Config) ->
+    %% An HTTP/3 connection closes with its listener's QUIC sockets, so it
+    %% finds the routes gone only while the listener stops. Erased here with
+    %% the listener up, they are gone before the stream worker runs anything:
+    %% the request is rejected retry-safe (H3_REQUEST_REJECTED, RFC 9114
+    %% §4.1.1) and the connection goes away.
+    Name = listener_name(request_refused_once_routes_are_gone),
+    {ok, _} = start_h3(Name, #{routes => [{~"/", roadrunner_h3_test_handler}]}),
+    Conn = connect(roadrunner_listener:port(Name)),
+    try
+        ?assertMatch({200, _}, status_body(get(Conn, ~"/"))),
+        true = persistent_term:erase({roadrunner_routes, Name}),
+        ?assertEqual({error, {stream_reset, 16#10b}}, get(Conn, ~"/")),
+        ?assertMatch({goaway, _}, await_goaway(Conn))
+    after
+        close(Conn),
+        roadrunner_listener:stop(Name)
+    end.
+
+request_refused_once_rate_limit_table_is_gone(_Config) ->
+    %% As above, for the table of the listener's `rate_limit` buckets, which
+    %% the connection reads before it starts a worker.
+    Name = listener_name(request_refused_once_rate_limit_table_is_gone),
+    {ok, _} = start_h3(Name, #{rate_limit => #{rate => 1000, sweep_interval => 3_600_000}}),
+    Conn = connect(roadrunner_listener:port(Name)),
+    try
+        ?assertMatch({200, _}, status_body(get(Conn, ~"/"))),
+        #{rate_limit := #{table := Table}} = roadrunner_test_proto_opts:to_map(
+            element(4, sys:get_state(whereis(Name)))
+        ),
+        true = ets:delete(Table),
+        ?assertEqual({error, {stream_reset, 16#10b}}, get(Conn, ~"/")),
+        ?assertMatch({goaway, _}, await_goaway(Conn))
+    after
+        close(Conn),
+        roadrunner_listener:stop(Name)
+    end.
 
 crashed_worker_frees_its_slot(_Config) ->
     %% A worker that crashes (a non-list header set fails its encode) gives

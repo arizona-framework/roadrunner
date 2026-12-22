@@ -2261,7 +2261,8 @@ dispatch_decoded(State, StreamId, Headers, Body, HeadersAt) ->
                 {refused, State2} ->
                     %% Per-peer rate exceeded: 429 + Retry-After sent, stream
                     %% dropped. 429 (not H3_REQUEST_REJECTED) so the client backs
-                    %% off per Retry-After instead of retrying immediately.
+                    %% off per Retry-After instead of retrying immediately. Or
+                    %% the listener's bucket store is gone: the stream reset.
                     State2;
                 ok ->
                     dispatch_with_slot(State1, StreamId, Req)
@@ -2419,6 +2420,10 @@ handle_worker_down(#h3{worker_refs = WorkerRefs, worker_pids = WorkerPids} = Sta
     case Reason of
         normal ->
             drop_stream(State1, StreamId);
+        roadrunner_listener_gone ->
+            %% It found the listener's routes gone before it ran anything
+            %% (`roadrunner_stream_worker:run/7`).
+            refuse_gone(State1, StreamId);
         _ ->
             %% A worker that died after dispatch is a genuine internal
             %% failure (e.g. a response-encoding crash) — H3_INTERNAL_ERROR.
@@ -2463,7 +2468,8 @@ throttle_stream(#h3{
 %% response and dropping the stream (the rate was exceeded). 429 (not
 %% H3_REQUEST_REJECTED) so the client honors `Retry-After` instead of retrying
 %% the request immediately. The guard being off (`undefined`) or a missing peer
-%% IP proceeds.
+%% IP proceeds. A bucket store gone with the listener rejects the request
+%% retry-safe (`refuse_gone/2`).
 -spec rate_limit_refused(#h3{}, non_neg_integer(), roadrunner_req:request()) ->
     ok | {refused, #h3{}}.
 rate_limit_refused(
@@ -2473,8 +2479,23 @@ rate_limit_refused(
         allow ->
             ok;
         {deny, RetryAfter} ->
-            {refused, retry_later(State, StreamId, 429, RetryAfter)}
+            {refused, retry_later(State, StreamId, 429, RetryAfter)};
+        listener_gone ->
+            {refused, refuse_gone(State, StreamId)}
     end.
+
+%% A request that found its listener's routes or rate-limit store gone. An
+%% HTTP/3 connection closes with its listener's QUIC sockets, so this is a
+%% request caught while the listener stops. Nothing ran: the request is
+%% rejected retry-safe (H3_REQUEST_REJECTED, RFC 9114 §4.1.1) and the
+%% connection winds down as on a drain, since its next requests would find
+%% the same. The control stream is open: a request only arrives once the
+%% connection is established.
+-spec refuse_gone(#h3{}, non_neg_integer()) -> #h3{}.
+refuse_gone(State, StreamId) ->
+    start_drain(
+        reset_and_drop(State, StreamId, ?H3_REQUEST_REJECTED), erlang:monotonic_time(millisecond)
+    ).
 
 %% A bodyless `429` (over the per-peer rate) or `503` (shed at the
 %% in-flight ceiling) with `Retry-After` as a buffered response, then the

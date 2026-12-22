@@ -83,6 +83,9 @@ end_per_testcase(linger_after_the_listener_stopped, _Config) ->
 end_per_testcase(_Case, _Config) ->
     ok = roadrunner_listener:stop(?MODULE).
 
+opts(linger_after_the_listener_stopped) ->
+    %% A connection the stop does not tell outlives its listener.
+    #{graceful_drain => false};
 opts(over_cap_upload_gets_its_413_over_tls) ->
     #{tls => roadrunner_test_certs:server_opts()};
 opts(Case) when

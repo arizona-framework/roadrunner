@@ -242,7 +242,8 @@ handle_info(_Other, _Push, State) ->
 
 Keep a catch-all clause: Roadrunner also sends the handler
 `{roadrunner_disconnect, Reason}` when the client goes away and
-`{roadrunner_drain, Deadline}` when the listener drains.
+`{roadrunner_drain, Deadline}` when the listener drains or stops (with
+`graceful_drain` on, the default).
 
 ### NDJSON
 
@@ -501,13 +502,16 @@ live counters such as `active_clients` and `requests_served`.
 ```erlang
 case roadrunner_listener:drain(my_listener, 30_000) of
     {ok, drained} -> ok;
-    {timeout, Killed} -> logger:warning("closed ~p connections at the deadline", [Killed])
+    {timeout, Left} -> logger:warning("~p connections still open at the deadline", [Left])
 end.
 ```
 
 Drain stops accepting new connections, tells open connections and long-lived
 handlers (loop and WebSocket) to finish, waits up to the deadline, closes what
-is left, and then stops the listener.
+is left, and then stops the listener. A listener with `graceful_drain => false`
+keeps no registry of its connections, so it tells none of them, and closes
+none of its HTTP/1.1 and HTTP/2 ones; HTTP/3 ones close with its QUIC
+sockets either way.
 
 ## Configuration
 
