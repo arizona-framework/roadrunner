@@ -451,11 +451,11 @@ and the session runs its frame loop **in the caller's process**, on the
 socket the caller owns, until the session ends and calls `Finish()`,
 the caller's own close path, which never returns.
 
-Returns `rejected` when the handshake check failed (426 for a
+Returns `{rejected, Status}` when the handshake check failed (426 for a
 `Sec-WebSocket-Version` other than 13, 400 otherwise) or the handler
 module cannot serve a session (not loadable, or no `handle_frame/2`:
 500), all sent before any 101 and carrying `connection: close`, so the
-caller just runs its normal close path.
+caller just runs its normal close path, reporting `Status`.
 
 `Buffered` is any bytes the conn already read past the upgrade request
 (a client that pipelines its first frame in the handshake segment).
@@ -468,15 +468,15 @@ They seed the session buffer so the first frame isn't lost.
     term(),
     handshake(),
     binary()
-) -> {upgrade, run()} | rejected.
+) -> {upgrade, run()} | {rejected, 400 | 426 | 500}.
 start(Socket, Req, Mod, State, {upgrade, UpgradeResp, Negotiated, ProtoOpts}, Buffered) ->
     upgrade(Socket, Req, Mod, State, UpgradeResp, Negotiated, Buffered, ProtoOpts);
 start(Socket, _Req, _Mod, _State, upgrade_required, _Buffered) ->
     _ = send_upgrade_required(Socket),
-    rejected;
+    {rejected, 426};
 start(Socket, _Req, _Mod, _State, bad_request, _Buffered) ->
     _ = roadrunner_conn:send_bad_request(Socket),
-    rejected.
+    {rejected, 400}.
 
 %% The listener's `ws_*` settings with the upgrade's own options laid over
 %% them (`t:roadrunner_ws_handler:upgrade_opts/0`); `headers` goes to the
@@ -565,7 +565,7 @@ send_upgrade_required(Socket) ->
     roadrunner_ws:negotiated(),
     binary(),
     roadrunner_conn:proto_opts()
-) -> {upgrade, run()} | rejected.
+) -> {upgrade, run()} | {rejected, 500}.
 upgrade(Socket, Req, Mod, State, UpgradeResp, Negotiated, Buffered, ProtoOpts) ->
     %% The handler is checked **before** the 101 goes out, so a module
     %% that cannot serve a session is answered 500 with no upgrade on the
@@ -585,7 +585,7 @@ upgrade(Socket, Req, Mod, State, UpgradeResp, Negotiated, Buffered, ProtoOpts) -
             {upgrade, fun(Finish) -> serve(Finish, Args) end};
         false ->
             _ = roadrunner_conn:send_internal_error(Socket),
-            rejected
+            {rejected, 500}
     end.
 
 %% Apply the `ws.recv_buffer` listener opt before the 101 goes out,
