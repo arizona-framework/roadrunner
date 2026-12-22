@@ -4070,3 +4070,65 @@ sys_terminate_ends_session_through_finish_test() ->
     ok = sys:terminate(Pid, shutdown),
     ok = await_normal_down(Ref, Pid),
     Sink ! stop.
+
+%% =============================================================================
+%% ends_ahead/1: whether the bytes read after a message's first fragment
+%% hold its final fragment whole.
+%% =============================================================================
+
+ends_ahead_test_() ->
+    Fin = ahead_frame(16#80, ~"end"),
+    More = ahead_frame(16#00, ~"more"),
+    [
+        ?_assert(roadrunner_ws_session:ends_ahead(Fin)),
+        ?_assert(
+            roadrunner_ws_session:ends_ahead(<<More/binary, More/binary, Fin/binary, "next">>)
+        ),
+        %% Pings and pongs may come between.
+        ?_assert(
+            roadrunner_ws_session:ends_ahead(
+                <<(ahead_frame(16#89, ~"p"))/binary, (ahead_frame(16#8A, <<>>))/binary, Fin/binary>>
+            )
+        ),
+        %% 16- and 64-bit lengths.
+        ?_assert(
+            roadrunner_ws_session:ends_ahead(
+                <<(ahead_frame(16#00, binary:copy(~"a", 200)))/binary, Fin/binary>>
+            )
+        ),
+        ?_assert(roadrunner_ws_session:ends_ahead(ahead_frame(16#80, binary:copy(~"a", 70000)))),
+        %% Nothing read, or the final fragment not read whole.
+        ?_assertNot(roadrunner_ws_session:ends_ahead(<<>>)),
+        ?_assertNot(roadrunner_ws_session:ends_ahead(More)),
+        ?_assertNot(roadrunner_ws_session:ends_ahead(binary:part(Fin, 0, byte_size(Fin) - 1))),
+        %% A close, a new message, an unmasked frame, an RSV bit.
+        ?_assertNot(
+            roadrunner_ws_session:ends_ahead(<<
+                (ahead_frame(16#88, <<1000:16>>))/binary, Fin/binary
+            >>)
+        ),
+        ?_assertNot(
+            roadrunner_ws_session:ends_ahead(<<(ahead_frame(16#81, ~"new"))/binary, Fin/binary>>)
+        ),
+        ?_assertNot(roadrunner_ws_session:ends_ahead(<<16#80, 3, "end">>)),
+        ?_assertNot(roadrunner_ws_session:ends_ahead(ahead_frame(16#C0, ~"rsv"))),
+        %% A 16-bit length whose frame is not all read is not taken for a
+        %% 7-bit one, though 126 bytes and more follow, a final fragment
+        %% first among them.
+        ?_assertNot(
+            roadrunner_ws_session:ends_ahead(
+                <<16#80, 1:1, 126:7, 1000:16, 1, 2, 3, 4, (binary:copy(Fin, 20))/binary>>
+            )
+        )
+    ].
+
+%% A masked client frame with first byte `B0`, its payload left as is (the
+%% walk does not unmask).
+ahead_frame(B0, Payload) ->
+    LenBytes =
+        case byte_size(Payload) of
+            Len when Len < 126 -> <<1:1, Len:7>>;
+            Len when Len < 65536 -> <<1:1, 126:7, Len:16>>;
+            Len -> <<1:1, 127:7, Len:64>>
+        end,
+    <<B0, LenBytes/binary, 1, 2, 3, 4, Payload/binary>>.

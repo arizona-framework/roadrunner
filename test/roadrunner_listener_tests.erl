@@ -1372,7 +1372,47 @@ listener_rejects_invalid_ws_opt_test() ->
             #{active => true},
             #{active => 0},
             #{active => 32768},
-            #{active => bad}
+            #{active => bad},
+            %% `max_unfinished_bytes` is a size cap, or `infinity`.
+            #{max_unfinished_bytes => -1},
+            #{max_unfinished_bytes => 16#80000000},
+            #{max_unfinished_bytes => bad}
+        ]
+    ).
+
+listener_ws_unfinished_budget_test() ->
+    %% The budget for unfinished messages defaults to 64 MB and takes any
+    %% size cap, `0` refusing every fragmented message that waits, or
+    %% `infinity`, which builds none. `info/1` reports it with nothing held
+    %% or refused yet.
+    lists:foreach(
+        fun({Ws, Max}) ->
+            Name = listener_test_ws_unfinished,
+            {ok, ListenerPid} = roadrunner_listener:start_link(Name, #{
+                port => 0, ws => Ws, routes => roadrunner_hello_handler
+            }),
+            ?assertMatch(
+                #{
+                    ws := #{
+                        max_unfinished_bytes := Max,
+                        unfinished_bytes := 0,
+                        unfinished_rejected := 0
+                    }
+                },
+                roadrunner_listener:info(Name)
+            ),
+            ProtoOpts = element(4, sys:get_state(ListenerPid)),
+            case {Max, roadrunner_test_proto_opts:get(ws_unfinished, ProtoOpts)} of
+                {infinity, Budget} -> ?assertEqual(undefined, Budget);
+                {_, Budget} -> ?assertMatch({_, _, Max}, Budget)
+            end,
+            ok = roadrunner_listener:stop(Name)
+        end,
+        [
+            {#{}, 67108864},
+            {#{max_unfinished_bytes => 0}, 0},
+            {#{max_unfinished_bytes => 16#7FFFFFFF}, 16#7FFFFFFF},
+            {#{max_unfinished_bytes => infinity}, infinity}
         ]
     ).
 

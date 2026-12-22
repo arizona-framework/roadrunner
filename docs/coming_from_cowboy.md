@@ -622,6 +622,11 @@ Notable differences:
 - Cowboy's `max_frame_size` is `infinity` by default; roadrunner closes
   with 1009 a frame or a message over 1 MB, so raise `max_frame_size`
   (the message cap follows it) where clients send more
+- Roadrunner also caps what all of a listener's sessions hold in unfinished
+  (fragmented) messages together, 64 MB by default
+  (`ws.max_unfinished_bytes`); a fragment over it closes its session with
+  1013 (try again later), or with 1009 when the message alone would hold
+  more than the whole budget. Messages sent in a single frame never count
 - `permessage-deflate` is off by default, as in Cowboy; set `compress` to
   `true`, or to a map of zlib settings, to accept a client's offer
 - An optional `handle_drain/2` callback runs when the listener drains or

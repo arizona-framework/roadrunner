@@ -223,7 +223,9 @@ ws_frame_out(Span, Opcode, PayloadSize) ->
 
 -doc "Emit `ws_frame_rejected` when an inbound size cap is exceeded.".
 -spec ws_frame_rejected(
-    roadrunner_event_handler:span(), max_frame_size | max_message_size, non_neg_integer()
+    roadrunner_event_handler:span(),
+    roadrunner_event_handler:ws_reject_reason(),
+    non_neg_integer()
 ) -> ok.
 ws_frame_rejected(Span, Reason, Size) ->
     _ = dispatch(ws_frame_rejected, {Span, Reason, Size}),

@@ -194,7 +194,9 @@ Why a session ended, as `terminate/2` gets it:
   when the socket closed without a close frame, the transport's error,
   or the close the session sent for a client error (`protocol_error`,
   `invalid_payload`, or the cap a frame or message went over:
-  `max_frame_size`, `max_message_size`).
+  `max_frame_size`, `max_message_size`, or `max_unfinished_bytes` when
+  the listener's budget for unfinished messages could not hold a
+  fragment, see `t:roadrunner_event_handler:ws_reject_reason/0`).
 """.
 -type terminate_reason() ::
     normal
@@ -235,6 +237,10 @@ name (`t:roadrunner_listener:ws_opts/0`):
   option: `false`, or a map of `max` (the most heap it keeps between
   `handle_info/2` calls) and `min` (the least one must have needed to
   raise it). Keys left out keep the listener's.
+
+The listener's `max_unfinished_bytes` is not among them: it is one budget
+that all the listener's sessions share, so a session's fragments count
+against it whatever its own `max_message_size`.
 
 The values are the application's to get right, as the rest of a
 response is: most are not checked at the upgrade. An upgrade the session

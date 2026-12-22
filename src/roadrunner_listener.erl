@@ -62,6 +62,7 @@ reason (a bad route or middleware entry has an error of its own).
     limit/0,
     positive_limit/0,
     positive_limit_or_infinity/0,
+    limit_or_infinity/0,
     wait_ms/0,
     request_cap/0,
     protocol/0,
@@ -109,6 +110,9 @@ A size, count or time limit up to `2^31-1`, the largest HTTP/2 window
 
 -doc "A `t:positive_limit/0`, or `infinity` for no limit.".
 -type positive_limit_or_infinity() :: positive_limit() | infinity.
+
+-doc "A `t:limit/0`, or `infinity` for no limit.".
+-type limit_or_infinity() :: limit() | infinity.
 
 %% What `os:version/0` gives: a release triple, or a string on some systems.
 -type os_version() :: {non_neg_integer(), non_neg_integer(), non_neg_integer()} | string().
@@ -228,6 +232,10 @@ least one must have needed to raise it (`min`).
 %% hold: 1 MB, not the request body's 10 MB.
 -define(DEFAULT_WS_MAX_FRAME_SIZE, 1048576).
 -define(DEFAULT_WS_MAX_MESSAGE_SIZE, 1048576).
+%% What all of a listener's WebSocket sessions may hold in unfinished
+%% messages together: 64 MB, 64 messages at the 1 MB cap, so connections
+%% × cap no longer decides how much a fragment flood can pin.
+-define(DEFAULT_WS_MAX_UNFINISHED_BYTES, 67108864).
 %% Per-connection concurrent client-initiated request (bidirectional)
 %% stream cap advertised to HTTP/3 peers. Set explicitly so the bound
 %% (and the memory it implies: streams × `max_content_length`) is
@@ -306,7 +314,11 @@ Optional middleware and timing knobs (durations in milliseconds):
   `t:ws_opts/0`): `max_frame_size` (per-frame payload cap) and
   `max_message_size` (reassembled + decompressed message cap), both
   defaulting to 1 MB with over-cap closing the connection with code
-  1009, plus `recv_buffer` (per-session inet `buffer`, which bounds
+  1009, `max_unfinished_bytes` (what all sessions together may hold in
+  unfinished, fragmented messages, default 64 MB, over it closing the
+  connection with code 1013, or 1009 when a message alone would hold
+  more than all of it), plus `recv_buffer` (per-session inet
+  `buffer`, which bounds
   per-connection memory at high WebSocket concurrency; adapts between
   the listener's `idle_recv_buffer` and `recv_buffer` when unset),
   `hibernate_after`
@@ -321,8 +333,8 @@ Optional middleware and timing knobs (durations in milliseconds):
   default `2586`, about 20 KB, so a session whose `handle_info/2`
   builds sizeable pushes starts each at the size the last one needed
   while small messages leave the floor; `0` lets every message raise
-  it). An upgrade can set each for its own session
-  (`t:roadrunner_ws_handler:upgrade_opts/0`).
+  it). An upgrade can set each but `max_unfinished_bytes` for its own
+  session (`t:roadrunner_ws_handler:upgrade_opts/0`).
 - `request_timeout`: header-read timeout on a fresh conn. With
   `body_buffering => manual` it also bounds reading the body: on
   HTTP/2 and HTTP/3 from dispatch, on HTTP/1.1 within the deadline the
@@ -666,10 +678,12 @@ Optional middleware and timing knobs (durations in milliseconds):
   and with them the killed conns' rows in the drain registry, or
   `disabled` to turn it off. It also releases, on the tick that finds a
   killed conn gone, the `max_concurrent_requests` slots that conn still
-  held. A `graceful_drain => false` listener keeps no registry to
+  held, and gives back what a WebSocket session killed while it held
+  part of a message held of `ws.max_unfinished_bytes`. A
+  `graceful_drain => false` listener keeps no registry to
   compare against, so the reaper is off there, and a killed conn's
-  request slots stay counted until the listener restarts; asking for
-  both is a configuration conflict.
+  request slots and unfinished bytes stay counted until the listener
+  restarts; asking for both is a configuration conflict.
 - `graceful_drain`: opt out of the per-conn drain registry
   (`true` default; `false` trades the notice `drain/2` and `stop/1`
   send each conn for a little less per-conn work on short-lived
@@ -1335,6 +1349,35 @@ WebSocket session tunables (under `ws` in the listener opts).
   permessage-deflate is negotiated. Over-cap closes with 1009. Must
   be `>= max_frame_size`. Default 1 MB, or `max_frame_size` when only
   that is set and is larger.
+- `max_unfinished_bytes` — the bytes all of the listener's sessions
+  together may hold in unfinished messages. A message that arrives in
+  fragments holds what it has received until its final fragment, which
+  a client can put off for as long as the connection lives, so
+  `max_message_size` alone lets connections × cap pile up. Each
+  fragment that leaves its message unfinished, the first included,
+  counts as `max_message_size` counts it, and the message gives it all
+  back when its final fragment arrives or its session ends. A fragment
+  the budget cannot hold closes its connection with code 1013 (try
+  again later) when the messages already held fill the budget, which
+  frees up as they end, or with 1009 (message too big) when what the
+  message would hold, this fragment included, is alone more than the
+  whole budget, as a message under a larger `max_message_size` (the
+  listener's or an upgrade's) can be. The final fragment takes nothing,
+  so a message whose last fragment brings it past the budget still
+  ends. A message sent in a single frame never counts, nor does one
+  whose final fragment arrives in the same read as its first: it is
+  handed on without waiting. Default 64 MB; `0` refuses every fragmented
+  message that waits for more bytes, and `infinity` counts nothing. A
+  frame still arriving is not counted either: `max_frame_size` bounds it
+  per connection. A session killed while it holds part of a message (an
+  exit signal from a linked process, `max_heap_size`, `exit(Pid, kill)`)
+  gives its bytes back at the next `slot_reconciliation` tick, or, with
+  that reaper off, when the listener restarts; a kill in the instant a
+  fragment is counted, or a message given back, can leave that fragment
+  or that message counted until the restart. Sessions that outlive their
+  listener count against its budget, not the budget of a listener
+  started after it. `info/1` reports the bytes counted against the
+  budget and how many sessions were closed over it.
 - `recv_buffer` — inet `buffer` (user-space receive buffer, bytes)
   applied to the socket when a connection upgrades to a WebSocket
   session — the session-level override of the top-level
@@ -1399,12 +1442,14 @@ WebSocket session tunables (under `ws` in the listener opts).
   inherited from the connection is over its base, so it learns from its
   own data.
 
-An upgrade can set each of these for its own session
+An upgrade can set each of these but `max_unfinished_bytes`, which all
+the listener's sessions share, for its own session
 (`t:roadrunner_ws_handler:upgrade_opts/0`).
 """.
 -type ws_opts() :: #{
     max_frame_size => limit(),
     max_message_size => limit(),
+    max_unfinished_bytes => limit_or_infinity(),
     recv_buffer => positive_limit(),
     hibernate_after => wait_ms(),
     compress => roadrunner_ws:compress(),
@@ -1702,6 +1747,17 @@ Return runtime introspection for a listener:
   emitted as `request_throttled` with the reason
   `route_max_concurrent_requests`). Empty for a listener without such
   routes.
+- `ws`: the WebSocket sessions' budget for unfinished messages: the
+  configured `max_unfinished_bytes` (`infinity` when off), the bytes
+  counted against it now (`unfinished_bytes`: what the sessions hold in
+  unfinished messages, plus, for an instant, a fragment being refused,
+  so it can briefly read over the budget), and the cumulative count of
+  sessions closed because the budget could not hold a fragment
+  (`unfinished_rejected`, also emitted as `ws_frame_rejected` with the
+  reason `max_unfinished_bytes`). Both counts stay 0 with `infinity`,
+  which counts nothing. A rising `unfinished_rejected` under normal
+  traffic means the budget is too low for the fragmented messages the
+  clients send.
 
 Useful for ops dashboards / health endpoints.
 """.
@@ -1726,7 +1782,12 @@ Useful for ops dashboards / health endpoints.
                 queued := non_neg_integer(),
                 throttled := non_neg_integer()
             }
-        ]
+        ],
+        ws := #{
+            max_unfinished_bytes := limit_or_infinity(),
+            unfinished_bytes := non_neg_integer(),
+            unfinished_rejected := non_neg_integer()
+        }
     }.
 info(Name) ->
     gen_server:call(Name, info).
@@ -3246,6 +3307,7 @@ build_proto_opts(Opts, ListenerName) ->
     #{
         max_frame_size := WsFrame,
         max_message_size := WsMsg,
+        max_unfinished_bytes := WsMaxUnfinished,
         recv_buffer := WsBuffer,
         hibernate_after := WsHibernateAfter,
         compress := WsCompress,
@@ -3266,6 +3328,9 @@ build_proto_opts(Opts, ListenerName) ->
         max_content_length = int_opt(max_content_length, Opts, ?DEFAULT_MAX_CONTENT_LENGTH, 0),
         ws_max_frame_size = WsFrame,
         ws_max_message_size = WsMsg,
+        %% The budget's table is owned by this process, as the drain
+        %% registry is, and dies with the listener.
+        ws_unfinished = roadrunner_ws_session:new_unfinished_budget(WsMaxUnfinished),
         ws_buffer = ws_buffer(WsBuffer, idle_recv_buffer(Opts), validate_recv_buffer(Opts)),
         ws_hibernate_after = WsHibernateAfter,
         ws_compress = roadrunner_ws:compress_config(WsCompress),
@@ -3918,6 +3983,7 @@ heap_floor_cap(Words) -> Words.
     #{
         max_frame_size := non_neg_integer(),
         max_message_size := non_neg_integer(),
+        max_unfinished_bytes := limit_or_infinity(),
         recv_buffer := undefined,
         hibernate_after := infinity,
         compress := false,
@@ -3929,6 +3995,7 @@ ws_defaults() ->
     #{
         max_frame_size => ?DEFAULT_WS_MAX_FRAME_SIZE,
         max_message_size => ?DEFAULT_WS_MAX_MESSAGE_SIZE,
+        max_unfinished_bytes => ?DEFAULT_WS_MAX_UNFINISHED_BYTES,
         %% `undefined` = adaptive (`ws_buffer/3`).
         recv_buffer => undefined,
         %% `infinity` = the session's receive never times out into a
@@ -3959,6 +4026,7 @@ ws_defaults() ->
     #{
         max_frame_size := non_neg_integer(),
         max_message_size := non_neg_integer(),
+        max_unfinished_bytes := limit_or_infinity(),
         recv_buffer := pos_integer() | undefined,
         hibernate_after := wait_ms(),
         compress := roadrunner_ws:compress(),
@@ -3991,7 +4059,8 @@ validate_ws_opts(Other) ->
     error({invalid_listener_opt, ws, Other}).
 
 %% Per-key range check for the `ws` sub-opts. The size caps allow 0
-%% (reject every frame / message); `recv_buffer` is a buffer size, and
+%% (reject every frame / message), and `max_unfinished_bytes` also
+%% `infinity` (no budget); `recv_buffer` is a buffer size, and
 %% `hibernate_after` and `idle_timeout` idle intervals (`infinity` for
 %% never), so zero is meaningless and rejected for each. `active` takes what HTTP/2's does: `true` is
 %% rejected (an always-active socket has no bound on unread data), and
@@ -4001,6 +4070,7 @@ validate_ws_opts(Other) ->
 -spec valid_ws_opt(
     max_frame_size
     | max_message_size
+    | max_unfinished_bytes
     | recv_buffer
     | hibernate_after
     | compress
@@ -4028,6 +4098,8 @@ valid_ws_opt(heap_floor, _V) ->
     false;
 valid_ws_opt(hibernate_after, V) ->
     valid_wait_ms(V);
+valid_ws_opt(max_unfinished_bytes, infinity) ->
+    true;
 valid_ws_opt(_SizeCap, V) ->
     is_integer(V) andalso V >= 0 andalso V =< ?MAX_LIMIT.
 
@@ -4198,9 +4270,12 @@ handle_call(info, _From, #state{proto_opts = ProtoOpts} = State) ->
         rate_limited_counter = RateLimitedCounter,
         linger_budget = {_, _, MaxLingering} = LingerBudget,
         max_clients = MaxClients,
-        max_concurrent_requests = MaxConcurrentRequests
+        max_concurrent_requests = MaxConcurrentRequests,
+        ws_unfinished = Unfinished
     } = ProtoOpts,
     {Lingering, LingersSkipped} = roadrunner_conn:linger_counts(LingerBudget),
+    {MaxUnfinished, UnfinishedBytes, UnfinishedRejected} =
+        roadrunner_ws_session:unfinished_counts(Unfinished),
     Reply = #{
         active_clients => counters:get(ClientCounter, 1),
         max_clients => MaxClients,
@@ -4212,7 +4287,12 @@ handle_call(info, _From, #state{proto_opts = ProtoOpts} = State) ->
         max_lingering => MaxLingering,
         lingering => Lingering,
         lingers_skipped => LingersSkipped,
-        routes => route_info(State)
+        routes => route_info(State),
+        ws => #{
+            max_unfinished_bytes => MaxUnfinished,
+            unfinished_bytes => UnfinishedBytes,
+            unfinished_rejected => UnfinishedRejected
+        }
     },
     {reply, Reply, State}.
 
@@ -4413,13 +4493,17 @@ handle_info(
             client_counter = Counter,
             listener_name = Name,
             drain_table = Table,
-            linger_budget = LingerBudget
+            linger_budget = LingerBudget,
+            ws_unfinished = Unfinished
         },
         reconciliation = #{interval := Interval, prev_diff := PrevDiff}
     } = State
 ) ->
-    %% A conn killed while it lingers left its row in the linger budget.
+    %% A conn killed while it lingers left its row in the linger budget,
+    %% and a WebSocket session killed while it held part of a message left
+    %% its bytes counted in the budget for unfinished messages.
     ok = roadrunner_conn:prune_lingering(LingerBudget),
+    ok = roadrunner_ws_session:prune_unfinished(Unfinished),
     %% We only need to know whether `live members >= counter` (no
     %% orphans) or `live members < counter` (orphans = counter - live);
     %% a bounded count short-circuits at the counter so the alive checks
