@@ -41,6 +41,7 @@
 
 -export([start_link/1, get_port/1, stop/1]).
 -export([new_accept_gate/0, close_accept_gate/1]).
+-export([close_connections/1]).
 -export([init/1]).
 %% Exported for exhaustive eunit branch coverage of the pure routing decision.
 -export([classify/2]).
@@ -84,6 +85,14 @@
 %% headers draws, while a forgotten client, which sends a few packets
 %% before its reset arrives, is still answered.
 -define(RESET_LIMIT, 100).
+%% H3_NO_ERROR (RFC 9114 §8.1): the code a connection closes with when its
+%% listener shuts down. Every connection here speaks HTTP/3 (its ALPN).
+-define(H3_NO_ERROR, 16#0100).
+%% How long the listeners shutting down wait, in all, for their connections
+%% to send their CONNECTION_CLOSE before they close their sockets. Each
+%% connection only has to reach the request in its mailbox, so this bounds
+%% the wait on one that is far behind, not the usual case.
+-define(SHUTDOWN_CLOSE_TIMEOUT, 1000).
 
 %% Whether a listener takes new connections. Shared by a whole pool, so one
 %% write stops every listener in it (and a restarted listener keeps it, as
@@ -133,7 +142,11 @@
     accept_gate :: accept_gate() | undefined,
     %% The second (monotonic) the Stateless Resets counted were sent in, and
     %% how many (RFC 9000 §10.3.3).
-    resets = undefined :: undefined | {integer(), non_neg_integer()}
+    resets = undefined :: undefined | {integer(), non_neg_integer()},
+    %% Whether the connections were already asked to close
+    %% (`close_connections/1`), so the shutdown that follows does not ask
+    %% and wait again.
+    connections_told = false :: boolean()
 }).
 
 %% =============================================================================
@@ -168,6 +181,32 @@ new_accept_gate() ->
 -spec close_accept_gate(accept_gate()) -> ok.
 close_accept_gate(Gate) ->
     atomics:put(Gate, 1, 1).
+
+-doc """
+Have every connection of `Listeners` (a pool's) tell its client the
+connection is going away, with a CONNECTION_CLOSE carrying H3_NO_ERROR
+(RFC 9114 §5.2), and take no new connection, before the pool stops and
+takes them down. The listeners work at once, against one deadline, and
+each answers once its connections did or the deadline passed; their
+sockets stay open. A listener already gone is skipped.
+""".
+-spec close_connections([pid()]) -> ok.
+close_connections(Listeners) ->
+    Deadline = erlang:monotonic_time(millisecond) + ?SHUTDOWN_CLOSE_TIMEOUT,
+    Requests = [
+        gen_server:send_request(Listener, {close_connections, Deadline})
+     || Listener <- Listeners
+    ],
+    lists:foreach(
+        fun(Request) ->
+            %% Each answers by the deadline, after a last pass of its
+            %% mailbox; the margin covers that pass.
+            Wait = max(0, Deadline - erlang:monotonic_time(millisecond)) + 100,
+            _ = gen_server:receive_response(Request, Wait),
+            ok
+        end,
+        Requests
+    ).
 
 %% =============================================================================
 %% Loop
@@ -240,6 +279,11 @@ loop(#listener{socket = Socket, parent = Parent} = State) ->
         {'$gen_call', From, get_port} ->
             ok = gen_server:reply(From, State#listener.port),
             loop(State);
+        {'$gen_call', From, {close_connections, Deadline}} ->
+            ok = close_gate(State#listener.accept_gate),
+            ok = close_connections(Parent, Deadline),
+            ok = gen_server:reply(From, ok),
+            loop(State#listener{connections_told = true});
         {'$gen_call', From, stop} ->
             ok = gen_server:reply(From, ok),
             ok = roadrunner_quic_socket:close(Socket),
@@ -250,9 +294,17 @@ loop(#listener{socket = Socket, parent = Parent} = State) ->
         {'$gen_cast', _Request} ->
             loop(State);
         {'EXIT', Parent, Reason} ->
-            %% The (pool supervisor) parent is shutting us down: close the socket
-            %% and exit with its reason so our linked connections are torn down
-            %% with us (their owners and stream workers then stop on the loss).
+            %% The (pool supervisor) parent is shutting us down: tell the
+            %% clients, close the socket and exit with its reason so our
+            %% linked connections are torn down with us (their owners and
+            %% stream workers then stop on the loss). A pool stopped through
+            %% `roadrunner_quic_listener_sup:stop/1` told them already
+            %% (`close_connections/1`), all its listeners within one
+            %% deadline: one that did not answer by then is not waited for
+            %% again here, as the supervisor stops its listeners one by one.
+            %% A pool torn down otherwise has each listener ask and wait in
+            %% turn, up to `?SHUTDOWN_CLOSE_TIMEOUT` each.
+            ok = shutdown_connections(Parent, State#listener.connections_told),
             ok = roadrunner_quic_socket:close(Socket),
             exit(Reason);
         {'EXIT', _Pid, normal} ->
@@ -268,6 +320,65 @@ loop(#listener{socket = Socket, parent = Parent} = State) ->
             loop(State);
         Message ->
             loop(handle_message(Message, State))
+    end.
+
+-spec shutdown_connections(pid(), boolean()) -> ok.
+shutdown_connections(_Parent, true) ->
+    ok;
+shutdown_connections(Parent, false) ->
+    close_connections(Parent, erlang:monotonic_time(millisecond) + ?SHUTDOWN_CLOSE_TIMEOUT).
+
+-spec close_gate(accept_gate() | undefined) -> ok.
+close_gate(undefined) ->
+    ok;
+close_gate(Gate) ->
+    close_accept_gate(Gate).
+
+%% Before the listener goes, and its connections with it, each established
+%% connection sends its client a CONNECTION_CLOSE with H3_NO_ERROR (RFC 9114
+%% §5.2), so the client learns at once that the connection is gone instead
+%% of when its idle timeout runs out. The connections are the listener's
+%% links other than its parent (the socket's port is one too). They are all
+%% asked at once, and each answers once its close is on the socket, which
+%% must stay open until then; one that does not answer by `Deadline`, or is
+%% gone first, is not waited for further.
+-spec close_connections(pid(), integer()) -> ok.
+close_connections(Parent, Deadline) ->
+    {links, Links} = process_info(self(), links),
+    await_shutdowns(
+        maps:from_list([shutdown_call(Pid) || Pid <- Links, is_pid(Pid), Pid =/= Parent]),
+        Parent,
+        Deadline
+    ).
+
+%% A `{shutdown, _}` control call, sent without waiting on its answer (see
+%% `roadrunner_quic` for the call's shape).
+-spec shutdown_call(pid()) -> {reference(), pid()}.
+shutdown_call(Conn) ->
+    Mon = monitor(process, Conn),
+    _ = Conn ! {quic_call, self(), Mon, {shutdown, ?H3_NO_ERROR}},
+    {Mon, Conn}.
+
+%% The answers, in whatever order they come: each receive takes the first
+%% one in the mailbox, so many connections cost one pass each, not a scan
+%% for each in turn. A connection that answered can end before the others
+%% do; its normal exit, which the loop would only drop, is dropped here too,
+%% so the exits do not pile up ahead of the answers still to come.
+-spec await_shutdowns(#{reference() => pid()}, pid(), integer()) -> ok.
+await_shutdowns(Pending, _Parent, _Deadline) when map_size(Pending) =:= 0 ->
+    ok;
+await_shutdowns(Pending, Parent, Deadline) ->
+    receive
+        {quic_reply, Mon, ok} when is_map_key(Mon, Pending) ->
+            true = demonitor(Mon, [flush]),
+            await_shutdowns(maps:remove(Mon, Pending), Parent, Deadline);
+        {'DOWN', Mon, process, _Conn, _Reason} when is_map_key(Mon, Pending) ->
+            await_shutdowns(maps:remove(Mon, Pending), Parent, Deadline);
+        {'EXIT', Pid, normal} when Pid =/= Parent ->
+            await_shutdowns(Pending, Parent, Deadline)
+    after max(0, Deadline - erlang:monotonic_time(millisecond)) ->
+        _ = [demonitor(Mon, [flush]) || Mon := _Conn <- Pending],
+        ok
     end.
 
 %% A datagram from the active socket is routed; the socket delivers up to

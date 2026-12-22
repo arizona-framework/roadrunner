@@ -18,7 +18,8 @@ processes. The pure pool-options translation is unit-tested in
     single_listener_pool_serves/1,
     every_listener_answers_get_port/1,
     bind_failure_is_reported/1,
-    stop_brings_the_pool_down/1
+    stop_brings_the_pool_down/1,
+    stop_of_a_pool_already_gone_returns/1
 ]).
 
 suite() ->
@@ -30,7 +31,8 @@ all() ->
         single_listener_pool_serves,
         every_listener_answers_get_port,
         bind_failure_is_reported,
-        stop_brings_the_pool_down
+        stop_brings_the_pool_down,
+        stop_of_a_pool_already_gone_returns
     ].
 
 init_per_suite(Config) ->
@@ -113,6 +115,19 @@ stop_brings_the_pool_down(_Config) ->
     ?assertNot(is_process_alive(Sup)),
     {ok, Reclaim} = gen_udp:open(Port, [binary, {active, false}]),
     ok = gen_udp:close(Reclaim).
+
+%% A pool that died first (killed, or past its restart intensity) took its
+%% listeners with it: stop/1, which its owner still calls as it goes, finds
+%% none to tell and returns.
+stop_of_a_pool_already_gone_returns(_Config) ->
+    {Sup, _Port} = start_pool(2, drain_handler()),
+    true = unlink(Sup),
+    Mon = monitor(process, Sup),
+    true = exit(Sup, kill),
+    receive
+        {'DOWN', Mon, process, Sup, killed} -> ok
+    end,
+    ?assertEqual(ok, roadrunner_quic_listener_sup:stop(Sup)).
 
 %% =============================================================================
 %% Helpers

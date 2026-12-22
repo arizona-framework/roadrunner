@@ -97,6 +97,8 @@ closed_reason_maps_each_quic_close_test() ->
     ?assertEqual(
         keep_alive_timeout, roadrunner_conn_loop_http3:closed_reason({local, idle_timeout})
     ),
+    %% The close its listener's shutdown made, as on a drain.
+    ?assertEqual(drained, roadrunner_conn_loop_http3:closed_reason({local, shutdown})),
     ?assertEqual(
         {transport, {local, protocol_violation}},
         roadrunner_conn_loop_http3:closed_reason({local, protocol_violation})
