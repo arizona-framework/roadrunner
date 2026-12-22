@@ -276,9 +276,10 @@ handle_frame(_Frame, State) ->
 ```
 
 Fragmented messages arrive reassembled, and ping, pong, and close are handled
-for you. `permessage-deflate` is negotiated automatically when the client asks
-for it. Optional `init/1`, `handle_info/2`, and `handle_drain/2` callbacks
-cover setup, process messages, and drain.
+for you. `permessage-deflate` is off by default; turn it on with the
+listener's `ws => #{compress => true}` and it is negotiated when the client
+asks for it. Optional `init/1`, `handle_info/2`, and `handle_drain/2`
+callbacks cover setup, process messages, and drain.
 
 ### Static files
 
