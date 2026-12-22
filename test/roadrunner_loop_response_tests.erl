@@ -29,7 +29,9 @@ loop_skips_otp_internal_messages_test() ->
     %% Run the loop in a dedicated worker so we can observe its
     %% mailbox via the messages it forwards to Probe.
     Worker = spawn(fun() ->
-        roadrunner_loop_response:run({fake, Sink}, 200, [], ?MODULE, Probe),
+        roadrunner_loop_response:run(
+            {fake, Sink}, roadrunner_stream_response:head(200, []), ?MODULE, Probe
+        ),
         Self ! {worker_done, self()}
     end),
     %% Send a mix of OTP-internal and user-bound messages.
@@ -103,7 +105,9 @@ loop_arm_failure_delivers_disconnect_test_() ->
         end,
         Probe = self(),
         Worker = spawn(fun() ->
-            roadrunner_loop_response:run({fake, DeadSink}, 200, [], ?MODULE, Probe),
+            roadrunner_loop_response:run(
+                {fake, DeadSink}, roadrunner_stream_response:head(200, []), ?MODULE, Probe
+            ),
             Self ! {worker_done, self()}
         end),
         await_worker_done(Worker),
@@ -150,7 +154,9 @@ stop_loop_worker(Worker, Ref) ->
 start_loop_worker(State) ->
     Sink = spawn_send_log_sink(self(), make_ref()),
     spawn_monitor(fun() ->
-        roadrunner_loop_response:run({fake, Sink}, 200, [], ?MODULE, State)
+        roadrunner_loop_response:run(
+            {fake, Sink}, roadrunner_stream_response:head(200, []), ?MODULE, State
+        )
     end).
 
 collect_handler_msgs(Acc, Timeout) ->
@@ -168,7 +174,9 @@ start_disconnect_worker() ->
     Tag = make_ref(),
     Sink = spawn_send_log_sink(Self, Tag),
     Worker = spawn(fun() ->
-        roadrunner_loop_response:run({fake, Sink}, 200, [], ?MODULE, Self),
+        roadrunner_loop_response:run(
+            {fake, Sink}, roadrunner_stream_response:head(200, []), ?MODULE, Self
+        ),
         Self ! {worker_done, self()}
     end),
     {Worker, Sink, Tag}.

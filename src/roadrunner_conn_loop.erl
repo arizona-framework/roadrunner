@@ -246,6 +246,11 @@
     {ws_upgrade, roadrunner_ws_session:run(), #loop_state{}}
     | {ws_crashed, error | exit | throw, term(), erlang:stacktrace(), #loop_state{}}.
 
+%% A response whose bytes could not be built (`dispatch_response/4`): the
+%% crash, with the state to answer it from, before any of it was sent.
+-type response_crashed() ::
+    {response_crashed, error | exit | throw, term(), erlang:stacktrace(), #loop_state{}}.
+
 -spec start(roadrunner_transport:socket(), roadrunner_conn:proto_opts()) ->
     {ok, pid()}.
 start(Socket, #proto_opts{handler_spawn_opts = SpawnOpts} = ProtoOpts0) ->
@@ -1928,6 +1933,11 @@ run_pipeline(S, Handler, Req, Pipeline) ->
                     %% Upgrade options the session cannot run with: a
                     %% handler bug, found before anything was sent.
                     handler_crashed(S3, Handler, Req2, Span, Class, Reason, Stack);
+                {response_crashed, Class, Reason, Stack, S3} ->
+                    %% A response that cannot be put on the wire (a header
+                    %% with CR, LF or NUL, a value that is not a binary): a
+                    %% handler bug, found before any of it was sent.
+                    handler_crashed(S3, Handler, Req2, Span, Class, Reason, Stack);
                 #loop_state{} = S3 ->
                     ok = roadrunner_event:request_stop(
                         Span,
@@ -2063,7 +2073,10 @@ send_emit(#loop_state{cfg = #h1_cfg{socket = Socket, alt_svc = AltSvc}} = S, Han
             #loop_state{} = disarm(reset_heap_floor(S)),
             ok = roadrunner_conn:continue_before_stream(Req),
             {Result, Send} = roadrunner_stream_response:start(
-                Socket, Status, roadrunner_http:auto_headers(Headers, AltSvc)
+                Socket,
+                roadrunner_stream_response:head(
+                    Status, roadrunner_http:auto_headers(Headers, AltSvc)
+                )
             ),
             {roadrunner_send_writer:started(Result, Send), Status, Headers};
         ({sendfile, Status, Headers0, Spec}, Req) ->
@@ -2260,14 +2273,18 @@ flush_out(#loop_state{cfg = #h1_cfg{socket = Socket}, out = Out, out_size = OutS
 %% Buffered responses (the 3-tuple shapes) are QUEUED, not sent — see
 %% `queue_response/2`; writer-owned shapes flush the queue first so
 %% wire order matches dispatch order. Returns the updated loop state,
-%% `{ws_upgrade, Run, _}` when a WebSocket upgrade was answered, or
-%% `{ws_crashed, ...}` when its options could not be run with.
+%% `{ws_upgrade, Run, _}` when a WebSocket upgrade was answered,
+%% `{ws_crashed, ...}` when its options could not be run with, or
+%% `{response_crashed, ...}` when the response's head could not be
+%% encoded (`roadrunner_http1:encode_headers/1` refuses a header with CR,
+%% LF or NUL, or one that is not a binary). The encode runs under its own
+%% `try`, so a valid response pays for no separate check.
 -spec dispatch_response(
     #loop_state{},
     module(),
     roadrunner_req:request(),
     roadrunner_handler:response()
-) -> #loop_state{} | ws_upgrade().
+) -> #loop_state{} | ws_upgrade() | response_crashed().
 dispatch_response(S0, _Handler, Req, {websocket, Mod, State}) when is_atom(Mod) ->
     dispatch_websocket(S0, Req, Mod, State, #{});
 dispatch_response(S0, _Handler, Req, {websocket, Mod, State, Opts}) when
@@ -2287,11 +2304,15 @@ dispatch_response(
     %% hold its body back for ahead of the head. The heap floor drops
     %% first: a stream can run for long, and would otherwise hold the
     %% heap the requests before it needed for all that time.
-    S = flush_out(disarm(reset_heap_floor(S0))),
-    ok = roadrunner_conn:continue_before_stream(Req),
-    Headers = roadrunner_http:auto_headers(Headers0, AltSvc),
-    _ = roadrunner_stream_response:run(Socket, Status, Headers, Fun),
-    S;
+    try roadrunner_stream_response:head(Status, roadrunner_http:auto_headers(Headers0, AltSvc)) of
+        Head ->
+            S = flush_out(disarm(reset_heap_floor(S0))),
+            ok = roadrunner_conn:continue_before_stream(Req),
+            _ = roadrunner_stream_response:run(Socket, Head, Fun),
+            S
+    catch
+        Class:Reason:Stack -> {response_crashed, Class, Reason, Stack, S0}
+    end;
 dispatch_response(
     #loop_state{cfg = #h1_cfg{socket = Socket, alt_svc = AltSvc}} = S0,
     Handler,
@@ -2302,11 +2323,15 @@ dispatch_response(
 ->
     %% A loop response lives as long as its handler keeps it, so the heap
     %% floor drops first, as for a stream.
-    S = flush_out(disarm(reset_heap_floor(S0))),
-    ok = roadrunner_conn:continue_before_stream(Req),
-    Headers = roadrunner_http:auto_headers(Headers0, AltSvc),
-    _ = roadrunner_loop_response:run(Socket, Status, Headers, Handler, LoopState),
-    S;
+    try roadrunner_stream_response:head(Status, roadrunner_http:auto_headers(Headers0, AltSvc)) of
+        Head ->
+            S = flush_out(disarm(reset_heap_floor(S0))),
+            ok = roadrunner_conn:continue_before_stream(Req),
+            _ = roadrunner_loop_response:run(Socket, Head, Handler, LoopState),
+            S
+    catch
+        Class:Reason:Stack -> {response_crashed, Class, Reason, Stack, S0}
+    end;
 dispatch_response(
     #loop_state{cfg = #h1_cfg{socket = Socket, alt_svc = AltSvc}} = S0,
     _Handler,
@@ -2317,36 +2342,40 @@ dispatch_response(
 ->
     %% The body goes out via kernel sendfile, which can't join an
     %% iodata batch — flush queued responses ahead of the head.
-    S = flush_out(S0),
-    Head = roadrunner_http1:response(Status, Headers0, ~"", AltSvc),
-    _ = roadrunner_event:response_send(
-        roadrunner_transport:send(Socket, Head, 0), sendfile_response_head
-    ),
-    ok =
-        case roadrunner_req:method(Req) of
-            ~"HEAD" ->
-                ok;
-            _ ->
-                SendResult = roadrunner_transport:sendfile(
-                    Socket, Filename, Offset, Length
-                ),
-                _ = roadrunner_event:response_send(SendResult, sendfile_body),
-                %% A `{error, _}` here means the wire is mid-framing
-                %% (short write, socket error, etc.). With keep-alive
-                %% enabled on sendfile responses, the client would
-                %% otherwise hang waiting for missing body bytes until
-                %% its own timeout. Close the socket so the next
-                %% read_request_phase recv returns `{error, closed}`
-                %% and the conn exits normally instead of idling.
-                case SendResult of
-                    ok ->
+    try roadrunner_http1:response(Status, Headers0, ~"", AltSvc) of
+        Head ->
+            S = flush_out(S0),
+            _ = roadrunner_event:response_send(
+                roadrunner_transport:send(Socket, Head, 0), sendfile_response_head
+            ),
+            ok =
+                case roadrunner_req:method(Req) of
+                    ~"HEAD" ->
                         ok;
-                    {error, _} ->
-                        _ = roadrunner_transport:close(Socket),
-                        ok
-                end
-        end,
-    S;
+                    _ ->
+                        SendResult = roadrunner_transport:sendfile(
+                            Socket, Filename, Offset, Length
+                        ),
+                        _ = roadrunner_event:response_send(SendResult, sendfile_body),
+                        %% A `{error, _}` here means the wire is mid-framing
+                        %% (short write, socket error, etc.). With keep-alive
+                        %% enabled on sendfile responses, the client would
+                        %% otherwise hang waiting for missing body bytes until
+                        %% its own timeout. Close the socket so the next
+                        %% read_request_phase recv returns `{error, closed}`
+                        %% and the conn exits normally instead of idling.
+                        case SendResult of
+                            ok ->
+                                ok;
+                            {error, _} ->
+                                _ = roadrunner_transport:close(Socket),
+                                ok
+                        end
+                end,
+            S
+    catch
+        Class:Reason:Stack -> {response_crashed, Class, Reason, Stack, S0}
+    end;
 %% Buffered (3-tuple) response shape. RFC 9110 §9.3.2: HEAD must NOT
 %% include a message body — match on `method := ~"HEAD"` in the
 %% function head and emit the response with an empty body. Free
@@ -2359,8 +2388,14 @@ dispatch_response(
 ) when
     is_integer(Status)
 ->
-    {Headers, _Size} = framed(Status, Headers0, Body),
-    queue_response(S, roadrunner_http1:response(Status, Headers, ~"", AltSvc), 0);
+    try
+        {Headers, _Size} = framed(Status, Headers0, Body),
+        roadrunner_http1:response(Status, Headers, ~"", AltSvc)
+    of
+        Resp -> queue_response(S, Resp, 0)
+    catch
+        Class:Reason:Stack -> {response_crashed, Class, Reason, Stack, S}
+    end;
 dispatch_response(
     #loop_state{cfg = #h1_cfg{alt_svc = AltSvc}} = S,
     _Handler,
@@ -2369,8 +2404,14 @@ dispatch_response(
 ) when
     is_integer(Status)
 ->
-    {Headers, Size} = framed(Status, Headers0, Body),
-    queue_response(S, roadrunner_http1:response(Status, Headers, Body, AltSvc), Size).
+    try
+        {Headers, Size} = framed(Status, Headers0, Body),
+        roadrunner_http1:response(Status, Headers, Body, AltSvc)
+    of
+        Resp -> queue_response(S, Resp, Size)
+    catch
+        Class:Reason:Stack -> {response_crashed, Class, Reason, Stack, S}
+    end.
 
 %% A buffered response with neither `content-length` nor
 %% `transfer-encoding` has no end an HTTP/1.1 client can find on a

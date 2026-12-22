@@ -52,26 +52,15 @@
 %% other message. The h2 and h3 loops get the same: their conn passes
 %% the message on to the stream worker the loop runs in.
 
--export([run/5]).
+-export([run/4]).
 
 -doc """
-Send the chunked-response head, then enter the message-receive
-loop. Returns when the handler's `handle_info/3` returns `{stop, _}`.
+Send the chunked-response head (`roadrunner_stream_response:head/2`), then
+enter the message-receive loop. Returns when the handler's `handle_info/3`
+returns `{stop, _}`.
 """.
--spec run(
-    roadrunner_transport:socket(),
-    roadrunner_http:status(),
-    roadrunner_http:headers(),
-    module(),
-    term()
-) -> ok.
-run(Socket, Status, UserHeaders, Handler, State) ->
-    %% A loop response always closes the connection (the conn loop force-
-    %% closes once this returns), so advertise it on the wire per RFC 9112
-    %% §9.6 — without it a fronting proxy treats the connection as reusable
-    %% and can race a request onto a socket we are about to drop.
-    Headers = [{~"transfer-encoding", ~"chunked"}, {~"connection", ~"close"} | UserHeaders],
-    Head = roadrunner_http1:response(Status, Headers, ~""),
+-spec run(roadrunner_transport:socket(), iodata(), module(), term()) -> ok.
+run(Socket, Head, Handler, State) ->
     _ = roadrunner_event:response_send(
         roadrunner_transport:send(Socket, Head, 0), loop_response_head
     ),
@@ -84,7 +73,7 @@ run(Socket, Status, UserHeaders, Handler, State) ->
 
 %% Arm `{active, once}` and enter the loop. If arming fails the socket
 %% is already gone, so deliver the disconnect straight away. Shared by
-%% `run/5` (initial arm) and the inbound-data clause (re-arm).
+%% `run/4` (initial arm) and the inbound-data clause (re-arm).
 -spec arm_and_loop(
     roadrunner_transport:socket(),
     {atom(), atom(), atom()},
