@@ -1713,11 +1713,16 @@ Return runtime introspection for a listener:
 
 - `active_clients` — current number of connections held open.
 - `max_clients` — the configured cap.
-- `requests_served` — cumulative count of requests whose headers
-  parsed successfully since the listener started. Includes 4xx
-  responses from the router (404) and the body-size pre-check (413);
-  excludes wire-level parse failures, idle keep-alive timeouts, and
-  silent slow-client closes.
+- `requests_served` — cumulative count of requests the listener took
+  on since it started, on every protocol it serves, whatever answered
+  them: the handler, the router (404, 405), a refusal (429, 503,
+  `REFUSED_STREAM`) or a 500 for a crashed handler. Excludes wire-level
+  parse failures, idle keep-alive timeouts, and silent slow-client
+  closes. HTTP/1.1 counts a request once its head parses. HTTP/2 and
+  HTTP/3 count one once its body is in, or at its headers under
+  `body_buffering => manual`, so there a request whose body never
+  completes (cut off, or over its cap and answered 413 by the
+  connection) is not counted.
 - `rejected` — cumulative count of connections dropped because the
   listener was at its `max_clients` cap when they arrived. A rising
   `rejected` means the cap is the binding limit and should be raised.

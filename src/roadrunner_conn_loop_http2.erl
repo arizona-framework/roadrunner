@@ -2647,6 +2647,7 @@ start_request(
     Body,
     #loop{
         cfg = #h2_cfg{
+            proto_opts = #proto_opts{requests_counter = ReqCounter},
             peer = Peer,
             conn_info = ConnInfo,
             scheme = Scheme,
@@ -2665,6 +2666,9 @@ start_request(
     ),
     case roadrunner_http2_request:from_headers(Headers, buffered_body(Body), RequestContext) of
         {ok, Req0} ->
+            %% Counted once its request is built, as HTTP/1.1 counts one
+            %% once its head parses: whatever answers it from here on.
+            _ = atomics:add(ReqCounter, 1, 1),
             Req = request_body(
                 StreamId,
                 Stream,

@@ -11,10 +11,14 @@
 %% An HTTP/2 conn on a fake socket closes at once rather than lingering
 %% after its GOAWAY: the fake answers no read, so each linger would run
 %% out its whole `linger_timeout`. The linger is covered over real sockets.
+%% Every protocol counts the requests it parses, so a conn needs the
+%% listener's request counter, as it has in a real listener.
 -spec new(#{atom() => term()}) -> #proto_opts{}.
 new(Fields) ->
     set(Fields, #proto_opts{
-        http2_linger_timeout = 0, linger_budget = roadrunner_conn:new_linger_budget(256)
+        http2_linger_timeout = 0,
+        linger_budget = roadrunner_conn:new_linger_budget(256),
+        requests_counter = atomics:new(1, [{signed, false}])
     }).
 
 -spec set(#{atom() => term()}, #proto_opts{}) -> #proto_opts{}.
