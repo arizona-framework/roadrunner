@@ -1308,8 +1308,17 @@ handle_request_bytes(
             },
             Req = roadrunner_conn:with_client_ip(Req1, S#loop_state.cfg#h1_cfg.real_ip, Peer),
             ok = roadrunner_conn:set_request_logger_metadata(Req),
+            %% Counted on the connection as on the listener, once the head
+            %% parses: whatever answers the request from here on (its
+            %% handler, the router, a 500 for a crash).
             read_body_phase(
-                S#loop_state{buffered = Rest, req_id_buffer = NewBuffer}, Req, Deadline
+                S#loop_state{
+                    buffered = Rest,
+                    req_id_buffer = NewBuffer,
+                    requests_served = S#loop_state.requests_served + 1
+                },
+                Req,
+                Deadline
             );
         {more, _} ->
             %% Need more bytes to complete the request line/headers.
@@ -1903,10 +1912,9 @@ run_pipeline(S, Handler, Req, Pipeline) ->
     Span = roadrunner_event:request_start(Req),
     try Pipeline(Req) of
         {{send, Headers, Fun}, Req2} when is_list(Headers), is_function(Fun, 1), is_map(Req2) ->
-            S2 = raise_heap_floor(S#loop_state{requests_served = S#loop_state.requests_served + 1}),
-            send_phase(S2, Handler, Req2, Headers, Fun, Span);
+            send_phase(raise_heap_floor(S), Handler, Req2, Headers, Fun, Span);
         {Response0, Req2} when is_map(Req2) ->
-            S2 = raise_heap_floor(S#loop_state{requests_served = S#loop_state.requests_served + 1}),
+            S2 = raise_heap_floor(S),
             %% Decide keep-alive-vs-close BEFORE the response is sent so a
             %% server-initiated close (count ceiling) lands on the wire as
             %% `Connection: close` — see `ensure_close_signaled/3`.
