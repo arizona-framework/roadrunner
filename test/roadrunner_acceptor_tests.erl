@@ -240,6 +240,37 @@ priority_after_test() ->
     ?assertEqual(fixed, roadrunner_acceptor:priority_after(admitted, fixed)),
     ?assertEqual(fixed, roadrunner_acceptor:priority_after(rejected, fixed)).
 
+over_allowance_test() ->
+    %% What a socket holds up to 8 KB does not count; the rest does.
+    ?assertEqual(0, roadrunner_acceptor:over_allowance(0)),
+    ?assertEqual(0, roadrunner_acceptor:over_allowance(8192)),
+    ?assertEqual(1, roadrunner_acceptor:over_allowance(8193)),
+    ?assertEqual(122880, roadrunner_acceptor:over_allowance(131072)).
+
+next_skip_test() ->
+    %% After a socket that counted nothing, the next seven go unchecked;
+    %% after one that counted bytes, the next is checked too.
+    ?assertEqual(7, roadrunner_acceptor:next_skip(0)),
+    ?assertEqual(0, roadrunner_acceptor:next_skip(1)).
+
+turn_due_test() ->
+    %% A turn is due once 2 MB more were counted since the last one.
+    ?assertNot(roadrunner_acceptor:turn_due(0, 0)),
+    ?assertNot(roadrunner_acceptor:turn_due(2097151, 0)),
+    ?assert(roadrunner_acceptor:turn_due(2097152, 0)),
+    ?assertNot(roadrunner_acceptor:turn_due(4194303, 2097152)),
+    ?assert(roadrunner_acceptor:turn_due(4194304, 2097152)).
+
+held_where_the_kernel_does_not_tell_test() ->
+    %% Only Linux reports what a socket holds, and only a plain-TCP socket is
+    %% asked: off Linux, on TLS and on the test transport it is 0, with no
+    %% socket call. A real socket on Linux is covered in
+    %% roadrunner_accept_steps_SUITE.
+    ?assertEqual(0, roadrunner_acceptor:held({gen_tcp, undefined}, {unix, darwin})),
+    ?assertEqual(0, roadrunner_acceptor:held({gen_tcp, undefined}, {win32, nt})),
+    ?assertEqual(0, roadrunner_acceptor:held({ssl, undefined}, {unix, linux})),
+    ?assertEqual(0, roadrunner_acceptor:held({fake, self()}, {unix, linux})).
+
 acceptor_priority_follows_the_max_clients_cap_test_() ->
     %% The acceptor sets its priority before it starts or closes a
     %% connection, so each client-visible step below (a response, a close)

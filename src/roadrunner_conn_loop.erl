@@ -253,6 +253,11 @@
 -type response_crashed() ::
     {response_crashed, error | exit | throw, term(), erlang:stacktrace(), #loop_state{}}.
 
+%% How a connection reads its first HTTP/1.1 request head: `read_now` when
+%% its acceptor found its socket holding more than an ordinary first
+%% request (`read_sent/2`), `wait` otherwise.
+-type first_read() :: wait | read_now.
+
 -spec start(roadrunner_transport:socket(), roadrunner_conn:proto_opts()) ->
     {ok, pid()}.
 start(Socket, #proto_opts{handler_spawn_opts = SpawnOpts} = ProtoOpts0) ->
@@ -281,43 +286,12 @@ init_loop(Socket, #proto_opts{listener_name = ListenerName} = ProtoOpts) ->
 awaiting_shoot(Socket0, ProtoOpts, ListenerName) ->
     receive
         shoot ->
-            %% Socket ownership has just transferred from the acceptor. Three
-            %% things happen before the first request is read, in this order.
-            %% If the listener enabled the PROXY protocol, the header an L4
-            %% balancer prepended is read off the raw stream first, because it
-            %% arrives in plaintext before any TLS bytes. Then, on a TLS
-            %% listener, the handshake runs here, in the connection it belongs
-            %% to, so a slow or silent peer costs only this process and never
-            %% parks an acceptor (see `roadrunner_transport:handshake/2,3`);
-            %% plain TCP passes straight through. Then the peer is served.
-            OsPeer = roadrunner_conn:peer(Socket0),
-            case proxy_protocol_stage(Socket0, ProtoOpts, OsPeer) of
-                {ok, Peer, Buffered} ->
-                    ok = label_handshake(Socket0, ProtoOpts, ListenerName),
-                    case tls_handshake(Socket0, ProtoOpts) of
-                        {ok, Socket} ->
-                            serve(Socket, ProtoOpts, ListenerName, Peer, Buffered);
-                        {error, {handshake, _} = Reason} ->
-                            handshake_failed(ProtoOpts, ListenerName, Reason)
-                    end;
-                {close, drained} ->
-                    %% A drain while the header was still on its way: closed
-                    %% as a drain before `shoot` is.
-                    exit_unaccepted(Socket0, roadrunner_conn:close_opts(ProtoOpts));
-                {close, Reason} ->
-                    %% Malformed/absent PROXY header on a proxy_protocol
-                    %% listener, or a peer gone before sending one: a
-                    %% misconfigured upstream, or a direct client on a port
-                    %% meant for the balancer. Report it the way a failed
-                    %% handshake is reported, so it is visible rather than a
-                    %% silent close, then release the slot. No accept telemetry
-                    %% has fired yet (it pairs with the real peer in serve/5),
-                    %% so no conn_close either.
-                    ok = roadrunner_event:listener_accept_error(
-                        ListenerName, {proxy_protocol, Reason}
-                    ),
-                    exit_unaccepted(Socket0, roadrunner_conn:close_opts(ProtoOpts))
-            end;
+            shot(Socket0, ProtoOpts, ListenerName, wait);
+        {shoot, read_now} ->
+            %% The acceptor found the socket holding more than an ordinary
+            %% first request: its client sent a large request before the
+            %% connection was taken (`roadrunner_acceptor`).
+            shot(Socket0, ProtoOpts, ListenerName, read_now);
         {roadrunner_drain, _Deadline} ->
             %% Drain before `shoot` — no telemetry was fired yet (accept
             %% pairs with `shoot`), so no listener_conn_close either. Just
@@ -328,6 +302,47 @@ awaiting_shoot(Socket0, ProtoOpts, ListenerName) ->
             %% silently; we do the same so a buggy library can't crash the
             %% conn with a typo'd message.
             awaiting_shoot(Socket0, ProtoOpts, ListenerName)
+    end.
+
+%% Socket ownership has just transferred from the acceptor. Three things
+%% happen before the first request is read, in this order. If the
+%% listener enabled the PROXY protocol, the header an L4 balancer
+%% prepended is read off the raw stream first, because it arrives in
+%% plaintext before any TLS bytes. Then, on a TLS listener, the handshake
+%% runs here, in the connection it belongs to, so a slow or silent peer
+%% costs only this process and never parks an acceptor (see
+%% `roadrunner_transport:handshake/2,3`); plain TCP passes straight
+%% through. Then the peer is served, its first request head read at once
+%% if the acceptor said so (`read_now`, `read_sent/2`).
+-spec shot(roadrunner_transport:socket(), roadrunner_conn:proto_opts(), atom(), first_read()) ->
+    no_return().
+shot(Socket0, ProtoOpts, ListenerName, FirstRead) ->
+    OsPeer = roadrunner_conn:peer(Socket0),
+    case proxy_protocol_stage(Socket0, ProtoOpts, OsPeer) of
+        {ok, Peer, Buffered} ->
+            ok = label_handshake(Socket0, ProtoOpts, ListenerName),
+            case tls_handshake(Socket0, ProtoOpts) of
+                {ok, Socket} ->
+                    serve(Socket, ProtoOpts, ListenerName, Peer, Buffered, FirstRead);
+                {error, {handshake, _} = Reason} ->
+                    handshake_failed(ProtoOpts, ListenerName, Reason)
+            end;
+        {close, drained} ->
+            %% A drain while the header was still on its way: closed as a
+            %% drain before `shoot` is.
+            exit_unaccepted(Socket0, roadrunner_conn:close_opts(ProtoOpts));
+        {close, Reason} ->
+            %% Malformed/absent PROXY header on a proxy_protocol listener, or
+            %% a peer gone before sending one: a misconfigured upstream, or a
+            %% direct client on a port meant for the balancer. Report it the
+            %% way a failed handshake is reported, so it is visible rather
+            %% than a silent close, then release the slot. No accept
+            %% telemetry has fired yet (it pairs with the real peer in
+            %% serve/6), so no conn_close either.
+            ok = roadrunner_event:listener_accept_error(
+                ListenerName, {proxy_protocol, Reason}
+            ),
+            exit_unaccepted(Socket0, roadrunner_conn:close_opts(ProtoOpts))
     end.
 
 %% A TLS listener behind a PROXY-protocol balancer accepts plain TCP and
@@ -346,7 +361,7 @@ handshake_failed(ProtoOpts, ListenerName, Reason) ->
     %% `tls_handshake_timeout` bound — routine noise on an internet-facing
     %% TLS port. Surface it as the same accept_error event the acceptor pool
     %% emits for its own failures, then release the slot. No accept
-    %% telemetry has fired (it pairs with the peer in serve/5), so no
+    %% telemetry has fired (it pairs with the peer in serve/6), so no
     %% conn_close either. The socket is not closed here: `handshake/2`
     %% already closed a timed-out one, and on any other failure (every
     %% failure, for the `handshake/3` upgrade) `ssl` tore the connection
@@ -375,15 +390,17 @@ label_handshake(Socket, #proto_opts{tls_upgrade = TlsUpgrade}, ListenerName) ->
 %% the PROXY protocol is on). Fires the accept telemetry, refines the proc_lib
 %% label, then forks to HTTP/2 (ALPN `h2` or prior-knowledge h2c) or HTTP/1.
 %% `Buffered` seeds the read buffer with any bytes a coalesced segment carried
-%% after a stripped PROXY header (empty on the normal path).
+%% after a stripped PROXY header (empty on the normal path). `FirstRead` is
+%% how the first HTTP/1.1 head is read (`read_sent/2`).
 -spec serve(
     roadrunner_transport:socket(),
     roadrunner_conn:proto_opts(),
     atom(),
     roadrunner_event_handler:peer(),
-    binary()
+    binary(),
+    first_read()
 ) -> no_return().
-serve(Socket, ProtoOpts, ListenerName, Peer, Buffered) ->
+serve(Socket, ProtoOpts, ListenerName, Peer, Buffered, FirstRead) ->
     ok = roadrunner_conn:refine_conn_label(ProtoOpts, Peer),
     Scheme = roadrunner_conn:scheme(Socket),
     ConnSpan = roadrunner_event:listener_accept(ListenerName, Peer),
@@ -448,9 +465,9 @@ serve(Socket, ProtoOpts, ListenerName, Peer, Buffered) ->
             case shares_port_with_h2c(Scheme, ProtoOpts) of
                 true ->
                     Deadline = erlang:monotonic_time(millisecond) + RequestTimeout,
-                    sniff_preface(S, Deadline);
+                    sniff_preface(read_sent(FirstRead, S), Deadline);
                 false ->
-                    start_reading(S)
+                    start_reading(read_sent(FirstRead, S))
             end
     end.
 
@@ -1596,15 +1613,26 @@ route_and_read(#loop_state{cfg = #h1_cfg{body_buffering = BodyMode}} = S, Req, D
 %% a client with large heads (many cookies) sends them on every request,
 %% and a head split across reads costs about half a request again, so the
 %% socket reads heads with `?HEAD_RECV_BUFFER` from here on. Bodies still
-%% grow it to `Max` (`grow_buffer/3`).
+%% grow it to `Max` (`grow_buffer/3`). A first request head that outgrew
+%% the idle buffer also counts what its socket still holds toward the
+%% acceptors' turns (`count_first_held/1`).
 -spec grow_for_head(#loop_state{}) -> #loop_state{}.
-grow_for_head(#loop_state{grow_buffer = {Idle, Max}, buffered = Buffered} = S) when
+grow_for_head(#loop_state{grow_buffer = {Idle, _Max}, buffered = Buffered} = S) when
     byte_size(Buffered) >= Idle, Idle < ?HEAD_RECV_BUFFER
 ->
+    ok = count_first_held(S),
+    grow_head_buffer(S);
+grow_for_head(S) ->
+    S.
+
+%% Grow the socket's buffer to the size request heads are read with, unless
+%% it is that size or larger already.
+-spec grow_head_buffer(#loop_state{}) -> #loop_state{}.
+grow_head_buffer(#loop_state{grow_buffer = {Idle, Max}} = S) when Idle < ?HEAD_RECV_BUFFER ->
     Head = min(?HEAD_RECV_BUFFER, Max),
     _ = roadrunner_transport:setopts(S#loop_state.cfg#h1_cfg.socket, [{buffer, Head}]),
     S#loop_state{grow_buffer = head_grown(Head, Max)};
-grow_for_head(S) ->
+grow_head_buffer(S) ->
     S.
 
 -spec head_grown(pos_integer(), pos_integer()) -> {pos_integer(), pos_integer()} | undefined.
@@ -2754,6 +2782,7 @@ exit_lingering(
 ) ->
     %% The request is over; its slot is not held through the linger.
     S1 = flush_out(release_request_slot(S)),
+    ok = count_unread_held(S1),
     ok = roadrunner_conn:linger(Socket, Linger, Budget),
     exit_normal(S1, Reason).
 
@@ -2869,7 +2898,7 @@ exit_clean(Socket, Close, ConnSpan, Served, Reason) ->
     exit_unaccepted(Socket, Close).
 
 %% Exit before `listener_accept` fired (a drain or a bad PROXY header
-%% ahead of `serve/5`), so no `listener_conn_close` pairs with it:
+%% ahead of `serve/6`), so no `listener_conn_close` pairs with it:
 %% release the listener slot, close the socket, and exit normally.
 -spec exit_unaccepted(roadrunner_transport:socket(), roadrunner_conn:close_opts()) ->
     no_return().
@@ -2878,3 +2907,60 @@ exit_unaccepted(Socket, Close) ->
     ok = roadrunner_conn:release_slot(Close),
     ok = roadrunner_transport:close(Socket),
     exit(normal).
+
+%% A connection whose socket its acceptor found holding more than an
+%% ordinary first request (`read_now`) reads what its client already sent
+%% as it starts, in one read with the buffer a request head grows to
+%% (`grow_head_buffer/1`), so a first head that fits that read is parsed,
+%% and answered or refused, in this first turn, the turn its acceptor
+%% gives it before taking more connections
+%% (`roadrunner_acceptor:give_turn/0`). A read that finds nothing (the
+%% bytes were a PROXY header, or a TLS handshake took them) falls back to
+%% the wait every connection makes, and a client gone since ends the
+%% connection as a read would (`peer_closed` for a close). A connection
+%% with bytes in hand already, those that came in behind a PROXY header,
+%% parses them first, as any connection does, its buffer grown all the
+%% same: they may be a whole request whose client then closed its side,
+%% and a read at once would find only that close and end the connection
+%% before the request is answered. Every other connection waits for its
+%% first bytes as usual (`wait`).
+-spec read_sent(first_read(), #loop_state{}) -> #loop_state{}.
+read_sent(read_now, #loop_state{cfg = #h1_cfg{socket = Socket}, buffered = <<>>} = S0) ->
+    S = grow_head_buffer(S0),
+    case roadrunner_transport:recv(Socket, 0, 0) of
+        {ok, Bytes} -> anchored(S, <<>>, Bytes);
+        {error, timeout} -> S;
+        {error, Reason} -> exit_normal(S, transport_reason(Reason))
+    end;
+read_sent(read_now, S) ->
+    %% Bytes in hand: no read now, but the buffer grows all the same, which
+    %% also tells `count_first_held/1` that the acceptor counted this one.
+    grow_head_buffer(S);
+read_sent(wait, S) ->
+    S.
+
+%% A connection's first request counts what its socket still holds beyond
+%% an ordinary request toward the `high` acceptors' turns
+%% (`roadrunner_acceptor:count_held/2`), so a burst of clients that each
+%% sent a large request head is taken in step even when its connections
+%% were taken before their bytes came in. It counts once: when its head
+%% outgrows the idle buffer, or, for a request that never grew it, when
+%% its close lingers (`count_unread_held/1`), after a refusal or over
+%% requests the client may have pipelined. A request
+%% its acceptor counted (`read_now`) grew the buffer already, in
+%% `read_sent/2`. What is counted is bounded on purpose: a body read in
+%% (the buffer grows for it, `grow_buffer/3`), a later request on a kept
+%% alive connection, an idle buffer as large as heads are read with or as
+%% `recv_buffer` (nothing grows then), and HTTP/2 count nothing here, only
+%% when an acceptor checks their socket.
+-spec count_first_held(#loop_state{}) -> ok.
+count_first_held(#loop_state{phase = first, cfg = #h1_cfg{socket = Socket, proto_opts = ProtoOpts}}) ->
+    roadrunner_acceptor:count_held(Socket, ProtoOpts);
+count_first_held(#loop_state{phase = keep_alive}) ->
+    ok.
+
+-spec count_unread_held(#loop_state{}) -> ok.
+count_unread_held(#loop_state{grow_buffer = {Idle, _Max}} = S) when Idle < ?HEAD_RECV_BUFFER ->
+    count_first_held(S);
+count_unread_held(_S) ->
+    ok.

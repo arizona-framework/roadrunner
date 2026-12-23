@@ -405,12 +405,19 @@ Optional middleware and timing knobs (durations in milliseconds):
   [Resource limits](resource_limits.md).
 - `accept_priority`: `high` (the default) or `normal`. At `high` the
   acceptors run at high process priority, so a new connection is taken
-  from the kernel queue promptly even when the server is busy. While
-  the listener is turning connections away at `max_clients`, they drop
-  to normal priority on their own and return to high once a connection
-  is admitted again. `normal` keeps them at normal priority at all
-  times. Only TCP listeners have acceptors; HTTP/3 is not affected, and
-  on TLS listeners the gain is smaller. See "Accepting connections" in
+  from the kernel queue promptly even when the server is busy. While the
+  listener is turning connections away at `max_clients`, they drop to
+  normal priority on their own and return to high once a connection is
+  admitted again. On Linux, the listener counts what new plain-TCP
+  connections hold beyond an ordinary first request: every 2 MB counted,
+  the acceptors yield to the connections they started before they take
+  more, and a connection whose socket an acceptor finds holding more than
+  8 KB reads its first HTTP/1.1 request head as it starts, so a burst of
+  large requests waits in the kernel queue instead of filling buffers the
+  server pays for (`accept_turns` in `info/1`). `normal` keeps the
+  acceptors at normal priority at all times. Only TCP listeners have
+  acceptors; HTTP/3 is not affected, and on TLS listeners the gain is
+  smaller. See "Accepting connections" in
   [Resource limits](resource_limits.md).
 - `max_keep_alive_requests`: the most requests an HTTP/1.1 connection
   serves before roadrunner closes it, or `infinity`. Default `infinity`:
@@ -1738,6 +1745,11 @@ Return runtime introspection for a listener:
   listener was at its `max_clients` cap when they arrived. A rising
   `rejected` means the cap is the binding limit and should be raised.
   Also emitted in real time as `listener_conn_rejected`.
+- `accept_turns` — cumulative count of the turns the acceptors gave
+  the connections they had just started, during a burst of new
+  connections that each held a large request before they were read (see
+  "Accepting connections" in [Resource limits](resource_limits.md)). It
+  stays at 0 under ordinary traffic.
 - `max_concurrent_requests` — the configured in-flight ceiling
   (`infinity` when off).
 - `throttled` — cumulative count of requests refused (or, in `shed`
@@ -1783,6 +1795,7 @@ Useful for ops dashboards / health endpoints.
         max_clients := pos_integer(),
         requests_served := non_neg_integer(),
         rejected := non_neg_integer(),
+        accept_turns := non_neg_integer(),
         max_concurrent_requests := request_cap(),
         throttled := non_neg_integer(),
         rate_limited := non_neg_integer(),
@@ -3071,7 +3084,7 @@ start_slot_keeper(Max, Counter, MaxQueued, Priority) ->
 %% the ClientHello and has to come off the raw socket first. Such a
 %% listener accepts plain TCP (`open_listen_socket/3`) and the connection
 %% process upgrades each socket with these options once the header is in
-%% (`roadrunner_conn_loop:awaiting_shoot/3`). Every other listener leaves
+%% (`roadrunner_conn_loop:shot/4`). Every other listener leaves
 %% the field `undefined`, so the `ssl:listen` path is untouched.
 -spec maybe_tls_upgrade(
     roadrunner_conn:proto_opts(), opts(), [protocol(), ...]
@@ -3277,6 +3290,9 @@ build_proto_opts(Opts, ListenerName) ->
     ClientCounter = counters:new(1, [write_concurrency]),
     RequestsCounter = atomics:new(1, [{signed, false}]),
     RejectedCounter = atomics:new(1, [{signed, false}]),
+    %% Bytes counted toward the acceptors' turns, and the turns given
+    %% (`roadrunner_acceptor`).
+    AcceptSteps = atomics:new(2, [{signed, false}]),
     MaxClients = int_opt(max_clients, Opts, ?DEFAULT_MAX_CLIENTS, 1),
     %% Per-listener drain registry: every conn is inserted as it starts (by
     %% its acceptor on HTTP/1.1 and HTTP/2, by itself on HTTP/3) and deletes
@@ -3370,6 +3386,7 @@ build_proto_opts(Opts, ListenerName) ->
         drain_table = DrainTable,
         requests_counter = RequestsCounter,
         rejected_counter = RejectedCounter,
+        accept_steps = AcceptSteps,
         linger_budget = roadrunner_conn:new_linger_budget(
             max_lingering(Opts)
         ),
@@ -4284,6 +4301,7 @@ handle_call(info, _From, #state{proto_opts = ProtoOpts} = State) ->
         client_counter = ClientCounter,
         requests_counter = RequestsCounter,
         rejected_counter = RejectedCounter,
+        accept_steps = AcceptSteps,
         throttled_counter = ThrottledCounter,
         rate_limited_counter = RateLimitedCounter,
         linger_budget = {_, _, MaxLingering} = LingerBudget,
@@ -4299,6 +4317,7 @@ handle_call(info, _From, #state{proto_opts = ProtoOpts} = State) ->
         max_clients => MaxClients,
         requests_served => atomics:get(RequestsCounter, 1),
         rejected => atomics:get(RejectedCounter, 1),
+        accept_turns => roadrunner_acceptor:turns(AcceptSteps),
         max_concurrent_requests => MaxConcurrentRequests,
         throttled => atomics:get(ThrottledCounter, 1),
         rate_limited => atomics:get(RateLimitedCounter, 1),

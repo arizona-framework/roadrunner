@@ -37,6 +37,33 @@
 %% goes back to `high` on the next admitted connection. The priority is
 %% carried in the loop, so it is only set when it changes.
 %%
+%% Taking a connection makes the server pay for its kernel receive
+%% buffer: on Linux the socket is charged to the server's memory cgroup
+%% as it is accepted, bytes already queued included, and a client that
+%% keeps sending fills the buffer until the connection reads it. A burst
+%% of clients that each send a large request at once (oversized heads, a
+%% flood of them) would have a `high` acceptor take them all, with full
+%% buffers, before their connection processes read them. So on plain TCP
+%% the listener counts the bytes new connections hold beyond what an
+%% ordinary first request takes (`?HELD_ALLOWANCE`), and after every
+%% `?TURN_BYTES` counted a `high` acceptor gives the connections it
+%% started a turn before it takes more (`give_turn/0`). The acceptor
+%% checks the sockets it takes (`held/2`): one in `?CHECK_EVERY` while
+%% they hold no more than the allowance, and every one after one that held
+%% more, so ordinary traffic pays for a check on few of its accepts. A
+%% socket that holds more is started with `{shoot, read_now}`, which has
+%% its connection read its first request head in its first turn
+%% (`roadrunner_conn_loop`). A connection taken before its client's bytes
+%% came in counts them itself, when its first HTTP/1.1 request head
+%% outgrows its first read or the close after that request lingers, as a
+%% refusal's does (`count_held/2`, `roadrunner_conn_loop:count_first_held/1`
+%% for what it leaves out). A
+%% burst of large requests is then taken in step with the server reading
+%% it, while the rest waits in the kernel queue, where it is not charged
+%% to the server. The turn is one yield behind the connections in the
+%% acceptor's run queue, not a wait: a handler that takes longer, or a
+%% connection another scheduler runs, is not waited for.
+%%
 %% The TLS handshake is NOT run here. `roadrunner_transport:accept/1`
 %% returns the socket pre-handshake and the connection process
 %% completes it at `shoot` (`roadrunner_conn_loop`), so handshake time
@@ -51,8 +78,46 @@
 %% descriptors before the next `accept/1`.
 -define(ACCEPT_ERROR_BACKOFF_MS, 100).
 
+%% The kernel memory a new connection's socket may hold without counting
+%% toward a turn: an ordinary first request holds a few kilobytes at most.
+-define(HELD_ALLOWANCE, 8192).
+%% The bytes counted, across the listener, between two turns of an
+%% acceptor (`give_turn/0`).
+-define(TURN_BYTES, 2097152).
+%% While the sockets it checks hold no more than the allowance, an acceptor
+%% checks one in this many.
+-define(CHECK_EVERY, 8).
+%% The cells of `#proto_opts.accept_steps`: the bytes counted and the turns
+%% given.
+-define(COUNTED, 1).
+-define(TURNS, 2).
+
+%% An acceptor's own part of the steps.
+-record(pace, {
+    %% The listener's counted bytes as of this acceptor's last turn.
+    turned = 0 :: non_neg_integer(),
+    %% The admitted sockets to take unchecked before the next check.
+    skip = 0 :: non_neg_integer()
+}).
+
+%% Linux's `SOL_SOCKET` level and its `SO_MEMINFO` option, whose first
+%% value is the memory the socket's receive queue holds (`held/2`).
+-define(SOL_SOCKET, 1).
+-define(SO_MEMINFO, 55).
+
 -export([start_link/3]).
--export([accept_error_class/1, pace_after_error/1, priority_after/2]).
+-export([
+    accept_error_class/1,
+    pace_after_error/1,
+    priority_after/2,
+    held/2,
+    over_allowance/1,
+    next_skip/1,
+    turn_due/2,
+    give_turn/0,
+    count_held/2,
+    turns/1
+]).
 
 -doc """
 Spawn-link an acceptor process bound to `LSocket` with the given
@@ -67,7 +132,7 @@ the same opts. The index is used in the `proc_lib` label so
 start_link(LSocket, #proto_opts{listener_name = ListenerName} = ProtoOpts, Index) ->
     Pid = proc_lib:spawn_link(fun() ->
         proc_lib:set_label({roadrunner_acceptor, ListenerName, Index}),
-        loop(LSocket, ProtoOpts, initial_priority(ProtoOpts))
+        loop(LSocket, ProtoOpts, initial_priority(ProtoOpts), #pace{})
     end),
     {ok, Pid}.
 
@@ -83,11 +148,13 @@ initial_priority(#proto_opts{accept_priority = high}) ->
 initial_priority(#proto_opts{accept_priority = normal}) ->
     fixed.
 
--spec loop(roadrunner_transport:socket(), roadrunner_conn:proto_opts(), priority()) -> ok.
-loop(LSocket, ProtoOpts, Priority) ->
+-spec loop(roadrunner_transport:socket(), roadrunner_conn:proto_opts(), priority(), #pace{}) ->
+    ok.
+loop(LSocket, ProtoOpts, Priority, Pace) ->
     case roadrunner_transport:accept(LSocket) of
         {ok, Socket} ->
-            loop(LSocket, ProtoOpts, handle_accepted(Socket, ProtoOpts, Priority));
+            {Next, Pace1} = handle_accepted(Socket, ProtoOpts, Priority, Pace),
+            loop(LSocket, ProtoOpts, Next, Pace1);
         {error, closed} ->
             %% Listen socket was closed — the listener is stopping. Exit
             %% cleanly; the linked listener tears the rest of the pool down.
@@ -101,7 +168,7 @@ loop(LSocket, ProtoOpts, Priority) ->
                 ProtoOpts#proto_opts.listener_name, Reason
             ),
             ok = pace_after_error(accept_error_class(Reason)),
-            loop(LSocket, ProtoOpts, Priority)
+            loop(LSocket, ProtoOpts, Priority, Pace)
     end.
 
 %% The priority an acceptor takes after handing off (`admitted`) or
@@ -157,18 +224,21 @@ pace_after_error(backoff) ->
     end.
 
 %% Admit or reject an accepted socket and return the acceptor's next
-%% priority. The priority is set before the connection is started or
-%% closed, so whatever the client sees next already runs under it.
--spec handle_accepted(roadrunner_transport:socket(), roadrunner_conn:proto_opts(), priority()) ->
-    priority().
-handle_accepted(Socket, ProtoOpts, Priority) ->
+%% priority and pace. The priority is set before the connection is started
+%% or closed, so whatever the client sees next already runs under it.
+-spec handle_accepted(
+    roadrunner_transport:socket(), roadrunner_conn:proto_opts(), priority(), #pace{}
+) ->
+    {priority(), #pace{}}.
+handle_accepted(Socket, ProtoOpts, Priority, Pace) ->
     case roadrunner_conn:try_acquire_slot(ProtoOpts) of
         true ->
             Next = set_priority(Priority, priority_after(admitted, Priority)),
+            {Over, Pace1} = check(Next, Socket, ProtoOpts, Pace),
             {ok, ConnPid} = roadrunner_conn:start(Socket, ProtoOpts),
             ok = roadrunner_transport:controlling_process(Socket, ConnPid),
-            ConnPid ! shoot,
-            Next;
+            ConnPid ! shoot(Over),
+            {Next, pace(Next, ProtoOpts, Pace1)};
         false ->
             %% Over max_clients — drop the new connection on the floor, but
             %% make the drop observable: bump the cumulative reject counter
@@ -181,5 +251,125 @@ handle_accepted(Socket, ProtoOpts, Priority) ->
             ok = atomics:add(RejectedCounter, 1, 1),
             ok = roadrunner_event:listener_conn_rejected(ListenerName, max_clients),
             _ = roadrunner_transport:close(Socket),
-            Next
+            {Next, Pace}
     end.
+
+%% How much kernel memory a socket's receive queue holds: Linux's
+%% `SO_MEMINFO`, read on plain TCP. Taken before the connection process
+%% exists, it counts what the client sent before the connection was taken.
+%% 0 where the kernel does not tell, and on TLS, where the client sends
+%% its ClientHello and waits. `OsType` is `os:type()`. Exported for
+%% exhaustive unit coverage; not part of any public API.
+-doc false.
+-spec held(roadrunner_transport:socket(), {atom(), atom()}) -> non_neg_integer().
+held({gen_tcp, S}, {unix, linux}) ->
+    case inet:getopts(S, [{raw, ?SOL_SOCKET, ?SO_MEMINFO, 4}]) of
+        {ok, [{raw, ?SOL_SOCKET, ?SO_MEMINFO, <<Bytes:32/native>>}]} -> Bytes;
+        _NotTold -> 0
+    end;
+held(_Socket, _OsType) ->
+    0.
+
+%% What a socket holding `Held` bytes counts toward a turn: what it holds
+%% beyond `?HELD_ALLOWANCE`. Exported for exhaustive unit coverage; not
+%% part of any public API.
+-doc false.
+-spec over_allowance(non_neg_integer()) -> non_neg_integer().
+over_allowance(Held) ->
+    max(0, Held - ?HELD_ALLOWANCE).
+
+%% The sockets to take unchecked after one that counted `Over` bytes: none
+%% after one that counted some, `?CHECK_EVERY - 1` after one that did not.
+%% Exported for exhaustive unit coverage; not part of any public API.
+-doc false.
+-spec next_skip(non_neg_integer()) -> non_neg_integer().
+next_skip(0) -> ?CHECK_EVERY - 1;
+next_skip(_Over) -> 0.
+
+%% Whether `Counted` bytes, against `Turned` at the acceptor's last turn,
+%% make its next one due. Exported for exhaustive unit coverage; not part
+%% of any public API.
+-doc false.
+-spec turn_due(non_neg_integer(), non_neg_integer()) -> boolean().
+turn_due(Counted, Turned) ->
+    Counted - Turned >= ?TURN_BYTES.
+
+%% Check an admitted socket, if this one is due a check, and count what it
+%% holds beyond the allowance: the bytes counted, 0 for a socket left
+%% unchecked or holding no more. Only a `high` acceptor checks: at
+%% `accept_priority => normal` (`fixed`) it takes turns with the
+%% connections anyway.
+-spec check(high | fixed, roadrunner_transport:socket(), roadrunner_conn:proto_opts(), #pace{}) ->
+    {non_neg_integer(), #pace{}}.
+check(fixed, _Socket, _ProtoOpts, Pace) ->
+    {0, Pace};
+check(high, Socket, #proto_opts{accept_steps = Steps}, #pace{skip = 0} = Pace) ->
+    Over = over_allowance(held(Socket, os:type())),
+    ok = count(Steps, Over),
+    {Over, Pace#pace{skip = next_skip(Over)}};
+check(high, _Socket, _ProtoOpts, #pace{skip = Skip} = Pace) ->
+    {0, Pace#pace{skip = Skip - 1}}.
+
+-spec count(atomics:atomics_ref(), non_neg_integer()) -> ok.
+count(_Steps, 0) ->
+    ok;
+count(Steps, Over) ->
+    atomics:add(Steps, ?COUNTED, Over).
+
+%% The `shoot` a connection gets: one whose socket counted bytes reads its
+%% first request head as it starts.
+-spec shoot(non_neg_integer()) -> shoot | {shoot, read_now}.
+shoot(0) -> shoot;
+shoot(_Over) -> {shoot, read_now}.
+
+%% Give a turn once the bytes counted since this acceptor's last one make
+%% it due, and count the turn.
+-spec pace(high | fixed, roadrunner_conn:proto_opts(), #pace{}) -> #pace{}.
+pace(high, #proto_opts{accept_steps = Steps}, #pace{turned = Turned} = Pace) ->
+    Counted = atomics:get(Steps, ?COUNTED),
+    case turn_due(Counted, Turned) of
+        true ->
+            ok = give_turn(),
+            ok = atomics:add(Steps, ?TURNS, 1),
+            Pace#pace{turned = Counted};
+        false ->
+            Pace
+    end;
+pace(fixed, _ProtoOpts, Pace) ->
+    Pace.
+
+%% Let the connections this acceptor started run before it takes another:
+%% at `normal` it yields behind them in the run queue, then it takes
+%% `high` back. Exported so tests can trace it; not part of any public
+%% API.
+-doc false.
+-spec give_turn() -> ok.
+give_turn() ->
+    _ = process_flag(priority, normal),
+    true = erlang:yield(),
+    _ = process_flag(priority, high),
+    ok.
+
+%% Count what a connection's socket still holds beyond the allowance once
+%% its first HTTP/1.1 request head outgrew its first read, or the close
+%% after that request lingers, as a refusal's does
+%% (`roadrunner_conn_loop:count_first_held/1`): a connection its acceptor
+%% took before its client's bytes came in, or did not check, counts them
+%% itself, so the acceptors' turns follow them. Nothing counts behind
+%% `accept_priority => normal`. Exported for the connection loop; not part
+%% of any public API.
+-doc false.
+-spec count_held(roadrunner_transport:socket(), roadrunner_conn:proto_opts()) -> ok.
+count_held(_Socket, #proto_opts{accept_steps = undefined}) ->
+    ok;
+count_held(_Socket, #proto_opts{accept_priority = normal}) ->
+    ok;
+count_held(Socket, #proto_opts{accept_steps = Steps}) ->
+    count(Steps, over_allowance(held(Socket, os:type()))).
+
+%% The turns a listener's acceptors gave (`roadrunner_listener:info/1`).
+%% Not part of any public API.
+-doc false.
+-spec turns(atomics:atomics_ref()) -> non_neg_integer().
+turns(Steps) ->
+    atomics:get(Steps, ?TURNS).

@@ -66,6 +66,13 @@
     drain_table = undefined :: ets:table() | undefined,
     requests_counter :: atomics:atomics_ref(),
     rejected_counter :: atomics:atomics_ref(),
+    %% The `high` acceptors' steps through bursts of large requests
+    %% (`roadrunner_acceptor`): cell 1 counts the bytes new connections held
+    %% beyond an ordinary first request, cell 2 the turns given (`info/1`'s
+    %% `accept_turns`). The listener always sets it, which a `high` acceptor
+    %% needs; with `undefined` (a record built by hand) a connection counts
+    %% nothing.
+    accept_steps = undefined :: atomics:atomics_ref() | undefined,
     %% The listener's cap on connections lingering at once, with its
     %% counters (`roadrunner_conn:linger/3`, the `max_lingering` opt).
     linger_budget :: roadrunner_conn:linger_budget(),
@@ -118,7 +125,7 @@
     %% promptly and drops to `normal` while rejecting at `max_clients`;
     %% `normal` keeps the acceptor at `normal`.
     accept_priority = normal :: high | normal,
-    %% When `true`, `roadrunner_conn_loop:awaiting_shoot/3` reads and strips a
+    %% When `true`, `roadrunner_conn_loop:shot/4` reads and strips a
     %% PROXY-protocol header (an L4 balancer prepends it) before serving, and
     %% the request peer is the real client. TCP-only; the listener rejects it
     %% on an HTTP/3-only listener.
@@ -140,7 +147,7 @@
     tls_upgrade = undefined :: [ssl:tls_server_option()] | undefined,
     %% Enabled protocols as a flat atom list in user-supplied (ALPN
     %% preference) order. On plain TCP with `[http2]`,
-    %% `roadrunner_conn_loop:serve/5` routes straight to the h2 conn loop;
+    %% `roadrunner_conn_loop:serve/6` routes straight to the h2 conn loop;
     %% with both `http1` and `http2` it picks the loop from each connection's
     %% first bytes. Each protocol's tuning is flattened onto the `http1_*`,
     %% `http2_*` and `http3_*` fields below, at their defaults when the

@@ -661,6 +661,34 @@ clients already being served. Each acceptor drops on the connection it
 turns away and returns to high on the next one it admits. The guard is
 always on and has no setting.
 
+A second guard is for bursts of large first requests. Taking a
+connection makes the server pay for what its client already sent: on
+Linux the connection's kernel receive buffer counts against the server's
+memory (its cgroup, such as a container's limit) from the moment it is
+taken, and a client that keeps sending fills that buffer, 128 KB at
+Linux's default, until the connection reads it. Taken all at once, a
+burst of clients that each send a large request right away, such as a
+flood of oversized request heads, would hold a full buffer each before
+any of them was read. So on plain TCP the listener counts what new
+connections hold beyond the 8 KB an ordinary first request stays under.
+An acceptor at high priority checks one new connection in eight, and
+every one after a connection that held more, and over HTTP/1.1 a
+connection it finds holding more reads its first request head as soon as
+it starts. A connection taken before its client's bytes came in counts
+them itself, when its first HTTP/1.1 request head outgrows its first
+read or the close after that request lingers, as a refusal's does (with
+an `idle_recv_buffer` under 16 KB and below `recv_buffer`; request bodies,
+later requests and HTTP/2 count only when an acceptor checks the
+socket). Every 2 MB counted, the acceptors step back for one turn,
+behind the connections they started, before they take more. A burst like
+that comes in step with the server reading it, while the rest of it
+waits in the kernel queue, where it does not count against the server.
+The turn is one yield, not a wait: connections that need longer, or that
+another scheduler runs, are not waited for. Ordinary first requests
+count nothing, and `accept_turns` in `roadrunner_listener:info/1` shows
+how often the acceptors stepped back. This guard needs Linux, which
+reports how much a socket holds, and it is always on too.
+
 The trade-off: taking every client in at once has a cost. More
 connections are in service at the same time, so more of them hold memory
 at the same time. Plan for `max_clients` connections being served at
