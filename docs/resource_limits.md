@@ -413,7 +413,7 @@ table.
 | `max_clients` | 16384 | yes | concurrent connection cap per listener |
 | `max_concurrent_requests` | `infinity` | yes | concurrent in-flight request cap per listener (HTTP/2 and HTTP/3, every protocol in `shed` mode) |
 | `overload_mode` | `refuse` | yes | what a request over `max_concurrent_requests` gets: refused, queued, or shed with `503` |
-| `max_lingering` | `auto`: `max(256, max_clients div 32)` | yes | connections lingering at once after a response that closes before the request was read to its end; over it the close follows at once (`lingers_skipped` in `roadrunner_listener:info/1`) |
+| `max_lingering` | `auto`: `max(256, max_clients div 32)` | yes | connections lingering at once after a response that closes before the request was read to its end, or after a WebSocket session ends; over it the close follows at once (`lingers_skipped` in `roadrunner_listener:info/1`) |
 | `request_timeout` | 30 s | yes | header-read timeout on a fresh connection; in `manual` body mode, also how long the body may take to read (on HTTP/2 and HTTP/3 from dispatch, on HTTP/1.1 within the request's read deadline, which is `keep_alive_timeout` for a connection's later requests), which `roadrunner_req:set_body_timeout/2` changes per request; at most `16#FFFFFFFF` ms, as `keep_alive_timeout` and `tls_handshake_timeout` |
 | `keep_alive_timeout` | 60 s | yes | idle timeout between requests (on HTTP/2 and HTTP/3, of the whole connection, at least 1 s; on HTTP/2 counted from the end of the last request, whatever else the client sends; an HTTP/2 connection with a handler still at work, or a request waiting for its slot in `queue` overload mode, gets a PING instead, while on HTTP/3 the client waiting on a response keeps the connection open, as RFC 9114 §5.1 expects of it) |
 | `max_keep_alive_requests` | `infinity` | yes | requests an HTTP/1.1 connection serves before it closes |
@@ -750,7 +750,7 @@ What one connection can hold, layer by layer, at the defaults:
 | Read buffer (inet `buffer`) | `idle_recv_buffer` (4 KB) while waiting; 16 KB after a large request head; `recv_buffer` (64 KB) once a large body comes in, and from the start on TLS | `idle_recv_buffer`, `recv_buffer` |
 | Request head | the header caps: up to `max_header_block` (10 KB) plus the request line | `{http1, #{...}}`, `{http2, #{...}}`, `{http3, #{...}}` |
 | Request body | up to `max_content_length` (10 MB) when the listener reads it whole (`body_buffering => auto`) | `max_content_length`, per-route `max_content_length` |
-| Lingering close | the read buffer plus what the client pushed since the last collection, for up to `linger_timeout` (1 s) | `max_lingering`, `linger_timeout` |
+| Lingering close | the read buffer plus what the client pushed since the last collection, and for a WebSocket session its process heap, for up to `linger_timeout` (1 s) | `max_lingering`, `linger_timeout` |
 | Handler | whatever the handler builds from the request: a decoded JSON document, a parsed form, a response | your code, bounded by the caps on its input |
 
 The body is the largest term by far: `max_clients × max_content_length`,
@@ -767,11 +767,12 @@ send:
   ceiling gets a `503` with `Retry-After` before any of its body is
   read, so only that many bodies and handlers hold memory at once,
   whatever `max_clients` is.
-- `max_lingering` caps the connections lingering after a refusal. A
-  flood of oversized heads or bodies is answered `431` or `413`, and
-  without a cap every one of those connections would linger, holding
-  its buffers and reading what the client keeps pushing. The default
-  grows with `max_clients`; lower it on a small box.
+- `max_lingering` caps the connections lingering after a refusal or
+  the end of a WebSocket session. A flood of oversized heads or bodies
+  is answered `431` or `413`, and without a cap every one of those
+  connections would linger, holding its buffers and reading what the
+  client keeps pushing. The default grows with `max_clients`; lower it
+  on a small box.
 
 The kernel receive buffer is the memory a connection holds outside the
 Erlang VM: it does not show in `erlang:memory/0`, but it counts against

@@ -1899,8 +1899,9 @@ websocket_handler_crash_closes_conn_and_releases_slot_test() ->
 websocket_close_lingers_over_an_unrequested_body_test() ->
     %% Manual body mode, an upgrade request that announced a body and
     %% waits for `100 Continue`: the handler upgrades without asking for
-    %% it, so when the session ends the close path lingers over the body
-    %% the client may still send, then exits normally.
+    %% it, and when the session ends the close path lingers over whatever
+    %% the client still sends, the body included, until the client
+    %% closes, then exits normally.
     Self = self(),
     Tag = make_ref(),
     Sink = spawn_ws_sink(Self, Tag, <<
@@ -1918,7 +1919,6 @@ websocket_close_lingers_over_an_unrequested_body_test() ->
     Opts = fake_opts(ws_linger, #{
         client_counter => Counter,
         body_buffering => manual,
-        http1_linger_timeout => 0,
         dispatch =>
             {handler, roadrunner_ws_upgrade_handler, fun roadrunner_ws_upgrade_handler:handle/1,
                 undefined}
@@ -1934,6 +1934,10 @@ websocket_close_lingers_over_an_unrequested_body_test() ->
     receive
         {'DOWN', ConnRef, process, ConnPid, normal} -> ok
     after 2000 -> error(no_normal_exit)
+    end,
+    receive
+        {Tag, shutdown} -> ok
+    after 2000 -> error(no_linger)
     end,
     ?assertEqual(0, counters:get(Counter, 1)),
     Sink ! stop.
@@ -2644,6 +2648,14 @@ ws_sink_loop(Logger, Tag, UpgradeBytes, Delivered) ->
             ws_sink_loop(Logger, Tag, UpgradeBytes, Delivered);
         {roadrunner_fake_send, _Pid, Data} ->
             Logger ! {Tag, sent, Data},
+            ws_sink_loop(Logger, Tag, UpgradeBytes, Delivered);
+        {roadrunner_fake_shutdown, _Pid, write} ->
+            %% The close path's linger shut the write side.
+            Logger ! {Tag, shutdown},
+            ws_sink_loop(Logger, Tag, UpgradeBytes, Delivered);
+        {roadrunner_fake_recv, ConnPid, _Len, _Timeout} ->
+            %% The linger's read: the client has closed its side.
+            ConnPid ! {roadrunner_fake_recv_reply, {error, closed}},
             ws_sink_loop(Logger, Tag, UpgradeBytes, Delivered);
         _Other ->
             ws_sink_loop(Logger, Tag, UpgradeBytes, Delivered)
