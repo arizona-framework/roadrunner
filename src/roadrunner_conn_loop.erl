@@ -1906,13 +1906,12 @@ run_pipeline(#loop_state{cfg = #h1_cfg{socket = Socket}} = S, Handler, Req, Pipe
                 {ws_upgrade, Run, S3} ->
                     %% The 101 is out: the WebSocket session now runs in
                     %% this process until it ends and calls the close path
-                    %% `ws_finish/4` builds. `request_stop` fires there, so
+                    %% `ws_finish/3` builds. `request_stop` fires there, so
                     %% its timing (response writer finished) matches the
                     %% other writer-owned shapes.
                     Run(
                         ws_finish(
                             release_request_slot(collect_route_heap(reset_heap_floor(S3))),
-                            Req2,
                             Span,
                             Response
                         )
@@ -1958,13 +1957,12 @@ send_phase(S0, Handler, Req, Headers, Fun, Span) ->
     %% Queued pipelined responses go out ahead of anything the fun sends.
     #loop_state{cfg = #h1_cfg{socket = Socket}} = S = flush_out(S0),
     case roadrunner_send_writer:run(Handler, Fun, Headers, Req, send_emit(S, Handler)) of
-        {done, {websocket, _Status, {session, Upgrade, Run}}, Req2} ->
+        {done, {websocket, _Status, {session, Upgrade, Run}}, _Req2} ->
             %% The fun answered with an upgrade: run the session here, as
             %% for a returned one; `request_stop` fires when it ends.
             Run(
                 ws_finish(
                     release_request_slot(collect_route_heap(reset_heap_floor(S))),
-                    Req2,
                     Span,
                     Upgrade
                 )
@@ -2537,19 +2535,17 @@ exit_closing(S, Req, ManualLeftover) ->
     end.
 
 %% The close path a WebSocket session runs in this process once it ends:
-%% the websocket finishing path (`request_stop`, any unread manual-mode
-%% body drained or lingered over, then the connection's own exit). The
-%% upgrade's in-flight slot is already back: a session is a connection,
-%% which `max_clients` bounds, and an exit signal that kills it would
-%% skip this path and leave a held slot taken for good. It captures only
-%% what that path reads, so the
-%% session does not keep the connection state, the upgrade request and
-%% the full listener options live for its whole lifetime: those were most
-%% of the process's live data, and every full-sweep collection would
-%% copy them again.
+%% the websocket finishing path (`request_stop`, a linger, then the
+%% connection's own exit). The upgrade's in-flight slot is already back:
+%% a session is a connection, which `max_clients` bounds, and an exit
+%% signal that kills it would skip this path and leave a held slot taken
+%% for good. It captures only what that path reads, so the session does
+%% not keep the connection state, the upgrade request and the full
+%% listener options live for its whole lifetime: those were most of the
+%% process's live data, and every full-sweep collection would copy them
+%% again.
 -spec ws_finish(
     #loop_state{},
-    roadrunner_req:request(),
     roadrunner_event_handler:span(),
     roadrunner_handler:response()
 ) -> roadrunner_ws_session:finish().
@@ -2558,7 +2554,6 @@ ws_finish(
         cfg = #h1_cfg{socket = Socket, proto_opts = ProtoOpts, conn_span = ConnSpan},
         requests_served = Served
     },
-    Req,
     Span,
     Response
 ) ->
@@ -2566,13 +2561,19 @@ ws_finish(
     #proto_opts{http1_linger_timeout = Linger, linger_budget = Budget} = ProtoOpts,
     Status = roadrunner_conn:response_status(Response),
     Kind = roadrunner_conn:response_kind(Response),
-    Reader = maps:get(body_reader, Req, none),
     fun() ->
         ok = roadrunner_event:request_stop(Span, Status, Kind),
-        case drain_reader(Reader) of
-            {ok, _Leftover} -> ok;
-            {error, _} -> ok = roadrunner_conn:linger(Socket, Linger, Budget)
-        end,
+        %% A session can end with frames the client sent after its last
+        %% read still unread, or on their way, such as the frames a client
+        %% sends before it reads the close frame. Closing over them makes
+        %% the kernel reset the connection, which can wipe the close frame
+        %% before the client reads it, so the close lingers as an HTTP/1.1
+        %% one does (`roadrunner_conn:linger/3`). That also drops the rest
+        %% of any request body the handler upgraded without reading. The
+        %% linger reads passively, and the session may have left the socket
+        %% armed.
+        _ = roadrunner_transport:setopts(Socket, [{active, false}]),
+        ok = roadrunner_conn:linger(Socket, Linger, Budget),
         exit_clean(Socket, Close, ConnSpan, Served, normal)
     end.
 
@@ -2597,10 +2598,8 @@ drain_body_if_manual(#{body_reader := Reader}) ->
 drain_body_if_manual(_Req) ->
     {ok, <<>>}.
 
-%% Drain a manual-mode body reader; `none` is a request without one.
--spec drain_reader(roadrunner_conn:h1_body_reader() | none) -> {ok, binary()} | {error, term()}.
-drain_reader(none) ->
-    {ok, <<>>};
+%% Drain a manual-mode body reader.
+-spec drain_reader(roadrunner_conn:h1_body_reader()) -> {ok, binary()} | {error, term()}.
 drain_reader(Reader) ->
     drain_latest(roadrunner_conn:latest_reader(Reader)).
 

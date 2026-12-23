@@ -517,7 +517,8 @@ Optional middleware and timing knobs (durations in milliseconds):
 - `max_lingering`: cap on connections lingering at once across the
   listener, a `t:positive_limit/0` or `auto` (the default). A response
   that closes the connection before the request was read to its end
-  (a 413, a 431, an HTTP/2 GOAWAY) is followed by a linger: the
+  (a 413, a 431, an HTTP/2 GOAWAY), and the end of a WebSocket session,
+  is followed by a linger: the
   connection reads and drops what the client still sends for the
   protocol's `linger_timeout`, so the client reads the response instead
   of losing it to a reset. Each lingering connection holds its process,
@@ -525,7 +526,9 @@ Optional middleware and timing knobs (durations in milliseconds):
   oversized requests would otherwise keep every connection lingering.
   Over the cap, the connection closes at once; the response may then be
   lost to a reset, which is what the client gets without lingering. A
-  normal close never lingers, so the cap binds only under such a flood.
+  normal HTTP close never lingers, and a WebSocket one lasts until the
+  client closes its side, so the cap binds only under such a flood or
+  when many sessions end at once.
   `auto` is `max(256, max_clients div 32)`: 512 at the default
   `max_clients`, far more than refused requests in one
   `linger_timeout` under normal traffic. Closes that skip their linger
@@ -1042,7 +1045,8 @@ cookies / tracing metadata); lower them to tighten the attack surface.
   handler answering without reading its body, the response that reaches
   `max_keep_alive_requests` while the client may have pipelined more, a
   handler's `Connection: close` with a pipelined request already
-  received),
+  received), and after a WebSocket session ends, where the client may
+  still be sending frames,
   how long in milliseconds
   the connection keeps reading and dropping what the client still sends
   before it closes. Closing with unread input makes the kernel reset the
@@ -1684,7 +1688,8 @@ Return runtime introspection for a listener:
 - `lingers_skipped`: cumulative count of closes that skipped their
   linger because `max_lingering` connections were already lingering. A
   rising `lingers_skipped` under normal traffic means the cap is too low
-  for the refusals the listener sends.
+  for the refusals the listener sends, or for the WebSocket sessions
+  that end at once.
 - `routes`: one map per route with its own `max_concurrent_requests`, in
   table order: its `path` and `methods` (sorted, `undefined` for every
   method) as the route declares them, the `max_concurrent_requests`, the

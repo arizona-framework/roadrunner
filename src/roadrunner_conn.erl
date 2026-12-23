@@ -2534,9 +2534,10 @@ parse_error_status(_) -> 400.
 %% A lingering connection holds its process, its socket and what the client
 %% keeps sending, so the listener caps how many linger at once (`Budget`,
 %% its `max_lingering`): over the cap the close follows at once, and the
-%% skip is counted for `roadrunner_listener:info/1`. A normal close never
-%% lingers, so the cap binds only when many clients are refused at once,
-%% as in a flood of oversized requests.
+%% skip is counted for `roadrunner_listener:info/1`. A normal HTTP close
+%% never lingers, and a WebSocket close lasts until the client closes its
+%% side, so the cap binds only when many clients are refused at once, as
+%% in a flood of oversized requests, or many sessions end at once.
 %% What is dropped is collected every `?LINGER_COLLECT_BYTES`: each read
 %% hands the process a fresh binary, and a client that sends as fast as it
 %% can would otherwise pile up garbage until the process next collects,

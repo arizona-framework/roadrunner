@@ -14,7 +14,7 @@
 %% no second process, no ownership transfer, no monitor. When the session
 %% ends — peer close frame, recv error, frame parse error, handler-driven
 %% `{close, _}` or a handler crash — it calls `Finish()`, the conn's own
-%% close path (`roadrunner_conn_loop:ws_finish/4`), which fires
+%% close path (`roadrunner_conn_loop:ws_finish/3`), which fires
 %% `request_stop` and `listener_conn_close`, releases the listener slot
 %% and exits. The whole session runs under one `try` (`guarded/2`), so a
 %% crash, in a handler callback or in the session's handling of what one
