@@ -177,10 +177,8 @@ least one must have needed to raise it (`min`).
 -define(DEFAULT_MAX_KEEP_ALIVE, infinity).
 -define(DEFAULT_MAX_CLIENTS, 16384).
 -define(DEFAULT_MAX_CONCURRENT_REQUESTS, infinity).
-%% The least `max_lingering` resolves to under `auto`, and the share of
-%% `max_clients` it grows with above that (`max_lingering/2`).
--define(MIN_AUTO_MAX_LINGERING, 256).
--define(AUTO_MAX_LINGERING_DIVISOR, 32).
+%% The `max_lingering` a listener takes unless set (`max_lingering/1`).
+-define(DEFAULT_MAX_LINGERING, 256).
 %% The HTTP/2 `ping_policy` a listener takes unless set: a PING flood
 %% guard (see `t:http2_opts/0`).
 -define(DEFAULT_PING_POLICY, #{min_time => 1000, permit_without_stream => true, max_strikes => 2}).
@@ -530,27 +528,40 @@ Optional middleware and timing knobs (durations in milliseconds):
   ceiling becomes the soft limit that sheds while `max_clients` stays the
   hard one.
 - `max_lingering`: cap on connections lingering at once across the
-  listener, a `t:positive_limit/0` or `auto` (the default). A response
+  listener, a `t:positive_limit/0`. Default 256. A response
   that closes the connection before the request was read to its end
   (a 413, a 431, an HTTP/2 GOAWAY), and the end of a WebSocket session,
   is followed by a linger: the
   connection reads and drops what the client still sends for the
-  protocol's `linger_timeout`, so the client reads the response instead
-  of losing it to a reset. Each lingering connection holds its process,
-  its socket buffers and the bytes the client pushes, so a flood of
-  oversized requests would otherwise keep every connection lingering.
-  Over the cap, the connection closes at once; the response may then be
-  lost to a reset, which is what the client gets without lingering. A
-  normal HTTP close never lingers, and a WebSocket one lasts until the
-  client closes its side, so the cap binds only under such a flood or
-  when many sessions end at once.
-  `auto` is `max(256, max_clients div 32)`: 512 at the default
-  `max_clients`, far more than refused requests in one
-  `linger_timeout` under normal traffic. Closes that skip their linger
-  are counted in `lingers_skipped` from `info/1`. A connection killed
-  while it lingers stops counting at the next `slot_reconciliation`
-  tick; with the reaper off (`graceful_drain => false`), it counts until
-  the listener restarts.
+  protocol's `linger_timeout`, so the client reads the response rather
+  than risk losing it to a reset. Each lingering connection holds its
+  process, its socket buffers and the bytes the client pushes, so a
+  flood of oversized requests would otherwise keep every connection
+  lingering. Over the cap, the connection closes at once; the response
+  may then be lost to a reset, which is what the client gets without
+  lingering. On HTTP/1.1, a close after a request read to its end
+  lingers only over requests the client may have pipelined: at
+  `max_keep_alive_requests`, or when a handler's response closes the
+  connection with pipelined bytes in hand. HTTP/2 lingers after every
+  GOAWAY, and a WebSocket connection after its session ends.
+  A well-behaved client closes within a round trip, so the cap binds only
+  under a flood of refusals, or when more connections than the cap are
+  closing at once, as when many WebSocket sessions end together. The
+  default is a fixed count, whatever `max_clients` is, since a lingering
+  connection whose client keeps sending holds about 150 KB, mostly its
+  kernel receive buffer (128 KB at Linux's default): a fixed count bounds
+  lingering memory, and 256 is far more than the refused requests of one
+  `linger_timeout` under normal traffic. A listener with many WebSocket
+  sessions that end together (a deploy, a `drain/2`) can raise it: allow
+  for the closes per second times the client round trip, and about
+  150 KB of memory for each lingering connection whose client keeps
+  sending, more where its receive buffer has grown. Spreading the closes
+  over the drain works better than a larger cap
+  (`c:roadrunner_ws_handler:handle_drain/2`). Closes that skip their
+  linger are counted in `lingers_skipped` from `info/1`. A
+  connection killed while it lingers stops counting at the next
+  `slot_reconciliation` tick; with the reaper off (`graceful_drain =>
+  false`), it counts until the listener restarts.
 - `socket_backlog`: TCP listen backlog (kernel SYN/accept queue
   depth) of each listen socket, so the kernel holds up to
   `num_listen_sockets` times this many connections waiting. Default
@@ -835,7 +846,7 @@ ops-tuning rationale.
     max_keep_alive_requests => request_cap(),
     max_clients => pos_integer(),
     max_concurrent_requests => request_cap(),
-    max_lingering => auto | positive_limit(),
+    max_lingering => positive_limit(),
     overload_mode =>
         refuse
         | {queue, #{max_queued => pos_integer(), timeout => pos_integer()}}
@@ -1736,7 +1747,7 @@ Return runtime introspection for a listener:
   `request_throttled`.
 - `rate_limited`: cumulative count of requests refused at a
   `rate_limit`, the listener's or a route's.
-- `max_lingering`: the resolved cap on connections lingering at once.
+- `max_lingering`: the cap on connections lingering at once.
 - `lingering`: current number of connections lingering before their
   close.
 - `lingers_skipped`: cumulative count of closes that skipped their
@@ -3360,7 +3371,7 @@ build_proto_opts(Opts, ListenerName) ->
         requests_counter = RequestsCounter,
         rejected_counter = RejectedCounter,
         linger_budget = roadrunner_conn:new_linger_budget(
-            max_lingering(maps:get(max_lingering, Opts, auto), MaxClients)
+            max_lingering(Opts)
         ),
         inflight_counter = InflightCounter,
         throttled_counter = ThrottledCounter,
@@ -3403,15 +3414,17 @@ build_proto_opts(Opts, ListenerName) ->
     },
     maybe_tls_upgrade(flatten_protocol_opts(Entries, Base), Opts, Protocols).
 
-%% The `max_lingering` opt: `auto` grows with `max_clients`, from a floor
-%% that covers the refused requests of normal traffic on any listener.
--spec max_lingering(term(), pos_integer()) -> pos_integer().
-max_lingering(auto, MaxClients) ->
-    max(?MIN_AUTO_MAX_LINGERING, MaxClients div ?AUTO_MAX_LINGERING_DIVISOR);
-max_lingering(N, _MaxClients) when is_integer(N), N >= 1, N =< ?MAX_LIMIT ->
-    N;
-max_lingering(Other, _MaxClients) ->
-    error({invalid_listener_opt, max_lingering, Other}).
+%% The `max_lingering` opt, `?DEFAULT_MAX_LINGERING` unless set: a fixed
+%% count, not a share of `max_clients`, since what a lingering connection
+%% costs is its kernel receive buffer, which the client keeps full, and its
+%% process, so the cap bounds memory, and the refused requests of normal
+%% traffic need far fewer.
+-spec max_lingering(unchecked_opts()) -> positive_limit().
+max_lingering(Opts) ->
+    case maps:get(max_lingering, Opts, ?DEFAULT_MAX_LINGERING) of
+        N when is_integer(N), N >= 1, N =< ?MAX_LIMIT -> N;
+        Other -> error({invalid_listener_opt, max_lingering, Other})
+    end.
 
 %% Resolve the public `handler_spawn` opt into the spawn options the spawn
 %% sites read: the caller's `opts` merged over the defaults.
