@@ -117,12 +117,31 @@ watch(invalid_upgrade_reports_a_crash = Case, Config) ->
     ok = logger:set_primary_config(level, error),
     ok = logger:add_handler(?MODULE, ?MODULE, #{config => #{report => Self}}),
     [{logger_level, Level} | Config];
+%% The slot case learns which process served a connection from the
+%% listener's close event, which fires in it, to wait for it to exit.
+watch(invalid_session_setting_frees_its_connection = Case, Config) ->
+    {ok, _} = roadrunner_test_event_handler:start(),
+    Self = self(),
+    ok = telemetry:attach(
+        Case,
+        [roadrunner, listener, conn_close],
+        fun
+            (_Event, _Measurements, #{listener_name := ?MODULE, peer := Peer}, _) ->
+                Self ! {conn_closed, Peer, self()};
+            (_Event, _Measurements, _OtherListener, _) ->
+                ok
+        end,
+        []
+    ),
+    Config;
 watch(_Case, Config) ->
     Config.
 
 unwatch(invalid_upgrade_reports_a_crash = Case, Config) ->
     ok = logger:remove_handler(?MODULE),
     ok = logger:set_primary_config(level, ?config(logger_level, Config)),
+    telemetry:detach(Case);
+unwatch(invalid_session_setting_frees_its_connection = Case, _Config) ->
     telemetry:detach(Case);
 unwatch(_Case, _Config) ->
     ok.
@@ -512,10 +531,16 @@ invalid_upgrade_frees_its_slot(Config) ->
 invalid_session_setting_frees_its_connection(Config) ->
     %% A setting the runtime refuses only as the session starts, after the
     %% 101, ends the session as a crash in it does: the connection's slot is
-    %% back once it closes, so the next connection is served.
+    %% back once it closes, so the next connection is served. The close
+    %% lingers until the client closes too, and the slot is given back
+    %% only as the connection's process exits, so the next connection
+    %% waits for that exit, not for the close it reads.
     Sock = connect(Config),
+    {ok, {_, Port}} = inet:sockname(Sock),
     ok = gen_tcp:send(Sock, upgrade_request([])),
     ?assertMatch(<<"HTTP/1.1 101", _/binary>>, recv_all(Sock, <<>>)),
+    ok = gen_tcp:close(Sock),
+    ok = conn_exited(Port),
     Next = connect(Config),
     ok = gen_tcp:send(Next, ~"GET /ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"),
     ?assertMatch([{200, _}], responses(recv_all(Next, <<>>))).
@@ -564,6 +589,20 @@ crash_log(Port) ->
     receive
         {crash_log, {_, Port}, Report} -> Report
     after 5000 -> ct:fail(no_crash_log)
+    end.
+
+%% Wait until the process that served the connection from the client's
+%% `Port` has exited: its close event names it, and it may be gone by the
+%% time it is monitored.
+conn_exited(Port) ->
+    receive
+        {conn_closed, {_, Port}, Pid} ->
+            Ref = monitor(process, Pid),
+            receive
+                {'DOWN', Ref, process, Pid, _} -> ok
+            after 5000 -> ct:fail(conn_not_exited)
+            end
+    after 5000 -> ct:fail(no_conn_close)
     end.
 
 %% Upgrade and return the socket, the 101's head and the session pid.
