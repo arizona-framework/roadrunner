@@ -70,7 +70,11 @@ a long-lived connection, and an unfinished one stays there until the
 client sends the rest. So its caps default to 1 MB, below
 `max_content_length`'s 10 MB. Both are enforced before the payload
 reaches the handler, and crossing either closes the connection with
-RFC 6455 code 1009 (message too big).
+RFC 6455 code 1009 (message too big). A budget shared by all of a
+listener's sessions bounds what their unfinished messages hold
+together; a fragment over it closes its connection with 1013 (try
+again later), or with 1009 when its message alone would hold more than
+the whole budget.
 
 These are configured under the `ws` listener option as a nested map,
 e.g. `ws => #{max_frame_size => N, max_message_size => N}`.
@@ -79,6 +83,7 @@ e.g. `ws => #{max_frame_size => N, max_message_size => N}`.
 |---|---|---|
 | `ws.max_frame_size` | 1 MB | one frame's declared payload, checked on the frame header before the body is buffered |
 | `ws.max_message_size` | 1 MB, or `max_frame_size` when only that is set and larger | a reassembled message: the running total across fragments, and the decompressed size when permessage-deflate is negotiated |
+| `ws.max_unfinished_bytes` | 64 MB | the bytes all of the listener's sessions hold in unfinished (fragmented) messages, counted from each message's first fragment; `0` refuses every fragmented message that waits for more bytes, `infinity` counts nothing |
 | `ws.active` | `once` on plain TCP, 16 on TLS | unread socket reads a session can hold in its mailbox |
 | `ws.recv_buffer` | adaptive, `idle_recv_buffer` up to `recv_buffer`, on plain TCP | bytes one socket read can carry, and what each connection holds for it |
 | `ws.compress` | `false` | whether a client's permessage-deflate offer is accepted; a compressed connection holds zlib state for its lifetime, about 290 KB with `true` and about 50 KB with `#{server_window_bits => 12, client_window_bits => 12, mem_level => 4}` |
@@ -102,10 +107,47 @@ Notes:
   over it with 1009
 - a fragmented message is held in about as many bytes as it has
   received, so the most one connection holds for an unfinished message
-  is close to `max_message_size`. Plan memory for connections ×
-  `max_message_size` (1 MB × 1,000 connections is 1 GB), and lower the
-  cap further when messages are small; raise it only for routes that
-  need larger messages, through the upgrade's own options
+  is close to `max_message_size`, and a client decides how long it
+  holds it. Without a budget, plan memory for connections ×
+  `max_message_size` (1 MB × 1,000 connections is 1 GB); the budget
+  caps the total instead, so a small box can keep a generous
+  per-connection cap. The default budget, 64 MB, holds 64 messages at
+  the 1 MB cap at once: raise it where many clients send large messages
+  in fragments at the same time. Raise `max_message_size` only for
+  routes that need larger messages, through the upgrade's own options
+- each fragment that leaves its message unfinished takes what
+  `max_message_size` charges it from `max_unfinished_bytes`, and the
+  message gives it all back when its final fragment arrives or its
+  session ends, however it ends. A message sent in a single frame never
+  touches the budget, nor does a fragmented one whose final fragment
+  arrives in the same read as its first (it is handed on without
+  waiting, as a single frame is), so a client that never fragments (a
+  browser sending small messages) is never refused by it. A fragment
+  the budget cannot hold while other messages fill it closes its
+  connection with 1013 rather than 1009: the message is within its own
+  cap, and the budget frees up as those messages end, so the client may
+  send it again later. A fragment that would take what its message
+  holds past the whole budget, which a route's larger
+  `max_message_size` allows, can never be held, and closes with 1009;
+  the final fragment takes nothing, so a message whose last fragment
+  brings it past the budget still ends. While an attacker holds the
+  whole budget, fragmented messages from other clients are refused too;
+  whole messages and the rest of the server keep working
+- a session killed while it holds part of a message (an exit signal from
+  a linked process, `max_heap_size`, `exit(Pid, kill)`) gives its bytes
+  back at the next `slot_reconciliation` tick, or, with that reaper off,
+  when the listener restarts; a kill in the instant a fragment is
+  counted, or a message given back, can leave that fragment or that
+  message counted until the restart. Sessions that outlive their
+  listener count against its budget, not the budget of a listener
+  started after it
+- what `max_unfinished_bytes` does not count: a frame still arriving,
+  which `max_frame_size` bounds per connection, and the copy a message
+  makes once its final fragment arrives, before the handler gets it
+- `roadrunner_listener:info/1` reports the budget under `ws`: the bytes
+  counted against it now (`unfinished_bytes`, which a fragment being
+  refused can take over the budget for an instant) and how many sessions
+  were closed over it (`unfinished_rejected`)
 - a continuation frame that would take its message over
   `max_message_size` closes the connection on its header, before its
   payload is read
@@ -122,9 +164,9 @@ Notes:
   `send_timeout` closes the connection
 
 When a cap closes a connection, roadrunner emits the
-`ws_frame_rejected` event (with the cap's `reason` and the offending
-`size`) so oversize and flood attempts are visible to your event
-handler.
+`ws_frame_rejected` event (with the cap's `reason`, `max_unfinished_bytes`
+for the budget, and the offending `size`) so oversize and flood attempts
+are visible to your event handler.
 
 ## Form body limits
 
@@ -758,7 +800,7 @@ What one connection can hold, layer by layer, at the defaults:
 | Read buffer (inet `buffer`) | `idle_recv_buffer` (4 KB) while waiting; 16 KB after a large request head; `recv_buffer` (64 KB) once a large body comes in, and from the start on TLS | `idle_recv_buffer`, `recv_buffer` |
 | Request head | the header caps: up to `max_header_block` (10 KB) plus the request line | `{http1, #{...}}`, `{http2, #{...}}`, `{http3, #{...}}` |
 | Request body | up to `max_content_length` (10 MB) when the listener reads it whole (`body_buffering => auto`) | `max_content_length`, per-route `max_content_length` |
-| WebSocket message | an unfinished fragmented message, up to `ws.max_message_size` (1 MB); `max_concurrent_requests` does not bound it, since an upgrade holds its slot only until the `101` | `ws.max_message_size`, a session's own `max_message_size` |
+| WebSocket message | an unfinished fragmented message, up to `ws.max_message_size` (1 MB), and a frame still arriving, up to `ws.max_frame_size` (1 MB); `max_concurrent_requests` does not bound them, since an upgrade holds its slot only until the `101` | `ws.max_message_size`, `ws.max_frame_size`, a session's own options; `ws.max_unfinished_bytes` caps the unfinished messages of all connections together |
 | Lingering close | the read buffer plus what the client pushed since the last collection, and for a WebSocket session its process heap, for up to `linger_timeout` (1 s) | `max_lingering`, `linger_timeout` |
 | Handler | whatever the handler builds from the request: a decoded JSON document, a parsed form, a response | your code, bounded by the caps on its input |
 
@@ -768,7 +810,7 @@ send a full body at once except a client that wants to, so bound it in
 one of two ways: lower `max_content_length` (globally, and raise it only on the
 routes that take uploads), or cap how many requests run at once.
 
-Two settings bound the total without lowering what a single client may
+Three settings bound the total without lowering what a single client may
 send:
 
 - `max_concurrent_requests` with `overload_mode => {shed, #{}}` caps
@@ -782,6 +824,11 @@ send:
   connections would linger, holding its buffers and reading what the
   client keeps pushing. The default grows with `max_clients`; lower it
   on a small box.
+- `ws.max_unfinished_bytes` caps what WebSocket sessions hold in
+  unfinished messages across every connection (64 MB by default), so
+  a fragment flood pins that much at most rather than connections ×
+  `ws.max_message_size`. Lower it on a small box; clients that send each
+  message in a single frame never meet it.
 
 The kernel receive buffer is the memory a connection holds outside the
 Erlang VM: it does not show in `erlang:memory/0`, but it counts against
@@ -808,22 +855,29 @@ roadrunner:start_listener(api, #{
     max_content_length => 1_048_576,
     max_concurrent_requests => 256,
     overload_mode => {shed, #{}},
-    max_lingering => 128
+    max_lingering => 128,
+    ws => #{max_unfinished_bytes => 67_108_864}
 }).
 ```
 
 Then the request side is bounded by about 256 bodies of 1 MB plus the
 handlers working on them, with at most 16 of them on the import route
 whose handler decodes what it receives, the lingering side by 128
-connections, and the idle side by `max_clients` times the small read
-buffer, the kernel buffer and the connection process. Only if the
-connections are many and their requests small, add `kernel_recv_buffer`
-to cap the kernel side too.
+connections, unfinished WebSocket messages by 64 MB in all, and the idle
+side by `max_clients` times the small read buffer, the kernel buffer and
+the connection process. A WebSocket frame still arriving is not part of
+that budget: `max_clients` × `ws.max_frame_size` bounds those, 8 GB at
+the 1 MB default here, so lower `ws.max_frame_size` too on such a box if
+its clients send no large frames. Only if the connections are many and
+their requests small, add `kernel_recv_buffer` to cap the kernel side
+too.
 
 Watch `roadrunner_listener:info/1` to see which bound is working:
 `rejected` counts connections turned away at `max_clients`, `throttled`
-requests shed at `max_concurrent_requests`, and `lingers_skipped` closes
-that skipped their linger at `max_lingering`.
+requests shed at `max_concurrent_requests`, `lingers_skipped` closes
+that skipped their linger at `max_lingering`, and `ws`'s
+`unfinished_rejected` WebSocket sessions closed at
+`ws.max_unfinished_bytes`.
 
 ### A ceiling per route
 

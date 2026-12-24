@@ -223,25 +223,31 @@ at most 17 pongs per write, and `send_timeout` closes a client that
 reads none of them, but a flood still costs the server the CPU to read it and the
 kernel receive buffer that holds what it has not read yet.
 
-### Node-wide budget for unfinished WebSocket messages — medium
+### Count WebSocket frames still arriving toward the unfinished budget — small to medium
 
-**What:** one budget for the bytes all sessions hold in unfinished
-(fragmented) WebSocket messages, counted from the first fragment on. A
-session takes from it as each fragment arrives and gives back when the
-message completes or the session ends; when the budget is spent, the
-fragment that needs more closes its connection with 1009 (message too
-big) or 1013 (try again later). The counter moves once per fragment, so
-a message that arrives in a single frame never touches it.
+**What:** charge the bytes a session has buffered of a frame still
+arriving to `ws.max_unfinished_bytes` while it waits for the rest, as
+the fragments of an unfinished message are, and give them back once the
+frame is whole. Only a session that waits with part of a frame buffered
+would pay, once per read.
 
-**Why:** `ws.max_message_size` bounds one connection, but an unfinished
-message stays on a long-lived connection until its client sends the
-rest, and nothing bounds how many connections hold one at a time. The
-worst case is connections × cap: 1 MB across 10,000 connections is
-10 GB. `max_concurrent_requests` does not help, since an upgrade holds
-its slot only until the `101`. A shared budget caps what fragmented
-messages hold in total, so a small box can keep a generous
-per-connection cap. A single frame still arriving stays bounded only by
-connections × `max_frame_size`, which this item leaves as it is.
+**Why:** the budget counts unfinished messages, but a single frame still
+arriving stays bounded only by connections × `max_frame_size`: a client
+that sends all of a 1 MB frame but its last byte holds 1 MB, and 10,000
+such connections hold 10 GB.
+
+### A per-client share of the WebSocket unfinished budget — medium
+
+**What:** cap what the connections of one client (one peer address)
+may hold of `ws.max_unfinished_bytes` together, a share of it or a
+fixed amount, so a client cannot take the whole budget.
+
+**Why:** the budget bounds what unfinished messages hold in all, but
+it is first come, first served: a client that opens enough connections
+and leaves a large message unfinished on each holds the budget for as
+long as it keeps them open, and every other client's fragmented
+messages are refused (1013) meanwhile. Whole messages are never
+refused, so clients that send each message in one frame do not notice.
 
 ### Production gRPC client — large
 

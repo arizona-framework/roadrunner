@@ -148,9 +148,8 @@ tell listeners apart, match on the listener name the events carry.
   for the client: handler replies, automatic pongs, and the closing
   frame. A batched reply gives one event per frame.
 - `ws_frame_rejected`, `{Span, Reason, Size}`: the session is closing
-  with `1009` because an inbound frame or message passed a size cap.
-  `Reason` is `max_frame_size | max_message_size`, `Size` the
-  offending byte count.
+  because an inbound frame or message passed a size cap, see
+  `t:ws_reject_reason/0`. `Size` is the offending byte count.
 - `grpc_call_start`, `{Req, Service, Method, Kind}`: a gRPC call to
   `Service` (its full name, `package.Service`) and `Method` starts,
   ahead of its checks and its method. `Kind` is `unary`,
@@ -223,7 +222,7 @@ handle_event(_Event, _Args) ->
 ```
 """.
 
--export_type([event/0, span/0, peer/0, response_kind/0, close_reason/0]).
+-export_type([event/0, span/0, peer/0, response_kind/0, close_reason/0, ws_reject_reason/0]).
 -export_type([grpc_stop_reason/0, grpc_messages/0, grpc_encodings/0]).
 
 -doc "The name of an event handed to `handle_event/2`.".
@@ -317,6 +316,23 @@ Why a connection ended, as carried by `listener_conn_close`.
     | {transport, term()}.
 
 -doc """
+The size cap a WebSocket session closed for, as carried by
+`ws_frame_rejected`, with the close code it sent and what `Size` counts:
+
+- `max_frame_size`: a frame declared a payload over the cap (`1009`);
+  `Size` is that payload
+- `max_message_size`: a message grew over the cap, as its fragments came
+  in or as it was inflated (`1009`); `Size` is the message's size then
+- `max_unfinished_bytes`: the listener's budget for the bytes its sessions
+  hold in unfinished messages could not hold a fragment: `1013` (try
+  again later) when the messages already held fill it, `1009` when what
+  the session's message would hold, this fragment included, is alone more
+  than the whole budget; `Size` is the size the message would have
+  reached with it
+""".
+-type ws_reject_reason() :: max_frame_size | max_message_size | max_unfinished_bytes.
+
+-doc """
 How a gRPC call ended, as carried by `grpc_call_stop`, with the
 `Status` each comes with:
 
@@ -408,7 +424,7 @@ event. See the module documentation for each event's arguments.
     (ws_frame_out, {span(), roadrunner_ws:opcode(), non_neg_integer()}) -> term();
     (
         ws_frame_rejected,
-        {span(), max_frame_size | max_message_size, non_neg_integer()}
+        {span(), ws_reject_reason(), non_neg_integer()}
     ) -> term();
     (
         grpc_call_start,

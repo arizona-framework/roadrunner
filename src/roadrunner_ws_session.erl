@@ -104,13 +104,41 @@
 %% before the 101 is written; its
 %% span then rides along on the `ws_frame_in` / `ws_frame_out` /
 %% `ws_frame_rejected` events the session fires for every frame.
+%%
+%% ## Unfinished-message budget
+%%
+%% `max_message_size` bounds what one session holds of a fragmented
+%% message, but such a message stays held until its client sends the
+%% rest. The listener's `ws.max_unfinished_bytes` bounds what all its
+%% sessions hold that way together (`unfinished_budget()`): a fragment
+%% that leaves its message unfinished, the first one included, takes its
+%% charged size from the budget, and the message gives it all back when
+%% its final fragment arrives or the session ends. A fragment the budget
+%% cannot hold closes its session: with 1013 (try again later) when the
+%% messages already held fill the budget, which frees up as they end, or
+%% with 1009 (message too big) when what the message would hold, that
+%% fragment included, is alone more than the whole budget. The final
+%% fragment takes nothing. A message that arrives in a single frame never
+%% touches the budget, nor does one whose final fragment is read with its
+%% first: it is handed on without waiting, as a single frame is. With
+%% `infinity` nothing touches it.
+%%
+%% A session keeps what it holds in a cell of its own, created at its first
+%% fragment and listed in the budget's table, so a session killed while it
+%% holds part of a message (an exit signal, `max_heap_size`,
+%% `exit(Pid, kill)`), which skips its exit path, has its bytes given back by
+%% the listener's reaper (`prune_unfinished/1`). Each step moves the
+%% listener's count and the cell one after the other, in the order that
+%% leaves a kill between the two with bytes still counted, never with bytes
+%% held but not counted.
 
 -export([handshake/3, start/6]).
 -export([serve/2]).
+-export([new_unfinished_budget/1, unfinished_counts/1, prune_unfinished/1]).
 
--export_type([handshake/0, run/0, finish/0]).
+-export_type([handshake/0, run/0, finish/0, unfinished_budget/0]).
 -export([recv_loop/1, resume/1]).
--export([unmask_slice/3]).
+-export([unmask_slice/3, ends_ahead/1]).
 
 %% What the session calls when it ends: the connection's close path,
 %% which never returns.
@@ -144,6 +172,21 @@
 -type ws_context() :: {
     atom(), roadrunner_event_handler:peer(), binary() | undefined
 }.
+
+%% A listener's budget for the bytes its sessions hold in unfinished
+%% messages (`new_unfinished_budget/1`): a table with a row
+%% `{Session, Cell}` for each session that has held some, `Cell` counting
+%% what it holds now; the counts, the bytes all sessions hold
+%% (`?UNFINISHED_HELD`) and the sessions closed over the budget so far
+%% (`?UNFINISHED_REJECTED`); and the budget. The listener owns the table.
+%% `undefined` when the budget is `infinity`, which counts nothing.
+-type unfinished_budget() ::
+    {ets:table(), atomics:atomics_ref(), roadrunner_listener:limit()} | undefined.
+
+%% Why the budget could not hold a fragment (`hold_unfinished/3`): the
+%% messages already held fill it, or what the message would hold with it is
+%% alone more than all of it.
+-type refusal() :: full | too_big.
 
 %% Cached results of `erlang:function_exported/3` for the optional
 %% callbacks. Computed once in `init/1` and read on every event so the BIF
@@ -200,6 +243,9 @@
     %% (`finalize_message/3`). Over either cap closes with 1009.
     max_frame_size :: non_neg_integer(),
     max_message_size :: non_neg_integer(),
+    %% The listener's budget for unfinished messages, `undefined` when it
+    %% is `infinity` (`start_unfinished/2`).
+    unfinished :: unfinished_budget(),
     %% Idle hibernation timeout (from the listener's `ws.hibernate_after`
     %% opt, set once in `init/1`). `infinity` (the default) makes the
     %% recv_loop's `after` clause dead by the receive's own semantics —
@@ -246,6 +292,10 @@
     msg_compressed :: boolean(),
     idle :: #idle{},
     msg_size = 0 :: non_neg_integer(),
+    %% Whether the message in progress counts against the listener's budget
+    %% for unfinished messages: from its first fragment, unless its final
+    %% fragment was read with it (`start_unfinished/2`).
+    msg_counted = false :: boolean(),
     %% Trailing UTF-8 bytes carried over from a previous fragment that
     %% form the start of a multi-byte sequence whose continuation
     %% bytes haven't arrived yet. RFC 6455 §8.1 + §5.4 require that
@@ -355,6 +405,14 @@
 -define(WS_SIZE_LIMIT, 16#7FFFFFFF).
 -define(BUF_SMALL_RUN, '$roadrunner_ws_buf_small_run').
 -define(HEAP_FLOOR_LEFT, '$roadrunner_ws_heap_floor_left').
+%% The cells of an `unfinished_budget()`'s counts, and the process
+%% dictionary key holding the session's own cell once it has taken from the
+%% budget. The dictionary, not `#data{}`, holds it, so a crash, which ends
+%% the session with the `#data{}` it began with (`guarded/2`), still finds
+%% it, and a session that never takes from the budget carries nothing.
+-define(UNFINISHED_HELD, 1).
+-define(UNFINISHED_REJECTED, 2).
+-define(UNFINISHED_CELL, '$roadrunner_ws_unfinished_cell').
 
 -doc """
 Work out the answer to a WebSocket upgrade request, before anything is
@@ -616,6 +674,7 @@ session_data(
         handler_spawn_opts = SpawnOpts,
         ws_max_frame_size = MaxFrame,
         ws_max_message_size = MaxMsg,
+        ws_unfinished = Unfinished,
         ws_hibernate_after = HibernateAfter,
         ws_idle_timeout = IdleTimeout,
         ws_active = Active,
@@ -643,6 +702,7 @@ session_data(
             deflate_z = DeflateZ,
             max_frame_size = MaxFrame,
             max_message_size = MaxMsg,
+            unfinished = Unfinished,
             hibernate_after = HibernateAfter,
             active = Mode,
             finish = Finish
@@ -863,15 +923,19 @@ recv_loop(
         erlang:hibernate(?MODULE, resume, [reset_heap_floor(Data)])
     end.
 
-%% Run the handler's optional `terminate/2` with why the session ended
-%% and release the permessage-deflate zlib contexts, then return
-%% `finished` to `guarded/2`, which hands over to the connection's close
-%% path. All normal termination paths funnel through here; a crash goes
-%% through `session_crashed/4` instead (no `terminate/2`, as before).
+%% Give back what the session holds of an unfinished message to the
+%% listener's budget, run the handler's optional `terminate/2` with why the
+%% session ended and release the permessage-deflate zlib contexts, then
+%% return `finished` to `guarded/2`, which hands over to the connection's
+%% close path. All normal termination paths funnel through here; a crash
+%% goes through `session_crashed/4` instead (no `terminate/2`, as before).
 %% Releasing the zlib contexts here frees their working buffers now, not
 %% when the process exits.
 -spec exit_clean(roadrunner_ws_handler:terminate_reason(), #data{}) -> finished.
-exit_clean(Reason, #data{cfg = #ws_cfg{inflate_z = InflateZ, deflate_z = DeflateZ}} = Data) ->
+exit_clean(
+    Reason, #data{cfg = #ws_cfg{inflate_z = InflateZ, deflate_z = DeflateZ} = Cfg} = Data
+) ->
+    ok = release_unfinished(Cfg),
     ok = terminate(Reason, Data),
     close_zlib(InflateZ),
     close_zlib(DeflateZ),
@@ -881,11 +945,13 @@ exit_clean(Reason, #data{cfg = #ws_cfg{inflate_z = InflateZ, deflate_z = Deflate
 %% `normal`, `shutdown` or `{shutdown, _}` (a handler ending its session on
 %% purpose, or `sys:terminate/2`) is not logged, as such an exit was quiet
 %% when the session had a process of its own; anything else is logged like
-%% an HTTP handler crash.
+%% an HTTP handler crash. What the session held of an unfinished message
+%% goes back to the listener's budget first.
 -spec session_crashed(error | exit | throw, term(), list(), #data{}) -> ok.
 session_crashed(Class, Reason, Stack, #data{
-    cfg = #ws_cfg{mod = Mod, inflate_z = InflateZ, deflate_z = DeflateZ}
+    cfg = #ws_cfg{mod = Mod, inflate_z = InflateZ, deflate_z = DeflateZ} = Cfg
 }) ->
+    ok = release_unfinished(Cfg),
     ok = log_crash(Class, Reason, Stack, Mod),
     close_zlib(InflateZ),
     close_zlib(DeflateZ).
@@ -1147,9 +1213,12 @@ process_parsed_frame(Data1, Buf, Header, HibernateAcc) ->
 %% A continuation frame of the message in progress. The message cap is
 %% checked on the header alone, so a frame that would take the message
 %% past `max_message_size` closes with 1009 before its body is read.
-%% Otherwise, once the whole frame is buffered, its payload is unmasked,
-%% checked as UTF-8 for an uncompressed text message, and added to the
-%% message, the final frame completing it.
+%% Otherwise, once the whole frame is buffered, a frame that leaves a
+%% counted message unfinished takes its charged size from the listener's
+%% budget (`take_unfinished/4`), closing the session when the budget cannot
+%% hold it; then its payload is unmasked, checked as UTF-8 for an
+%% uncompressed text message, and added to the message, the final frame
+%% completing it.
 -spec continuation_frame(#data{}, binary(), map(), boolean()) -> finished.
 continuation_frame(Data, Buf, #{total_payload_len := Len} = Header, Hibernate) ->
     #data{cfg = #ws_cfg{max_message_size = MaxMsg}, msg_size = Size} = Data,
@@ -1161,12 +1230,17 @@ continuation_frame(Data, Buf, #{total_payload_len := Len} = Header, Hibernate) -
             case Buf of
                 <<_:Off/binary, Masked:Len/binary, Rest/binary>> ->
                     ok = roadrunner_event:ws_frame_in(Data#data.cfg#ws_cfg.span, continuation, Len),
-                    add_continuation(
-                        Fin,
-                        roadrunner_ws:unmask_words(Masked, MaskKey),
-                        Data#data{buffer = Rest, msg_size = NewSize},
-                        Hibernate
-                    );
+                    case take_unfinished(Fin, NewSize - Size, NewSize, Data) of
+                        ok ->
+                            add_continuation(
+                                Fin,
+                                roadrunner_ws:unmask_words(Masked, MaskKey),
+                                Data#data{buffer = Rest, msg_size = NewSize},
+                                Hibernate
+                            );
+                        Refusal ->
+                            close_unfinished(Refusal, NewSize, Data)
+                    end;
                 _ ->
                     arm_and_recv(Data, Hibernate)
             end
@@ -1184,6 +1258,9 @@ add_continuation(false, P, Data, Hibernate) ->
             close_with(close_invalid_payload(), reset_msg(Data))
     end;
 add_continuation(true, P, Data, Hibernate) ->
+    %% The message is no longer unfinished: what it held goes back to the
+    %% listener's budget before it is checked and handed on.
+    ok = give_back_unfinished(Data),
     #data{
         msg_acc = Acc,
         msg_pieces = Pieces,
@@ -1247,6 +1324,215 @@ add_piece(P, Data) ->
                 msg_pieces = [Pieces, P], msg_pieces_size = NewSize, msg_pieces_count = NewCount
             }
     end.
+
+%% Whether a message whose first fragment just arrived counts against the
+%% listener's budget (`true`, its first fragment having taken `Size`), or
+%% why the budget cannot hold that fragment. With no budget nothing counts.
+%% Neither does a message whose final fragment was read with its first
+%% (`ends_ahead/1`): it is handed on without waiting for more bytes, as a
+%% single frame is, so what it holds stays within what was read, like a
+%% single frame's.
+-spec start_unfinished(pos_integer(), #data{}) -> boolean() | refusal().
+start_unfinished(_Size, #data{cfg = #ws_cfg{unfinished = undefined}}) ->
+    false;
+start_unfinished(Size, #data{buffer = Rest} = Data) ->
+    case ends_ahead(Rest) of
+        true ->
+            false;
+        false ->
+            case hold_unfinished(Size, Size, Data) of
+                ok -> true;
+                Refusal -> Refusal
+            end
+    end.
+
+%% Whether `Buf`, the bytes read after a message's first fragment, holds the
+%% message's final fragment whole, with nothing before it but whole
+%% fragments that leave the message unfinished and whole pings and pongs.
+%% Only the frame headers are read. Anything else (an incomplete frame, a
+%% close, a new message, a first byte the session rejects) answers `false`,
+%% and the message counts. A frame the session refuses before the final one
+%% closes it there, so a message read whole is never held waiting.
+%% Each frame is a masked client frame: the 7-bit length takes values below
+%% 126 only, so a 16- or 64-bit length is never read as one.
+-doc false.
+-spec ends_ahead(binary()) -> boolean().
+ends_ahead(<<B0, 1:1, Len:7, _MaskKey:32, _:Len/binary, Rest/binary>>) when Len < 126 ->
+    ahead(B0, Rest);
+ends_ahead(<<B0, 1:1, 126:7, Len:16, _MaskKey:32, _:Len/binary, Rest/binary>>) ->
+    ahead(B0, Rest);
+ends_ahead(<<B0, 1:1, 127:7, Len:64, _MaskKey:32, _:Len/binary, Rest/binary>>) ->
+    ahead(B0, Rest);
+ends_ahead(_Buf) ->
+    false.
+
+%% A whole frame's first byte (FIN, RSV and opcode): a final continuation
+%% ends the message; a continuation that does not, a ping or a pong lets the
+%% walk go on.
+-spec ahead(byte(), binary()) -> boolean().
+ahead(16#80, _Rest) -> true;
+ahead(16#00, Rest) -> ends_ahead(Rest);
+ahead(16#89, Rest) -> ends_ahead(Rest);
+ahead(16#8A, Rest) -> ends_ahead(Rest);
+ahead(_B0, _Rest) -> false.
+
+%% Take a fragment's charged size (`Charge`) from the listener's budget when
+%% it leaves a counted message unfinished (`take_unfinished/4`), the message
+%% then holding `Held` bytes, this fragment's included. The final fragment
+%% (`Fin`) takes nothing: it ends the message, which gives back what it held
+%% (`give_back_unfinished/1`). A message that does not count takes nothing.
+-spec take_unfinished(boolean(), pos_integer(), pos_integer(), #data{}) -> ok | refusal().
+take_unfinished(true, _Charge, _Held, _Data) ->
+    ok;
+take_unfinished(false, _Charge, _Held, #data{msg_counted = false}) ->
+    ok;
+take_unfinished(false, Charge, Held, Data) ->
+    hold_unfinished(Charge, Held, Data).
+
+%% Take `Charge` bytes from the budget for a message then holding `Held`. A
+%% fragment the budget cannot hold is counted as rejected instead and closes
+%% its session (`close_unfinished/3`): `too_big` when the message alone is
+%% more than the whole budget, which no wait would change, so the listener's
+%% count is left alone; `full` when the messages already held leave no room
+%% for it. A session that has no cell yet (its first fragment to count) is
+%% refused on a read of the count when the fragment cannot fit, so a
+%% refusal creates nothing; otherwise its cell is created before the count
+%% moves, so nothing is allocated between the two (an allocation can set
+%% off the collection that enforces `max_heap_size`). The count moves first
+%% and the cell after it, so a kill between the two leaves `Charge`
+%% counted, never given back without being held.
+-spec hold_unfinished(pos_integer(), pos_integer(), #data{}) -> ok | refusal().
+hold_unfinished(_Charge, Held, #data{cfg = #ws_cfg{unfinished = {_Holders, Counts, Max}}}) when
+    Held > Max
+->
+    ok = atomics:add(Counts, ?UNFINISHED_REJECTED, 1),
+    too_big;
+hold_unfinished(Charge, Held, #data{cfg = #ws_cfg{unfinished = {Holders, Counts, Max}}}) ->
+    case get(?UNFINISHED_CELL) of
+        undefined ->
+            case atomics:get(Counts, ?UNFINISHED_HELD) + Charge of
+                Total when Total > Max ->
+                    ok = atomics:add(Counts, ?UNFINISHED_REJECTED, 1),
+                    full;
+                _Total ->
+                    take_held(Charge, Held, Counts, Max, new_unfinished_cell(Holders))
+            end;
+        Cell ->
+            take_held(Charge, Held, Counts, Max, Cell)
+    end.
+
+-spec take_held(
+    pos_integer(),
+    pos_integer(),
+    atomics:atomics_ref(),
+    roadrunner_listener:limit(),
+    atomics:atomics_ref()
+) -> ok | full.
+take_held(Charge, Held, Counts, Max, Cell) ->
+    case atomics:add_get(Counts, ?UNFINISHED_HELD, Charge) of
+        Total when Total > Max ->
+            ok = atomics:sub(Counts, ?UNFINISHED_HELD, Charge),
+            ok = atomics:add(Counts, ?UNFINISHED_REJECTED, 1),
+            full;
+        _Total ->
+            atomics:put(Cell, 1, Held)
+    end.
+
+%% The session's own count of what it holds, created and listed in the
+%% budget's table (`Holders`) the first time it takes from the budget
+%% (`hold_unfinished/3`), so the listener's reaper can find it should the
+%% session be killed. The listener owns the table, and a session can
+%% outlive it (`roadrunner_listener:stop/1` does not wait for its
+%% connections): with the table gone there is no reaper left to list it
+%% for, and the session still counts against the budget.
+-spec new_unfinished_cell(ets:table()) -> atomics:atomics_ref().
+new_unfinished_cell(Holders) ->
+    Cell = atomics:new(1, []),
+    _ = put(?UNFINISHED_CELL, Cell),
+    try ets:insert(Holders, {self(), Cell}) of
+        true -> Cell
+    catch
+        error:badarg -> Cell
+    end.
+
+%% A message's final fragment arrived: give back what the message held,
+%% when it counts. It took from the budget at its first fragment, so the
+%% session has its cell. The cell is emptied first, as in
+%% `release_unfinished/1`.
+-spec give_back_unfinished(#data{}) -> ok.
+give_back_unfinished(#data{msg_counted = false}) ->
+    ok;
+give_back_unfinished(#data{cfg = #ws_cfg{unfinished = {_Holders, Counts, _Max}}}) ->
+    atomics:sub(Counts, ?UNFINISHED_HELD, atomics:exchange(get(?UNFINISHED_CELL), 1, 0)).
+
+%% The session ends: give back what it holds of an unfinished message and
+%% drop its row from the budget's table. The cell is emptied with an
+%% exchange before the listener's count is lowered, so the reaper
+%% (`prune_unfinished/1`), should the session be killed before its row goes,
+%% finds nothing left to give back, and a kill between the two leaves the
+%% bytes counted.
+-spec release_unfinished(#ws_cfg{}) -> ok.
+release_unfinished(#ws_cfg{unfinished = undefined}) ->
+    ok;
+release_unfinished(#ws_cfg{unfinished = {Holders, Counts, _Max}}) ->
+    case erase(?UNFINISHED_CELL) of
+        undefined ->
+            ok;
+        Cell ->
+            ok = atomics:sub(Counts, ?UNFINISHED_HELD, atomics:exchange(Cell, 1, 0)),
+            try ets:delete(Holders, self()) of
+                true -> ok
+            catch
+                error:badarg -> ok
+            end
+    end.
+
+%% A new budget of `Max` bytes for the listener's sessions to hold in
+%% unfinished messages, none held yet, or `undefined` for `infinity`, which
+%% counts nothing. Its table is owned by the caller, the listener.
+-doc false.
+-spec new_unfinished_budget(roadrunner_listener:limit_or_infinity()) -> unfinished_budget().
+new_unfinished_budget(infinity) ->
+    undefined;
+new_unfinished_budget(Max) ->
+    Holders = ets:new(roadrunner_ws_unfinished, [set, public, {write_concurrency, true}]),
+    {Holders, atomics:new(2, []), Max}.
+
+%% The budget, the bytes counted against it now (what the listener's
+%% sessions hold in unfinished messages, and for an instant a fragment
+%% being refused), and how many sessions were closed over the budget so
+%% far: none of either with `infinity`, which counts nothing.
+-doc false.
+-spec unfinished_counts(unfinished_budget()) ->
+    {roadrunner_listener:limit_or_infinity(), non_neg_integer(), non_neg_integer()}.
+unfinished_counts(undefined) ->
+    {infinity, 0, 0};
+unfinished_counts({_Holders, Counts, Max}) ->
+    {Max, atomics:get(Counts, ?UNFINISHED_HELD), atomics:get(Counts, ?UNFINISHED_REJECTED)}.
+
+%% Give back what sessions killed while they held part of a message (which
+%% skipped `release_unfinished/1`) still hold, and drop their rows. The
+%% listener's slot reaper calls it each tick. Each cell is emptied with an
+%% exchange, so a session whose own exit gave back gives back nothing here.
+-doc false.
+-spec prune_unfinished(unfinished_budget()) -> ok.
+prune_unfinished(undefined) ->
+    ok;
+prune_unfinished({Holders, Counts, _Max}) ->
+    ets:foldl(
+        fun({Pid, Cell}, ok) ->
+            case is_process_alive(Pid) of
+                true ->
+                    ok;
+                false ->
+                    ok = atomics:sub(Counts, ?UNFINISHED_HELD, atomics:exchange(Cell, 1, 0)),
+                    true = ets:delete(Holders, Pid),
+                    ok
+            end
+        end,
+        ok,
+        Holders
+    ).
 
 %% Hand the cached unmasked payload to `parse_frame_known` when (and only
 %% when) `early_validate_text/3` has unmasked the entire payload as a
@@ -1660,21 +1946,30 @@ start_message(
     %% this bounds the wire-level payload.)
     close_oversize(max_message_size, max(byte_size(P), ?WS_FRAGMENT_OVERHEAD), Data);
 start_message(#{fin := false, payload := P}, Data, Hibernate) ->
-    %% The payload is the message's first piece. Its UTF-8, for
-    %% uncompressed text, was checked as it arrived
-    %% (`early_validate_text/3`), which left any unfinished multi-byte
-    %% sequence in `utf8_pending` for the next fragment to complete.
-    process_buffer(
-        add_piece(P, Data#data{
-            msg_acc = [],
-            msg_size = max(byte_size(P), ?WS_FRAGMENT_OVERHEAD),
-            %% Reset the wire-level cursor and unmasked buffer so the
-            %% NEXT frame starts from scratch.
-            frame_validated = 0,
-            unmasked_buf = <<>>
-        }),
-        Hibernate
-    );
+    %% The payload is the message's first piece, and the first the message
+    %% takes from the listener's budget when it counts against it
+    %% (`start_unfinished/2`). Its UTF-8, for uncompressed text, was checked
+    %% as it arrived (`early_validate_text/3`), which left any unfinished
+    %% multi-byte sequence in `utf8_pending` for the next fragment to
+    %% complete.
+    Size = max(byte_size(P), ?WS_FRAGMENT_OVERHEAD),
+    case start_unfinished(Size, Data) of
+        Counted when is_boolean(Counted) ->
+            process_buffer(
+                add_piece(P, Data#data{
+                    msg_acc = [],
+                    msg_size = Size,
+                    msg_counted = Counted,
+                    %% Reset the wire-level cursor and unmasked buffer so the
+                    %% NEXT frame starts from scratch.
+                    frame_validated = 0,
+                    unmasked_buf = <<>>
+                }),
+                Hibernate
+            );
+        Refusal ->
+            close_unfinished(Refusal, Size, Data)
+    end;
 start_message(
     #{fin := true, payload := P},
     #data{msg_opcode = Op, msg_compressed = Compressed} = Data,
@@ -1743,6 +2038,7 @@ reset_msg(Data) ->
         msg_opcode = undefined,
         msg_compressed = false,
         msg_size = 0,
+        msg_counted = false,
         utf8_pending = <<>>,
         frame_validated = 0,
         unmasked_buf = <<>>,
@@ -1864,10 +2160,20 @@ close_invalid_payload() ->
 
 %% RFC 6455 §7.4: 1009 = message too big — a single frame's declared
 %% payload, a reassembled message, or an inflated payload exceeded the
-%% configured cap.
+%% configured cap, or an unfinished message alone would hold more than the
+%% listener's whole budget for unfinished messages.
 -spec close_message_too_big() -> binary().
 close_message_too_big() ->
     <<1009:16>>.
+
+%% The IANA WebSocket Close Code Number Registry: 1013 = try again later,
+%% "a temporary condition, e.g. it is overloaded and is casting off some
+%% of its clients". The messages held fill the listener's budget for
+%% unfinished messages: this one would fit in it, and the budget frees up as
+%% they end, so a client may send it again later.
+-spec close_try_again_later() -> binary().
+close_try_again_later() ->
+    <<1013:16>>.
 
 -spec close_with(binary(), #data{}) -> finished.
 close_with(StatusBin, Data) ->
@@ -1882,15 +2188,31 @@ close_with(Reason, StatusBin, Data) ->
 error_reason(<<1002:16>>) -> protocol_error;
 error_reason(<<1007:16>>) -> invalid_payload.
 
-%% Close with 1009 because an inbound size cap was exceeded, emitting
-%% `ws_frame_rejected` first so operators can see the
-%% rejection (and its reason + offending size) — a plain close frame
-%% doesn't distinguish a cap rejection from a normal close.
--spec close_oversize(max_frame_size | max_message_size, non_neg_integer(), #data{}) ->
-    finished.
-close_oversize(Reason, Size, #data{cfg = #ws_cfg{span = Span}} = Data) ->
+%% Close with 1009 because an inbound size cap was exceeded.
+-spec close_oversize(max_frame_size | max_message_size, non_neg_integer(), #data{}) -> finished.
+close_oversize(Reason, Size, Data) ->
+    close_rejected(Reason, close_message_too_big(), Size, Data).
+
+%% Close because the listener's budget for unfinished messages cannot hold
+%% a fragment (`hold_unfinished/3`): with 1013 when the messages held fill
+%% it, with 1009 when what this message would hold with the fragment is
+%% alone more than all of it. `Size` is the size the message would have
+%% reached.
+-spec close_unfinished(refusal(), pos_integer(), #data{}) -> finished.
+close_unfinished(full, Size, Data) ->
+    close_rejected(max_unfinished_bytes, close_try_again_later(), Size, Data);
+close_unfinished(too_big, Size, Data) ->
+    close_rejected(max_unfinished_bytes, close_message_too_big(), Size, Data).
+
+%% Emit `ws_frame_rejected` first so operators can see the rejection (and
+%% its reason + offending size) — a plain close frame doesn't distinguish a
+%% cap rejection from a normal close.
+-spec close_rejected(
+    roadrunner_event_handler:ws_reject_reason(), binary(), non_neg_integer(), #data{}
+) -> finished.
+close_rejected(Reason, Status, Size, #data{cfg = #ws_cfg{span = Span}} = Data) ->
     ok = roadrunner_event:ws_frame_rejected(Span, Reason, Size),
-    close_with(Reason, close_message_too_big(), reset_msg(Data)).
+    close_with(Reason, Status, reset_msg(Data)).
 
 %% Per RFC 6455 §7.4.1 / §7.4.2 and the IANA WebSocket Close Code
 %% Number Registry:

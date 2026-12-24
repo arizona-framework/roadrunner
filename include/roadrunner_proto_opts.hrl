@@ -9,8 +9,9 @@
 %% A protocol's fields keep the defaults below when that protocol is off,
 %% and an optional feature's when it is off. A record built by hand (tests)
 %% sets only what it needs: the defaults are the listener's, except
-%% `accept_priority` (`normal`: the acceptor keeps its priority) and
-%% `ws_buffer` (`undefined`: a session keeps the socket's buffer).
+%% `accept_priority` (`normal`: the acceptor keeps its priority),
+%% `ws_buffer` (`undefined`: a session keeps the socket's buffer) and
+%% `ws_unfinished` (`undefined`: no budget, as with `infinity`).
 -record(proto_opts, {
     dispatch :: roadrunner_conn:dispatch(),
     middlewares = [] :: roadrunner_middleware:middlewares(),
@@ -22,6 +23,11 @@
     %% permessage-deflate).
     ws_max_frame_size = 1048576 :: non_neg_integer(),
     ws_max_message_size = 1048576 :: non_neg_integer(),
+    %% The listener's budget for the bytes its WebSocket sessions hold in
+    %% unfinished messages (`ws.max_unfinished_bytes`, built by
+    %% `roadrunner_ws_session:new_unfinished_budget/1`), `undefined` when
+    %% it is `infinity`.
+    ws_unfinished = undefined :: roadrunner_ws_session:unfinished_budget(),
     %% inet `buffer` for a WebSocket session: a fixed size,
     %% `{adaptive, Base, Max}` (the listener's default: from `Base`, its
     %% `idle_recv_buffer`, up to `Max`, its `recv_buffer`), or `undefined`
