@@ -1581,7 +1581,7 @@ function does **not** auto-inject `Content-Length` or `Transfer-Encoding`
 headers, nor a `Server` token (a higher-level builder will do that).
 
 Status reason phrases are looked up for the common HTTP codes; unknown
-codes get an empty reason (RFC 9112 §4.1 makes the phrase optional).
+codes get an empty reason (RFC 9112 §4 makes the phrase optional).
 """.
 -spec response(StatusCode :: status(), headers(), iodata()) -> iodata().
 response(Status, Headers, Body) when is_integer(Status), Status >= 100, Status =< 599 ->
@@ -1635,38 +1635,50 @@ cached_date_line() ->
             end
     end.
 
-%% Common status codes, and the ones roadrunner sends on its own when
-%% it refuses a request (405, 408, 413, 414, 426, 431, 501), get a
-%% precomputed `HTTP/1.1 NNN Reason\r\n` binary with the RFC 9110 §15
-%% reason phrase. Other codes fall through to the empty-phrase line
-%% below.
+%% Common status codes, and the ones roadrunner sends on its own (range
+%% responses, refused requests and the WebSocket upgrade included), get
+%% a precomputed `HTTP/1.1 NNN Reason\r\n` binary with the registered
+%% reason phrase (RFC 9110 §15, and RFC 6585 for 429 and 431). Other
+%% codes fall through to the empty-phrase line below.
 -spec status_line(status()) -> binary() | iodata().
+status_line(101) -> ~"HTTP/1.1 101 Switching Protocols\r\n";
 status_line(200) -> ~"HTTP/1.1 200 OK\r\n";
 status_line(201) -> ~"HTTP/1.1 201 Created\r\n";
+status_line(202) -> ~"HTTP/1.1 202 Accepted\r\n";
 status_line(204) -> ~"HTTP/1.1 204 No Content\r\n";
+status_line(206) -> ~"HTTP/1.1 206 Partial Content\r\n";
 status_line(301) -> ~"HTTP/1.1 301 Moved Permanently\r\n";
 status_line(302) -> ~"HTTP/1.1 302 Found\r\n";
+status_line(303) -> ~"HTTP/1.1 303 See Other\r\n";
 status_line(304) -> ~"HTTP/1.1 304 Not Modified\r\n";
+status_line(307) -> ~"HTTP/1.1 307 Temporary Redirect\r\n";
+status_line(308) -> ~"HTTP/1.1 308 Permanent Redirect\r\n";
 status_line(400) -> ~"HTTP/1.1 400 Bad Request\r\n";
 status_line(401) -> ~"HTTP/1.1 401 Unauthorized\r\n";
 status_line(403) -> ~"HTTP/1.1 403 Forbidden\r\n";
 status_line(404) -> ~"HTTP/1.1 404 Not Found\r\n";
 status_line(405) -> ~"HTTP/1.1 405 Method Not Allowed\r\n";
 status_line(408) -> ~"HTTP/1.1 408 Request Timeout\r\n";
+status_line(409) -> ~"HTTP/1.1 409 Conflict\r\n";
+status_line(410) -> ~"HTTP/1.1 410 Gone\r\n";
 status_line(413) -> ~"HTTP/1.1 413 Content Too Large\r\n";
 status_line(414) -> ~"HTTP/1.1 414 URI Too Long\r\n";
+status_line(415) -> ~"HTTP/1.1 415 Unsupported Media Type\r\n";
+status_line(416) -> ~"HTTP/1.1 416 Range Not Satisfiable\r\n";
 status_line(417) -> ~"HTTP/1.1 417 Expectation Failed\r\n";
+status_line(422) -> ~"HTTP/1.1 422 Unprocessable Content\r\n";
 status_line(426) -> ~"HTTP/1.1 426 Upgrade Required\r\n";
 status_line(429) -> ~"HTTP/1.1 429 Too Many Requests\r\n";
 status_line(431) -> ~"HTTP/1.1 431 Request Header Fields Too Large\r\n";
 status_line(500) -> ~"HTTP/1.1 500 Internal Server Error\r\n";
 status_line(501) -> ~"HTTP/1.1 501 Not Implemented\r\n";
+status_line(502) -> ~"HTTP/1.1 502 Bad Gateway\r\n";
 status_line(503) -> ~"HTTP/1.1 503 Service Unavailable\r\n";
+status_line(504) -> ~"HTTP/1.1 504 Gateway Timeout\r\n";
+status_line(505) -> ~"HTTP/1.1 505 HTTP Version Not Supported\r\n";
 %% Uncommon status codes — emit `HTTP/1.1 NNN \r\n` with an empty
-%% reason phrase. RFC 9112 §4.1 explicitly allows the phrase to be
-%% absent. Listeners that want a custom reason for an uncommon code
-%% can return the response head themselves via the `{stream, ...}`
-%% or `{sendfile, ...}` shapes.
+%% reason phrase. RFC 9112 §4 explicitly allows the phrase to be
+%% absent.
 status_line(Status) -> [~"HTTP/1.1 ", integer_to_binary(Status), ~" \r\n"].
 
 -spec encode_headers(headers()) -> iodata().
