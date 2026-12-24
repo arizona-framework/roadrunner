@@ -8,17 +8,21 @@
 %% mirroring `roadrunner_conn_loop_http2` / `roadrunner_quic_connection`)
 %% after the conn's `{websocket, Mod, State}` dispatch.
 %%
-%% `start/7` answers the upgrade (handshake check, handler check, 101) and
-%% hands back `{upgrade, Run}`; the conn calls `Run(Finish)` and the
+%% `handshake/3` works out the answer to the upgrade (the session's
+%% settings, the handshake check, the 101) before anything is sent, and
+%% `start/6` sends it (after the handler check) and hands back
+%% `{upgrade, Run}`; the conn calls `Run(Finish)` and the
 %% session takes over the process, on the socket the conn already owns:
 %% no second process, no ownership transfer, no monitor. When the session
 %% ends — peer close frame, recv error, frame parse error, handler-driven
 %% `{close, _}` or a handler crash — it calls `Finish()`, the conn's own
 %% close path (`roadrunner_conn_loop:ws_finish/3`), which fires
 %% `request_stop` and `listener_conn_close`, releases the listener slot
-%% and exits. The whole session runs under one `try` (`guarded/2`), so a
-%% crash, in a handler callback or in the session's handling of what one
-%% returned, still takes that path and the slot is released at once.
+%% and exits. The whole session runs under one `try` (`guarded/2`), and
+%% its setup under another (`serve/2`), so a crash, in a handler callback,
+%% in the session's handling of what one returned, or in a setting the
+%% runtime refuses, still takes that path and the slot is released at
+%% once.
 %% What a `try` cannot catch (an exit signal from a linked process, a
 %% `max_heap_size` kill, `exit(Pid, kill)`) ends the connection process
 %% itself; its listener slot is then released by the listener's slot
@@ -101,10 +105,10 @@
 %% span then rides along on the `ws_frame_in` / `ws_frame_out` /
 %% `ws_frame_rejected` events the session fires for every frame.
 
--export([start/7]).
+-export([handshake/3, start/6]).
 -export([serve/2]).
 
--export_type([run/0, finish/0]).
+-export_type([handshake/0, run/0, finish/0]).
 -export([recv_loop/1, resume/1]).
 -export([unmask_slice/3]).
 
@@ -112,8 +116,30 @@
 %% which never returns.
 -type finish() :: fun(() -> no_return()).
 
-%% The session `start/7` hands back, run with the connection's `finish()`.
+%% The session `start/6` hands back, run with the connection's `finish()`.
 -type run() :: fun((finish()) -> no_return()).
+
+%% The answer to an upgrade request, worked out by `handshake/3` before
+%% anything is sent: the 101 with the negotiated extension and the
+%% session's settings, or the refusal the handshake check calls for.
+-opaque handshake() ::
+    {upgrade, iodata(), roadrunner_ws:negotiated(), roadrunner_conn:proto_opts()}
+    | upgrade_required
+    | bad_request.
+
+%% What `serve/2` runs a session from: the socket, the handler and its
+%% state, the listener's name with the `ws_upgrade` span, the negotiated
+%% extension, the bytes already read past the upgrade, and the session's
+%% settings.
+-type serve_args() :: {
+    roadrunner_transport:socket(),
+    module(),
+    term(),
+    {atom(), roadrunner_event_handler:span()},
+    roadrunner_ws:negotiated(),
+    binary(),
+    roadrunner_conn:proto_opts()
+}.
 
 -type ws_context() :: {
     atom(), roadrunner_event_handler:peer(), binary() | undefined
@@ -323,19 +349,51 @@
 %% Small messages in a row after which a grown adaptive buffer goes back to
 %% its base (`arm_after_message/3`).
 -define(BUF_SHRINK_AFTER, 16).
+%% The largest size cap an upgrade may set, the listener's `limit()`
+%% (`0..16#7FFFFFFF`), checked here because upgrade options are not
+%% validated before they reach the session.
+-define(WS_SIZE_LIMIT, 16#7FFFFFFF).
 -define(BUF_SMALL_RUN, '$roadrunner_ws_buf_small_run').
 -define(HEAP_FLOOR_LEFT, '$roadrunner_ws_heap_floor_left').
 
 -doc """
-Answer a WebSocket upgrade and hand back the session to run. Checks the
-handshake and the handler, applies `ws.recv_buffer`, fires
+Work out the answer to a WebSocket upgrade request, before anything is
+sent: the session's settings (the listener's `ws_*` settings with the
+upgrade's own options laid over them), and the 101 with the negotiated
+extension, or the refusal the handshake check calls for (426 for a
+`Sec-WebSocket-Version` other than 13, 400 otherwise).
+
+Raises for upgrade options the session cannot run with, such as a key
+`t:roadrunner_ws_handler:upgrade_opts/0` does not list, a size cap
+outside `t:roadrunner_listener:limit/0`, or `headers` that cannot go in a
+response. The caller answers that as a handler crash: nothing was sent
+and the socket is as it was.
+""".
+-spec handshake(
+    roadrunner_req:request(), roadrunner_ws_handler:upgrade_opts(), roadrunner_conn:proto_opts()
+) -> handshake().
+handshake(Req, Opts, ListenerOpts) ->
+    #proto_opts{ws_compress = Compress} = ProtoOpts = session_opts(Opts, ListenerOpts),
+    Headers = roadrunner_req:headers(Req),
+    case roadrunner_ws:handshake_response(Headers, maps:get(headers, Opts, []), Compress) of
+        {ok, Status, RespHeaders, _, Negotiated} ->
+            {upgrade, roadrunner_http1:response(Status, RespHeaders, ~""), Negotiated, ProtoOpts};
+        {error, unsupported_websocket_version} ->
+            upgrade_required;
+        {error, _} ->
+            bad_request
+    end.
+
+-doc """
+Answer a WebSocket upgrade as `handshake/3` worked out, and hand back the
+session to run. Checks the handler, applies `ws.recv_buffer`, fires
 `ws_upgrade` and writes the 101, then returns `{upgrade, Run}`: the
 caller (the connection process) calls `Run(Finish)` when it is ready,
 and the session runs its frame loop **in the caller's process**, on the
 socket the caller owns, until the session ends and calls `Finish()`,
 the caller's own close path, which never returns.
 
-Returns `rejected` when the handshake check fails (426 for a
+Returns `rejected` when the handshake check failed (426 for a
 `Sec-WebSocket-Version` other than 13, 400 otherwise) or the handler
 module cannot serve a session (not loadable, or no `handle_frame/2`:
 500), all sent before any 101 and carrying `connection: close`, so the
@@ -350,24 +408,17 @@ They seed the session buffer so the first frame isn't lost.
     roadrunner_req:request(),
     module(),
     term(),
-    roadrunner_ws_handler:upgrade_opts(),
-    binary(),
-    roadrunner_conn:proto_opts()
+    handshake(),
+    binary()
 ) -> {upgrade, run()} | rejected.
-start(Socket, Req, Mod, State, Opts, Buffered, ListenerOpts) ->
-    #proto_opts{ws_compress = Compress} = ProtoOpts = session_opts(Opts, ListenerOpts),
-    Headers = roadrunner_req:headers(Req),
-    case roadrunner_ws:handshake_response(Headers, maps:get(headers, Opts, []), Compress) of
-        {ok, Status, RespHeaders, _, Negotiated} ->
-            UpgradeResp = roadrunner_http1:response(Status, RespHeaders, ~""),
-            upgrade(Socket, Req, Mod, State, UpgradeResp, Negotiated, Buffered, ProtoOpts);
-        {error, unsupported_websocket_version} ->
-            _ = send_upgrade_required(Socket),
-            rejected;
-        {error, _} ->
-            _ = roadrunner_conn:send_bad_request(Socket),
-            rejected
-    end.
+start(Socket, Req, Mod, State, {upgrade, UpgradeResp, Negotiated, ProtoOpts}, Buffered) ->
+    upgrade(Socket, Req, Mod, State, UpgradeResp, Negotiated, Buffered, ProtoOpts);
+start(Socket, _Req, _Mod, _State, upgrade_required, _Buffered) ->
+    _ = send_upgrade_required(Socket),
+    rejected;
+start(Socket, _Req, _Mod, _State, bad_request, _Buffered) ->
+    _ = roadrunner_conn:send_bad_request(Socket),
+    rejected.
 
 %% The listener's `ws_*` settings with the upgrade's own options laid over
 %% them (`t:roadrunner_ws_handler:upgrade_opts/0`); `headers` goes to the
@@ -377,7 +428,19 @@ start(Socket, Req, Mod, State, Opts, Buffered, ListenerOpts) ->
 session_opts(Opts, ListenerOpts) when map_size(Opts) =:= 0 ->
     ListenerOpts;
 session_opts(Opts, ListenerOpts) ->
-    maps:fold(fun session_opt/3, ListenerOpts, Opts).
+    message_cap(Opts, maps:fold(fun session_opt/3, ListenerOpts, Opts)).
+
+%% An upgrade that sets `max_frame_size` but not `max_message_size` takes
+%% the message cap up to the frame cap, as the listener's `ws` option does,
+%% so a frame the session accepts is never over its message cap.
+-spec message_cap(roadrunner_ws_handler:upgrade_opts(), roadrunner_conn:proto_opts()) ->
+    roadrunner_conn:proto_opts().
+message_cap(#{max_message_size := _}, ProtoOpts) ->
+    ProtoOpts;
+message_cap(#{max_frame_size := Frame}, #proto_opts{ws_max_message_size = Msg} = ProtoOpts) ->
+    ProtoOpts#proto_opts{ws_max_message_size = max(Frame, Msg)};
+message_cap(#{}, ProtoOpts) ->
+    ProtoOpts.
 
 -spec session_opt(atom(), term(), roadrunner_conn:proto_opts()) -> roadrunner_conn:proto_opts().
 session_opt(headers, _Headers, Opts) ->
@@ -386,10 +449,14 @@ session_opt(compress, V, Opts) ->
     Opts#proto_opts{ws_compress = roadrunner_ws:compress_config(V)};
 session_opt(idle_timeout, V, Opts) ->
     Opts#proto_opts{ws_idle_timeout = V};
-session_opt(max_frame_size, V, Opts) ->
+session_opt(max_frame_size, V, Opts) when is_integer(V), V >= 0, V =< ?WS_SIZE_LIMIT ->
     Opts#proto_opts{ws_max_frame_size = V};
-session_opt(max_message_size, V, Opts) ->
+session_opt(max_message_size, V, Opts) when is_integer(V), V >= 0, V =< ?WS_SIZE_LIMIT ->
     Opts#proto_opts{ws_max_message_size = V};
+session_opt(Cap, V, _Opts) when Cap =:= max_frame_size; Cap =:= max_message_size ->
+    %% A size cap outside `limit()` (`infinity` among them) would let a
+    %% frame's payload be read in full before any cap is checked.
+    error({invalid_ws_upgrade_opt, Cap, V});
 session_opt(recv_buffer, V, Opts) ->
     Opts#proto_opts{ws_buffer = V};
 session_opt(active, V, Opts) ->
@@ -522,24 +589,29 @@ adaptive_buf(_WsBuffer, _Mode, _Socket) ->
 %% upgrade's own `fullsweep_after`, `min_heap_size` and `max_heap_size`
 %% laid over them), so a session behaves as it would in a process of its
 %% own. The handler module is loaded and valid (`upgrade/8` checked it),
-%% which `erlang:function_exported/3` below relies on. Exported for the
+%% which `erlang:function_exported/3` below relies on. Those settings, and
+%% the negotiated zlib ones, are first used here, after the 101: one the
+%% runtime refuses ends the session as a crash in it does. Exported for the
 %% session tests, which run it in a process of their own with a `Finish`
 %% that just exits.
 -doc false.
--spec serve(finish(), {
-    roadrunner_transport:socket(),
-    module(),
-    term(),
-    {atom(), roadrunner_event_handler:span()},
-    roadrunner_ws:negotiated(),
-    binary(),
-    roadrunner_conn:proto_opts()
-}) -> no_return().
-serve(
-    Finish,
-    {Socket, Mod, State, {ListenerName, Span}, Negotiated, Buffered, ProtoOpts}
-) ->
+-spec serve(finish(), serve_args()) -> no_return().
+serve(Finish, {_Socket, Mod, _State, {ListenerName, _Span}, _Negotiated, _Buffered, _Opts} = Args) ->
     proc_lib:set_label({?MODULE, ListenerName}),
+    try session_data(Finish, Args) of
+        Data -> guarded(fun() -> start_session(Data) end, Data)
+    catch
+        Class:Reason:Stack ->
+            ok = log_crash(Class, Reason, Stack, Mod),
+            Finish()
+    end.
+
+%% The process set up for the session, and the session's state.
+-spec session_data(finish(), serve_args()) -> #data{}.
+session_data(
+    Finish,
+    {Socket, Mod, State, {_ListenerName, Span}, Negotiated, Buffered, ProtoOpts}
+) ->
     #proto_opts{
         handler_spawn_opts = SpawnOpts,
         ws_max_frame_size = MaxFrame,
@@ -554,7 +626,7 @@ serve(
     Mode = read_mode(Active, Socket),
     Buf = adaptive_buf(WsBuffer, Mode, Socket),
     {PmdParams, InflateZ, DeflateZ} = init_pmd(Negotiated),
-    Data = #data{
+    #data{
         cfg = #ws_cfg{
             socket = Socket,
             mod = Mod,
@@ -588,8 +660,7 @@ serve(
         frame_validated = 0,
         unmasked_buf = <<>>,
         out = []
-    },
-    guarded(fun() -> start_session(Data) end, Data).
+    }.
 
 %% Arm the idle timer and the socket, then begin; a socket that is already
 %% gone ends the session there (`finished`).

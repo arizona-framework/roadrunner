@@ -223,6 +223,26 @@ at most 17 pongs per write, and `send_timeout` closes a client that
 reads none of them, but a flood still costs the server the CPU to read it and the
 kernel receive buffer that holds what it has not read yet.
 
+### Node-wide budget for unfinished WebSocket messages — medium
+
+**What:** one budget for the bytes all sessions hold in unfinished
+(fragmented) WebSocket messages, counted from the first fragment on. A
+session takes from it as each fragment arrives and gives back when the
+message completes or the session ends; when the budget is spent, the
+fragment that needs more closes its connection with 1009 (message too
+big) or 1013 (try again later). The counter moves once per fragment, so
+a message that arrives in a single frame never touches it.
+
+**Why:** `ws.max_message_size` bounds one connection, but an unfinished
+message stays on a long-lived connection until its client sends the
+rest, and nothing bounds how many connections hold one at a time. The
+worst case is connections × cap: 1 MB across 10,000 connections is
+10 GB. `max_concurrent_requests` does not help, since an upgrade holds
+its slot only until the `101`. A shared budget caps what fragmented
+messages hold in total, so a small box can keep a generous
+per-connection cap. A single frame still arriving stays bounded only by
+connections × `max_frame_size`, which this item leaves as it is.
+
 ### Production gRPC client — large
 
 **What:** `roadrunner_grpc_client` is a small client for tests, tooling

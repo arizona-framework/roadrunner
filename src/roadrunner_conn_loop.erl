@@ -238,6 +238,14 @@
 %% `infinity` for never.
 -type hibernate_after() :: roadrunner_listener:wait_ms().
 
+%% A WebSocket upgrade that left the loop (`dispatch_websocket/5`): the
+%% session to run after its 101, with the state its queued responses were
+%% flushed from, or the crash of options it could not run with, with the
+%% state as it was, since nothing was sent.
+-type ws_upgrade() ::
+    {ws_upgrade, roadrunner_ws_session:run(), #loop_state{}}
+    | {ws_crashed, error | exit | throw, term(), erlang:stacktrace(), #loop_state{}}.
+
 -spec start(roadrunner_transport:socket(), roadrunner_conn:proto_opts()) ->
     {ok, pid()}.
 start(Socket, #proto_opts{handler_spawn_opts = SpawnOpts} = ProtoOpts0) ->
@@ -1886,7 +1894,7 @@ dispatch_phase(#loop_state{cfg = #h1_cfg{socket = Socket}} = S, Req, Resolved) -
     roadrunner_req:request(),
     roadrunner_middleware:next()
 ) -> no_return().
-run_pipeline(#loop_state{cfg = #h1_cfg{socket = Socket}} = S, Handler, Req, Pipeline) ->
+run_pipeline(S, Handler, Req, Pipeline) ->
     Span = roadrunner_event:request_start(Req),
     try Pipeline(Req) of
         {{send, Headers, Fun}, Req2} when is_list(Headers), is_function(Fun, 1), is_map(Req2) ->
@@ -1916,6 +1924,10 @@ run_pipeline(#loop_state{cfg = #h1_cfg{socket = Socket}} = S, Handler, Req, Pipe
                             Response
                         )
                     );
+                {ws_crashed, Class, Reason, Stack, S3} ->
+                    %% Upgrade options the session cannot run with: a
+                    %% handler bug, found before anything was sent.
+                    handler_crashed(S3, Handler, Req2, Span, Class, Reason, Stack);
                 #loop_state{} = S3 ->
                     ok = roadrunner_event:request_stop(
                         Span,
@@ -1926,18 +1938,38 @@ run_pipeline(#loop_state{cfg = #h1_cfg{socket = Socket}} = S, Handler, Req, Pipe
             end
     catch
         Class:Reason:Stack ->
-            ok = roadrunner_event:request_exception(Span, Class, Reason, Stack),
-            logger:error(#{
-                msg => "roadrunner handler crashed",
-                handler => Handler,
-                class => Class,
-                reason => Reason,
-                stacktrace => Stack
-            }),
-            S9 = flush_out(S),
-            _ = roadrunner_conn:send_internal_error(Socket),
-            exit_unread(S9, Req)
+            handler_crashed(S, Handler, Req, Span, Class, Reason, Stack)
     end.
+
+%% A handler crash: `request_exception`, the crash logged, then a 500
+%% after any queued pipelined responses, and the connection closes.
+-spec handler_crashed(
+    #loop_state{},
+    module(),
+    roadrunner_req:request(),
+    roadrunner_event_handler:span(),
+    error | exit | throw,
+    term(),
+    erlang:stacktrace()
+) -> no_return().
+handler_crashed(S0, Handler, Req, Span, Class, Reason, Stack) ->
+    ok = report_crash(Handler, Span, Class, Reason, Stack),
+    #loop_state{cfg = #h1_cfg{socket = Socket}} = S = flush_out(S0),
+    _ = roadrunner_conn:send_internal_error(Socket),
+    exit_unread(S, Req).
+
+-spec report_crash(
+    module(), roadrunner_event_handler:span(), error | exit | throw, term(), erlang:stacktrace()
+) -> ok.
+report_crash(Handler, Span, Class, Reason, Stack) ->
+    ok = roadrunner_event:request_exception(Span, Class, Reason, Stack),
+    logger:error(#{
+        msg => "roadrunner handler crashed",
+        handler => Handler,
+        class => Class,
+        reason => Reason,
+        stacktrace => Stack
+    }).
 
 %% A `{send, Headers, Fun}` response: the fun writes the wire itself, as
 %% it runs, through `send_emit/2`; this process then finishes the
@@ -1976,14 +2008,7 @@ send_phase(S0, Handler, Req, Headers, Fun, Span) ->
             ok = roadrunner_event:request_stop(Span, Status, Kind),
             exit_unread(S, Req);
         {crashed, Class, Reason, Stack, Sent} ->
-            ok = roadrunner_event:request_exception(Span, Class, Reason, Stack),
-            logger:error(#{
-                msg => "roadrunner handler crashed",
-                handler => Handler,
-                class => Class,
-                reason => Reason,
-                stacktrace => Stack
-            }),
+            ok = report_crash(Handler, Span, Class, Reason, Stack),
             _ = crash_answer(Sent, Socket),
             exit_unread(S, Req)
     end.
@@ -2048,8 +2073,16 @@ send_emit(#loop_state{cfg = #h1_cfg{socket = Socket, alt_svc = AltSvc}} = S, Han
             {ok, Status, Headers};
         ({websocket, Mod, State, Opts} = Upgrade, Req) ->
             case dispatch_websocket(S, Req, Mod, State, Opts) of
-                {ws_upgrade, Run, _S} -> {ok, 101, {session, Upgrade, Run}};
-                #loop_state{} -> {{error, rejected}, 101, rejected}
+                {ws_upgrade, Run, _S} ->
+                    {ok, 101, {session, Upgrade, Run}};
+                {ws_crashed, Class, Reason, Stack, _S} ->
+                    %% Nothing went out and the socket is as it was: the
+                    %% call raises in the fun, which crashes before a final
+                    %% response and is answered 500, or catches it and
+                    %% answers itself.
+                    erlang:raise(Class, Reason, Stack);
+                #loop_state{} ->
+                    {{error, rejected}, 101, rejected}
             end;
         ({cancel_after, _Ms}, _Req) ->
             %% The fun runs in the connection process itself: nothing
@@ -2227,13 +2260,14 @@ flush_out(#loop_state{cfg = #h1_cfg{socket = Socket}, out = Out, out_size = OutS
 %% Buffered responses (the 3-tuple shapes) are QUEUED, not sent — see
 %% `queue_response/2`; writer-owned shapes flush the queue first so
 %% wire order matches dispatch order. Returns the updated loop state,
-%% or `{ws_upgrade, Run, _}` when a WebSocket upgrade was answered.
+%% `{ws_upgrade, Run, _}` when a WebSocket upgrade was answered, or
+%% `{ws_crashed, ...}` when its options could not be run with.
 -spec dispatch_response(
     #loop_state{},
     module(),
     roadrunner_req:request(),
     roadrunner_handler:response()
-) -> #loop_state{} | {ws_upgrade, roadrunner_ws_session:run(), #loop_state{}}.
+) -> #loop_state{} | ws_upgrade().
 dispatch_response(S0, _Handler, Req, {websocket, Mod, State}) when is_atom(Mod) ->
     dispatch_websocket(S0, Req, Mod, State, #{});
 dispatch_response(S0, _Handler, Req, {websocket, Mod, State, Opts}) when
@@ -2407,19 +2441,37 @@ content_length([]) -> none.
     module(),
     term(),
     roadrunner_ws_handler:upgrade_opts()
-) -> #loop_state{} | {ws_upgrade, roadrunner_ws_session:run(), #loop_state{}}.
-dispatch_websocket(S0, Req, Mod, State, Opts) ->
+) -> #loop_state{} | ws_upgrade().
+dispatch_websocket(
+    #loop_state{cfg = #h1_cfg{proto_opts = ListenerOpts}} = S, Req, Mod, State, Opts
+) ->
+    %% The answer to the upgrade is worked out first, before anything is sent
+    %% or the socket is touched: options the session cannot run with raise
+    %% here, a handler crash that leaves the connection as it was.
+    try roadrunner_ws_session:handshake(Req, Opts, ListenerOpts) of
+        Handshake -> start_websocket(S, Req, Mod, State, Handshake)
+    catch
+        Class:Reason:Stack -> {ws_crashed, Class, Reason, Stack, S}
+    end.
+
+-spec start_websocket(
+    #loop_state{},
+    roadrunner_req:request(),
+    module(),
+    term(),
+    roadrunner_ws_session:handshake()
+) -> #loop_state{} | ws_upgrade().
+start_websocket(S0, Req, Mod, State, Handshake) ->
     %% Queued pipelined responses must precede the 101 (or the 400/500
     %% reject) on the wire. The session arms the socket itself, so it
     %% starts from a passive one, with what was already read in
     %% `Buffered`.
-    #loop_state{cfg = #h1_cfg{socket = Socket, proto_opts = ProtoOpts}, buffered = Buffered} =
-        S = flush_out(disarm(S0)),
-    %% `start/7` returns right after the 101 with the session to run in
+    #loop_state{cfg = #h1_cfg{socket = Socket}, buffered = Buffered} = S = flush_out(disarm(S0)),
+    %% `start/6` returns right after the 101 with the session to run in
     %% this process (`Run`). A rejected upgrade (400/426/500 already sent,
     %% `connection: close`) falls through to the normal websocket
     %% finishing path.
-    case roadrunner_ws_session:start(Socket, Req, Mod, State, Opts, Buffered, ProtoOpts) of
+    case roadrunner_ws_session:start(Socket, Req, Mod, State, Handshake, Buffered) of
         %% The flushed state rides along so the caller never re-flushes
         %% the already-written batch from a stale pre-flush state.
         {upgrade, Run} -> {ws_upgrade, Run, S};

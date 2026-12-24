@@ -148,6 +148,26 @@ send_fun({report, Pid, until_reset}) ->
         ok = send_until_error(Send),
         Req
     end;
+send_fun(bad_upgrade) ->
+    fun(Req) ->
+        ok = roadrunner_send:websocket(
+            roadrunner_ws_echo_handler, no_state, #{max_frame_size => infinity}, Req
+        ),
+        Req
+    end;
+send_fun(bad_upgrade_caught) ->
+    fun(Req) ->
+        ok =
+            try
+                roadrunner_send:websocket(
+                    roadrunner_ws_echo_handler, no_state, #{headers => [{~"x-a", ~"a\r\nb"}]}, Req
+                )
+            catch
+                error:{header_injection, value, _} ->
+                    roadrunner_send:reply(400, [], ~"caught", Req)
+            end,
+        Req
+    end;
 send_fun({report, Pid, upgrade}) ->
     fun(Req) ->
         Pid !

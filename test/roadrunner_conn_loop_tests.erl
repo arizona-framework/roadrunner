@@ -2084,7 +2084,7 @@ pipelined_response_flushes_once_before_ws_upgrade_test() ->
     Sink ! stop.
 
 websocket_dispatch_invokes_session_run_test() ->
-    %% Without proper ws upgrade headers `ws_session:start/7` writes 400
+    %% Without proper ws upgrade headers `ws_session:start/6` writes 400
     %% and returns `rejected`. We're covering the dispatch_response
     %% websocket clause — a full handshake test lives above and in the
     %% WS suite.

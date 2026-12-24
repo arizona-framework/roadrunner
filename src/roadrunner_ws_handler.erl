@@ -222,7 +222,9 @@ name (`t:roadrunner_listener:ws_opts/0`):
   a listener-wide one for this session.
 - `max_frame_size`, `max_message_size`, `recv_buffer`,
   `hibernate_after`, `active` — as the listener's (`hibernate_after` also takes
-  `infinity`, to turn the listener's off for this session).
+  `infinity`, to turn the listener's off for this session). A
+  `max_frame_size` set without `max_message_size` raises the message cap
+  to it when the listener's is smaller.
 - `fullsweep_after`, `min_heap_size`, `max_heap_size` — the session's
   garbage collection settings. The session runs in its connection's
   process, which takes them for the session's lifetime
@@ -235,8 +237,16 @@ name (`t:roadrunner_listener:ws_opts/0`):
   raise it). Keys left out keep the listener's.
 
 The values are the application's to get right, as the rest of a
-response is: they are not checked at the upgrade, and a key not listed
-here crashes it.
+response is: most are not checked at the upgrade. An upgrade the session
+cannot run with fails as a handler crash does: over HTTP/1.1 the request
+is answered `500` and the connection closes, before any `101`. That
+covers a key not listed here, a `max_frame_size` or `max_message_size`
+outside `t:roadrunner_listener:limit/0`, `headers` that cannot go in a
+response (one with a CR, LF or NUL, say), and a `compress` or
+`heap_floor` of the wrong shape. A value the session only finds it cannot
+use as it starts, such as a garbage collection setting
+`erlang:process_flag/2` refuses, ends the session right after its `101`,
+as a crash in a callback does.
 """.
 -type upgrade_opts() :: #{
     headers => roadrunner_http:headers(),
