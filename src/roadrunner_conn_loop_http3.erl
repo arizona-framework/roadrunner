@@ -2251,6 +2251,10 @@ dispatch_decoded(State, StreamId, Headers, Body, HeadersAt) ->
             %% stream error H3_MESSAGE_ERROR.
             reset_and_drop(State1, StreamId, ?H3_MESSAGE_ERROR);
         {ok, Req0} ->
+            %% Counted once its request is built, as HTTP/1.1 counts one
+            %% once its head parses: whatever answers it from here on.
+            #h3_cfg{proto_opts = #proto_opts{requests_counter = ReqCounter}} = State#h3.cfg,
+            _ = atomics:add(ReqCounter, 1, 1),
             Req = with_body(
                 roadrunner_conn:with_client_ip(Req0, State#h3.real_ip, State#h3.peer),
                 Body,

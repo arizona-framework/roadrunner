@@ -81,7 +81,8 @@ tell listeners apart, match on the listener name the events carry.
 - `request_stop`, `{Span, Status, Kind}`: the handler's response was
   written to the wire, or queued for the connection to write. For
   `stream`, `loop`, and `websocket` responses, after the initial
-  dispatch returns. `Status` is `101` for a WebSocket upgrade. `Kind`
+  dispatch returns. `Status` is `101` for a WebSocket upgrade, or the
+  `400`, `426` or `500` a refused one was answered with. `Kind`
   is `buffered | stream | loop | sendfile | websocket`; a `{send, ...}`
   response reports the kind it sent. It also fires for a `{send, ...}`
   fun that stopped on purpose (`{shutdown, _}`), with what it sent.

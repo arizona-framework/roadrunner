@@ -5,13 +5,13 @@
 %% `roadrunner_ws_session:start/6` must check the handler **before** the
 %% 101 upgrade response is written. A module that cannot serve a session
 %% (here an unknown one) must never see a 101 on the wire: a 500 goes out
-%% instead, with `rejected` telling the caller there is no session to run.
+%% instead, with `{rejected, 500}` telling the caller there is no session to run.
 start_with_unloadable_handler_sends_500_and_no_101_test() ->
     Tag = make_ref(),
     Self = self(),
     Sink = spawn_send_log_sink(Self, Tag),
     Req = upgrade_req(),
-    rejected = roadrunner_ws_session:start(
+    {rejected, 500} = roadrunner_ws_session:start(
         {fake, Sink},
         Req,
         this_module_does_not_exist_xyz_42,
@@ -26,7 +26,7 @@ start_with_unloadable_handler_sends_500_and_no_101_test() ->
 
 start_with_bad_handshake_still_returns_400_test() ->
     %% Regression check: bad handshake path is unchanged — 400 on the
-    %% wire, `rejected` to the caller, no session spawned.
+    %% wire, `{rejected, 400}` to the caller, no session spawned.
     Tag = make_ref(),
     Self = self(),
     Sink = spawn_send_log_sink(Self, Tag),
@@ -36,7 +36,7 @@ start_with_bad_handshake_still_returns_400_test() ->
         listener_name => undefined,
         request_id => undefined
     },
-    rejected = roadrunner_ws_session:start(
+    {rejected, 400} = roadrunner_ws_session:start(
         {fake, Sink},
         Req,
         roadrunner_ws_echo_handler,
@@ -63,7 +63,7 @@ start_with_unsupported_version_sends_426_test() ->
             ~"sec-websocket-version", 1, Headers, {~"sec-websocket-version", ~"8"}
         )
     },
-    rejected = roadrunner_ws_session:start(
+    {rejected, 426} = roadrunner_ws_session:start(
         {fake, Sink},
         Req,
         roadrunner_ws_echo_handler,
@@ -3120,7 +3120,7 @@ start_upgrade(Socket, Req, Mod, State, Opts, Buffered, ProtoOpts) ->
             {upgrade, Run} ->
                 Self ! {upgraded, self()},
                 Run(fun() -> exit(normal) end);
-            rejected ->
+            {rejected, _Status} ->
                 Self ! {upgraded, self()},
                 exit(rejected)
         end
