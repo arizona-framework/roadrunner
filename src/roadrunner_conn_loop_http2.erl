@@ -9,7 +9,7 @@
 %% with prior knowledge (RFC 9113 §3.3): every connection on a
 %% `protocols => [http2]` listener, and on an `[http1, http2]` one each
 %% connection that opens with the preface (`preface/1`).
-%% The dispatch decision lives in `roadrunner_conn_loop:serve/5`;
+%% The dispatch decision lives in `roadrunner_conn_loop:serve/6`;
 %% this module is transport-agnostic and reads frames via
 %% `roadrunner_transport:recv/3` either way.
 %%

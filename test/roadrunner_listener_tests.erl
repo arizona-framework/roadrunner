@@ -419,8 +419,7 @@ listener_threads_ws_compress_into_proto_opts_test() ->
     ).
 
 listener_resolves_max_lingering_test() ->
-    %% `auto` grows with `max_clients` above a floor of 256; a number is
-    %% taken as is.
+    %% Unset is 256 whatever `max_clients` is; a number is taken as is.
     lists:foreach(
         fun({Extra, Expected}) ->
             Name = listener_test_max_lingering,
@@ -434,10 +433,11 @@ listener_resolves_max_lingering_test() ->
             ok = roadrunner_listener:stop(Name)
         end,
         [
-            {#{}, 512},
+            {#{}, 256},
             {#{max_clients => 100}, 256},
-            {#{max_clients => 65536, max_lingering => auto}, 2048},
-            {#{max_lingering => 3}, 3}
+            {#{max_clients => 65536}, 256},
+            {#{max_lingering => 3}, 3},
+            {#{max_clients => 65536, max_lingering => 1024}, 1024}
         ]
     ).
 
@@ -450,7 +450,7 @@ listener_rejects_invalid_max_lingering_test() ->
             }),
             ?assertMatch({error, {{invalid_listener_opt, max_lingering, Max}, _Stack}}, R)
         end,
-        [0, -1, 16#80000000, infinity]
+        [0, -1, 16#80000000, infinity, auto]
     ).
 
 %% Each top-level option refuses a value outside its type: an atom or a

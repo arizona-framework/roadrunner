@@ -177,10 +177,8 @@ least one must have needed to raise it (`min`).
 -define(DEFAULT_MAX_KEEP_ALIVE, infinity).
 -define(DEFAULT_MAX_CLIENTS, 16384).
 -define(DEFAULT_MAX_CONCURRENT_REQUESTS, infinity).
-%% The least `max_lingering` resolves to under `auto`, and the share of
-%% `max_clients` it grows with above that (`max_lingering/2`).
--define(MIN_AUTO_MAX_LINGERING, 256).
--define(AUTO_MAX_LINGERING_DIVISOR, 32).
+%% The `max_lingering` a listener takes unless set (`max_lingering/1`).
+-define(DEFAULT_MAX_LINGERING, 256).
 %% The HTTP/2 `ping_policy` a listener takes unless set: a PING flood
 %% guard (see `t:http2_opts/0`).
 -define(DEFAULT_PING_POLICY, #{min_time => 1000, permit_without_stream => true, max_strikes => 2}).
@@ -407,12 +405,19 @@ Optional middleware and timing knobs (durations in milliseconds):
   [Resource limits](resource_limits.md).
 - `accept_priority`: `high` (the default) or `normal`. At `high` the
   acceptors run at high process priority, so a new connection is taken
-  from the kernel queue promptly even when the server is busy. While
-  the listener is turning connections away at `max_clients`, they drop
-  to normal priority on their own and return to high once a connection
-  is admitted again. `normal` keeps them at normal priority at all
-  times. Only TCP listeners have acceptors; HTTP/3 is not affected, and
-  on TLS listeners the gain is smaller. See "Accepting connections" in
+  from the kernel queue promptly even when the server is busy. While the
+  listener is turning connections away at `max_clients`, they drop to
+  normal priority on their own and return to high once a connection is
+  admitted again. On Linux, the listener counts what new plain-TCP
+  connections hold beyond an ordinary first request: every 2 MB counted,
+  the acceptors yield to the connections they started before they take
+  more, and a connection whose socket an acceptor finds holding more than
+  8 KB reads its first HTTP/1.1 request head as it starts, so a burst of
+  large requests waits in the kernel queue instead of filling buffers the
+  server pays for (`accept_turns` in `info/1`). `normal` keeps the
+  acceptors at normal priority at all times. Only TCP listeners have
+  acceptors; HTTP/3 is not affected, and on TLS listeners the gain is
+  smaller. See "Accepting connections" in
   [Resource limits](resource_limits.md).
 - `max_keep_alive_requests`: the most requests an HTTP/1.1 connection
   serves before roadrunner closes it, or `infinity`. Default `infinity`:
@@ -530,27 +535,40 @@ Optional middleware and timing knobs (durations in milliseconds):
   ceiling becomes the soft limit that sheds while `max_clients` stays the
   hard one.
 - `max_lingering`: cap on connections lingering at once across the
-  listener, a `t:positive_limit/0` or `auto` (the default). A response
+  listener, a `t:positive_limit/0`. Default 256. A response
   that closes the connection before the request was read to its end
   (a 413, a 431, an HTTP/2 GOAWAY), and the end of a WebSocket session,
   is followed by a linger: the
   connection reads and drops what the client still sends for the
-  protocol's `linger_timeout`, so the client reads the response instead
-  of losing it to a reset. Each lingering connection holds its process,
-  its socket buffers and the bytes the client pushes, so a flood of
-  oversized requests would otherwise keep every connection lingering.
-  Over the cap, the connection closes at once; the response may then be
-  lost to a reset, which is what the client gets without lingering. A
-  normal HTTP close never lingers, and a WebSocket one lasts until the
-  client closes its side, so the cap binds only under such a flood or
-  when many sessions end at once.
-  `auto` is `max(256, max_clients div 32)`: 512 at the default
-  `max_clients`, far more than refused requests in one
-  `linger_timeout` under normal traffic. Closes that skip their linger
-  are counted in `lingers_skipped` from `info/1`. A connection killed
-  while it lingers stops counting at the next `slot_reconciliation`
-  tick; with the reaper off (`graceful_drain => false`), it counts until
-  the listener restarts.
+  protocol's `linger_timeout`, so the client reads the response rather
+  than risk losing it to a reset. Each lingering connection holds its
+  process, its socket buffers and the bytes the client pushes, so a
+  flood of oversized requests would otherwise keep every connection
+  lingering. Over the cap, the connection closes at once; the response
+  may then be lost to a reset, which is what the client gets without
+  lingering. On HTTP/1.1, a close after a request read to its end
+  lingers only over requests the client may have pipelined: at
+  `max_keep_alive_requests`, or when a handler's response closes the
+  connection with pipelined bytes in hand. HTTP/2 lingers after every
+  GOAWAY, and a WebSocket connection after its session ends.
+  A well-behaved client closes within a round trip, so the cap binds only
+  under a flood of refusals, or when more connections than the cap are
+  closing at once, as when many WebSocket sessions end together. The
+  default is a fixed count, whatever `max_clients` is, since a lingering
+  connection whose client keeps sending holds about 150 KB, mostly its
+  kernel receive buffer (128 KB at Linux's default): a fixed count bounds
+  lingering memory, and 256 is far more than the refused requests of one
+  `linger_timeout` under normal traffic. A listener with many WebSocket
+  sessions that end together (a deploy, a `drain/2`) can raise it: allow
+  for the closes per second times the client round trip, and about
+  150 KB of memory for each lingering connection whose client keeps
+  sending, more where its receive buffer has grown. Spreading the closes
+  over the drain works better than a larger cap
+  (`c:roadrunner_ws_handler:handle_drain/2`). Closes that skip their
+  linger are counted in `lingers_skipped` from `info/1`. A
+  connection killed while it lingers stops counting at the next
+  `slot_reconciliation` tick; with the reaper off (`graceful_drain =>
+  false`), it counts until the listener restarts.
 - `socket_backlog`: TCP listen backlog (kernel SYN/accept queue
   depth) of each listen socket, so the kernel holds up to
   `num_listen_sockets` times this many connections waiting. Default
@@ -835,7 +853,7 @@ ops-tuning rationale.
     max_keep_alive_requests => request_cap(),
     max_clients => pos_integer(),
     max_concurrent_requests => request_cap(),
-    max_lingering => auto | positive_limit(),
+    max_lingering => positive_limit(),
     overload_mode =>
         refuse
         | {queue, #{max_queued => pos_integer(), timeout => pos_integer()}}
@@ -1727,6 +1745,11 @@ Return runtime introspection for a listener:
   listener was at its `max_clients` cap when they arrived. A rising
   `rejected` means the cap is the binding limit and should be raised.
   Also emitted in real time as `listener_conn_rejected`.
+- `accept_turns` — cumulative count of the turns the acceptors gave
+  the connections they had just started, during a burst of new
+  connections that each held a large request before they were read (see
+  "Accepting connections" in [Resource limits](resource_limits.md)). It
+  stays at 0 under ordinary traffic.
 - `max_concurrent_requests` — the configured in-flight ceiling
   (`infinity` when off).
 - `throttled` — cumulative count of requests refused (or, in `shed`
@@ -1736,7 +1759,7 @@ Return runtime introspection for a listener:
   `request_throttled`.
 - `rate_limited`: cumulative count of requests refused at a
   `rate_limit`, the listener's or a route's.
-- `max_lingering`: the resolved cap on connections lingering at once.
+- `max_lingering`: the cap on connections lingering at once.
 - `lingering`: current number of connections lingering before their
   close.
 - `lingers_skipped`: cumulative count of closes that skipped their
@@ -1772,6 +1795,7 @@ Useful for ops dashboards / health endpoints.
         max_clients := pos_integer(),
         requests_served := non_neg_integer(),
         rejected := non_neg_integer(),
+        accept_turns := non_neg_integer(),
         max_concurrent_requests := request_cap(),
         throttled := non_neg_integer(),
         rate_limited := non_neg_integer(),
@@ -3060,7 +3084,7 @@ start_slot_keeper(Max, Counter, MaxQueued, Priority) ->
 %% the ClientHello and has to come off the raw socket first. Such a
 %% listener accepts plain TCP (`open_listen_socket/3`) and the connection
 %% process upgrades each socket with these options once the header is in
-%% (`roadrunner_conn_loop:awaiting_shoot/3`). Every other listener leaves
+%% (`roadrunner_conn_loop:shot/4`). Every other listener leaves
 %% the field `undefined`, so the `ssl:listen` path is untouched.
 -spec maybe_tls_upgrade(
     roadrunner_conn:proto_opts(), opts(), [protocol(), ...]
@@ -3266,6 +3290,9 @@ build_proto_opts(Opts, ListenerName) ->
     ClientCounter = counters:new(1, [write_concurrency]),
     RequestsCounter = atomics:new(1, [{signed, false}]),
     RejectedCounter = atomics:new(1, [{signed, false}]),
+    %% Bytes counted toward the acceptors' turns, and the turns given
+    %% (`roadrunner_acceptor`).
+    AcceptSteps = atomics:new(2, [{signed, false}]),
     MaxClients = int_opt(max_clients, Opts, ?DEFAULT_MAX_CLIENTS, 1),
     %% Per-listener drain registry: every conn is inserted as it starts (by
     %% its acceptor on HTTP/1.1 and HTTP/2, by itself on HTTP/3) and deletes
@@ -3359,8 +3386,9 @@ build_proto_opts(Opts, ListenerName) ->
         drain_table = DrainTable,
         requests_counter = RequestsCounter,
         rejected_counter = RejectedCounter,
+        accept_steps = AcceptSteps,
         linger_budget = roadrunner_conn:new_linger_budget(
-            max_lingering(maps:get(max_lingering, Opts, auto), MaxClients)
+            max_lingering(Opts)
         ),
         inflight_counter = InflightCounter,
         throttled_counter = ThrottledCounter,
@@ -3403,15 +3431,17 @@ build_proto_opts(Opts, ListenerName) ->
     },
     maybe_tls_upgrade(flatten_protocol_opts(Entries, Base), Opts, Protocols).
 
-%% The `max_lingering` opt: `auto` grows with `max_clients`, from a floor
-%% that covers the refused requests of normal traffic on any listener.
--spec max_lingering(term(), pos_integer()) -> pos_integer().
-max_lingering(auto, MaxClients) ->
-    max(?MIN_AUTO_MAX_LINGERING, MaxClients div ?AUTO_MAX_LINGERING_DIVISOR);
-max_lingering(N, _MaxClients) when is_integer(N), N >= 1, N =< ?MAX_LIMIT ->
-    N;
-max_lingering(Other, _MaxClients) ->
-    error({invalid_listener_opt, max_lingering, Other}).
+%% The `max_lingering` opt, `?DEFAULT_MAX_LINGERING` unless set: a fixed
+%% count, not a share of `max_clients`, since what a lingering connection
+%% costs is its kernel receive buffer, which the client keeps full, and its
+%% process, so the cap bounds memory, and the refused requests of normal
+%% traffic need far fewer.
+-spec max_lingering(unchecked_opts()) -> positive_limit().
+max_lingering(Opts) ->
+    case maps:get(max_lingering, Opts, ?DEFAULT_MAX_LINGERING) of
+        N when is_integer(N), N >= 1, N =< ?MAX_LIMIT -> N;
+        Other -> error({invalid_listener_opt, max_lingering, Other})
+    end.
 
 %% Resolve the public `handler_spawn` opt into the spawn options the spawn
 %% sites read: the caller's `opts` merged over the defaults.
@@ -4271,6 +4301,7 @@ handle_call(info, _From, #state{proto_opts = ProtoOpts} = State) ->
         client_counter = ClientCounter,
         requests_counter = RequestsCounter,
         rejected_counter = RejectedCounter,
+        accept_steps = AcceptSteps,
         throttled_counter = ThrottledCounter,
         rate_limited_counter = RateLimitedCounter,
         linger_budget = {_, _, MaxLingering} = LingerBudget,
@@ -4286,6 +4317,7 @@ handle_call(info, _From, #state{proto_opts = ProtoOpts} = State) ->
         max_clients => MaxClients,
         requests_served => atomics:get(RequestsCounter, 1),
         rejected => atomics:get(RejectedCounter, 1),
+        accept_turns => roadrunner_acceptor:turns(AcceptSteps),
         max_concurrent_requests => MaxConcurrentRequests,
         throttled => atomics:get(ThrottledCounter, 1),
         rate_limited => atomics:get(RateLimitedCounter, 1),

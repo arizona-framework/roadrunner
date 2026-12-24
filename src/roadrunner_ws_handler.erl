@@ -176,6 +176,15 @@ Handlers that don't export this callback let the session keep
 running: with `graceful_drain` on, `drain/2` kills the connection with
 `exit(Pid, kill)` once its deadline expires, while after `notify_drain/2`
 or `stop/1`, which kill nothing, the session runs on until it ends.
+
+With many sessions, don't close them all from this callback: keep the
+session open, schedule a message at a random point before `Deadline`,
+leaving a round trip before it, with `erlang:send_after/3`, and close
+from `handle_info/2`. That spreads the clients' reconnects and keeps the
+closes under the listener's `max_lingering`. A session closed that way
+ends with `terminate/2` reason `normal`, not `shutdown`. This suits
+`drain/2` and `notify_drain/2` with a deadline ahead; on `stop/1` the
+deadline is the moment of the stop, so close at once there.
 """.
 -callback handle_drain(Deadline :: integer(), State :: term()) -> result().
 

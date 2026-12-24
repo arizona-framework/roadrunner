@@ -463,7 +463,7 @@ table.
 | `max_clients` | 16384 | yes | concurrent connection cap per listener |
 | `max_concurrent_requests` | `infinity` | yes | concurrent in-flight request cap per listener (HTTP/2 and HTTP/3, every protocol in `shed` mode) |
 | `overload_mode` | `refuse` | yes | what a request over `max_concurrent_requests` gets: refused, queued, or shed with `503` |
-| `max_lingering` | `auto`: `max(256, max_clients div 32)` | yes | connections lingering at once after a response that closes before the request was read to its end, or after a WebSocket session ends; over it the close follows at once (`lingers_skipped` in `roadrunner_listener:info/1`) |
+| `max_lingering` | 256 | yes | connections lingering at once after a close the client may still be sending into: a response before the request was read to its end, on HTTP/1.1 the close at `max_keep_alive_requests` or after a handler's closing response with pipelined bytes in hand, on HTTP/2 every GOAWAY, and the end of a WebSocket session; over it the close follows at once (`lingers_skipped` in `roadrunner_listener:info/1`); a fixed count, since a lingering connection whose client keeps sending holds about 150 KB |
 | `request_timeout` | 30 s | yes | header-read timeout on a fresh connection; in `manual` body mode, also how long the body may take to read (on HTTP/2 and HTTP/3 from dispatch, on HTTP/1.1 within the request's read deadline, which is `keep_alive_timeout` for a connection's later requests), which `roadrunner_req:set_body_timeout/2` changes per request; at most `16#FFFFFFFF` ms, as `keep_alive_timeout` and `tls_handshake_timeout` |
 | `keep_alive_timeout` | 60 s | yes | idle timeout between requests (on HTTP/2 and HTTP/3, of the whole connection, at least 1 s; on HTTP/2 counted from the end of the last request, whatever else the client sends; an HTTP/2 connection with a handler still at work, or a request waiting for its slot in `queue` overload mode, gets a PING instead, while on HTTP/3 the client waiting on a response keeps the connection open, as RFC 9114 §5.1 expects of it) |
 | `max_keep_alive_requests` | `infinity` | yes | requests an HTTP/1.1 connection serves before it closes |
@@ -661,6 +661,34 @@ clients already being served. Each acceptor drops on the connection it
 turns away and returns to high on the next one it admits. The guard is
 always on and has no setting.
 
+A second guard is for bursts of large first requests. Taking a
+connection makes the server pay for what its client already sent: on
+Linux the connection's kernel receive buffer counts against the server's
+memory (its cgroup, such as a container's limit) from the moment it is
+taken, and a client that keeps sending fills that buffer, 128 KB at
+Linux's default, until the connection reads it. Taken all at once, a
+burst of clients that each send a large request right away, such as a
+flood of oversized request heads, would hold a full buffer each before
+any of them was read. So on plain TCP the listener counts what new
+connections hold beyond the 8 KB an ordinary first request stays under.
+An acceptor at high priority checks one new connection in eight, and
+every one after a connection that held more, and over HTTP/1.1 a
+connection it finds holding more reads its first request head as soon as
+it starts. A connection taken before its client's bytes came in counts
+them itself, when its first HTTP/1.1 request head outgrows its first
+read or the close after that request lingers, as a refusal's does (with
+an `idle_recv_buffer` under 16 KB and below `recv_buffer`; request bodies,
+later requests and HTTP/2 count only when an acceptor checks the
+socket). Every 2 MB counted, the acceptors step back for one turn,
+behind the connections they started, before they take more. A burst like
+that comes in step with the server reading it, while the rest of it
+waits in the kernel queue, where it does not count against the server.
+The turn is one yield, not a wait: connections that need longer, or that
+another scheduler runs, are not waited for. Ordinary first requests
+count nothing, and `accept_turns` in `roadrunner_listener:info/1` shows
+how often the acceptors stepped back. This guard needs Linux, which
+reports how much a socket holds, and it is always on too.
+
 The trade-off: taking every client in at once has a cost. More
 connections are in service at the same time, so more of them hold memory
 at the same time. Plan for `max_clients` connections being served at
@@ -801,7 +829,7 @@ What one connection can hold, layer by layer, at the defaults:
 | Request head | the header caps: up to `max_header_block` (10 KB) plus the request line | `{http1, #{...}}`, `{http2, #{...}}`, `{http3, #{...}}` |
 | Request body | up to `max_content_length` (10 MB) when the listener reads it whole (`body_buffering => auto`) | `max_content_length`, per-route `max_content_length` |
 | WebSocket message | an unfinished fragmented message, up to `ws.max_message_size` (1 MB), and a frame still arriving, up to `ws.max_frame_size` (1 MB); `max_concurrent_requests` does not bound them, since an upgrade holds its slot only until the `101` | `ws.max_message_size`, `ws.max_frame_size`, a session's own options; `ws.max_unfinished_bytes` caps the unfinished messages of all connections together |
-| Lingering close | the read buffer plus what the client pushed since the last collection, and for a WebSocket session its process heap, for up to `linger_timeout` (1 s) | `max_lingering`, `linger_timeout` |
+| Lingering close | the kernel receive buffer, which a client that keeps sending keeps full, plus the read buffer and what the client pushed since the last collection, and for a WebSocket session its process heap, for up to `linger_timeout` (1 s) | `max_lingering`, `linger_timeout` |
 | Handler | whatever the handler builds from the request: a decoded JSON document, a parsed form, a response | your code, bounded by the caps on its input |
 
 The body is the largest term by far: `max_clients × max_content_length`,
@@ -818,12 +846,17 @@ send:
   ceiling gets a `503` with `Retry-After` before any of its body is
   read, so only that many bodies and handlers hold memory at once,
   whatever `max_clients` is.
-- `max_lingering` caps the connections lingering after a refusal or
+- `max_lingering` caps the connections lingering after a refusal, a
+  close over requests the client may have pipelined, an HTTP/2 GOAWAY or
   the end of a WebSocket session. A flood of oversized heads or bodies
   is answered `431` or `413`, and without a cap every one of those
   connections would linger, holding its buffers and reading what the
-  client keeps pushing. The default grows with `max_clients`; lower it
-  on a small box.
+  client keeps pushing. The default, 256, bounds that to 256
+  connections' buffers, some tens of megabytes at Linux's default buffer
+  size, plus the process heap of each WebSocket session among them;
+  lower it on a small box, and raise it, or spread the closes, when many
+  WebSocket sessions end together; `lingers_skipped` rising during a
+  deploy is the sign.
 - `ws.max_unfinished_bytes` caps what WebSocket sessions hold in
   unfinished messages across every connection (64 MB by default), so
   a fragment flood pins that much at most rather than connections ×
