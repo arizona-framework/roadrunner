@@ -24,46 +24,50 @@
 %%
 %% No process spawn — runs in the conn process.
 
--export([run/4, start/3]).
+-export([head/2, run/3, start/2]).
 %% Shared with `roadrunner_loop_response`'s push.
 -export([chunk_or_empty/1]).
 
 %% Process-dict flag: set once `Send` writes a fin variant. The conn runs
-%% one stream response at a time, and `start/3` clears it first.
+%% one stream response at a time, and `start/2` clears it first.
 -define(FIN_KEY, '$roadrunner_stream_fin').
 
 -doc """
-Send the chunked-response head, then call the user's stream fun
-with a `Send/2` callback. Returns once the stream fun returns;
-the caller is responsible for closing the connection (stream
-responses always return `close` from the conn's keep-alive
-decision).
+The chunked-response head for `Status` and the handler's headers, for a
+stream or a loop response. Raises, before anything is sent, on a header
+that cannot go on the wire (`roadrunner_http1:response/3`).
 """.
--spec run(
-    roadrunner_transport:socket(),
-    roadrunner_http:status(),
-    roadrunner_http:headers(),
-    roadrunner_handler:stream_fun()
-) -> ok | {error, term()}.
-run(Socket, Status, UserHeaders, Fun) ->
-    {_, Send} = start(Socket, Status, UserHeaders),
-    _ = Fun(Send),
-    _ = erase(?FIN_KEY) =:= true orelse roadrunner_transport:send(Socket, ~"0\r\n\r\n"),
-    ok.
-
-%% Send the chunked-response head and return the head write's result with
-%% the `Send/2` that writes the body: `run/4`'s first half, for a
-%% `roadrunner_send:stream/3` call, whose fun goes on after it.
--doc false.
--spec start(roadrunner_transport:socket(), roadrunner_http:status(), roadrunner_http:headers()) ->
-    {ok | {error, term()}, roadrunner_handler:send_fun()}.
-start(Socket, Status, UserHeaders) ->
+-spec head(roadrunner_http:status(), roadrunner_http:headers()) -> iodata().
+head(Status, UserHeaders) ->
     %% A stream response always closes the connection (the conn loop force-
     %% closes once this returns), so advertise it on the wire per RFC 9112
     %% §9.6 — without it a fronting proxy treats the connection as reusable
     %% and can race a request onto a socket we are about to drop.
     Headers = [{~"transfer-encoding", ~"chunked"}, {~"connection", ~"close"} | UserHeaders],
-    Head = roadrunner_http1:response(Status, Headers, ~""),
+    roadrunner_http1:response(Status, Headers, ~"").
+
+-doc """
+Send the chunked-response head (`head/2`), then call the user's stream
+fun with a `Send/2` callback. Returns once the stream fun returns;
+the caller is responsible for closing the connection (stream
+responses always return `close` from the conn's keep-alive
+decision).
+""".
+-spec run(roadrunner_transport:socket(), iodata(), roadrunner_handler:stream_fun()) ->
+    ok | {error, term()}.
+run(Socket, Head, Fun) ->
+    {_, Send} = start(Socket, Head),
+    _ = Fun(Send),
+    _ = erase(?FIN_KEY) =:= true orelse roadrunner_transport:send(Socket, ~"0\r\n\r\n"),
+    ok.
+
+%% Send the chunked-response head and return the head write's result with
+%% the `Send/2` that writes the body: `run/3`'s first half, for a
+%% `roadrunner_send:stream/3` call, whose fun goes on after it.
+-doc false.
+-spec start(roadrunner_transport:socket(), iodata()) ->
+    {ok | {error, term()}, roadrunner_handler:send_fun()}.
+start(Socket, Head) ->
     Result = roadrunner_event:response_send(
         roadrunner_transport:send(Socket, Head, 0), stream_response_head
     ),
