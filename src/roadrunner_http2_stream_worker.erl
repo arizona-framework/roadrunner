@@ -22,7 +22,7 @@
 %% Worker → Conn: {h2_send_headers, Worker, Ref, StreamId, Status, Headers, EndStream}
 %% Conn   → Worker: {h2_send_ack, Ref}                       %% frame written
 %%
-%% Worker → Conn: {h2_send_data, Worker, Ref, StreamId, Data, EndStream}
+%% Worker → Conn: {h2_send_data, Worker, Ref, StreamId, Data, Size, EndStream}
 %% Conn   → Worker: {h2_send_ack, Ref}                       %% frame written
 %%                   %% (delayed if the conn or stream send window was
 %%                   %% closed — drained on the next WINDOW_UPDATE)
@@ -87,6 +87,13 @@
 %% RFC 9113 §6.5.2 default `MAX_FRAME_SIZE`, the largest DATA frame the conn
 %% sends (`roadrunner_conn_loop_http2`).
 -define(MAX_FRAME_SIZE, 16384).
+%% The largest binary the runtime keeps on a process heap: a message copies
+%% such a binary, and carries a larger one by reference.
+-define(HEAP_BINARY_MAX, 64).
+%% The most pieces (list cells, binaries and bytes) a body under one DATA
+%% frame can have and still have ?HEAP_BINARY_MAX bytes a piece
+%% (`handover/1`).
+-define(MAX_KEPT_PIECES, (?MAX_FRAME_SIZE div ?HEAP_BINARY_MAX)).
 
 -doc """
 Spawn a new worker for `StreamId`, monitored by the calling conn
@@ -390,25 +397,55 @@ send_buffered(ConnPid, StreamId, Status, Headers, Body) ->
     pid(), non_neg_integer(), roadrunner_http:status(), roadrunner_http:headers(), iodata()
 ) -> ok.
 send_response(ConnPid, StreamId, Status, Headers, Body) ->
-    %% Sized here, in the worker: a handler's non-iodata body crashes this
-    %% worker, so the conn resets just its stream instead of crashing on it
-    %% with every stream it carries, and the conn reads the size instead of
-    %% walking the body again.
-    case iolist_size(Body) of
-        Size when Size > ?MAX_FRAME_SIZE ->
-            %% A body over one DATA frame is cut into frames from one
-            %% binary, so make that binary here: the message then carries
-            %% it by reference instead of copying an iolist (which can take
-            %% many times its byte size, a JSON encoding say) onto the
-            %% conn's heap, where it waits as long as flow control holds it.
-            _ =
-                (ConnPid !
-                    {h2_send_response, StreamId, Status, Headers, iolist_to_binary(Body), Size}),
-            ok;
-        Size ->
-            _ = (ConnPid ! {h2_send_response, StreamId, Status, Headers, Body, Size}),
-            ok
+    {Data, Size} = handover(Body),
+    _ = (ConnPid ! {h2_send_response, StreamId, Status, Headers, Data, Size}),
+    ok.
+
+%% The body as the conn gets it, with its size. A message copies an
+%% iolist's list cells and small binaries onto the conn's heap, where they
+%% stay while flow control holds the response and until the conn next
+%% collects: a JSON encoding takes many times its byte size that way, so
+%% such a body is flattened here and its binary goes by reference. A body
+%% with at least ?HEAP_BINARY_MAX bytes for each of its pieces, counting list
+%% cells as pieces, costs the conn about its byte size at most, and its
+%% large binaries reach the socket with no copy, so it goes as it is. A body
+%% over one DATA frame is flattened either way, as the conn cuts its frames
+%% from one binary. The count stops past ?MAX_KEPT_PIECES. A non-iodata
+%% body crashes this worker, so the conn resets just its stream instead of
+%% crashing with every stream it carries.
+-spec handover(iodata()) -> {iodata(), non_neg_integer()}.
+handover(Body) ->
+    case pieces_left(Body, ?MAX_KEPT_PIECES) of
+        Left when Left >= 0 ->
+            case iolist_size(Body) of
+                Size when
+                    Size =< ?MAX_FRAME_SIZE,
+                    (?MAX_KEPT_PIECES - Left) * ?HEAP_BINARY_MAX =< Size
+                ->
+                    {Body, Size};
+                _ ->
+                    flatten(Body)
+            end;
+        _ ->
+            flatten(Body)
     end.
+
+-spec flatten(iodata()) -> {binary(), non_neg_integer()}.
+flatten(Body) ->
+    Bin = iolist_to_binary(Body),
+    {Bin, byte_size(Bin)}.
+
+%% `Left` less the pieces (list cells, binaries and bytes) in `Body`, or a
+%% negative number once it runs out, without walking the rest.
+-spec pieces_left(iodata() | byte(), integer()) -> integer().
+pieces_left(_Body, Left) when Left < 0 ->
+    Left;
+pieces_left([Head | Tail], Left) ->
+    pieces_left(Tail, pieces_left(Head, Left - 1));
+pieces_left([], Left) ->
+    Left;
+pieces_left(_Piece, Left) ->
+    Left - 1.
 
 %% Trailers over the client's header limit (RFC 9113 §6.5.2) go out after
 %% the status, so they cannot become a 500: crash, so the conn resets the

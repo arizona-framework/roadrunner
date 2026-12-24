@@ -4,7 +4,8 @@ HTTP/2 `send_stall_timeout` tests: a stream whose response has DATA held
 back for the client's flow-control window, with nothing sent for the
 whole timeout, is reset with RST_STREAM(CANCEL), while a client that
 keeps reading, however slowly, and a stream with nothing to send are
-left alone.
+left alone. A held buffered response costs the conn its bytes, not the
+handler's iolist.
 
 Drives the conn through the `{fake, Pid}` transport, as
 `roadrunner_http2_flow_control_SUITE` does, with the timeout set small.
@@ -24,7 +25,8 @@ Drives the conn through the `{fake, Pid}` transport, as
     conn_window_reader_keeps_other_streams/1,
     settings_shrink_moves_wait_to_stream_window/1,
     idle_loop_stream_is_not_reset/1,
-    window_opened_in_time_completes/1
+    window_opened_in_time_completes/1,
+    held_small_body_is_one_binary/1
 ]).
 
 -define(PREFACE, ~"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").
@@ -46,7 +48,8 @@ all() ->
         conn_window_reader_keeps_other_streams,
         settings_shrink_moves_wait_to_stream_window,
         idle_loop_stream_is_not_reset,
-        window_opened_in_time_completes
+        window_opened_in_time_completes,
+        held_small_body_is_one_binary
     ].
 
 init_per_testcase(_Case, Config) ->
@@ -255,6 +258,30 @@ window_opened_in_time_completes(_Config) ->
     {34465, true} = data_bytes(1, 34465),
     ok = stall_timer_fired(ConnPid),
     ping_pong(ConnPid),
+    cleanup(Pid, Ref).
+
+held_small_body_is_one_binary(_Config) ->
+    %% A body under one DATA frame, an iolist of 1000 pieces, that flow
+    %% control holds back: it reaches the conn as one binary, carried by
+    %% reference. A copied iolist would sit on the conn's heap, many times
+    %% the body's size, until the conn next collects, which a conn whose
+    %% client grants no window may not do for as long as the client waits.
+    {Pid, Ref, ConnPid} = start_conn(#{}),
+    handshake(ConnPid, [{?INITIAL_WINDOW_SIZE, 0}]),
+    1 = erlang:trace(ConnPid, true, ['receive']),
+    request(ConnPid, 1, ~"/iolist"),
+    Body =
+        receive
+            {trace, ConnPid, 'receive', {h2_send_response, 1, 200, _Headers, B, 2000}} -> B
+        after 5000 -> ct:fail(no_response)
+        end,
+    1 = erlang:trace(ConnPid, false, ['receive']),
+    true = is_binary(Body),
+    1 = headers_stream(expect_send_type(1)),
+    %% Held: the next frame out is the ACK of this PING, not DATA.
+    ping_pong(ConnPid),
+    serve_recv(ConnPid, encode_frame({window_update, 1, 2000})),
+    {2000, true} = data_bytes(1, 2000),
     cleanup(Pid, Ref).
 
 %% =============================================================================

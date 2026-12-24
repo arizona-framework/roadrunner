@@ -47,6 +47,48 @@ logger_metadata_set_in_h2_worker_test_() ->
         ?assertEqual({{127, 0, 0, 1}, 12345}, maps:get(peer, Md))
     end}.
 
+%% A buffered body reaches the conn as one binary when it is mostly small
+%% pieces (each would be copied onto the conn's heap) or over one DATA
+%% frame, and as the handler's iolist when it has at least 64 bytes for
+%% each piece, list cells counted, so its large binaries go by reference
+%% with no copy.
+handover_test_() ->
+    Kb = binary:copy(~"x", 1024),
+    B128 = binary:copy(~"y", 128),
+    B127 = binary:copy(~"z", 127),
+    B200 = binary:copy(~"w", 200),
+    B16000 = binary:copy(~"v", 16000),
+    Empties = [lists:duplicate(100000, []), B16000],
+    Deep = lists:foldl(fun(_, Acc) -> [Acc] end, B200, lists:seq(1, 100000)),
+    Many = [~"ab" || _ <- lists:seq(1, 1000)],
+    Over = [Kb || _ <- lists:seq(1, 17)],
+    [
+        ?_assertEqual({[Kb, [Kb, ~"1"]], 2049}, handed_over([Kb, [Kb, ~"1"]])),
+        ?_assertEqual({[B128, B128], 256}, handed_over([B128, B128])),
+        ?_assertEqual({<<B128/binary, B127/binary>>, 255}, handed_over([B128, B127])),
+        ?_assertEqual({B16000, 16000}, handed_over(Empties)),
+        ?_assertEqual({B200, 200}, handed_over(Deep)),
+        ?_assertEqual({[], 0}, handed_over([])),
+        ?_assertEqual({<<>>, 0}, handed_over(<<>>)),
+        ?_assertEqual({Kb, 1024}, handed_over(Kb)),
+        ?_assertEqual({~"ab", 2}, handed_over([$a, $b])),
+        ?_assertEqual({iolist_to_binary(Many), 2000}, handed_over(Many)),
+        ?_assertEqual({iolist_to_binary(Over), 17408}, handed_over(Over)),
+        ?_assertEqual(
+            {[binary:copy(Kb, 8), binary:copy(Kb, 8)], 16384},
+            handed_over([binary:copy(Kb, 8), binary:copy(Kb, 8)])
+        ),
+        ?_assertError(badarg, handed_over([Kb, not_iodata])),
+        ?_assertError(badarg, handed_over([not_iodata | Many]))
+    ].
+
+handed_over(Body) ->
+    ok = roadrunner_http2_stream_worker:send_buffered(self(), 1, 200, [], Body),
+    receive
+        {h2_send_response, 1, 200, [], Data, Size} -> {Data, Size}
+    after 1000 -> error(no_h2_send_response)
+    end.
+
 recv_response_body(StreamId) ->
     receive
         {h2_send_response, StreamId, _Status, _Headers, Bin, _BodyLen} ->
