@@ -341,6 +341,26 @@ turn_due_test() ->
     ?assertNot(roadrunner_acceptor:turn_due(4194303, 2097152)),
     ?assert(roadrunner_acceptor:turn_due(4194304, 2097152)).
 
+turn_allowed_test() ->
+    ?assert(roadrunner_acceptor:turn_allowed(-5, -5)),
+    ?assert(roadrunner_acceptor:turn_allowed(-4, -5)),
+    ?assertNot(roadrunner_acceptor:turn_allowed(-6, -5)).
+
+next_turn_test() ->
+    %% The acceptor gets half of what its last turn took.
+    ?assertEqual(-900, roadrunner_acceptor:next_turn(-900, -900)),
+    ?assertEqual(150_000, roadrunner_acceptor:next_turn(0, 100_000)),
+    ?assertEqual(-50, roadrunner_acceptor:next_turn(-350, -150)).
+
+queued_where_the_kernel_does_not_tell_test() ->
+    %% As for `held/2` below: only Linux tells, and only a plain-TCP listen
+    %% socket is asked. A real one is covered in
+    %% roadrunner_accept_steps_SUITE.
+    ?assertEqual(0, roadrunner_acceptor:queued({gen_tcp, undefined}, {unix, darwin})),
+    ?assertEqual(0, roadrunner_acceptor:queued({gen_tcp, undefined}, {win32, nt})),
+    ?assertEqual(0, roadrunner_acceptor:queued({ssl, undefined}, {unix, linux})),
+    ?assertEqual(0, roadrunner_acceptor:queued({fake, self()}, {unix, linux})).
+
 held_where_the_kernel_does_not_tell_test() ->
     %% Only Linux reports what a socket holds, and only a plain-TCP socket is
     %% asked: off Linux, on TLS and on the test transport it is 0, with no

@@ -378,11 +378,12 @@ Optional middleware and timing knobs (durations in milliseconds):
   it (with one socket, all of them do), so more acceptors than
   schedulers only adds contention: on one or two schedulers, matching
   them accepts more connections a second than 10 does, with lower tail
-  latency. On a TLS listener more acceptors do not take a burst of new
-  connections in faster either: each one's handshake costs server CPU
-  (far less with an ECDSA P-256 certificate, see `tls`), and OTP starts
-  every TLS connection of the node through one supervisor, so they only
-  wait there.
+  latency. With many more, a burst of new connections also keeps the ones
+  already served waiting for longer (see `accept_priority`). On a TLS
+  listener more acceptors do not take a burst of new connections in
+  faster either: each one's handshake costs server CPU (far less with an
+  ECDSA P-256 certificate, see `tls`), and OTP starts every TLS
+  connection of the node through one supervisor, so they only wait there.
 - `num_listen_sockets`: how many listen sockets the TCP side binds to
   its port, `auto` (the default) or a positive integer. The sockets
   share the port, the kernel spreads new connections over them, and
@@ -427,11 +428,15 @@ Optional middleware and timing knobs (durations in milliseconds):
   more, and a connection whose socket an acceptor finds holding more than
   8 KB reads its first HTTP/1.1 request head as it starts, so a burst of
   large requests waits in the kernel queue instead of filling buffers the
-  server pays for (`accept_turns` in `info/1`). `normal` keeps the
-  acceptors at normal priority at all times. Only TCP listeners have
-  acceptors; HTTP/3 is not affected, and on TLS listeners the gain is
-  smaller. See "Accepting connections" in
-  [Resource limits](resource_limits.md).
+  server pays for (`accept_turns` in `info/1`). On Linux an acceptor also
+  yields after every 128 plain-TCP connections while 64 or more wait in
+  its queue, so a burst of new connections does not keep the ones already
+  served waiting until all of it is in. When that takes long, because the
+  server is busy, it takes new connections for half as long before it
+  yields again. `normal` keeps the acceptors at
+  normal priority at all times. Only TCP listeners have acceptors; HTTP/3
+  is not affected, and on TLS listeners the gain is smaller. See
+  "Accepting connections" in [Resource limits](resource_limits.md).
 - `max_keep_alive_requests`: the most requests an HTTP/1.1 connection
   serves before roadrunner closes it, or `infinity`. Default `infinity`:
   a connection stays open as long as the client keeps using it, and its
@@ -1788,7 +1793,8 @@ Return runtime introspection for a listener:
   the connections they had just started, during a burst of new
   connections that each held a large request before they were read (see
   "Accepting connections" in [Resource limits](resource_limits.md)). It
-  stays at 0 under ordinary traffic.
+  stays at 0 under ordinary traffic, and does not count the turns given
+  only because many connections came at once.
 - `max_concurrent_requests` — the configured in-flight ceiling
   (`infinity` when off).
 - `throttled` — cumulative count of requests refused (or, in `shed`
@@ -3397,8 +3403,8 @@ build_proto_opts(Opts, ListenerName) ->
     ClientCounter = counters:new(1, [write_concurrency]),
     RequestsCounter = atomics:new(1, [{signed, false}]),
     RejectedCounter = atomics:new(1, [{signed, false}]),
-    %% Bytes counted toward the acceptors' turns, and the turns given
-    %% (`roadrunner_acceptor`).
+    %% Bytes counted toward the acceptors' turns, and the turns given for
+    %% them (`roadrunner_acceptor`).
     AcceptSteps = atomics:new(2, [{signed, false}]),
     MaxClients = int_opt(max_clients, Opts, ?DEFAULT_MAX_CLIENTS, 1),
     %% Per-listener drain registry: every conn is inserted as it starts (by
