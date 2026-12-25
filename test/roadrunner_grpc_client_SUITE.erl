@@ -1193,6 +1193,30 @@ connection_errors(_Config) ->
             end,
             enhance_your_calm
         },
+        %% The PING breaks the header block of a client that takes the empty
+        %% frame, so either way the connection ends. One write, so that the
+        %% client has read it all when it closes.
+        {
+            fun(Id) ->
+                Frames = [
+                    {headers, Id, 0, undefined, <<16#88>>},
+                    {continuation, Id, 0, <<>>},
+                    {ping, 0, ~"12345678"}
+                ],
+                [iolist_to_binary([roadrunner_http2_frame:encode(Frame) || Frame <- Frames])]
+            end,
+            enhance_your_calm
+        },
+        %% An empty frame that ends the block is fine: the block is decoded.
+        {
+            fun(Id) ->
+                [
+                    {headers, Id, 0, undefined, <<16#FF, 16#FF, 16#FF, 16#FF>>},
+                    {continuation, Id, 4, <<>>}
+                ]
+            end,
+            compression_error
+        },
         {
             fun(Id) -> [{headers, Id, 4, undefined, <<16#FF, 16#FF, 16#FF, 16#FF>>}] end,
             compression_error

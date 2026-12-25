@@ -1506,9 +1506,11 @@ continuation(
 ) ->
     %% The most of one header block the client assembles: twice the header
     %% list size it advertised, as a block may encode a little larger than
-    %% its list (Huffman coding can grow a string).
+    %% its list (Huffman coding can grow a string). An empty frame that does
+    %% not end the block adds nothing to that size, so any number of them
+    %% would pass it: the first one is refused, as roadrunner's server does.
     case Size + iolist_size(Fragment) of
-        New when New > 2 * MaxList ->
+        New when New > 2 * MaxList; New =:= Size, Flags band ?END_HEADERS =:= 0 ->
             connection_error(enhance_your_calm, State);
         _New when Flags band ?END_HEADERS =/= 0 ->
             header_block(Id, End, [Block, Fragment], State#state{continuation = none});
