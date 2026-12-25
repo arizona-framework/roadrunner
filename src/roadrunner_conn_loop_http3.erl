@@ -397,7 +397,8 @@ init(Conn, ProtoOpts0) ->
         max_concurrent_requests = MaxConcReq,
         inflight_counter = InflightCounter,
         slot_cell = SlotCell,
-        overload = Overload
+        overload = Overload,
+        tls_handshake_timeout = HandshakeTimeout
     } = ProtoOpts,
     proc_lib:set_label({roadrunner_conn_loop_http3, ListenerName, Conn}),
     %% The `max_clients` slot was acquired by `start/2` (in the listener
@@ -414,6 +415,7 @@ init(Conn, ProtoOpts0) ->
     %% available from the start (idle / handshaking states).
     {ok, Peer} = roadrunner_quic:peername(Conn),
     ConnSpan = roadrunner_event:listener_accept(ListenerName, Peer),
+    _ = erlang:start_timer(HandshakeTimeout, self(), tls_handshake),
     loop(#h3{
         cfg = #h3_cfg{
             conn = Conn,
@@ -492,7 +494,9 @@ loop(#h3{cfg = #h3_cfg{conn = Conn}} = State) ->
         {roadrunner_cancel_stream, StreamId} ->
             loop(cancel_stream(State, StreamId));
         {roadrunner_drain, Deadline} ->
-            drain(State, Deadline)
+            drain(State, Deadline);
+        {timeout, _TRef, tls_handshake} ->
+            handshake_timeout(State)
         %% No catch-all: like the h2 connection loop, the owner uses a
         %% selective receive. The native transport only ever sends it the
         %% `{quic, Conn, Event}` notifications matched above, so an unmatched
@@ -595,6 +599,22 @@ send_settings(
     }),
     _ = roadrunner_quic:send_data(Conn, CtrlStreamId, [Prefix, Settings], false),
     State#h3{control_stream_id = CtrlStreamId}.
+
+%% `tls_handshake_timeout` after the connection began, whatever its client
+%% sent since: one still mid-handshake (no control stream, which opens with
+%% `connected`) is closed, as on TLS over TCP, so an unfinished handshake
+%% holds its slot no longer than that. The timer is not cancelled when the
+%% handshake completes: it fires once and finds the control stream open.
+-spec handshake_timeout(#h3{}) -> ok.
+handshake_timeout(#h3{control_stream_id = undefined} = State) ->
+    close_connection(
+        State,
+        ?H3_NO_ERROR,
+        ~"handshake timeout",
+        closed_reason({local, handshake_timeout})
+    );
+handshake_timeout(State) ->
+    loop(State).
 
 %% The listener is draining. A connection still mid-handshake has no
 %% control stream for a GOAWAY and no request yet, so it is closed outright

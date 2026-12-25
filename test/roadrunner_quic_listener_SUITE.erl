@@ -33,6 +33,8 @@ an outer guard. The pure routing decision (`classify/2`) is unit-tested in
     sends_stateless_reset_for_unknown_connection/1,
     restarted_listener_resets_forgotten_connection/1,
     returning_client_token_validates_its_address/1,
+    undecryptable_initial_starts_no_connection/1,
+    malformed_initial_starts_a_connection/1,
     uses_injected_registry/1,
     conn_death_before_set_owner_does_not_wedge/1,
     conn_down_is_cleaned_up/1
@@ -64,6 +66,8 @@ all() ->
         sends_stateless_reset_for_unknown_connection,
         restarted_listener_resets_forgotten_connection,
         returning_client_token_validates_its_address,
+        undecryptable_initial_starts_no_connection,
+        malformed_initial_starts_a_connection,
         uses_injected_registry,
         conn_death_before_set_owner_does_not_wedge,
         conn_down_is_cleaned_up
@@ -683,6 +687,64 @@ conn_death_before_set_owner_does_not_wedge(_Config) ->
     ok = roadrunner_quic_socket:close(Client),
     ok = roadrunner_quic_listener:stop(Listener).
 
+%% Only an Initial that opens with the keys of its destination id starts a
+%% connection (RFC 9000 §5.2): one that does not, or whose length runs past
+%% the datagram, is dropped before the handler runs. Datagrams reach the
+%% listener in the order sent, so the one connection is the last one's.
+undecryptable_initial_starts_no_connection(_Config) ->
+    Test = self(),
+    Handler = fun(ConnPid) ->
+        Test ! {server_conn, ConnPid},
+        {ok, spawn(fun drain/0)}
+    end,
+    Registry = roadrunner_quic_cid_registry:new(),
+    {ok, Listener} = roadrunner_quic_listener:start_link(
+        (listener_opts(0, Handler))#{registry => Registry}
+    ),
+    Port = roadrunner_quic_listener:get_port(Listener),
+    {ok, Client} = roadrunner_quic_socket:open(0),
+    Header = fun(DCID, Length) -> <<16#C0, ?QUIC_V1:32, 8, DCID/binary, 0, 0, 1:2, Length:14>> end,
+    Pad = fun(Bin) -> <<Bin/binary, 0:((1200 - byte_size(Bin)) * 8)>> end,
+    Undecryptable = Pad(Header(~"no-keys1", 1000)),
+    Overlong = Pad(Header(~"no-keys2", 16000)),
+    DCID = ~"has-keys",
+    ok = roadrunner_quic_socket:send(Client, ?LOOPBACK, Port, Undecryptable),
+    ok = roadrunner_quic_socket:send(Client, ?LOOPBACK, Port, Overlong),
+    ok = roadrunner_quic_socket:send(Client, ?LOOPBACK, Port, crafted_initial(DCID)),
+    Conn = receive_server_conn(),
+    ?assertEqual({ok, Conn}, roadrunner_quic_cid_registry:lookup(Registry, DCID)),
+    ok = roadrunner_quic_socket:close(Client),
+    ok = roadrunner_quic_listener:stop(Listener).
+
+%% An authentic Initial with a malformed frame does start a connection, which
+%% answers it with a CONNECTION_CLOSE. The datagram is 1200 bytes, the most
+%% the test socket sends in one piece.
+malformed_initial_starts_a_connection(_Config) ->
+    {Listener, Port} = start_listener(drain_handler()),
+    {ok, Client} = roadrunner_quic_socket:open(0),
+    DCID = crypto:strong_rand_bytes(8),
+    Initial = roadrunner_quic_test_client:seal_raw(
+        initial,
+        0,
+        roadrunner_quic_keys:initial_client(DCID),
+        <<16#21, 0:(1156 * 8)>>,
+        DCID,
+        <<"client01">>
+    ),
+    ok = roadrunner_quic_socket:send(Client, ?LOOPBACK, Port, Initial),
+    Code = roadrunner_quic_error:code_int(frame_encoding_error),
+    ?assertEqual(
+        [{connection_close, transport, Code, 0, <<>>}],
+        roadrunner_quic_test_client:frames(
+            [receive_datagram(Client)],
+            initial,
+            #{initial => roadrunner_quic_keys:initial_server(DCID)},
+            8
+        )
+    ),
+    ok = roadrunner_quic_socket:close(Client),
+    ok = roadrunner_quic_listener:stop(Listener).
+
 %% A listener routes through an INJECTED registry (the pool's shared table), not
 %% a private one: a datagram for a connection id registered in the injected
 %% table is forwarded to that connection. This is what lets a SO_REUSEPORT pool
@@ -790,16 +852,16 @@ forward(Test) ->
             forward(Test)
     end.
 
-%% A long-header QUIC v1 Initial (first byte 0xC0 = long+fixed+type 00) with a
-%% fresh 8-byte DCID, padded to the RFC 9000 §14.1 1200-byte floor so the
-%% listener spawns for it; the body is junk (the spawned connection drops the
-%% undecryptable packet and idles).
+%% A valid client Initial with a fresh 8-byte DCID, at the RFC 9000 §14.1
+%% 1200-byte floor, so the listener spawns for it; it carries only a PING, so
+%% the spawned connection idles.
 crafted_initial() ->
     crafted_initial(crypto:strong_rand_bytes(8)).
 
 crafted_initial(DCID) ->
-    Header = <<16#C0, ?QUIC_V1:32, (byte_size(DCID)), DCID/binary>>,
-    <<Header/binary, 0:((1200 - byte_size(Header)) * 8)>>.
+    roadrunner_quic_test_client:seal(
+        initial, 0, roadrunner_quic_keys:initial_client(DCID), [ping], DCID, ~"client01"
+    ).
 
 cert_key() ->
     Opts = roadrunner_test_certs:server_opts(),

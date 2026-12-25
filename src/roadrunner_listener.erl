@@ -346,7 +346,10 @@ Optional middleware and timing knobs (durations in milliseconds):
   reported as a per-connection `{handshake, timeout}` accept error,
   releasing its `max_clients` slot. On a TLS listener that also reads
   the PROXY protocol, the same bound covers the header read that
-  precedes the handshake. Default 5 s, a `t:positive_timeout_ms/0`.
+  precedes the handshake. On HTTP/3 it bounds the QUIC handshake, whose
+  connection ends with the close reason
+  `{transport, {local, handshake_timeout}}`. Default 5 s, a
+  `t:positive_timeout_ms/0`.
 - `keep_alive_timeout`: idle timeout between requests on a
   keep-alive conn: on HTTP/1.1 between one request and the next, on
   HTTP/2 how long after its last request ended (or after it opened) a

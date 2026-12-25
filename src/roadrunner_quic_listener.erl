@@ -410,7 +410,7 @@ route(Datagram, Peer, #listener{registry = Registry} = State) ->
             _ = ConnPid ! {quic_datagram, Peer, Datagram},
             State;
         {spawn, ClientDCID, ClientSCID} ->
-            case accepting(State) of
+            case accepting(State) andalso opens(Datagram, ClientDCID) of
                 true -> spawn_connection(Datagram, Peer, ClientDCID, ClientSCID, State);
                 false -> State
             end;
@@ -427,6 +427,29 @@ accepting(#listener{accept_gate = undefined}) ->
     true;
 accepting(#listener{accept_gate = Gate}) ->
     atomics:get(Gate, 1) =:= 0.
+
+%% Whether a client made this Initial: its first packet opens with the keys
+%% its Destination Connection ID gives (RFC 9001 §5.2). A packet that does not
+%% is discarded (RFC 9000 §5.2: only a valid Initial starts a connection), so
+%% it costs a key derivation and one decryption here, and no process and no
+%% `max_clients` slot. The connection opens the datagram again for itself:
+%% that keeps every datagram on one path there, for a few microseconds per
+%% new connection.
+-spec opens(binary(), binary()) -> boolean().
+opens(Datagram, DCID) ->
+    maybe
+        {ok, Packet, _Rest} ?= roadrunner_quic_packet:coalesced_split(Datagram),
+        Keys = #{initial => roadrunner_quic_keys:initial_client(DCID)},
+        [Outcome] ?= roadrunner_quic_recv:datagram(Packet, ?SCID_LEN, Keys, #{}),
+        case Outcome of
+            {ok, _Decoded} -> true;
+            %% Authentic, but malformed: the connection answers it.
+            {frame_error, initial, _Reason} -> true;
+            _ -> false
+        end
+    else
+        _ -> false
+    end.
 
 %% RFC 9000 §17.2.1: a Version Negotiation packet lists the versions the server
 %% supports and echoes the client's connection ids swapped (our destination id
