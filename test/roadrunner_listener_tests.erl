@@ -480,6 +480,31 @@ listener_rejects_invalid_num_listen_sockets_test() ->
 listener_rejects_invalid_socket_backlog_test() ->
     rejects(socket_backlog, [foo, 0, -1]).
 
+%% The `inet` backend passes on 16 bits, so 65536 would be a queue of 0.
+socket_backlog_is_capped_on_the_inet_backend_test() ->
+    ?assertEqual(65535, roadrunner_listener:backlog(#{socket_backlog => 65535}, inet)),
+    ?assertEqual(65535, roadrunner_listener:backlog(#{socket_backlog => 65536}, inet)),
+    ?assertEqual(65536, roadrunner_listener:backlog(#{socket_backlog => 65536}, socket)).
+
+inet_backend_test() ->
+    %% Any value but `socket` means `inet`, as for `gen_tcp`.
+    Before = application:get_env(kernel, inet_backend),
+    Backends = lists:map(
+        fun(Value) ->
+            ok = application:set_env(kernel, inet_backend, Value),
+            roadrunner_listener:inet_backend()
+        end,
+        [socket, inet, undefined, nonsense]
+    ),
+    ok = application:unset_env(kernel, inet_backend),
+    Unset = roadrunner_listener:inet_backend(),
+    case Before of
+        {ok, Value} -> ok = application:set_env(kernel, inet_backend, Value);
+        undefined -> ok
+    end,
+    ?assertEqual([socket, inet, inet, inet], Backends),
+    ?assertEqual(inet, Unset).
+
 listener_rejects_invalid_graceful_drain_test() ->
     rejects(graceful_drain, [foo, 1]).
 
