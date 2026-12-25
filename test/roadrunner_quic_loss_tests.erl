@@ -32,6 +32,33 @@ bytes_in_flight_counts_ack_eliciting_test() ->
     Loss2 = ?M:on_packet_sent(1, 40, false, d1, 1, Loss1),
     ?assertEqual(1200, ?M:bytes_in_flight(Loss2)).
 
+%% A peer that acknowledges nothing leaves a bounded number of the packets
+%% that ask for no ACK tracked, and every ack-eliciting one: the packets past
+%% the bound are not remembered, so an ACK for all of them returns none of
+%% those. Resolving the tracked ones, by an ACK or as lost, makes room again.
+unsolicited_packets_tracked_up_to_a_bound_test() ->
+    Send = fun(PNs, Eliciting, Loss) ->
+        lists:foldl(fun(PN, L) -> ?M:on_packet_sent(PN, 40, Eliciting, PN, 0, L) end, Loss, PNs)
+    end,
+    Loss1 = Send([200], true, Send(lists:seq(0, 199), false, ?M:new(false))),
+    {Loss2, Acked, []} = ?M:on_ack_received({ack, 200, 0, 200, [], undefined}, 10, Loss1),
+    ?assertEqual([200 | lists:seq(0, 127)], [200 | lists:sort(Acked -- [200])]),
+    ?assert(lists:member(200, Acked)),
+
+    %% Again up to the bound: 201 to 328. An ACK of 332 alone finds them lost.
+    Loss3 = Send([332], true, Send(lists:seq(201, 331), false, Loss2)),
+    {Loss4, [332], Lost} = ?M:on_ack_received({ack, 332, 0, 0, [], undefined}, 11, Loss3),
+    ?assertEqual(lists:seq(201, 328), lists:sort(Lost)),
+
+    %% Lost by time, on the timer.
+    Loss5 = Send([334], true, Send([333], false, Loss4)),
+    {Loss6, [334], []} = ?M:on_ack_received({ack, 334, 0, 0, [], undefined}, 0, Loss5),
+    {Loss7, [333]} = ?M:detect_lost(100000, Loss6),
+    {_, Acked8, []} = ?M:on_ack_received(
+        {ack, 463, 0, 128, [], undefined}, 100001, Send(lists:seq(335, 463), false, Loss7)
+    ),
+    ?assertEqual(lists:seq(335, 462), lists:sort(Acked8)).
+
 %% =============================================================================
 %% RTT estimation (RFC 9002 §5.3).
 %% =============================================================================

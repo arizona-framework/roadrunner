@@ -68,6 +68,11 @@
 -define(DEFAULT_ACK_DELAY_EXPONENT, 3).
 %% RFC 9002 §7.6.1 kPersistentCongestionThreshold.
 -define(PERSISTENT_CONGESTION_THRESHOLD, 3).
+%% The packets that ask for no ACK (ACK-only ones, mostly) tracked at once. A
+%% peer acknowledges them along with later packets of ours that do ask, so an
+%% honest one keeps the number low; one that never does would have every ACK
+%% it draws remembered.
+-define(MAX_UNSOLICITED, 128).
 %% A congestion-control signal with nothing acknowledged or lost.
 -define(NO_CC_SIGNAL, #quic_cc_signal{}).
 
@@ -84,6 +89,8 @@
     %% number) at the front, so an ACK resolves them from the front and the
     %% higher-numbered in-flight packets stay as the shared remaining queue.
     sent = queue:new() :: queue:queue(#sent{}),
+    %% How many of them are not ack-eliciting (see ?MAX_UNSOLICITED).
+    unsolicited = 0 :: non_neg_integer(),
     %% RTT estimation (RFC 9002 §5).
     initial_rtt :: non_neg_integer(),
     latest_rtt = 0 :: non_neg_integer(),
@@ -172,20 +179,32 @@ new(Handshake, MaxAckDelay, AckDelayExponent, InitialRtt) ->
 Record a sent packet. `Data` is an opaque term the caller can retrieve
 from the returned lost packets to retransmit. Ack-eliciting packets add
 to the bytes in flight (RFC 9002 §2); the PTO count is deliberately not
-reset here.
+reset here. A packet that is not ack-eliciting is not tracked while
+?MAX_UNSOLICITED such packets are: nothing is resent for one, and all its
+acknowledgment would tell is that the client got the ACK in it.
 """.
 -spec on_packet_sent(
     non_neg_integer(), non_neg_integer(), boolean(), term(), non_neg_integer(), t()
 ) ->
     t().
+on_packet_sent(_PN, _Size, false, _Data, _Now, #loss{unsolicited = Count} = Loss) when
+    Count >= ?MAX_UNSOLICITED
+->
+    Loss;
 on_packet_sent(
-    PN, Size, AckEliciting, Data, Now, #loss{sent = Sent, bytes_in_flight = InFlight} = Loss
+    PN,
+    Size,
+    AckEliciting,
+    Data,
+    Now,
+    #loss{sent = Sent, unsolicited = Count, bytes_in_flight = InFlight} = Loss
 ) ->
     Packet = #sent{
         pn = PN, time_sent = Now, ack_eliciting = AckEliciting, size = Size, data = Data
     },
     Loss#loss{
         sent = queue:in(Packet, Sent),
+        unsolicited = Count + unsolicited(Packet),
         bytes_in_flight = InFlight + ack_eliciting_bytes(AckEliciting, Size),
         last_ack_eliciting_at = last_ack_eliciting_at(AckEliciting, Now, Loss)
     }.
@@ -227,6 +246,8 @@ on_ack_received(Ack, Now, Loss) ->
             LostBytes = in_flight_bytes(Lost),
             Loss2 = Loss1#loss{
                 sent = requeue(Survivors, Ahead),
+                unsolicited =
+                    Loss1#loss.unsolicited - count_unsolicited(Acked) - count_unsolicited(Lost),
                 largest_acked = NewLargest,
                 pto_count = 0,
                 bytes_in_flight = max(0, Loss1#loss.bytes_in_flight - AckedBytes - LostBytes),
@@ -294,6 +315,7 @@ detect_lost(Now, #loss{sent = Sent, largest_acked = LargestAcked} = Loss) ->
     {Lost, Survivors} = take_lost_front(Sent, LargestAcked, Now, loss_delay(Loss), []),
     Loss1 = Loss#loss{
         sent = Survivors,
+        unsolicited = Loss#loss.unsolicited - count_unsolicited(Lost),
         bytes_in_flight = max(0, Loss#loss.bytes_in_flight - in_flight_bytes(Lost)),
         %% Persistent congestion is established only on receipt of an ACK
         %% (RFC 9002 §7.6.2), so a timer pass never declares it.
@@ -643,10 +665,10 @@ persistent_congestion(
 
 %% Walk the lost packets newest-first, tracking the current run of
 %% consecutive packet numbers as `{PrevPN, NewestSent}`: the run's lowest
-%% packet number so far and the send time of its newest eligible packet. Every
-%% packet of the space stays tracked until it is acknowledged or lost, so a gap
-%% in the numbers means a packet between was acknowledged (or lost earlier,
-%% which only makes this stricter) and the run restarts. Packets that cannot
+%% packet number so far and the send time of its newest eligible packet. A gap
+%% in the numbers means a packet between was acknowledged, lost earlier, or
+%% never tracked (?MAX_UNSOLICITED), of which the last two only make this
+%% stricter, and the run restarts. Packets that cannot
 %% be an endpoint (not ack-eliciting, or sent before the first RTT sample)
 %% still continue a run, since they were not acknowledged.
 -spec congested_run(
@@ -677,6 +699,14 @@ congested_run([#sent{pn = PN} | Rest], FirstSampleAt, Duration, {_PrevPN, Newest
 -spec in_flight_bytes([#sent{}]) -> non_neg_integer().
 in_flight_bytes(Packets) ->
     lists:sum([Size || #sent{ack_eliciting = true, size = Size} <- Packets]).
+
+-spec count_unsolicited([#sent{}]) -> non_neg_integer().
+count_unsolicited(Packets) ->
+    lists:sum([unsolicited(Packet) || Packet <- Packets]).
+
+-spec unsolicited(#sent{}) -> 0 | 1.
+unsolicited(#sent{ack_eliciting = true}) -> 0;
+unsolicited(#sent{ack_eliciting = false}) -> 1.
 
 %% The caller-supplied data of each packet, in order.
 -spec datas([#sent{}]) -> [term()].
