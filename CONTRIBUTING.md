@@ -88,7 +88,7 @@ Two complementary load drivers ship in this repo:
   `/tmp/bench_results.md`.
 - **`scripts/wrk2_bench.sh`** — open-loop, via
   [wrk2](https://github.com/giltene/wrk2) running in Docker
-  (`cylab/wrk2:latest`). Issues requests at a fixed rate
+  (`cylab/wrk2`). Issues requests at a fixed rate
   regardless of server response and reports
   Coordinated-Omission-corrected HdrHistogram percentiles.
   Output: `/tmp/wrk2_results.md` (override with `--out`). Needs
