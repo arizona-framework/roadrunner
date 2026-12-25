@@ -78,10 +78,10 @@ subsequent datagram.
     binary(),
     binary(),
     binary(),
-    boolean()
+    roadrunner_quic_conn_state:validated()
 ) -> {ok, pid()}.
-start(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, AddressValidated) ->
-    Args = [Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, AddressValidated],
+start(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated) ->
+    Args = [Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated],
     {ok, proc_lib:spawn_opt(?MODULE, init, Args, [])}.
 
 -doc false.
@@ -93,17 +93,17 @@ start(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, AddressValidated) 
     binary(),
     binary(),
     binary(),
-    boolean()
+    roadrunner_quic_conn_state:validated()
 ) ->
     ok | no_return().
-init(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, AddressValidated) ->
+init(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated) ->
     proc_lib:set_label({?MODULE, Peer}),
     Now = erlang:monotonic_time(millisecond),
     loop(#shell{
         socket = Socket,
         peer = Peer,
         conn = roadrunner_quic_conn_state:new(
-            Settings, DCID, SCID, PeerSCID, Peer, AddressValidated, Now
+            Settings, DCID, SCID, PeerSCID, Peer, Validated, Now
         ),
         timer = undefined,
         deadline = undefined,

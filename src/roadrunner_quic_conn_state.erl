@@ -136,7 +136,11 @@
 
 -include("roadrunner_quic.hrl").
 
--export_type([t/0, settings/0, effect/0, event/0]).
+-export_type([t/0, settings/0, validated/0, effect/0, event/0]).
+
+%% Whether, and how, the client's address was validated before its
+%% connection began (`new/7`).
+-type validated() :: boolean() | {retry, ODCID :: binary()}.
 
 %% RFC 9000 §17.2: the server uses a fixed-length SCID so short headers demux.
 -define(SCID_LEN, 8).
@@ -583,9 +587,11 @@ settings(CertChain, PrivKey, Alpn, TransportParams, ResetKey, TokenKey, StreamCr
 Build the connection state from its listener's `Settings` and the birth time
 `Now` (ms). `DCID` is the client's original Destination Connection ID, `SCID`
 the server's own, `PeerSCID` the client's Source Connection ID, `Peer` the
-client's address, and `AddressValidated` whether the client's first Initial
-carried an address validation token that validated its address (RFC 9000
-§8.1.3). Bootstraps the Initial keys from `DCID`, records `PeerSCID` as the
+client's address, and `Validated` whether the client's first Initial carried
+an address validation token that validated its address (RFC 9000 §8.1.3):
+`true` for a NEW_TOKEN one, `{retry, ODCID}` for one from a Retry, in which
+case `DCID` is that Retry's Source Connection ID and `ODCID` the id the
+client's very first Initial was addressed to. Bootstraps the Initial keys from `DCID`, records `PeerSCID` as the
 destination every reply is addressed to (RFC 9000 §7.2), the TLS server
 sequencer (its transport parameters carrying `DCID` as
 original_destination_connection_id, `SCID` as initial_source_connection_id and
@@ -599,7 +605,7 @@ the idle-timeout deadline anchored at `Now`.
     binary(),
     binary(),
     {inet:ip_address(), inet:port_number()},
-    boolean(),
+    validated(),
     integer()
 ) -> t().
 new(
@@ -616,10 +622,10 @@ new(
     SCID,
     PeerSCID,
     Peer,
-    AddressValidated,
+    Validated,
     Now
 ) ->
-    TransportParams = connection_params(DCID, SCID, ResetKey, BaseParams),
+    TransportParams = connection_params(Validated, DCID, SCID, ResetKey, BaseParams),
     Tls = roadrunner_quic_tls_server:new(
         CertChain, PrivKey, Alpn, TransportParams, crypto:strong_rand_bytes(32), PeerSCID
     ),
@@ -662,7 +668,7 @@ new(
             )
         },
         spaces = #{initial => new_space(), handshake => new_space()},
-        amp = initial_amp(AddressValidated),
+        amp = initial_amp(Validated),
         owner = undefined,
         peer_params = PeerParams,
         max_streams_bidi = MaxStreamsBidi,
@@ -676,19 +682,30 @@ new(
 
 %% A client whose first Initial carried a token that validated its address
 %% (RFC 9000 §8.1.3) is spared the three-times limit from the start.
--spec initial_amp(boolean()) -> roadrunner_quic_amp:t().
-initial_amp(true) ->
-    roadrunner_quic_amp:validate(roadrunner_quic_amp:new());
+-spec initial_amp(validated()) -> roadrunner_quic_amp:t().
 initial_amp(false) ->
-    roadrunner_quic_amp:new().
+    roadrunner_quic_amp:new();
+initial_amp(_Validated) ->
+    roadrunner_quic_amp:validate(roadrunner_quic_amp:new()).
 
 %% The connection's transport parameters: the listener's, with the ids the
 %% client must find there (RFC 9000 §7.3) and the stateless reset token of the
 %% handshake id (§10.3, §18.2); the ids issued later carry theirs in
-%% NEW_CONNECTION_ID.
--spec connection_params(binary(), binary(), binary(), roadrunner_quic_transport_params:params()) ->
+%% NEW_CONNECTION_ID. After a Retry the client also checks for the id that
+%% packet came from, and the original destination id is the one before it.
+-spec connection_params(
+    validated(), binary(), binary(), binary(), roadrunner_quic_transport_params:params()
+) ->
     roadrunner_quic_transport_params:params().
-connection_params(DCID, SCID, ResetKey, BaseParams) ->
+connection_params({retry, ODCID}, DCID, SCID, ResetKey, BaseParams) ->
+    connection_params(
+        true,
+        ODCID,
+        SCID,
+        ResetKey,
+        roadrunner_quic_transport_params:set(retry_source_connection_id, DCID, BaseParams)
+    );
+connection_params(_Validated, DCID, SCID, ResetKey, BaseParams) ->
     roadrunner_quic_transport_params:set(
         stateless_reset_token,
         roadrunner_quic_cid_registry:reset_token(ResetKey, SCID),

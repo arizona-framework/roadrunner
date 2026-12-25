@@ -420,6 +420,17 @@ A datagram starts a connection, and takes a `max_clients` slot, only when
 its first packet is a valid QUIC Initial: one that does not decrypt is
 dropped. The handshake it starts has `tls_handshake_timeout` to complete.
 
+UDP lets a sender name any source address, so a client's address is only
+known to be its own once it answers. A listener that starts many
+connections a second for clients not known yet asks further ones to prove
+their address first, with a QUIC Retry (RFC 9000 §8.1.2): it costs such a
+client one round trip, and the server neither a process nor a slot. The
+rate is set so that handshakes from unproven addresses hold about a quarter
+of `max_clients` at most: with the defaults, 102 connections a second for
+each of the 8 QUIC listeners. Below it no client is sent a Retry, nor is
+one that returns with a token from an earlier connection. A higher
+`max_clients` or a shorter `tls_handshake_timeout` raises it.
+
 Response headers are held to the client's own limit: a client that sends
 `SETTINGS_MAX_FIELD_SECTION_SIZE` (Chrome, quiche and ngtcp2 all do) gets
 no header section over it (RFC 9114 §4.2.2), counted the same way (name

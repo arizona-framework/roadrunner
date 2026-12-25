@@ -250,3 +250,9 @@ redecode(Params) ->
 
 enc(Params) ->
     iolist_to_binary(?M:encode(Params)).
+
+encode_retry_source_connection_id_test() ->
+    ?assertEqual(
+        <<16#10, 16#02, 16#aa, 16#bb>>,
+        enc(?M:new([{retry_source_connection_id, <<16#aa, 16#bb>>}]))
+    ).

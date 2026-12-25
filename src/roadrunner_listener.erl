@@ -48,7 +48,7 @@ reason (a bad route or middleware entry has an error of its own).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 %% Exported for a direct test of the port a pool gets with `port => 0`: a
 %% port shared with another socket is rare, so it takes many picks to see.
--export([resolve_quic_port/3]).
+-export([resolve_quic_port/3, unvalidated_rate/3]).
 %% Exported for a direct test of the socket options on each OS.
 -export([send_opts/3]).
 %% Exported for a direct test of the listen socket count on each system.
@@ -2186,7 +2186,9 @@ start_quic(Port, {Cert, CertChain, Key}, Opts, ProtoOpts, AcceptGate) ->
     #proto_opts{
         http3_listeners = Listeners,
         http3_max_streams_bidi = MaxStreamsBidi,
-        keep_alive_timeout = KeepAliveTimeout
+        keep_alive_timeout = KeepAliveTimeout,
+        max_clients = MaxClients,
+        tls_handshake_timeout = HandshakeTimeout
     } = ProtoOpts,
     maybe
         {ok, QuicPort, Probe} ?= resolve_quic_port(Port, Listeners, Opts),
@@ -2204,7 +2206,8 @@ start_quic(Port, {Cert, CertChain, Key}, Opts, ProtoOpts, AcceptGate) ->
             %% In manual body mode a request stream's credit is granted
             %% as its handler reads the body, not as the body arrives.
             stream_credit => stream_credit(ProtoOpts),
-            accept_gate => AcceptGate
+            accept_gate => AcceptGate,
+            unvalidated_rate => unvalidated_rate(MaxClients, Listeners, HandshakeTimeout)
         },
         %% Bind the QUIC pool like the TCP socket when `ip` and
         %% `ipv6_v6only` are set, so an h3 listener honors them too.
@@ -2224,6 +2227,18 @@ with_quic_secret(#{protocols := Protocols}, PoolOpts) ->
         {http3, #{secret := Secret}} -> PoolOpts#{secret => Secret};
         _ -> PoolOpts
     end.
+
+%% How many connections a second each QUIC listener starts for clients whose
+%% address is not validated yet, before it asks new ones to validate it first
+%% (a Retry, RFC 9000 §8.1.2). Each may hold its slot for the whole handshake
+%% timeout without its client being at the address it names, so the rate is
+%% the one at which all listeners together would fill a quarter of
+%% `max_clients` with them. At least one, so a small listener serves a lone
+%% client without the extra round trip.
+-doc false.
+-spec unvalidated_rate(pos_integer(), pos_integer(), pos_integer()) -> pos_integer().
+unvalidated_rate(MaxClients, Listeners, HandshakeTimeout) ->
+    max(1, MaxClients * 1000 div (4 * Listeners * HandshakeTimeout)).
 
 -spec stream_credit(roadrunner_conn:proto_opts()) -> on_receipt | on_read.
 stream_credit(#proto_opts{body_buffering = manual}) -> on_read;

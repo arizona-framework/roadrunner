@@ -88,6 +88,16 @@ reset_budget_test() ->
     ?assertEqual(exhausted, ?M:reset_budget(7, Full)),
     ?assertEqual({ok, {8, 1}}, ?M:reset_budget(8, Full)).
 
+%% The budget of connections for clients not validated yet: none at 0, never
+%% spent at `infinity`, and back in full each second.
+budget_test() ->
+    ?assertEqual(exhausted, ?M:budget(0, 7, undefined)),
+    ?assertEqual({ok, {7, 1}}, ?M:budget(2, 7, undefined)),
+    ?assertEqual({ok, {7, 2}}, ?M:budget(2, 7, {7, 1})),
+    ?assertEqual(exhausted, ?M:budget(2, 7, {7, 2})),
+    ?assertEqual({ok, {8, 1}}, ?M:budget(2, 8, {7, 2})),
+    ?assertEqual({ok, {7, 1000001}}, ?M:budget(infinity, 7, {7, 1000000})).
+
 %% RFC 9000 §5.2.2: a server MUST drop an unsupported-version packet below the
 %% 1200-byte floor rather than answer it with Version Negotiation.
 classify_drops_small_unsupported_version_test() ->

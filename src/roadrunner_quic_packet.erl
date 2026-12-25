@@ -29,6 +29,8 @@
     encode_short/4,
     encode_short/5,
     encode_version_negotiation/3,
+    encode_retry/4,
+    retry_tag/2,
     encode_stateless_reset/2,
     decode/2,
     dcid/2,
@@ -46,6 +48,10 @@
 
 %% RFC 9000 §17.2: a Connection ID is at most 20 bytes.
 -define(MAX_CID, 20).
+%% The key and nonce of a QUIC v1 Retry packet's integrity tag, public
+%% values (RFC 9001 §5.8).
+-define(RETRY_KEY, <<16#BE0C690B9F66575A1D766B54E368C84E:128>>).
+-define(RETRY_NONCE, <<16#461599D35D632BF2239825BB:96>>).
 %% A defensive cap on an address-validation token (RFC 9000 §8.1).
 -define(MAX_TOKEN, 512).
 
@@ -147,6 +153,36 @@ Stateless Reset is at least 21 bytes (5 bytes before the token, §10.3).
 encode_stateless_reset(Token, Size) when Size >= 21 ->
     <<First, Unpredictable/binary>> = crypto:strong_rand_bytes(Size - 16),
     <<0:1, 1:1, First:6, Unpredictable/binary, Token/binary>>.
+
+-doc """
+Build a v1 Retry packet (RFC 9000 §17.2.5) carrying `Token`. `DCID` is the
+client's Source Connection ID, `SCID` the id the client must address from
+now on, and `ODCID` the Destination Connection ID of the Initial it
+answers, which only the integrity tag covers.
+""".
+-spec encode_retry(binary(), binary(), binary(), binary()) -> iolist().
+encode_retry(DCID, SCID, ODCID, Token) ->
+    %% First byte: 1 (long) 1 (fixed) 11 (Retry), the unused bits arbitrary.
+    Retry =
+        <<16#F0, 1:32, (byte_size(DCID)), DCID/binary, (byte_size(SCID)), SCID/binary,
+            Token/binary>>,
+    [Retry, retry_tag(ODCID, Retry)].
+
+-doc """
+The Retry Integrity Tag (RFC 9001 §5.8) of the Retry packet `Retry` (all of
+it before the tag) that answers an Initial addressed to `ODCID`.
+""".
+-spec retry_tag(binary(), binary()) -> <<_:128>>.
+retry_tag(ODCID, Retry) ->
+    {<<>>, Tag} = crypto:crypto_one_time_aead(
+        aes_128_gcm,
+        ?RETRY_KEY,
+        ?RETRY_NONCE,
+        <<>>,
+        <<(byte_size(ODCID)), ODCID/binary, Retry/binary>>,
+        true
+    ),
+    Tag.
 
 %% =============================================================================
 %% Receive-side helpers (header-protection independent)

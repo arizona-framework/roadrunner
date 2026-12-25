@@ -66,6 +66,7 @@
     reset_tokens/1,
     max_idle_timeout/1,
     new_tokens/1,
+    retried/1,
     use_server_cid/2,
     retire_connection_id/2,
     new_connection_id/1,
@@ -109,6 +110,11 @@
     port :: inet:port_number(),
     scid :: binary(),
     server_scid :: binary() | undefined,
+    %% The Destination Connection ID of the first Initial, and the Source
+    %% Connection ID of the Retry that answered it, if one did (RFC 9000
+    %% §7.3: the server's transport parameters must name both).
+    original_dcid :: binary(),
+    retry_scid = undefined :: binary() | undefined,
     eph_priv :: binary(),
     ch_framed :: binary(),
     server_initial_keys :: roadrunner_quic_keys:keys(),
@@ -367,6 +373,11 @@ ids NEW_CONNECTION_ID carried, newest first.
 reset_tokens(Pid) ->
     call(Pid, reset_tokens).
 
+-doc "Whether the server answered the first Initial with a Retry (RFC 9000 §8.1.2).".
+-spec retried(pid()) -> boolean().
+retried(Pid) ->
+    call(Pid, retried).
+
 -doc "The max_idle_timeout the server advertised (RFC 9000 §18.2), 0 when absent.".
 -spec max_idle_timeout(pid()) -> non_neg_integer().
 max_idle_timeout(Pid) ->
@@ -477,6 +488,7 @@ init(Parent, Ref, Host, Port, Opts) ->
         host = Host,
         port = Port,
         scid = Scid,
+        original_dcid = Dcid0,
         eph_priv = EphPriv,
         ch_framed = ChFramed,
         initial = Initial,
@@ -527,7 +539,37 @@ handshake(Conn) ->
         {error, timeout} -> {error, handshake_timeout}
     end.
 
+%% A Retry (RFC 9000 §17.2.5.2) is taken once, before any other packet from
+%% the server, and only with a valid integrity tag; the client then sends its
+%% ClientHello again with the token, to the id the Retry came from, whose
+%% Initial keys it now uses (RFC 9001 §5.2).
 -spec received(#conn{}, binary()) -> {ok, #conn{}} | {error, term()}.
+received(#conn{retry_scid = RetryScid} = Conn, <<2#1111:4, _:4, _/binary>>) when
+    is_binary(RetryScid)
+->
+    handshake(Conn);
+received(#conn{server_scid = undefined} = Conn, <<2#1111:4, _:4, _/binary>> = Datagram) ->
+    #conn{original_dcid = Dcid, scid = Scid, socket = Socket, host = Host, port = Port} = Conn,
+    RetryLen = byte_size(Datagram) - 16,
+    <<Retry:RetryLen/binary, Tag:16/binary>> = Datagram,
+    Tag = roadrunner_quic_packet:retry_tag(Dcid, Retry),
+    {ok, 1, Scid, RetryScid} = roadrunner_quic_packet:long_header_info(Retry),
+    HeaderLen = 7 + byte_size(Scid) + byte_size(RetryScid),
+    <<_:HeaderLen/binary, Token/binary>> = Retry,
+    Initial = roadrunner_quic_test_client:seal_initial(
+        1,
+        roadrunner_quic_keys:initial_client(RetryScid),
+        [{crypto, 0, Conn#conn.ch_framed}],
+        RetryScid,
+        Scid,
+        Token
+    ),
+    ok = send_initial(Socket, Host, Port, Initial, 1),
+    handshake(Conn#conn{
+        retry_scid = RetryScid,
+        initial = Initial,
+        server_initial_keys = roadrunner_quic_keys:initial_server(RetryScid)
+    });
 received(Conn, Datagram) ->
     Buffered = Conn#conn{datagrams = Conn#conn.datagrams ++ [Datagram]},
     case advance(learn_server_scid(Buffered)) of
@@ -641,6 +683,14 @@ complete(Conn, ServerHelloFramed, HandshakeBytes) ->
             client_finished := ClientFinished,
             peer_transport_params := ServerParams
         }} ->
+            %% RFC 9000 §7.3: the ids the server's parameters name must be the
+            %% ones used, a Retry's among them only if there was one.
+            [_] = [
+                Id
+             || Id <- transport_param(16#00, ServerParams), Id =:= Conn#conn.original_dcid
+            ],
+            RetryIds = [Id || Id <- [Conn#conn.retry_scid], Id =/= undefined],
+            RetryIds = transport_param(16#10, ServerParams),
             Conn1 = send_client_finished(
                 Conn, keys_for(handshake, client, Installs), ClientFinished
             ),
@@ -806,6 +856,9 @@ connected_loop(#conn{socket = Socket, unacked = Unacked} = Conn) ->
             connected_loop(Conn);
         {reset_tokens, From, Ref} ->
             From ! {Ref, Conn#conn.reset_tokens},
+            connected_loop(Conn);
+        {retried, From, Ref} ->
+            From ! {Ref, Conn#conn.retry_scid =/= undefined},
             connected_loop(Conn);
         {max_idle_timeout, From, Ref} ->
             From ! {Ref, Conn#conn.max_idle_timeout},

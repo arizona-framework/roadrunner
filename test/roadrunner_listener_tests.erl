@@ -2622,3 +2622,11 @@ is_hex_lowercase(Bin) ->
         fun(C) -> (C >= $0 andalso C =< $9) orelse (C >= $a andalso C =< $f) end,
         binary_to_list(Bin)
     ).
+
+%% The QUIC listeners' rate of connections for unvalidated clients: what
+%% fills a quarter of `max_clients` within the handshake timeout, shared by
+%% the pool, and never below one.
+listener_unvalidated_rate_test() ->
+    ?assertEqual(102, roadrunner_listener:unvalidated_rate(16384, 8, 5000)),
+    ?assertEqual(819, roadrunner_listener:unvalidated_rate(16384, 1, 5000)),
+    ?assertEqual(1, roadrunner_listener:unvalidated_rate(100, 8, 5000)).

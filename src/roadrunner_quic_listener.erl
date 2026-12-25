@@ -47,9 +47,11 @@
 -export([classify/2]).
 %% Exported for direct eunit branch coverage of the Stateless Reset size and
 %% rate rules (RFC 9000 §10.3, §10.3.3).
--export([reset_size/1, reset_budget/2]).
+-export([reset_size/1, reset_budget/2, budget/3]).
 
--export_type([opts/0, accept_gate/0]).
+-export_type([opts/0, accept_gate/0, unvalidated_rate/0]).
+
+-include("roadrunner_quic.hrl").
 
 %% Must match roadrunner_quic_conn_state's ?SCID_LEN: the server issues SCIDs
 %% of this length so short-header packets demux by slicing it.
@@ -125,8 +127,17 @@
     %% When set and closed, a datagram that would start a new connection is
     %% dropped (RFC 9000 lets a server ignore an Initial). Unset, the
     %% listener always accepts.
-    accept_gate => accept_gate()
+    accept_gate => accept_gate(),
+    %% How many connections a second may start for clients whose address is
+    %% not validated; past it a new client is sent a Retry first (RFC 9000
+    %% §8.1.2). `infinity`, and so no Retry, by default.
+    unvalidated_rate => unvalidated_rate()
 }.
+
+-type unvalidated_rate() :: non_neg_integer() | infinity.
+
+%% Events counted in one (monotonic) second, and which second.
+-type counted() :: undefined | {integer(), non_neg_integer()}.
 
 -record(listener, {
     socket :: roadrunner_quic_socket:socket(),
@@ -142,7 +153,11 @@
     accept_gate :: accept_gate() | undefined,
     %% The second (monotonic) the Stateless Resets counted were sent in, and
     %% how many (RFC 9000 §10.3.3).
-    resets = undefined :: undefined | {integer(), non_neg_integer()},
+    resets = undefined :: counted(),
+    %% The same count for the connections started without a validated
+    %% address, against `unvalidated_rate`.
+    unvalidated = undefined :: counted(),
+    unvalidated_rate :: unvalidated_rate(),
     %% Whether the connections were already asked to close
     %% (`close_connections/1`), so the shutdown that follows does not ask
     %% and wait again.
@@ -264,7 +279,8 @@ init(
                 registry = Registry,
                 settings = Settings,
                 handler = Handler,
-                accept_gate = maps:get(accept_gate, Opts, undefined)
+                accept_gate = maps:get(accept_gate, Opts, undefined),
+                unvalidated_rate = maps:get(unvalidated_rate, Opts, infinity)
             });
         {error, Reason} ->
             proc_lib:init_ack({error, Reason}),
@@ -411,7 +427,7 @@ route(Datagram, Peer, #listener{registry = Registry} = State) ->
             State;
         {spawn, ClientDCID, ClientSCID} ->
             case accepting(State) andalso opens(Datagram, ClientDCID) of
-                true -> spawn_connection(Datagram, Peer, ClientDCID, ClientSCID, State);
+                true -> admit(Datagram, Peer, ClientDCID, ClientSCID, State);
                 false -> State
             end;
         {version_negotiation, ClientDCID, ClientSCID} ->
@@ -450,6 +466,95 @@ opens(Datagram, DCID) ->
     else
         _ -> false
     end.
+
+%% What a new client's Initial gets, by its token. One that validates the
+%% client's address starts its connection. An invalid Retry token closes it:
+%% the client takes no second Retry, so it would only time out (RFC 9000
+%% §8.1.3). Any other token is no token (`token_validates/3`), and such a
+%% client starts a connection too, unless `unvalidated_rate` clients like it
+%% did in this second: then it is sent a Retry, which costs it a round trip
+%% and the server nothing to remember. That keeps Initials sent from
+%% addresses that are not the sender's from holding the listener's slots: the
+%% connections they start are bounded, and clients at real addresses still
+%% get in.
+-spec admit(
+    binary(), {inet:ip_address(), inet:port_number()}, binary(), binary(), #listener{}
+) -> #listener{}.
+admit(Datagram, {Ip, _Port} = Peer, DCID, SCID, #listener{registry = Registry} = State) ->
+    Token = initial_token(Datagram),
+    Key = roadrunner_quic_cid_registry:token_key(Registry),
+    case roadrunner_quic_token:open_retry(Key, Token, Peer, DCID, erlang:system_time(second)) of
+        {ok, ODCID} ->
+            spawn_connection(Datagram, Peer, DCID, SCID, {retry, ODCID}, State);
+        invalid ->
+            refuse_token(DCID, SCID, Peer, State);
+        none ->
+            case token_validates(Token, Ip, Registry) of
+                true -> spawn_connection(Datagram, Peer, DCID, SCID, true, State);
+                false -> admit_unvalidated(Datagram, Peer, DCID, SCID, State)
+            end
+    end.
+
+-spec admit_unvalidated(
+    binary(), {inet:ip_address(), inet:port_number()}, binary(), binary(), #listener{}
+) -> #listener{}.
+admit_unvalidated(
+    Datagram,
+    Peer,
+    DCID,
+    SCID,
+    #listener{unvalidated = Counted, unvalidated_rate = Rate} = State
+) ->
+    case budget(Rate, erlang:monotonic_time(second), Counted) of
+        {ok, Counted1} ->
+            State1 = State#listener{unvalidated = Counted1},
+            spawn_connection(Datagram, Peer, DCID, SCID, false, State1);
+        exhausted ->
+            send_retry(DCID, SCID, Peer, State)
+    end.
+
+%% The token of a datagram's Initial, empty when it carries none (or one too
+%% long to be ours).
+-spec initial_token(binary()) -> binary().
+initial_token(Datagram) ->
+    case roadrunner_quic_packet:initial_token(Datagram) of
+        {ok, Token} -> Token;
+        error -> <<>>
+    end.
+
+%% RFC 9000 §8.1.2, §17.2.5: the client is to send its Initial again, with
+%% the token, to the fresh id the Retry comes from. Everything the server
+%% needs then is in the token.
+-spec send_retry(
+    binary(), binary(), {inet:ip_address(), inet:port_number()}, #listener{}
+) -> #listener{}.
+send_retry(ClientDCID, ClientSCID, {Ip, Port} = Peer, #listener{socket = Socket} = State) ->
+    RetrySCID = crypto:strong_rand_bytes(?SCID_LEN),
+    Token = roadrunner_quic_token:new_retry(
+        roadrunner_quic_cid_registry:token_key(State#listener.registry), Peer, RetrySCID, ClientDCID
+    ),
+    Retry = roadrunner_quic_packet:encode_retry(ClientSCID, RetrySCID, ClientDCID, Token),
+    _ = roadrunner_quic_socket:send(Socket, Ip, Port, Retry),
+    State.
+
+%% Close with INVALID_TOKEN (RFC 9000 §8.1.3) without a connection to do it:
+%% one Initial of the 1200 bytes the client's had at least, so it amplifies
+%% nothing.
+-spec refuse_token(
+    binary(), binary(), {inet:ip_address(), inet:port_number()}, #listener{}
+) -> #listener{}.
+refuse_token(ClientDCID, ClientSCID, {Ip, Port}, #listener{socket = Socket} = State) ->
+    Code = roadrunner_quic_error:code_int(invalid_token),
+    Close = #quic_entry{
+        frames = [{connection_close, transport, Code, 0, <<>>}],
+        keys = roadrunner_quic_keys:initial_server(ClientDCID),
+        pn = 0
+    },
+    {Datagram, _Sent} = roadrunner_quic_send:datagram(
+        #{initial => Close}, ClientSCID, crypto:strong_rand_bytes(?SCID_LEN)
+    ),
+    _ = roadrunner_quic_socket:send(Socket, Ip, Port, Datagram),
+    State.
 
 %% RFC 9000 §17.2.1: a Version Negotiation packet lists the versions the server
 %% supports and echoes the client's connection ids swapped (our destination id
@@ -506,13 +611,20 @@ reset_size(Trigger) ->
 %% Count one more Stateless Reset sent in second `Now`: allowed while fewer
 %% than ?RESET_LIMIT went out in it (RFC 9000 §10.3.3).
 -doc false.
--spec reset_budget(integer(), undefined | {integer(), non_neg_integer()}) ->
-    {ok, {integer(), non_neg_integer()}} | exhausted.
-reset_budget(Now, {Now, Count}) when Count < ?RESET_LIMIT ->
+-spec reset_budget(integer(), counted()) -> {ok, counted()} | exhausted.
+reset_budget(Now, Resets) ->
+    budget(?RESET_LIMIT, Now, Resets).
+
+%% Count one more event in second `Now`, of which `Limit` are allowed.
+-doc false.
+-spec budget(non_neg_integer() | infinity, integer(), counted()) -> {ok, counted()} | exhausted.
+budget(Limit, Now, {Now, Count}) when Count < Limit ->
     {ok, {Now, Count + 1}};
-reset_budget(Now, {Now, _Count}) ->
+budget(_Limit, Now, {Now, _Count}) ->
     exhausted;
-reset_budget(Now, _Resets) ->
+budget(0, _Now, _Counted) ->
+    exhausted;
+budget(_Limit, Now, _Counted) ->
     {ok, {Now, 1}}.
 
 %% Decide a datagram's fate from its connection ids and the routing table (a
@@ -625,7 +737,12 @@ is_v1_initial(_Datagram) ->
 %% replies with it (RFC 9000 §7.2), while `ClientDCID` is the routing id (also
 %% the Initial-key and original_destination_connection_id anchor).
 -spec spawn_connection(
-    binary(), {inet:ip_address(), inet:port_number()}, binary(), binary(), #listener{}
+    binary(),
+    {inet:ip_address(), inet:port_number()},
+    binary(),
+    binary(),
+    roadrunner_quic_conn_state:validated(),
+    #listener{}
 ) ->
     #listener{}.
 spawn_connection(
@@ -633,10 +750,10 @@ spawn_connection(
     Peer,
     ClientDCID,
     ClientSCID,
+    Validated,
     #listener{socket = Socket, registry = Registry, settings = Settings, handler = Handler} = State
 ) ->
     ServerSCID = crypto:strong_rand_bytes(?SCID_LEN),
-    {Ip, _Port} = Peer,
     {ok, ConnPid} = roadrunner_quic_connection:start(
         Socket,
         Registry,
@@ -645,7 +762,7 @@ spawn_connection(
         ClientDCID,
         ServerSCID,
         ClientSCID,
-        token_validates(Datagram, Ip, Registry)
+        Validated
     ),
     true = link(ConnPid),
     ok = roadrunner_quic_cid_registry:register_pair(Registry, ClientDCID, ServerSCID, ConnPid),
@@ -653,16 +770,17 @@ spawn_connection(
     _ = ConnPid ! {quic_datagram, Peer, Datagram},
     State.
 
-%% RFC 9000 §8.1.3: whether the Initial's token validates the client's
+%% RFC 9000 §8.1.3: whether the Initial's NEW_TOKEN token validates the client's
 %% address: one of ours, sealed for the IP the datagram came from, still
 %% within its lifetime, and not spent before (§8.1.4: replay MUST be
 %% prevented or limited). Any other token, including one this server cannot
 %% open after losing its secret, is no token at all: the connection goes on
 %% unvalidated rather than failing.
 -spec token_validates(binary(), inet:ip_address(), roadrunner_quic_cid_registry:t()) -> boolean().
-token_validates(Datagram, Ip, Registry) ->
+token_validates(<<>>, _Ip, _Registry) ->
+    false;
+token_validates(Token, Ip, Registry) ->
     maybe
-        {ok, <<_, _/binary>> = Token} ?= roadrunner_quic_packet:initial_token(Datagram),
         Now = erlang:system_time(second),
         {ok, Id} ?=
             roadrunner_quic_token:open(
