@@ -39,18 +39,17 @@ jobs:
 
     if: endsWith(needs.branch.outputs.head_ref, 'rebar.config-deps')
 
+    outputs:
+      lock: ${{steps.upgrade.outputs.lock}}
+
     runs-on: ubuntu-26.04
 
     steps:
-      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
-        id: app-token
-        with:
-          app-id: ${{vars.ARIZONA_BOT_APP_ID}}
-          private-key: ${{secrets.ARIZONA_BOT_PRIVATE_KEY}}
-
+      # `rebar3 upgrade` runs code it has just downloaded, so this job holds
+      # no token that can write.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          token: ${{steps.app-token.outputs.token}}
+          persist-credentials: false
           ref: ${{needs.branch.outputs.head_ref}}
 
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24
@@ -79,15 +78,41 @@ jobs:
             -rebar3-${{steps.setup-beam.outputs.rebar3-version}}\
             -hash-${{hashFiles('rebar.lock')}}-${{hashFiles('rebar.config')}}"
 
-      - run: |
+      - id: upgrade
+        run: |
           rebar3 upgrade --all
-          if ! git diff --exit-code >/dev/null; then
-              # there's stuff to push
-              git config user.name "arizona[bot]"
-              git config user.email "arizona_bot_@user.noreply.github.com"
-              git add rebar.lock
-              git commit -m "[automation] update \`rebar.lock\` after Renovate"
-              git push
+          if ! git diff --exit-code rebar.lock >/dev/null; then
+              echo "lock=$(base64 -w0 rebar.lock)" >> "${GITHUB_OUTPUT}"
           fi
+
+  push:
+    name: Push rebar.lock
+
+    needs: [branch, update]
+
+    if: needs.update.outputs.lock != ''
+
+    runs-on: ubuntu-26.04
+
+    steps:
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app-token
+        with:
+          app-id: ${{vars.ARIZONA_BOT_APP_ID}}
+          private-key: ${{secrets.ARIZONA_BOT_PRIVATE_KEY}}
+          permission-contents: write
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{steps.app-token.outputs.token}}
+          ref: ${{needs.branch.outputs.head_ref}}
+
+      - run: |
+          printf '%s' "${LOCK}" | base64 -d > rebar.lock
+          git config user.name "arizona[bot]"
+          git config user.email "arizona_bot_@user.noreply.github.com"
+          git add rebar.lock
+          git commit -m "[automation] update \`rebar.lock\` after Renovate"
+          git push
         env:
-          GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
+          LOCK: ${{needs.update.outputs.lock}}
