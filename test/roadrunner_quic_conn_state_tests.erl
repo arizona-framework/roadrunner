@@ -4484,6 +4484,31 @@ confidentiality_limit_closes_without_update_test() ->
     ?assertMatch([_], [At || {arm_timer, drain, At} <- Effects]),
     ?assertEqual(draining, ?M:phase(?M:key_limit((1 bsl 23) - 1, ?NOW, State))).
 
+%% RFC 9001 §6.6: probing packets count toward the limit like any other. A
+%% move to a new address owes a challenge on each path; with room for one
+%% packet before the close, one goes out and the connection then closes,
+%% sending nothing else.
+confidentiality_limit_closes_between_path_challenges_test() ->
+    {State, ClientApSecret, ServerApSecret} = connect_owned(),
+    Near = ?M:key_limit((1 bsl 23) - 2, ?NOW, State),
+    {Closed, Effects} = ?M:handle_datagram(
+        ?NOW, ?PEER2, padded_ping(0, ClientApSecret), Near
+    ),
+    ?assertEqual(draining, ?M:phase(Closed)),
+    Sent = [D || {send_to, _, D} <- Effects] ++ sends(Effects),
+    ?assertEqual(2, length(Sent)),
+    ?assertMatch([{path_challenge, _}], path_frames(Sent, ServerApSecret)),
+    ?assertEqual(
+        [{connection_close, transport, 16#0f, 0, <<>>}],
+        [
+            F
+         || {connection_close, _, _, _, _} = F <- sent_app_frames(
+                [{send, D} || D <- Sent], ServerApSecret
+            )
+        ]
+    ),
+    ?assert(lists:member({emit, self(), {closed, {local, aead_limit_reached}}}, emits(Effects))).
+
 %% The confidentiality limit is the negotiated AEAD's (RFC 9001 §6.6):
 %% AEAD_CHACHA20_POLY1305's is beyond the 2^62 packet numbers, so 2^23
 %% packets start no update; halfway to 2^62 one would.
