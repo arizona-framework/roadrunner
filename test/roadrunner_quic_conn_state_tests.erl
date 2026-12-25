@@ -615,6 +615,33 @@ crypto_within_buffer_limit_held_test() ->
     ?assertEqual(handshaking, ?M:phase(State1)),
     ?assertEqual([], emits(Effects)).
 
+%% One-byte CRYPTO pieces at every other offset, sent as Initial packets.
+%% Up to 64 gaps are held; the frame that opens one more closes with
+%% CRYPTO_BUFFER_EXCEEDED (RFC 9000 §7.5), before any key is agreed.
+crypto_gaps_past_limit_close_test() ->
+    {State0, _Ctx} = new_conn([~"leaf-cert-der"]),
+    Held = initial_crypto(0, [{crypto, Offset, ~"x"} || Offset <- lists:seq(2, 128, 2)]),
+    {State1, Effects1} = ?M:handle_datagram(?NOW, ?PEER, Held, with_owner(State0)),
+    ?assertEqual(handshaking, ?M:phase(State1)),
+    ?assertEqual([], emits(Effects1)),
+    %% The same pieces again open no gap.
+    {State2, Effects2} = ?M:handle_datagram(
+        ?NOW,
+        ?PEER,
+        initial_crypto(1, [{crypto, Offset, ~"x"} || Offset <- lists:seq(2, 128, 2)]),
+        State1
+    ),
+    ?assertEqual(handshaking, ?M:phase(State2)),
+    ?assertEqual([], emits(Effects2)),
+    {State3, Effects3} = ?M:handle_datagram(
+        ?NOW, ?PEER, initial_crypto(2, [{crypto, 130, ~"x"}]), State2
+    ),
+    ?assertEqual(closed, ?M:phase(State3)),
+    ?assertEqual([{emit, self(), {closed, {local, crypto_buffer_exceeded}}}], emits(Effects3)).
+
+initial_crypto(PN, Frames) ->
+    ?TC:seal(initial, PN, roadrunner_quic_keys:initial_client(?DCID), Frames, ?DCID, ?SCID).
+
 application_close_at_initial_level_closes_test() ->
     %% An application-variant CONNECTION_CLOSE (0x1d) decoded from an Initial
     %% packet is a protocol violation (RFC 9000 §19.19, 0x1d is 1-RTT only):
@@ -2585,6 +2612,95 @@ data_over_advertised_connection_flow_limit_closes_test() ->
     {State1, Effects} = ?M:handle_datagram(?NOW, ?PEER, Bad, State),
     ?assertEqual(draining, ?M:phase(State1)),
     ?assertEqual([{emit, self(), {closed, {local, flow_control_error}}}], emits(Effects)).
+
+%% A stream may leave 1000 gaps in what it sent. The frame that opens one
+%% more closes the connection with INTERNAL_ERROR (RFC 9000 §21.7 leaves the
+%% limit to the receiver).
+stream_gaps_past_limit_close_test() ->
+    {State0, ClientApSecret, _} = connect_owned(#{transport_params => wide_params()}),
+    {State1, PN} = feed_gaps(0, 1000, 1, ClientApSecret, State0),
+    ?assertEqual(connected, ?M:phase(State1)),
+    {State2, Effects} = ?M:handle_datagram(
+        ?NOW, ?PEER, app_datagram([{stream, 0, 2002, ~"x", false}], PN, ClientApSecret), State1
+    ),
+    ?assertEqual(draining, ?M:phase(State2)),
+    ?assertEqual([{emit, self(), {closed, {local, internal_error}}}], emits(Effects)).
+
+%% All of a connection's streams together may leave 4000. A stream reset, or
+%% whose gaps are filled, gives its own back.
+connection_gaps_past_limit_close_test() ->
+    {State0, ClientApSecret, _} = connect_owned(#{transport_params => wide_params()}),
+    {State1, PN1} = lists:foldl(
+        fun(Sid, {S, PN}) -> feed_gaps(Sid, 1000, PN, ClientApSecret, S) end,
+        {State0, 1},
+        [0, 4, 8, 12]
+    ),
+    ?assertEqual(connected, ?M:phase(State1)),
+    {Over, Effects} = ?M:handle_datagram(
+        ?NOW, ?PEER, app_datagram([{stream, 16, 2, ~"x", false}], PN1, ClientApSecret), State1
+    ),
+    ?assertEqual(draining, ?M:phase(Over)),
+    ?assertEqual([{emit, self(), {closed, {local, internal_error}}}], emits(Effects)),
+    Bytes = binary:copy(~"x", 2001),
+    lists:foreach(
+        fun(Frame) ->
+            {State2, _} = ?M:handle_datagram(
+                ?NOW, ?PEER, app_datagram([Frame], PN1, ClientApSecret), State1
+            ),
+            {State3, PN2} = feed_gaps(16, 1000, PN1 + 1, ClientApSecret, State2),
+            ?assertEqual(connected, ?M:phase(State3)),
+            {State4, _} = ?M:handle_datagram(
+                ?NOW,
+                ?PEER,
+                app_datagram([{stream, 20, 2, ~"x", false}], PN2, ClientApSecret),
+                State3
+            ),
+            ?assertEqual(draining, ?M:phase(State4))
+        end,
+        [{reset_stream, 4, 0, 2001}, {stream, 4, 0, Bytes, false}]
+    ).
+
+%% Pieces that touch are one run, whatever order they came in, so tiny frames
+%% after one lost packet leave a single gap.
+stream_adjacent_pieces_are_one_gap_test() ->
+    {State0, ClientApSecret, _} = connect_owned(#{transport_params => wide_params()}),
+    Offsets = lists:seq(5000, 1, -1),
+    {State1, PN} = feed_offsets(0, Offsets, 1, ClientApSecret, State0),
+    ?assertEqual(connected, ?M:phase(State1)),
+    {_State2, Effects} = ?M:handle_datagram(
+        ?NOW, ?PEER, app_datagram([{stream, 0, 0, ~"x", false}], PN, ClientApSecret), State1
+    ),
+    ?assertEqual(
+        [{emit, self(), {stream_data, 0, binary:copy(~"x", 5001), false}}], emits(Effects)
+    ).
+
+%% `Count` one-byte pieces of stream `Sid` at every other offset from 2.
+feed_gaps(Sid, Count, PN, ClientApSecret, State) ->
+    feed_offsets(Sid, lists:seq(2, 2 * Count, 2), PN, ClientApSecret, State).
+
+%% One-byte pieces of stream `Sid`, 100 to a datagram from packet number `PN`;
+%% returns the next one.
+feed_offsets(_Sid, [], PN, _ClientApSecret, State) ->
+    {State, PN};
+feed_offsets(Sid, Offsets, PN, ClientApSecret, State) ->
+    {Now, Later} = lists:split(min(100, length(Offsets)), Offsets),
+    Frames = [{stream, Sid, Offset, ~"x", false} || Offset <- Now],
+    {State1, _} = ?M:handle_datagram(
+        ?NOW, ?PEER, app_datagram(Frames, PN, ClientApSecret), State
+    ),
+    feed_offsets(Sid, Later, PN + 1, ClientApSecret, State1).
+
+%% Windows wide enough that flow control never closes first.
+wide_params() ->
+    tp([
+        {original_destination_connection_id, ?DCID},
+        {initial_source_connection_id, ?SCID},
+        {initial_max_data, 1048576},
+        {initial_max_stream_data_bidi_remote, 262144},
+        {initial_max_stream_data_uni, 262144},
+        {initial_max_streams_bidi, 100},
+        {initial_max_streams_uni, 3}
+    ]).
 
 %% As the peer uploads past the refill threshold, the server advertises fresh
 %% receive credit with MAX_DATA (connection) and MAX_STREAM_DATA (stream) so a

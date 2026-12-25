@@ -166,6 +166,16 @@
 %% asks for at least 4096; a client's handshake messages (its ClientHello
 %% and Finished) fit far inside this.
 -define(CRYPTO_BUFFER_LIMIT, 65536).
+%% Gaps a client may leave in its CRYPTO data, per level. What fits in
+%% ?CRYPTO_BUFFER_LIMIT takes about 60 packets, so losing every other one
+%% leaves half as many, and a ClientHello cut in shuffled pieces a dozen.
+-define(MAX_CRYPTO_GAPS, 64).
+%% Gaps a client may leave in one stream, and in all of a connection's
+%% streams together (RFC 9000 §21.7). Frames that touch leave none, and a
+%% lost packet one in each stream it carried, so a client comes near these
+%% only with that many packets missing at once.
+-define(MAX_STREAM_GAPS, 1000).
+-define(MAX_CONN_GAPS, 4000).
 %% How long a 1-RTT ACK may wait for a packet to ride in (RFC 9000 §13.2.1),
 %% in milliseconds: inside the 25 ms max_ack_delay a peer assumes when, as
 %% here, none is advertised (§18.2), with room for timer lateness.
@@ -388,6 +398,9 @@
     %% by stream id (peer-initiated on receive; server-initiated and client
     %% request streams on send).
     streams = #{} :: #{non_neg_integer() => stream()},
+    %% The gaps the client has left in all of `streams` (at most
+    %% ?MAX_CONN_GAPS).
+    stream_gaps = 0 :: non_neg_integer(),
     %% The subset of `streams` ids with unsent data or an unsent FIN, kept
     %% ascending (RFC 9000 stream priority: lowest id first). The send pass
     %% walks only these instead of re-sorting and scanning every stream, so
@@ -2509,7 +2522,8 @@ path_sent(Now, probe, Sent, Size, #state{probe_path = {Addr, Seq, Amp}} = State)
 %% TLS sequencer. A frame reaching more than ?CRYPTO_BUFFER_LIMIT bytes past
 %% what TLS has consumed (the delivered prefix less the bytes still waiting
 %% to deframe) would make us hold that much, out of order or as one
-%% unfinished message: close with CRYPTO_BUFFER_EXCEEDED (RFC 9000 §7.5).
+%% unfinished message: close with CRYPTO_BUFFER_EXCEEDED (RFC 9000 §7.5), as
+%% for a client that leaves more than ?MAX_CRYPTO_GAPS gaps.
 -spec process_crypto(level(), non_neg_integer(), binary(), t()) -> t().
 process_crypto(Level, Offset, Data, State) ->
     #space{crypto = Crypto0, crypto_in = CryptoIn} = Space = space(Level, State),
@@ -2526,9 +2540,18 @@ reassemble_crypto(Level, Offset, Data, Space, State) ->
     {ok, NewBytes, _Fin, Crypto} = roadrunner_quic_stream:receive_data(
         Offset, Data, false, Space#space.crypto
     ),
+    case roadrunner_quic_stream:gaps(Crypto) of
+        Gaps when Gaps > ?MAX_CRYPTO_GAPS ->
+            connection_fatal(Level, crypto_buffer_exceeded, State);
+        _ ->
+            read_crypto(Level, NewBytes, Space#space{crypto = Crypto}, State)
+    end.
+
+-spec read_crypto(level(), binary(), #space{}, t()) -> t().
+read_crypto(Level, NewBytes, Space, State) ->
     Buffer = <<(Space#space.crypto_in)/binary, NewBytes/binary>>,
     {Messages, Rest} = deframe(Buffer),
-    State1 = put_space(Level, Space#space{crypto = Crypto, crypto_in = Rest}, State),
+    State1 = put_space(Level, Space#space{crypto_in = Rest}, State),
     lists:foldl(
         fun(Message, S) -> process_handshake_message(Level, Message, S) end, State1, Messages
     ).
@@ -2848,13 +2871,30 @@ process_stream(Sid, Offset, Data, Fin, State) ->
                 {ok, StreamFlow1} ?= roadrunner_quic_flow:on_data_received(Delta, StreamFlow0),
                 {ok, Deliverable, FinReached, Stream1} ?=
                     roadrunner_quic_stream:receive_data(Offset, Data, Fin, Stream0),
-                {ConnFlow2, State2} = grant_conn_credit(ConnFlow1, State1),
-                {StreamFlow2, State3} = grant_stream_credit(Sid, StreamFlow1, State2),
-                State4 = put_stream(Sid, Stream1, StreamFlow2, State3#state{conn_flow = ConnFlow2}),
-                deliver_stream(Sid, Deliverable, FinReached, Stream1, State4)
+                {ok, State2} ?= count_gaps(Stream0, Stream1, State1),
+                {ConnFlow2, State3} = grant_conn_credit(ConnFlow1, State2),
+                {StreamFlow2, State4} = grant_stream_credit(Sid, StreamFlow1, State3),
+                State5 = put_stream(Sid, Stream1, StreamFlow2, State4#state{conn_flow = ConnFlow2}),
+                deliver_stream(Sid, Deliverable, FinReached, Stream1, State5)
             else
                 {error, Reason} -> connection_fatal(application, Reason, State)
             end
+    end.
+
+%% Count the gaps a frame opened or filled. Each one held is work for every
+%% later frame above it, so past the limits the connection closes with
+%% INTERNAL_ERROR, no transport error naming this (RFC 9000 §20.1, §21.7).
+-spec count_gaps(roadrunner_quic_stream:t(), roadrunner_quic_stream:t(), t()) ->
+    {ok, t()} | {error, internal_error}.
+count_gaps(Before, After, #state{stream_gaps = Total} = State) ->
+    Gaps = roadrunner_quic_stream:gaps(After),
+    case Gaps - roadrunner_quic_stream:gaps(Before) of
+        0 ->
+            {ok, State};
+        Opened when Opened > 0, (Gaps > ?MAX_STREAM_GAPS orelse Total + Opened > ?MAX_CONN_GAPS) ->
+            {error, internal_error};
+        Opened ->
+            {ok, State#state{stream_gaps = Total + Opened}}
     end.
 
 %% Refill the connection-level receive window as the peer consumes it (RFC 9000
@@ -2907,7 +2947,8 @@ process_reset_stream(Sid, ErrorCode, FinalSize, State) ->
         {ok, Stream0, Flow, State1} ->
             case roadrunner_quic_stream:reset(FinalSize, Stream0) of
                 {ok, Stream1} ->
-                    emit({stream_reset, Sid, ErrorCode}, put_stream(Sid, Stream1, Flow, State1));
+                    {ok, State2} = count_gaps(Stream0, Stream1, State1),
+                    emit({stream_reset, Sid, ErrorCode}, put_stream(Sid, Stream1, Flow, State2));
                 {error, Reason} ->
                     connection_fatal(application, Reason, State)
             end
@@ -3013,6 +3054,7 @@ close_code(Reason) when
     Reason =:= stream_limit_error;
     Reason =:= protocol_violation;
     Reason =:= crypto_buffer_exceeded;
+    Reason =:= internal_error;
     Reason =:= frame_encoding_error;
     Reason =:= transport_parameter_error;
     Reason =:= key_update_error;

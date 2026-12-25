@@ -70,6 +70,66 @@ multi_segment_span_test() ->
     ?assertEqual(<<"01ccEEgg">>, D).
 
 %% =============================================================================
+%% Gaps: a run of touching bytes counts once, however many pieces made it.
+%% =============================================================================
+
+gaps_count_runs_test() ->
+    ?assertEqual(0, ?M:gaps(?M:new())),
+    S1 = hold([4, 8, 12], ?M:new()),
+    ?assertEqual(3, ?M:gaps(S1)),
+    %% Held bytes again open nothing; a piece touching a run on either side
+    %% joins it, one touching two joins both.
+    ?assertEqual(3, ?M:gaps(hold([8, 4, 12], S1))),
+    ?assertEqual(3, ?M:gaps(hold([5, 7], S1))),
+    ?assertEqual(2, ?M:gaps(hold([5, 6, 7], S1))),
+    %% A piece over several runs leaves one.
+    {ok, <<>>, false, S2} = ?M:receive_data(3, bytes(3, 11), false, S1),
+    ?assertEqual(1, ?M:gaps(S2)),
+    %% Filling up to the first run leaves the others.
+    {ok, Filled, false, S3} = ?M:receive_data(0, bytes(0, 4), false, S1),
+    ?assertEqual(bytes(0, 5), Filled),
+    ?assertEqual(2, ?M:gaps(S3)),
+    {ok, Reset} = ?M:reset(20, S1),
+    ?assertEqual(0, ?M:gaps(Reset)).
+
+%% Runs too large to copy whole on each join, built upward, downward, from
+%% both ends, and bridged, still deliver the bytes in order.
+large_runs_join_in_order_test() ->
+    Total = 20000,
+    Up = lists:seq(1, Total - 1),
+    Orders = [
+        Up,
+        lists:reverse(Up),
+        [O || O <- Up, O rem 7000 =/= 0] ++ [7000, 14000],
+        lists:reverse([O || O <- Up, O rem 7000 =/= 0]) ++ [14000, 7000]
+    ],
+    [
+        begin
+            S = hold(Order, ?M:new()),
+            ?assertEqual(1, ?M:gaps(S)),
+            {ok, D, false, S1} = ?M:receive_data(0, bytes(0, 1), false, S),
+            ?assertEqual(bytes(0, Total), D),
+            ?assertEqual(0, ?M:gaps(S1))
+        end
+     || Order <- Orders
+    ].
+
+%% Buffer the byte at each offset, delivering nothing.
+hold(Offsets, Stream) ->
+    lists:foldl(
+        fun(Offset, S) ->
+            {ok, <<>>, false, S1} = ?M:receive_data(Offset, bytes(Offset, 1), false, S),
+            S1
+        end,
+        Stream,
+        Offsets
+    ).
+
+%% The stream's bytes from `Offset`: each byte tells its offset apart.
+bytes(Offset, Len) ->
+    <<<<(I * 7 rem 251)>> || I <- lists:seq(Offset, Offset + Len - 1)>>.
+
+%% =============================================================================
 %% FIN / end-of-stream.
 %% =============================================================================
 

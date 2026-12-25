@@ -26,6 +26,19 @@ prop_reassembles_in_any_order() ->
         end
     ).
 
+%% The same with pieces of up to 1500 bytes over a body of several packets, so
+%% runs join as chunks, not only as small copies.
+prop_reassembles_large_pieces_in_any_order() ->
+    ?FORALL(
+        {Len, MaxPiece, Seed},
+        {integer(1, 12_000), integer(20, 1_500), integer(1, 1_000_000)},
+        begin
+            Bytes = <<<<(erlang:phash2({Seed, I}, 256))>> || I <- lists:seq(1, Len)>>,
+            {Delivered, FinReached} = reassemble(fragment(Bytes, Seed, MaxPiece)),
+            Delivered =:= Bytes andalso FinReached
+        end
+    ).
+
 %% Feed every frame through receive_data/4, concatenating what is delivered
 %% and noting whether the FIN was reached.
 reassemble(Frames) ->
@@ -47,16 +60,20 @@ reassemble(Frames) ->
 %% drawing both from the same bytes keeps overlapping bytes identical
 %% (RFC 9000 §2.2). A piece is a FIN iff it ends at the final size.
 fragment(Bytes, Seed) ->
+    fragment(Bytes, Seed, 4).
+
+fragment(Bytes, Seed, MaxPiece) ->
     Final = byte_size(Bytes),
-    Pieces = pieces(Bytes, 0, Seed) ++ pieces(Bytes, 0, Seed bxor 16#5555),
+    Pieces =
+        pieces(Bytes, 0, Seed, MaxPiece) ++ pieces(Bytes, 0, Seed bxor 16#5555, MaxPiece),
     shuffle([{Offset, Data, Offset + byte_size(Data) =:= Final} || {Offset, Data} <- Pieces], Seed).
 
-pieces(<<>>, _Offset, _Seed) ->
+pieces(<<>>, _Offset, _Seed, _MaxPiece) ->
     [];
-pieces(Bin, Offset, Seed) ->
-    Take = min(1 + (erlang:phash2({Seed, Offset}) rem 4), byte_size(Bin)),
+pieces(Bin, Offset, Seed, MaxPiece) ->
+    Take = min(1 + (erlang:phash2({Seed, Offset}) rem MaxPiece), byte_size(Bin)),
     <<Chunk:Take/binary, Rest/binary>> = Bin,
-    [{Offset, Chunk} | pieces(Rest, Offset + Take, Seed)].
+    [{Offset, Chunk} | pieces(Rest, Offset + Take, Seed, MaxPiece)].
 
 shuffle(Frames, Seed) ->
     [Frame || {_Key, Frame} <- lists:sort([{erlang:phash2({Seed, F}), F} || F <- Frames])].

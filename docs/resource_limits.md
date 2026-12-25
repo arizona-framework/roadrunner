@@ -427,6 +427,17 @@ with `H3_INTERNAL_ERROR`, as does a limit too small for even the 500. A
 request served before the client's SETTINGS arrive has no limit (RFC
 9114 §7.2.4.2).
 
+Data that arrives ahead of a lost packet waits for it, and each gap left
+in a stream makes the frames after it more work to place. A client may
+leave up to 1000 gaps in one stream and 4000 in all of a connection's
+streams together, and past that the connection is closed with
+`INTERNAL_ERROR` (RFC 9000 §21.7). Frames that touch leave no gap, and a
+lost packet leaves one in each stream it carried, so a client comes near
+these limits only with that many packets missing at once. The handshake's
+own messages may leave up to 64 gaps, within the 64 KB held of them, or the
+connection is closed with `CRYPTO_BUFFER_EXCEEDED` (§7.5). These limits are
+fixed.
+
 The QPACK dynamic table a client may fill to compress its request
 headers is capped per connection at `qpack_max_table_capacity` bytes
 (name + value + 32 per entry, RFC 9204 §3.2.1), set under
