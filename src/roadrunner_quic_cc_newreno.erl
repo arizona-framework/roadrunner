@@ -19,7 +19,7 @@
 -export([
     new/0,
     new_path/1,
-    on_packets_acked/3,
+    on_packets_acked/4,
     on_congestion_event/3,
     on_persistent_congestion/1,
     can_send/2,
@@ -68,13 +68,26 @@ Grow the window for acknowledged bytes (RFC 9002 §7.3.1).
 packet: while it falls within the current recovery period the window is
 held, otherwise it grows by the acknowledged bytes in slow start or by
 about one datagram per window in congestion avoidance.
+
+`InFlight` is how many bytes were in flight as the acknowledgment came. A
+window less than half used is held too (RFC 9002 §7.8): it says nothing
+about how much the path can take, and would grow without end on a
+connection that sends little.
 """.
--spec on_packets_acked(non_neg_integer(), non_neg_integer(), t()) -> t().
-on_packets_acked(_AckedBytes, LargestAckedSentTime, #cc{recovery_start = Start} = Cc) when
+-spec on_packets_acked(non_neg_integer(), non_neg_integer(), non_neg_integer(), t()) -> t().
+on_packets_acked(
+    _AckedBytes, LargestAckedSentTime, _InFlight, #cc{recovery_start = Start} = Cc
+) when
     Start =/= undefined, LargestAckedSentTime =< Start
 ->
     Cc;
-on_packets_acked(AckedBytes, _LargestAckedSentTime, #cc{cwnd = Cwnd, ssthresh = SsThresh} = Cc) ->
+on_packets_acked(_AckedBytes, _LargestAckedSentTime, InFlight, #cc{cwnd = Cwnd} = Cc) when
+    2 * InFlight < Cwnd
+->
+    Cc;
+on_packets_acked(
+    AckedBytes, _LargestAckedSentTime, _InFlight, #cc{cwnd = Cwnd, ssthresh = SsThresh} = Cc
+) ->
     NewCwnd =
         case Cwnd < SsThresh of
             true -> Cwnd + AckedBytes;

@@ -2753,7 +2753,8 @@ apply_ack(Now, Level, Ack, Space, #state{cc = Cc} = State) ->
             %% RFC 9000 §19.3.1: a range reaching below packet number 0.
             connection_fatal(Level, frame_encoding_error, State);
         {Loss, Acked, Lost} ->
-            Cc1 = apply_cc_signal(roadrunner_quic_loss:cc_signal(Loss), Now, Cc),
+            Signal = roadrunner_quic_loss:cc_signal(Loss),
+            Cc1 = apply_cc_signal(Signal, Now, total_bytes_in_flight(State), Cc),
             put_space(
                 Level,
                 Space#space{
@@ -2774,8 +2775,10 @@ apply_ack(Now, Level, Ack, Space, #state{cc = Cc} = State) ->
 %% same ACK grows the collapsed window in slow start. A defined largest-acked
 %% send time means the largest acked was ack-eliciting, so the acked bytes are
 %% positive; `undefined` (nothing newly acked, a non-ack-eliciting largest, or
-%% a timer pass) skips the growth.
--spec apply_cc_signal(roadrunner_quic_loss:cc_signal(), integer(), roadrunner_quic_cc_newreno:t()) ->
+%% a timer pass) skips the growth. `InFlight` counts the acknowledged packets.
+-spec apply_cc_signal(
+    roadrunner_quic_loss:cc_signal(), integer(), non_neg_integer(), roadrunner_quic_cc_newreno:t()
+) ->
     roadrunner_quic_cc_newreno:t().
 apply_cc_signal(
     #quic_cc_signal{
@@ -2785,6 +2788,7 @@ apply_cc_signal(
         persistent_congestion = Persistent
     },
     Now,
+    InFlight,
     Cc
 ) ->
     Reduced =
@@ -2799,7 +2803,7 @@ apply_cc_signal(
         end,
     case AckedTime of
         undefined -> Collapsed;
-        _ -> roadrunner_quic_cc_newreno:on_packets_acked(AckedBytes, AckedTime, Collapsed)
+        _ -> roadrunner_quic_cc_newreno:on_packets_acked(AckedBytes, AckedTime, InFlight, Collapsed)
     end.
 
 %% =============================================================================
@@ -4009,7 +4013,8 @@ on_pto(Now, Level, #state{probes = Probes, cc = Cc} = State) ->
     Space1 = Space#space{
         loss = Loss2, pending = lists:reverse(retransmittable(Lost, State), Pending)
     },
-    State1 = State#state{cc = apply_cc_signal(roadrunner_quic_loss:cc_signal(Loss1), Now, Cc)},
+    Signal = roadrunner_quic_loss:cc_signal(Loss1),
+    State1 = State#state{cc = apply_cc_signal(Signal, Now, total_bytes_in_flight(State), Cc)},
     case roadrunner_quic_loss:bytes_in_flight(Loss0) of
         0 -> put_space(Level, Space1, State1);
         _ -> put_space(Level, probe(Level, Space1, State1), State1#state{probes = Probes + 1})
