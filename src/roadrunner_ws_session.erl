@@ -780,6 +780,11 @@ apply_gc_settings(SpawnOpts) ->
 %% inflate decompresses what the client deflated). Deflate uses the
 %% server's max-window-bits. RFC 7692 §7.2.1 specifies raw DEFLATE
 %% (no zlib header), so windowBits is negative in zlib's convention.
+%%
+%% A message may end in a block with BFINAL set (RFC 7692 §7.2.3.5), which
+%% ends the deflate stream zlib reads. `reset` starts the next one, for the
+%% rest of that message and the messages after it; by default zlib drops
+%% whatever follows, so they would come out empty.
 -spec init_pmd(roadrunner_ws:negotiated()) ->
     {undefined, undefined, undefined}
     | {roadrunner_ws:permessage_deflate_params(), zlib:zstream(), zlib:zstream()}.
@@ -792,7 +797,7 @@ init_pmd({permessage_deflate, Params, _ResponseValue}) ->
         mem_level := MemLevel
     } = Params,
     InflateZ = zlib:open(),
-    ok = zlib:inflateInit(InflateZ, -ClientWB),
+    ok = zlib:inflateInit(InflateZ, -ClientWB, reset),
     DeflateZ = zlib:open(),
     ok = zlib:deflateInit(DeflateZ, default, deflated, -ServerWB, MemLevel, default),
     {Params, InflateZ, DeflateZ}.

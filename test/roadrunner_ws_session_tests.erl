@@ -2970,6 +2970,63 @@ pmd_multi_frame_check(NoTakeover, Script, Messages, Count) ->
     ok = zlib:close(Z),
     ?assertEqual(lists:duplicate(Count, ~"hello world"), Texts).
 
+pmd_reads_on_after_a_final_deflate_block_test() ->
+    %% RFC 7692 §7.2.3.5: a message may end in a block with BFINAL set, here
+    %% the RFC's own bytes for "Hello". The messages after it are read too,
+    %% and their context is taken over from it on (§7.2.3.2's bytes).
+    Final = <<16#F3, 16#48, 16#CD, 16#C9, 16#C9, 16#07, 0>>,
+    Hello = <<16#F2, 16#48, 16#CD, 16#C9, 16#C9, 16#07, 0>>,
+    Again = <<16#F2, 0, 16#11, 0, 0>>,
+    Messages = [Hello, Again, <<Final/binary, 0>>, <<Final/binary, 0>>, Hello, Again],
+    Wire = pmd_echoes(Messages, ws_proto_opts()),
+    Z = zlib:open(),
+    ok = zlib:inflateInit(Z, -15),
+    Texts = [
+        iolist_to_binary(zlib:inflate(Z, <<Payload/binary, 0, 0, 16#FF, 16#FF>>))
+     || {16#C1, Payload} <- server_frames(Wire)
+    ],
+    ok = zlib:close(Z),
+    ?assertEqual(lists:duplicate(6, ~"Hello"), Texts).
+
+pmd_final_blocks_count_toward_the_message_cap_test() ->
+    %% One message of many deflate streams, each ended by a final block, is
+    %% held to `max_message_size` over all of them.
+    Z = zlib:open(),
+    ok = zlib:deflateInit(Z, default, deflated, -15, 8, default),
+    Stream = iolist_to_binary(zlib:deflate(Z, binary:copy(~"a", 600), finish)),
+    ok = zlib:close(Z),
+    Message = <<(binary:copy(Stream, 3))/binary, 0>>,
+    ?assertEqual(
+        <<16#88, 2, 1009:16>>, pmd_echoes([Message], ws_proto_opts(1500, 1500))
+    ),
+    <<16#C1, _/binary>> = pmd_echoes([Message], ws_proto_opts(1800, 1800)).
+
+%% What an echo session writes for compressed text messages, until the
+%% client goes.
+pmd_echoes(Messages, ProtoOpts) ->
+    Tag = make_ref(),
+    Script = [{recv, pmd_frame(text, Message)} || Message <- Messages] ++ [{error, closed}],
+    Sink = spawn_active_sink(self(), Tag, Script),
+    {ok, Pid} = start_ws_session(
+        roadrunner_ws_session,
+        {
+            {fake, Sink},
+            roadrunner_ws_echo_handler,
+            undefined,
+            ws_ctx(),
+            pmd_negotiated(),
+            <<>>,
+            ProtoOpts
+        },
+        []
+    ),
+    Ref = monitor(process, Pid),
+    Pid ! socket_ready,
+    ok = await_down(Ref, Pid),
+    Sent = iolist_to_binary(collect_sends(Tag, 1000)),
+    Sink ! stop,
+    Sent.
+
 %% The frames a server wrote (unmasked, short payloads): first byte and
 %% payload.
 server_frames(<<>>) ->
