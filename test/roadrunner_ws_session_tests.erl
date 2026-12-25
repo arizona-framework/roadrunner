@@ -3234,6 +3234,60 @@ hibernating_after_a_large_message_drops_its_collection_test() ->
     ?assertNot(lists:keymember('$roadrunner_ws_collect_timer', 1, Dictionary)),
     ok = stop_ws_session(Pid).
 
+hibernating_drops_a_collection_that_is_already_due_test_() ->
+    %% The timer fired while the handler was busy: its message is in the
+    %% mailbox when the handler asks to hibernate, and would wake the
+    %% session at once.
+    {timeout, 30, fun() ->
+        {ok, Pid} = start_ws_session(
+            roadrunner_ws_session,
+            {
+                {fake, self()},
+                roadrunner_ws_gate_handler,
+                self(),
+                ws_ctx(),
+                none,
+                <<>>,
+                ws_proto_opts()
+            },
+            []
+        ),
+        Pid ! socket_ready,
+        Armed = fun() ->
+            receive
+                {roadrunner_fake_setopts, Pid, _} -> ok
+            after 5000 -> error(not_armed)
+            end
+        end,
+        ok = Armed(),
+        1 = erlang:trace(Pid, true, ['receive']),
+        Pid ! {roadrunner_fake_data, self(), frame64(binary, binary:copy(~"b", 100000))},
+        ok = Armed(),
+        Pid ! {roadrunner_fake_data, self(), frame(text, ~"wait")},
+        receive
+            {waiting, Pid} -> ok
+        after 5000 -> error(not_waiting)
+        end,
+        receive
+            {trace, Pid, 'receive', {timeout, _, ws_collect}} -> ok
+        after 10000 -> error(no_collection_due)
+        end,
+        Pid ! go,
+        ok = Armed(),
+        ?assertNotEqual({current_function, {roadrunner_ws_session, recv_loop, 1}}, parked(Pid)),
+        ok = stop_ws_session(Pid)
+    end}.
+
+%% Where the session waits, once it does.
+parked(Pid) ->
+    case process_info(Pid, [status, message_queue_len, current_function]) of
+        [{status, waiting}, {message_queue_len, 0}, Where] ->
+            Where;
+        _ ->
+            erlang:yield(),
+            parked(Pid)
+    end.
+
 %% Wait until the session refers to no binaries worth 64 KB, looking again
 %% after each collection it runs: `{kept, Bytes}` when none comes.
 await_binaries_gone(Pid) ->

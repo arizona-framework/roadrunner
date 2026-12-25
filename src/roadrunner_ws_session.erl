@@ -1777,14 +1777,20 @@ flush_and_wait(Data, Hibernate) ->
 wait(Data, true) -> hibernate(Data);
 wait(Data, false) -> recv_loop(Data).
 
-%% Hibernating collects, so a collection still to come (`collect_later/1`)
-%% would only wake the session for nothing.
+%% Hibernating collects, so a collection still to come (`collect_later/1`),
+%% or due already, would only wake the session for nothing.
 -spec hibernate(#data{}) -> no_return().
 hibernate(Data) ->
     _ =
         case erase(?COLLECT_TIMER) of
-            undefined -> ok;
-            Timer -> erlang:cancel_timer(Timer)
+            undefined ->
+                ok;
+            Timer ->
+                erlang:cancel_timer(Timer) =:= false andalso
+                    receive
+                        {timeout, Timer, ws_collect} -> ok
+                    after 0 -> ok
+                    end
         end,
     erlang:hibernate(?MODULE, resume, [reset_heap_floor(Data)]).
 
