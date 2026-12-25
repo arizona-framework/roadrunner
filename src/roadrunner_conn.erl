@@ -74,6 +74,7 @@
     make_reader_recv/3,
     latest_reader/1,
     finish_body/1,
+    forget_reader/0,
     read_failed/1,
     stream_body_reader/5,
     with_body_reader/5,
@@ -1903,19 +1904,27 @@ latest_reader(BS) ->
 %% return the bytes after it: what a WebSocket session starts from. Unlike
 %% `drain_reader/1` it asks for a body the client still holds back for a
 %% 100 Continue, and the reader remembers where it got, so the connection's
-%% own drain finds the body done, or failed. By the request's own deadline
-%% at the latest, whatever the handler moved its reads to.
+%% own drain finds the body done, or failed, until `forget_reader/0`. By
+%% the request's own deadline at the latest, whatever the handler moved its
+%% reads to.
 -doc false.
 -spec finish_body(h1_body_reader()) -> {ok, binary()} | {error, term()}.
 finish_body(Reader) ->
-    case read_failed(Reader) of
-        true ->
-            {error, body_read_failed};
-        false ->
-            #h1_body_reader{deadline = Deadline, request_deadline = RequestDeadline} =
-                Latest = latest_reader(Reader),
+    case latest_reader(Reader) of
+        {failed, Reason} ->
+            remember_reader(Reader, {error, Reason});
+        #h1_body_reader{deadline = Deadline, request_deadline = RequestDeadline} = Latest ->
             finish_reader(Latest#h1_body_reader{deadline = min(Deadline, RequestDeadline)})
     end.
+
+%% Drop the reader the last read left, which holds what it read off the
+%% socket past the body: a WebSocket session has those bytes now, and lives
+%% on in this process.
+-doc false.
+-spec forget_reader() -> ok.
+forget_reader() ->
+    _ = erase(?READER_PDKEY),
+    ok.
 
 -spec finish_reader(h1_body_reader()) -> {ok, binary()} | {error, term()}.
 finish_reader(Reader) ->

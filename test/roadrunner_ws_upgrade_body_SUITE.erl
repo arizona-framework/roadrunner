@@ -20,7 +20,13 @@ the handler or not, so none of its bytes are taken for WebSocket frames
     body_the_handler_read_is_no_frame/1,
     expected_body_is_asked_for_first/1,
     malformed_body_is_refused/1,
-    body_after_a_failed_read_is_refused/1
+    body_after_a_failed_read_is_refused/1,
+    oversized_body_is_refused_as_one/1,
+    body_that_never_comes_times_out/1,
+    refused_handshake_does_not_wait_for_the_body/1,
+    refused_handshake_does_not_ask_for_the_body/1,
+    handler_without_a_session_does_not_wait_for_the_body/1,
+    session_does_not_keep_the_body/1
 ]).
 
 suite() ->
@@ -36,7 +42,13 @@ groups() ->
         body_the_handler_read_is_no_frame,
         expected_body_is_asked_for_first,
         malformed_body_is_refused,
-        body_after_a_failed_read_is_refused
+        body_after_a_failed_read_is_refused,
+        oversized_body_is_refused_as_one,
+        body_that_never_comes_times_out,
+        refused_handshake_does_not_wait_for_the_body,
+        refused_handshake_does_not_ask_for_the_body,
+        handler_without_a_session_does_not_wait_for_the_body,
+        session_does_not_keep_the_body
     ],
     [{returned, [], Cases}, {send, [], Cases}].
 
@@ -47,8 +59,14 @@ end_per_group(_Group, _Config) ->
     ok.
 
 init_per_testcase(Case, Config) ->
+    Timeout =
+        case Case of
+            body_that_never_comes_times_out -> 500;
+            _ -> 30000
+        end,
     {ok, _} = roadrunner_listener:start_link(Case, #{
         port => 0,
+        request_timeout => Timeout,
         body_buffering => manual,
         routes => [{~"/*path", ?MODULE, ?config(shape, Config)}]
     }),
@@ -61,7 +79,8 @@ end_per_testcase(_Case, Config) ->
     ok = gen_tcp:close(?config(sock, Config)),
     ok = roadrunner_listener:stop(?config(listener, Config)).
 
-%% Upgrade to an echo session, at `/read` with the body read first.
+%% Upgrade to an echo session, at `/read` with the body read first, or at
+%% `/nosession` to this module, which has no `handle_frame/2`.
 handle(Req) ->
     Req1 =
         case roadrunner_req:path(Req) of
@@ -73,15 +92,20 @@ handle(Req) ->
             _ ->
                 Req
         end,
+    Mod =
+        case roadrunner_req:path(Req) of
+            ~"/nosession" -> ?MODULE;
+            _ -> roadrunner_ws_echo_handler
+        end,
     case roadrunner_req:state(Req1) of
         returned ->
-            {{websocket, roadrunner_ws_echo_handler, no_state}, Req1};
+            {{websocket, Mod, no_state}, Req1};
         send ->
-            {{send, [], fun send_upgrade/1}, Req1}
+            {{send, [], fun(Req2) -> send_upgrade(Mod, Req2) end}, Req1}
     end.
 
-send_upgrade(Req) ->
-    _ = roadrunner_send:websocket(roadrunner_ws_echo_handler, no_state, #{}, Req),
+send_upgrade(Mod, Req) ->
+    _ = roadrunner_send:websocket(Mod, no_state, #{}, Req),
     Req.
 
 %% Every body here is a whole frame, which an echo session would answer.
@@ -130,15 +154,56 @@ body_after_a_failed_read_is_refused(Config) ->
     ok = send(Config, ~"/read", ~"transfer-encoding: chunked\r\n\r\nzz\r\n"),
     ?assertEqual(~"400", status(Config)).
 
+%% As in `auto` mode.
+oversized_body_is_refused_as_one(Config) ->
+    ok = send(Config, ~"/", ~"content-length: 20000000\r\n\r\n"),
+    ?assertEqual(~"413", status(Config)).
+
+body_that_never_comes_times_out(Config) ->
+    ok = send(Config, ~"/", ~"content-length: 5\r\n\r\n"),
+    ?assertEqual(~"408", status(Config)).
+
+%% The body never comes: the answer does not need it.
+refused_handshake_does_not_wait_for_the_body(Config) ->
+    ok = send(Config, ~"/", ~"12", ~"content-length: 5\r\n\r\n"),
+    ?assertEqual(~"426", status(Config)).
+
+refused_handshake_does_not_ask_for_the_body(Config) ->
+    ok = send(Config, ~"/", ~"12", ~"content-length: 5\r\nexpect: 100-continue\r\n\r\n"),
+    ?assertEqual(~"426", status(Config)).
+
+handler_without_a_session_does_not_wait_for_the_body(Config) ->
+    ok = send(Config, ~"/nosession", ~"content-length: 5\r\n\r\n"),
+    ?assertEqual(~"500", status(Config)).
+
+%% The session runs in the connection's process, for as long as it lives,
+%% and the body's reader holds the bytes last read off the socket.
+session_does_not_keep_the_body(Config) ->
+    Body = frame(~"body"),
+    ok = send(Config, ~"/", [length_of(Body), ~"\r\n\r\n", Body, frame(~"first")]),
+    ~"101" = status(Config),
+    ~"first" = echoed(Config),
+    [Session] = [
+        Pid
+     || Pid <- processes(),
+        proc_lib:get_label(Pid) =:= {roadrunner_ws_session, ?config(listener, Config)}
+    ],
+    {dictionary, Dictionary} = process_info(Session, dictionary),
+    ?assertNot(lists:keymember({roadrunner_conn, body_reader}, 1, Dictionary)).
+
 %% --- helpers ---
 
 length_of(Body) ->
     [~"content-length: ", integer_to_binary(byte_size(Body))].
 
 send(Config, Path, Rest) ->
+    send(Config, Path, ~"13", Rest).
+
+send(Config, Path, Version, Rest) ->
     gen_tcp:send(?config(sock, Config), [
         [~"GET ", Path, ~" HTTP/1.1\r\nhost: x\r\n"],
-        ~"upgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-version: 13\r\n",
+        ~"upgrade: websocket\r\nconnection: upgrade\r\n",
+        [~"sec-websocket-version: ", Version, ~"\r\n"],
         ~"sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
         Rest
     ]).

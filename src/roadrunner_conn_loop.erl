@@ -245,7 +245,7 @@
 %% was sent.
 -type ws_upgrade() ::
     {ws_upgrade, roadrunner_ws_session:run(), #loop_state{}}
-    | {ws_rejected, 400 | 426 | 500, #loop_state{}}
+    | {ws_rejected, roadrunner_http:status(), #loop_state{}}
     | {ws_crashed, error | exit | throw, term(), erlang:stacktrace(), #loop_state{}}.
 
 %% A response whose bytes could not be built (`dispatch_response/4`): the
@@ -2549,34 +2549,49 @@ dispatch_websocket(
 start_websocket(S0, Req, Mod, State, Handshake) ->
     %% Queued pipelined responses must precede the 101 (or the 400, 426
     %% or 500 reject) on the wire. The session arms the socket itself, so it
-    %% starts from a passive one, with what was already read past the
-    %% request in `Buffered`.
+    %% starts from a passive one.
     #loop_state{cfg = #h1_cfg{socket = Socket}} = S = flush_out(disarm(S0)),
     %% `start/6` returns right after the 101 with the session to run in
-    %% this process (`Run`). A rejected upgrade (400/426/500 already sent,
+    %% this process (`Run`). A rejected upgrade (its answer already sent,
     %% `connection: close`) falls through to the normal websocket
     %% finishing path, which reports the status it was refused with.
-    case past_request(S, Req) of
-        {ok, Buffered} ->
-            case roadrunner_ws_session:start(Socket, Req, Mod, State, Handshake, Buffered) of
-                %% The flushed state rides along so the caller never re-flushes
-                %% the already-written batch from a stale pre-flush state.
-                {upgrade, Run} -> {ws_upgrade, Run, S};
-                {rejected, Status} -> {ws_rejected, Status, S}
-            end;
-        {error, _} ->
-            _ = roadrunner_conn:send_bad_request(Socket),
-            {ws_rejected, 400, S}
+    %% The bytes past the request are asked for once the upgrade is certain,
+    %% so a refused one never waits for a body.
+    case
+        roadrunner_ws_session:start(Socket, Req, Mod, State, Handshake, fun() ->
+            past_request(S, Req)
+        end)
+    of
+        %% The flushed state rides along so the caller never re-flushes
+        %% the already-written batch from a stale pre-flush state.
+        {upgrade, Run} -> {ws_upgrade, Run, S};
+        {rejected, Status} -> {ws_rejected, Status, S}
     end.
 
 %% The bytes read past the upgrade request, the client's first frames. The
 %% session begins once the request is complete (RFC 9110 §7.8), so in manual
 %% mode its body is taken to the end first: left there, it would be read as
-%% frames. One that cannot be, cut short or malformed, leaves no place for
-%% a session to start from.
--spec past_request(#loop_state{}, roadrunner_req:request()) -> {ok, binary()} | {error, term()}.
-past_request(_S, #{body_reader := Reader}) -> roadrunner_conn:finish_body(Reader);
-past_request(#loop_state{buffered = Buffered}, _Req) -> {ok, Buffered}.
+%% frames. One that cannot be, over its cap, cut short or malformed, leaves
+%% no place for a session to start from, and is answered as in auto mode.
+-spec past_request(#loop_state{}, roadrunner_req:request()) ->
+    {ok, binary()} | {rejected, roadrunner_http:status()}.
+past_request(#loop_state{cfg = #h1_cfg{socket = Socket}}, #{body_reader := Reader}) ->
+    case roadrunner_conn:finish_body(Reader) of
+        {ok, _} = Past ->
+            ok = roadrunner_conn:forget_reader(),
+            Past;
+        {error, content_length_too_large} ->
+            _ = roadrunner_conn:send_payload_too_large(Socket),
+            {rejected, 413};
+        {error, request_timeout} ->
+            _ = roadrunner_conn:send_request_timeout(Socket),
+            {rejected, 408};
+        {error, _} ->
+            _ = roadrunner_conn:send_bad_request(Socket),
+            {rejected, 400}
+    end;
+past_request(#loop_state{buffered = Buffered}, _Req) ->
+    {ok, Buffered}.
 
 %% --- finishing phase ---
 %%

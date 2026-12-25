@@ -147,6 +147,10 @@
 %% The session `start/6` hands back, run with the connection's `finish()`.
 -type run() :: fun((finish()) -> no_return()).
 
+%% The bytes read past the upgrade request, asked for once the upgrade is
+%% certain (`start/6`).
+-type past_request() :: fun(() -> {ok, binary()} | {rejected, roadrunner_http:status()}).
+
 %% The answer to an upgrade request, worked out by `handshake/3` before
 %% anything is sent: the 101 with the negotiated extension and the
 %% session's settings, or the refusal the handshake check calls for.
@@ -473,9 +477,11 @@ module cannot serve a session (not loadable, or no `handle_frame/2`:
 500), all sent before any 101 and carrying `connection: close`, so the
 caller just runs its normal close path, reporting `Status`.
 
-`Buffered` is any bytes the conn already read past the upgrade request
-(a client that pipelines its first frame in the handshake segment).
-They seed the session buffer so the first frame isn't lost.
+`PastRequest` is called once neither refuses the upgrade, and returns any
+bytes the conn already read past the upgrade request (a client that
+pipelines its first frame in the handshake segment), which seed the session
+buffer so the first frame isn't lost; or `{rejected, Status}` when the
+request has no end to start from, that answer already sent.
 """.
 -spec start(
     roadrunner_transport:socket(),
@@ -483,14 +489,14 @@ They seed the session buffer so the first frame isn't lost.
     module(),
     term(),
     handshake(),
-    binary()
-) -> {upgrade, run()} | {rejected, 400 | 426 | 500}.
-start(Socket, Req, Mod, State, {upgrade, UpgradeResp, Negotiated, ProtoOpts}, Buffered) ->
-    upgrade(Socket, Req, Mod, State, UpgradeResp, Negotiated, Buffered, ProtoOpts);
-start(Socket, _Req, _Mod, _State, upgrade_required, _Buffered) ->
+    past_request()
+) -> {upgrade, run()} | {rejected, roadrunner_http:status()}.
+start(Socket, Req, Mod, State, {upgrade, UpgradeResp, Negotiated, ProtoOpts}, PastRequest) ->
+    upgrade(Socket, Req, Mod, State, UpgradeResp, Negotiated, PastRequest, ProtoOpts);
+start(Socket, _Req, _Mod, _State, upgrade_required, _PastRequest) ->
     _ = send_upgrade_required(Socket),
     {rejected, 426};
-start(Socket, _Req, _Mod, _State, bad_request, _Buffered) ->
+start(Socket, _Req, _Mod, _State, bad_request, _PastRequest) ->
     _ = roadrunner_conn:send_bad_request(Socket),
     {rejected, 400}.
 
@@ -579,18 +585,18 @@ send_upgrade_required(Socket) ->
     term(),
     iodata(),
     roadrunner_ws:negotiated(),
-    binary(),
+    past_request(),
     roadrunner_conn:proto_opts()
-) -> {upgrade, run()} | {rejected, 500}.
-upgrade(Socket, Req, Mod, State, UpgradeResp, Negotiated, Buffered, ProtoOpts) ->
+) -> {upgrade, run()} | {rejected, roadrunner_http:status()}.
+upgrade(Socket, Req, Mod, State, UpgradeResp, Negotiated, PastRequest, ProtoOpts) ->
     %% The handler is checked **before** the 101 goes out, so a module
     %% that cannot serve a session is answered 500 with no upgrade on the
     %% wire.
     case
         code:ensure_loaded(Mod) =:= {module, Mod} andalso
-            erlang:function_exported(Mod, handle_frame, 2)
+            erlang:function_exported(Mod, handle_frame, 2) andalso PastRequest()
     of
-        true ->
+        {ok, Buffered} ->
             ok = apply_ws_buffer(Socket, ProtoOpts),
             {ListenerName, Peer, RequestId} = ws_context(Req),
             Span = roadrunner_event:ws_upgrade(ListenerName, Peer, RequestId, Mod),
@@ -599,6 +605,8 @@ upgrade(Socket, Req, Mod, State, UpgradeResp, Negotiated, Buffered, ProtoOpts) -
             ),
             Args = {Socket, Mod, State, {ListenerName, Span}, Negotiated, Buffered, ProtoOpts},
             {upgrade, fun(Finish) -> serve(Finish, Args) end};
+        {rejected, _Status} = Rejected ->
+            Rejected;
         false ->
             _ = roadrunner_conn:send_internal_error(Socket),
             {rejected, 500}

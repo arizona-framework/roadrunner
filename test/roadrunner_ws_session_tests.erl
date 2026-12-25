@@ -17,7 +17,7 @@ start_with_unloadable_handler_sends_500_and_no_101_test() ->
         this_module_does_not_exist_xyz_42,
         undefined,
         roadrunner_ws_session:handshake(Req, #{}, ws_proto_opts()),
-        <<>>
+        fun() -> {ok, <<>>} end
     ),
     Sent = iolist_to_binary(collect_sends(Tag, 100)),
     Sink ! stop,
@@ -42,7 +42,7 @@ start_with_bad_handshake_still_returns_400_test() ->
         roadrunner_ws_echo_handler,
         undefined,
         roadrunner_ws_session:handshake(Req, #{}, ws_proto_opts()),
-        <<>>
+        fun() -> {ok, <<>>} end
     ),
     Sent = iolist_to_binary(collect_sends(Tag, 100)),
     Sink ! stop,
@@ -69,7 +69,7 @@ start_with_unsupported_version_sends_426_test() ->
         roadrunner_ws_echo_handler,
         undefined,
         roadrunner_ws_session:handshake(Req, #{}, ws_proto_opts()),
-        <<>>
+        fun() -> {ok, <<>>} end
     ),
     Sent = iolist_to_binary(collect_sends(Tag, 100)),
     Sink ! stop,
@@ -3383,7 +3383,11 @@ start_upgrade(Socket, Req, Mod, State, Opts, Buffered, ProtoOpts) ->
     Self = self(),
     {Pid, Ref} = spawn_monitor(fun() ->
         Handshake = roadrunner_ws_session:handshake(Req, Opts, ProtoOpts),
-        case roadrunner_ws_session:start(Socket, Req, Mod, State, Handshake, Buffered) of
+        case
+            roadrunner_ws_session:start(Socket, Req, Mod, State, Handshake, fun() ->
+                {ok, Buffered}
+            end)
+        of
             {upgrade, Run} ->
                 Self ! {upgraded, self()},
                 Run(fun() -> exit(normal) end);
