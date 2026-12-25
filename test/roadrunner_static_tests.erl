@@ -615,6 +615,117 @@ symlink_policy_refuse_test_() ->
         end}.
 
 %% =============================================================================
+%% Every part of the path is held to the policy: directories, targets with
+%% `..`, and precompressed siblings.
+%% =============================================================================
+
+symlink_policy_holds_for_the_whole_path_test_() ->
+    {setup, fun setup_links/0, fun cleanup_links/1, fun({_Tmp, Get}) ->
+        Served = fun(Policy, Path, Body) ->
+            {atom_to_list(Policy) ++ " serves " ++ binary_to_list(Path), fun() ->
+                Reply = Get(Policy, Path),
+                ?assertMatch(<<"HTTP/1.1 200 ", _/binary>>, Reply),
+                ?assertMatch([_, Body], binary:split(Reply, ~"\r\n\r\n"))
+            end}
+        end,
+        Refused = fun(Policy, Path) ->
+            {atom_to_list(Policy) ++ " refuses " ++ binary_to_list(Path), fun() ->
+                ?assertMatch(<<"HTTP/1.1 404 ", _/binary>>, Get(Policy, Path))
+            end}
+        end,
+        [
+            %% A directory link out of the docroot, directly and behind
+            %% another link, and one that stays inside.
+            Refused(refuse_escapes, ~"out/secret.txt"),
+            Refused(refuse_escapes, ~"to_out/secret.txt"),
+            Served(refuse_escapes, ~"in/a.txt", ~"inside"),
+            Served(refuse_escapes, ~"abs_in/a.txt", ~"inside"),
+            Refused(refuse, ~"in/a.txt"),
+            Served(refuse, ~"sub/deep/a.txt", ~"inside"),
+            Served(follow, ~"out/secret.txt", ~"outside"),
+            %% `..` in a target: it may climb, not past the docroot.
+            Served(refuse_escapes, ~"sub/up.txt", ~"top"),
+            Refused(refuse_escapes, ~"sub/up_out.txt"),
+            Refused(refuse_escapes, ~"abs_up_out.txt"),
+            %% A `..` after a directory link climbs from where it led.
+            Served(refuse_escapes, ~"through_link.txt", ~"beside"),
+            %% A `.` segment is no directory of its own.
+            Served(refuse_escapes, ~"sub/./deep/a.txt", ~"inside"),
+            Refused(refuse_escapes, ~"sub/."),
+            Refused(refuse_escapes, ~""),
+            Refused(refuse_escapes, ~"top.txt/more"),
+            %% A sibling link: the plain file is served in its place.
+            Served(refuse_escapes, ~"top.txt", ~"top"),
+            Served(refuse, ~"top.txt", ~"top"),
+            Served(follow, ~"top.txt", ~"outside"),
+            Served(refuse_escapes, ~"sibling_in.txt", ~"inside"),
+            Served(refuse, ~"sibling_in.txt", ~"plain")
+        ]
+    end}.
+
+a_file_in_the_root_directory_is_served_test() ->
+    %% The docroot `/` has no other `/` to add before a path below it.
+    Tmp = string:trim(os:cmd("mktemp -d")),
+    ok = file:write_file(filename:join(Tmp, "a.txt"), ~"rooted"),
+    {ok, _} = roadrunner_listener:start_link(static_test_root, #{
+        port => 0, routes => [{~"/s/*path", roadrunner_static, #{dir => ~"/"}}]
+    }),
+    Reply = http_get(
+        roadrunner_listener:port(static_test_root), list_to_binary(["/s", Tmp, "/a.txt"])
+    ),
+    ok = roadrunner_listener:stop(static_test_root),
+    ok = file:del_dir_r(Tmp),
+    ?assertMatch([_, ~"rooted"], binary:split(Reply, ~"\r\n\r\n")).
+
+setup_links() ->
+    Tmp = string:trim(os:cmd("mktemp -d")),
+    Dir = filename:join(Tmp, "www"),
+    Out = filename:join(Tmp, "out"),
+    Write = fun(Path, Body) ->
+        ok = filelib:ensure_dir(Path),
+        ok = file:write_file(Path, Body)
+    end,
+    Link = fun(Target, Name) -> ok = file:make_symlink(Target, filename:join(Dir, Name)) end,
+    Write(filename:join(Out, "secret.txt"), ~"outside"),
+    Write(filename:join(Dir, "top.txt"), ~"top"),
+    Write(filename:join(Dir, "sibling_in.txt"), ~"plain"),
+    Write(filename:join(Dir, "sub/beside.txt"), ~"beside"),
+    Write(filename:join(Dir, "sub/deep/a.txt"), ~"inside"),
+    Link(Out, "out"),
+    Link("out", "to_out"),
+    Link("sub/deep", "in"),
+    Link(filename:join(Dir, "sub/deep"), "abs_in"),
+    Link("../top.txt", "sub/up.txt"),
+    Link("../../out/secret.txt", "sub/up_out.txt"),
+    Link(Dir ++ "/../out/secret.txt", "abs_up_out.txt"),
+    Link("in/../beside.txt", "through_link.txt"),
+    Link(filename:join(Out, "secret.txt"), "top.txt.gz"),
+    Link("sub/deep/a.txt", "sibling_in.txt.gz"),
+    Policies = [follow, refuse, refuse_escapes],
+    {ok, _} = roadrunner_listener:start_link(static_test_links, #{
+        port => 0,
+        routes => [
+            {<<"/", (atom_to_binary(P))/binary, "/*path">>, roadrunner_static, #{
+                dir => Dir, symlink_policy => P
+            }}
+         || P <- Policies
+        ]
+    }),
+    Port = roadrunner_listener:port(static_test_links),
+    Get = fun(Policy, Path) ->
+        http_get_with(
+            Port, <<"/", (atom_to_binary(Policy))/binary, "/", Path/binary>>, [
+                {~"accept-encoding", ~"gzip"}
+            ]
+        )
+    end,
+    {Tmp, Get}.
+
+cleanup_links({Tmp, _Get}) ->
+    ok = roadrunner_listener:stop(static_test_links),
+    ok = file:del_dir_r(Tmp).
+
+%% =============================================================================
 %% Content-Type lookup: the built-in table directly, then the `mime_types`
 %% route opt on a dedicated listener.
 %% =============================================================================

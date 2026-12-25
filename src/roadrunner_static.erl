@@ -173,14 +173,15 @@ A typical value for content-hashed build assets:
 
 `#{symlink_policy => Policy}` (default `refuse_escapes`) controls
 how symlinks inside the docroot of a `dir` route are handled. The policy applies to
-the **leaf** of the requested path — symlinks in intermediate
-directories are still followed by the kernel.
+every part of the requested path below `dir`, the directories included, and to
+the precompressed sibling served in a file's place.
 
 - `refuse_escapes` (default) — symlinks whose target resolves
-  inside `dir` are followed; symlinks pointing outside (e.g. an
-  absolute target like `/etc/passwd`, or a relative target with
-  `..` segments) return 404. Every link of a chain is checked, so
-  a link to an in-docroot link that points outside is refused too. Stricter than nginx/Apache defaults
+  inside `dir` are followed; symlinks that leave it (e.g. an
+  absolute target like `/etc/passwd`, or a relative target whose
+  `..` segments climb past `dir`) return 404. Every link of a chain
+  is checked, so a link to an in-docroot link that points outside is
+  refused too. Stricter than nginx/Apache defaults
   but matches what an operator typically wants for a public
   docroot.
 - `follow` — every symlink is followed regardless of where it
@@ -199,9 +200,9 @@ effect.
 `#{cache_ttl_ms => N}` caches the `stat` result (size, mtime) for
 each regular file in a node-global ETS table for `N` milliseconds. Hot
 paths skip the per-request `read_link_info` syscall after the
-first hit. Symlinks always bypass the cache because the policy
-gate needs the un-followed lookup (a `file` route's symlinked file
-too).
+first hit. A path that goes through a symlink bypasses the cache,
+because the policy gate needs the un-followed lookup (a `file`
+route's symlinked file too).
 
 The default is `0` (disabled). Enabling the cache assumes files
 are **immutable during the TTL window**: the cached `size` feeds
@@ -377,7 +378,7 @@ init_route(Opts) when is_map(Opts) ->
             #static{
                 mode = dir,
                 path = Path,
-                root = <<Path/binary, $/>>,
+                root = docroot(Path),
                 types = Types,
                 cache_control = CacheControl,
                 symlink_policy = symlink_policy(Opts),
@@ -575,30 +576,29 @@ cached_lookup(FilePath, _TtlMs) ->
     roadrunner_static_cache:lookup(FilePath).
 
 %% Stat the file, populate the cache when applicable, and dispatch on
-%% the file type. Used on cache miss and for symlink leaves (which never
-%% cache). A `file` route's policy is `follow`, so a symlinked file is
-%% served from its target, uncached like any other symlink leaf.
+%% what is there. Used on cache miss and for paths through a symlink (which
+%% never cache). A `file` route's policy is `follow`, so a symlinked file is
+%% served from its target, uncached like any other.
 -spec fresh_lookup(binary(), state(), roadrunner_req:request()) -> roadrunner_handler:response().
 fresh_lookup(FilePath, #static{cache_ttl_ms = TtlMs} = State, Req) ->
-    %% `read_link_info/1` does not follow the leaf symlink — we need
-    %% the un-followed type so the symlink-policy gate can decide
-    %% whether the target is allowed to be served.
-    case file:read_link_info(FilePath, [raw, {time, posix}]) of
-        {ok, #file_info{type = symlink}} ->
-            case symlink_allowed(FilePath, State) of
-                true -> serve_followed_file(FilePath, Req);
-                false -> roadrunner_resp:not_found()
-            end;
-        {ok, #file_info{type = regular, size = Size, mtime = Mtime}} ->
+    case locate(FilePath, State) of
+        {direct, Size, Mtime} ->
             ETag = etag(Size, Mtime),
             LastMod = roadrunner_http:format_http_date(Mtime),
-            serve_and_maybe_cache(FilePath, Size, Mtime, ETag, LastMod, TtlMs, Req);
-        _ ->
+            serve_and_maybe_cache(FilePath, Size, Mtime, ETag, LastMod, TtlMs, State, Req);
+        {linked, Size, Mtime} ->
+            ETag = etag(Size, Mtime),
+            LastMod = roadrunner_http:format_http_date(Mtime),
+            %% A path through a symlink never caches, so a precompressed
+            %% sibling is resolved lazily (stat'd per request, only for an
+            %% accepted encoding).
+            serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, State, Req);
+        none ->
             roadrunner_resp:not_found()
     end.
 
-%% Caching off (non-positive TTL): serve `lazy` — a precompressed sibling
-%% is stat'd per request only for an encoding the client actually accepts,
+%% Caching off (non-positive TTL): pass the route's state on, so a
+%% precompressed sibling is stat'd per request only for an encoding the client actually accepts,
 %% the default-path behaviour, and nothing is cached. Caching on (positive
 %% TTL or infinity): stat both siblings once now and cache the full
 %% metadata, so every later hit skips both that stat and the
@@ -610,32 +610,17 @@ fresh_lookup(FilePath, #static{cache_ttl_ms = TtlMs} = State, Req) ->
     binary(),
     binary(),
     timeout(),
+    state(),
     roadrunner_req:request()
 ) -> roadrunner_handler:response().
-serve_and_maybe_cache(FilePath, Size, Mtime, ETag, LastMod, TtlMs, Req) when
+serve_and_maybe_cache(FilePath, Size, Mtime, ETag, LastMod, TtlMs, State, Req) when
     is_integer(TtlMs), TtlMs =< 0
 ->
-    serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, lazy, Req);
-serve_and_maybe_cache(FilePath, Size, Mtime, ETag, LastMod, TtlMs, Req) ->
-    Siblings = stat_siblings(FilePath),
+    serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, State, Req);
+serve_and_maybe_cache(FilePath, Size, Mtime, ETag, LastMod, TtlMs, State, Req) ->
+    Siblings = stat_siblings(FilePath, State),
     ok = roadrunner_static_cache:store(FilePath, Size, Mtime, ETag, LastMod, Siblings, TtlMs),
     serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, Siblings, Req).
-
-%% Read leaf-stat after the symlink-policy gate has approved follow.
--spec serve_followed_file(file:filename_all(), roadrunner_req:request()) ->
-    roadrunner_handler:response().
-serve_followed_file(FilePath, Req) ->
-    case file:read_file_info(FilePath, [raw, {time, posix}]) of
-        {ok, #file_info{type = regular, size = Size, mtime = Mtime}} ->
-            ETag = etag(Size, Mtime),
-            LastMod = roadrunner_http:format_http_date(Mtime),
-            %% Symlink leaves never cache, so a precompressed sibling is
-            %% resolved lazily (stat'd per request, only for an accepted
-            %% encoding).
-            serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, lazy, Req);
-        _ ->
-            roadrunner_resp:not_found()
-    end.
 
 -spec serve_regular_file(
     file:filename_all(),
@@ -643,7 +628,7 @@ serve_followed_file(FilePath, Req) ->
     integer(),
     binary(),
     binary(),
-    lazy | siblings(),
+    state() | siblings(),
     roadrunner_req:request()
 ) -> roadrunner_handler:response().
 serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, Siblings, Req) ->
@@ -672,7 +657,7 @@ serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, Siblings, Req) ->
     file:filename_all(),
     binary(),
     binary(),
-    lazy | siblings(),
+    state() | siblings(),
     roadrunner_req:request()
 ) -> {ok, roadrunner_handler:response()} | none.
 maybe_serve_precompressed(FilePath, ETag, LastMod, Siblings, Req) ->
@@ -694,7 +679,7 @@ maybe_serve_precompressed(FilePath, ETag, LastMod, Siblings, Req) ->
 %% Negotiate which precompressed sibling (if any) to serve. Brotli wins
 %% over gzip when the client accepts both and the `.br` sibling exists.
 %% Returns `{ContentEncoding, SiblingPath, SiblingSize}` or `none`.
--spec choose_sibling(file:filename_all(), lazy | siblings(), roadrunner_req:request()) ->
+-spec choose_sibling(file:filename_all(), state() | siblings(), roadrunner_req:request()) ->
     {binary(), binary(), non_neg_integer()} | none.
 choose_sibling(FilePath, Siblings, Req) ->
     AcceptEnc = roadrunner_req:header_normalized(~"accept-encoding", Req),
@@ -704,11 +689,11 @@ choose_sibling(FilePath, Siblings, Req) ->
     end.
 
 %% Resolve one candidate encoding: the client must accept its token and
-%% the sibling must be on disk. The `andalso` short-circuits so the lazy
-%% (no-cache) path only stats a sibling for an encoding the client
+%% the sibling must be on disk. The `andalso` short-circuits so the uncached
+%% path only stats a sibling for an encoding the client
 %% accepts. The accept token doubles as the `Content-Encoding` value.
 -spec try_encoding(
-    file:filename_all(), br | gz, binary(), binary() | undefined, lazy | siblings()
+    file:filename_all(), br | gz, binary(), binary() | undefined, state() | siblings()
 ) -> {binary(), binary(), non_neg_integer()} | none.
 try_encoding(FilePath, Key, Token, AcceptEnc, Siblings) ->
     case accepts(AcceptEnc, Token) andalso sibling_size(FilePath, Key, Siblings) of
@@ -724,12 +709,12 @@ accepts(undefined, _Token) -> false;
 accepts(AcceptEnc, Token) -> binary:match(AcceptEnc, Token) =/= nomatch.
 
 %% Size of a precompressed sibling, or `none` when it is not on disk.
-%% `lazy` (no-cache / symlink path) stats the sibling now; a cached
+%% The route's state (no-cache / symlink path) stats the sibling now; a cached
 %% `siblings()` map already carries the size under the encoding key.
--spec sibling_size(file:filename_all(), br | gz, lazy | siblings()) ->
+-spec sibling_size(file:filename_all(), br | gz, state() | siblings()) ->
     non_neg_integer() | none.
-sibling_size(FilePath, Key, lazy) ->
-    stat_sibling(sibling_path(FilePath, suffix(Key)));
+sibling_size(FilePath, Key, #static{} = State) ->
+    stat_sibling(sibling_path(FilePath, suffix(Key)), State);
 sibling_size(_FilePath, Key, Siblings) ->
     case Siblings of
         #{Key := Size} -> Size;
@@ -738,10 +723,10 @@ sibling_size(_FilePath, Key, Siblings) ->
 
 %% Stat both precompressed siblings once for caching: a `siblings()` map
 %% carrying the size of each sibling that is a regular file on disk.
--spec stat_siblings(file:filename_all()) -> siblings().
-stat_siblings(FilePath) ->
-    Base = add_sibling(#{}, br, stat_sibling(sibling_path(FilePath, ~".br"))),
-    add_sibling(Base, gz, stat_sibling(sibling_path(FilePath, ~".gz"))).
+-spec stat_siblings(file:filename_all(), state()) -> siblings().
+stat_siblings(FilePath, State) ->
+    Base = add_sibling(#{}, br, stat_sibling(sibling_path(FilePath, ~".br"), State)),
+    add_sibling(Base, gz, stat_sibling(sibling_path(FilePath, ~".gz"), State)).
 
 %% Insert an encoding's size into the siblings map only when on disk.
 -spec add_sibling(siblings(), br | gz, non_neg_integer() | none) -> siblings().
@@ -749,12 +734,21 @@ add_sibling(Siblings, _Key, none) -> Siblings;
 add_sibling(Siblings, Key, Size) -> Siblings#{Key => Size}.
 
 %% Stat a precompressed sibling path: its byte size when it is a regular
-%% file, `none` otherwise.
--spec stat_sibling(file:filename_all()) -> non_neg_integer() | none.
-stat_sibling(Path) ->
-    case file:read_file_info(Path, [raw, {time, posix}]) of
-        {ok, #file_info{type = regular, size = Size}} -> Size;
-        _ -> none
+%% file, `none` otherwise. The file it stands in for was located, so the
+%% directories they share are checked, and only a sibling that is itself a
+%% symlink has the policy to pass.
+-spec stat_sibling(binary(), state()) -> non_neg_integer() | none.
+stat_sibling(Path, State) ->
+    case file:read_link_info(Path, [raw, {time, posix}]) of
+        {ok, #file_info{type = regular, size = Size}} ->
+            Size;
+        {ok, #file_info{type = symlink}} ->
+            case locate(Path, State) of
+                {_Via, Size, _Mtime} -> Size;
+                none -> none
+            end;
+        _ ->
+            none
     end.
 
 -spec suffix(br | gz) -> binary().
@@ -1009,71 +1003,96 @@ segment_traverses(Segment) ->
     filename:pathtype(Segment) =/= relative orelse
         lists:member(~"..", filename:split(Segment)).
 
-%% Decide whether a symlink leaf may be served under the route's policy.
--spec symlink_allowed(binary(), state()) -> boolean().
-symlink_allowed(_FilePath, #static{symlink_policy = follow}) ->
-    true;
-symlink_allowed(_FilePath, #static{symlink_policy = refuse}) ->
-    false;
-symlink_allowed(FilePath, #static{symlink_policy = refuse_escapes, root = Root}) ->
-    chain_inside(FilePath, Root, ?MAX_SYMLINK_HOPS).
+%% The docroot with one `/` at its end, which every path below it starts
+%% with (`filename:absname/1` strips trailing slashes, but for `/` itself).
+-spec docroot(binary()) -> binary().
+docroot(~"/") -> ~"/";
+docroot(Path) -> <<Path/binary, $/>>.
 
-%% Check the symlink `Link` and the rest of its chain, every hop of which must
-%% live under `dir`: a link to an in-docroot link that itself points outside
-%% escapes as surely as a direct one, since the kernel follows the whole chain
-%% when the file is opened. Symlinks in intermediate path components are not
-%% inspected (the kernel follows those too); the threat model is "an attacker
-%% plants a leaf symlink to escape", which is the common case for upload-able
-%% directories. `Root` is the absolute docroot with one `/` appended
-%% (`filename:absname/1` strips trailing slashes, except for the root `/`
-%% itself, which we don't reasonably support as a docroot anyway), so the
-%% prefix check is an exact directory check rather than a sibling-prefix false
-%% positive. `serve_file/2` only
-%% calls us after `read_link_info` reported `type = symlink` (and each later
-%% hop is read only once `read_link_info` says it is a link), so `read_link`
-%% is expected to succeed: a TOCTOU race (a link removed between the two
-%% stats) crashes and bubbles up as a 500 instead of silently 404ing. A chain
-%% longer than the kernel follows (Linux `MAXSYMLINKS`) is refused: opening
-%% it would fail with `ELOOP` anyway.
--spec chain_inside(file:filename_all(), binary(), non_neg_integer()) -> boolean().
-chain_inside(_Link, _Root, 0) ->
-    false;
-chain_inside(Link, Root, Hops) ->
-    {ok, Target} = file:read_link(Link),
-    case hop_inside(Link, Target, Root) of
-        false ->
-            false;
-        Next ->
-            case file:read_link_info(Next, [raw]) of
-                {ok, #file_info{type = symlink}} -> chain_inside(Next, Root, Hops - 1);
-                %% The end of the chain, or a missing target the serve
-                %% path answers 404 for.
-                _ -> true
-            end
-    end.
-
-%% Where the hop from `Link` to `Target` lands, or `false` when it leaves
-%% the docroot. A relative target without any `..` segment lands inside the
-%% directory containing the link, which is inside `dir`. `file:read_link/1`
-%% returns the target as a string even for a binary path, so `..` is matched
-%% in both forms: comparing against the binary alone never matched and let
-%% every `..` link through. An absolute target must sit under `dir`
-%% (`string:prefix/2` accepts chardata, so neither side needs flattening).
--spec hop_inside(file:filename_all(), file:filename_all(), binary()) ->
-    file:filename_all() | false.
-hop_inside(Link, Target, Root) ->
-    case filename:pathtype(Target) of
-        relative ->
-            case lists:any(fun(S) -> S =:= ".." orelse S =:= ~".." end, filename:split(Target)) of
-                true -> false;
-                false -> filename:join(filename:dirname(Link), Target)
+%% Find the regular file at `FilePath` under the route's symlink policy:
+%% its size and mtime, and whether the path goes through a symlink
+%% (`linked`) or not (`direct`). `none` for anything else: no such file, a
+%% directory, a symlink the policy refuses.
+-spec locate(binary(), state()) -> {direct | linked, non_neg_integer(), integer()} | none.
+locate(FilePath, #static{symlink_policy = follow}) ->
+    case file:read_link_info(FilePath, [raw, {time, posix}]) of
+        {ok, #file_info{type = regular, size = Size, mtime = Mtime}} ->
+            {direct, Size, Mtime};
+        {ok, #file_info{type = symlink}} ->
+            case file:read_file_info(FilePath, [raw, {time, posix}]) of
+                {ok, #file_info{type = regular, size = Size, mtime = Mtime}} ->
+                    {linked, Size, Mtime};
+                _ ->
+                    none
             end;
         _ ->
-            case string:prefix(Target, Root) of
-                nomatch -> false;
-                _ -> Target
-            end
+            none
+    end;
+locate(FilePath, #static{symlink_policy = Policy, root = Root}) ->
+    RootSize = byte_size(Root),
+    case FilePath of
+        <<Root:RootSize/binary, Path/binary>> ->
+            walk([], filename:split(Path), Root, Policy, ?MAX_SYMLINK_HOPS, direct);
+        _ ->
+            %% The docroot itself.
+            none
     end.
+
+%% Take the path below `Root` a segment at a time, as the kernel does when
+%% it opens the file: a directory is entered, a symlink replaced by its
+%% target. `Dir` holds the directories entered so far, the last one first,
+%% and none of them is a symlink, so a `..` in a target is the last one
+%% dropped, and one with nothing left to drop leaves the docroot.
+%%
+%% A link swapped in between this walk and the open is not seen. The walk
+%% reads a link right after `read_link_info` reported it, so one removed in
+%% between crashes and bubbles up as a 500 instead of silently 404ing.
+%% More links than the kernel follows (Linux `MAXSYMLINKS`) are refused:
+%% opening the file would fail with `ELOOP` anyway.
+-spec walk(
+    [binary()], [binary()], binary(), refuse | refuse_escapes, non_neg_integer(), direct | linked
+) -> {direct | linked, non_neg_integer(), integer()} | none.
+walk(_Dir, [], _Root, _Policy, _Hops, _Via) ->
+    none;
+walk(Dir, [~"." | Rest], Root, Policy, Hops, Via) ->
+    walk(Dir, Rest, Root, Policy, Hops, Via);
+walk([], [~".." | _], _Root, _Policy, _Hops, _Via) ->
+    none;
+walk([_ | Dir], [~".." | Rest], Root, Policy, Hops, Via) ->
+    walk(Dir, Rest, Root, Policy, Hops, Via);
+walk(Dir, [Segment | Rest], Root, Policy, Hops, Via) ->
+    Path = below(Root, [Segment | Dir]),
+    case file:read_link_info(Path, [raw, {time, posix}]) of
+        {ok, #file_info{type = regular, size = Size, mtime = Mtime}} when Rest =:= [] ->
+            {Via, Size, Mtime};
+        {ok, #file_info{type = directory}} ->
+            walk([Segment | Dir], Rest, Root, Policy, Hops, Via);
+        {ok, #file_info{type = symlink}} when Policy =:= refuse_escapes, Hops > 0 ->
+            {ok, Target} = file:read_link(Path),
+            follow(name_to_binary(Target), Dir, Rest, Root, Hops - 1);
+        _ ->
+            none
+    end.
+
+%% Go on from a symlink in `Dir`: a relative target starts there, an
+%% absolute one at the docroot it has to be in.
+-spec follow(binary(), [binary()], [binary()], binary(), non_neg_integer()) ->
+    {linked, non_neg_integer(), integer()} | none.
+follow(Target, Dir, Rest, Root, Hops) ->
+    RootSize = byte_size(Root),
+    case Target of
+        <<Root:RootSize/binary, Path/binary>> ->
+            walk([], filename:split(Path) ++ Rest, Root, refuse_escapes, Hops, linked);
+        <<$/, _/binary>> ->
+            none;
+        _ ->
+            walk(Dir, filename:split(Target) ++ Rest, Root, refuse_escapes, Hops, linked)
+    end.
+
+%% The path of the segments `Dir`, the last one first, below `Root`.
+-spec below(binary(), [binary(), ...]) -> binary().
+below(Root, [Segment]) -> <<Root/binary, Segment/binary>>;
+below(Root, [Segment | Dir]) -> <<(below(Root, Dir))/binary, $/, Segment/binary>>.
 
 %% Parse an IMF-fixdate header back into a posix timestamp. Returns
 %% `error` for any other format (we don't bother with the legacy RFC 850
