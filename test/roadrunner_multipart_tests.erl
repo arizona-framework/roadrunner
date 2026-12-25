@@ -640,6 +640,32 @@ disposition_keeps_a_semicolon_in_quotes_test() ->
         roadrunner_multipart:disposition(~"form-data; name=\"f\"; filename=\"a;b.txt\"")
     ).
 
+params_reads_on_after_a_quoted_semicolon_test() ->
+    ?assertEqual(
+        #{~"a" => ~"x ;y; z", ~"b" => ~"1", ~"c" => ~"2"},
+        roadrunner_multipart:params(~"t; a=\"x ;y; z\" junk; b=1;; c=\"2\"")
+    ),
+    ?assertEqual(#{~"a" => ~"x;y"}, roadrunner_multipart:params(~"t; a=\"x;y\"")).
+
+params_takes_an_unclosed_quote_to_the_end_test() ->
+    ?assertEqual(
+        #{~"a" => ~"x; b=1"}, roadrunner_multipart:params(~"t; a=\"x; b=1")
+    ).
+
+params_reads_a_long_quoted_value_in_one_pass_test_() ->
+    %% A pass over the value for each `;` in it would take minutes here,
+    %% far past the timeout, where one pass takes milliseconds.
+    Semis = binary:copy(~";", 1000000),
+    {timeout, 30, [
+        ?_assertEqual(
+            #{~"name" => Semis}, roadrunner_multipart:params(<<"form-data; name=\"", Semis/binary>>)
+        ),
+        ?_assertEqual(
+            #{~"name" => Semis, ~"b" => ~"1"},
+            roadrunner_multipart:params(<<"form-data; name=\"", Semis/binary, "\"; b=1">>)
+        )
+    ]}.
+
 params_keeps_a_semicolon_in_quotes_test() ->
     ?assertEqual(
         #{~"boundary" => ~"x;y", ~"charset" => ~"utf-8"},
