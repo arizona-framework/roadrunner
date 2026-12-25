@@ -132,7 +132,7 @@ ok = roadrunner_grpc_client:close_send(S),
   any
 - `send/3` with `#{compress => false}` sends one message uncompressed in
   a compressed call
-- `send/2` returns once the message is on the wire, which waits for the
+- `send/2` returns once the message is handed to the socket, which waits for the
   server's flow control and for the calls that send before it on the
   connection: a server that stops reading holds it until the call's
   `timeout`, a `cancel/1` or a `close/1`. It returns `{error, closed}`
@@ -472,7 +472,8 @@ send(Stream, Message) ->
     send(Stream, Message, #{}).
 
 -doc """
-Send one request message, and return once it is on the wire. With
+Send one request message, and return once it is handed to the socket,
+which may still queue a part of it for a server that reads slowly. With
 `#{compress => false}` the message goes out uncompressed, whatever the
 call's compression. Returns `{error, closed}` once the call is over or
 after `close_send/1`.
