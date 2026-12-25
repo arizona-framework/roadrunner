@@ -11,6 +11,7 @@ over UDP, needs an address.
 -include_lib("stdlib/include/assert.hrl").
 
 -export([suite/0, all/0, init_per_suite/1, end_per_suite/1]).
+-export([init_per_testcase/2, end_per_testcase/2]).
 -export([
     any_serves/1,
     loopback_serves/1,
@@ -25,6 +26,9 @@ over UDP, needs an address.
     unix_socket_route_rate_limit_over_h2/1,
     unix_socket_restarts_on_its_path/1,
     unix_socket_leaves_a_file_another_server_took/1,
+    unix_socket_non_reader_closes/1,
+    unix_socket_on_the_socket_backend/1,
+    unix_socket_websocket_non_reader_closes/1,
     abstract_unix_socket/1,
     http3_needs_an_ip_address/1
 ]).
@@ -47,6 +51,9 @@ all() ->
         unix_socket_route_rate_limit_over_h2,
         unix_socket_restarts_on_its_path,
         unix_socket_leaves_a_file_another_server_took,
+        unix_socket_non_reader_closes,
+        unix_socket_on_the_socket_backend,
+        unix_socket_websocket_non_reader_closes,
         abstract_unix_socket,
         http3_needs_an_ip_address
     ].
@@ -64,6 +71,33 @@ init_per_suite(Config) ->
 
 end_per_suite(Config) ->
     ok = file:del_dir_r(?config(sock_dir, Config)).
+
+%% Two cases switch the node's default `inet_backend`, and a
+%% listener on a Unix socket turns on sliced sends for the node. Both are
+%% undone here, so nothing is left changed for the suites that run after.
+init_per_testcase(Case, Config) when
+    Case =:= unix_socket_on_the_socket_backend; Case =:= unix_socket_websocket_non_reader_closes
+->
+    [
+        {inet_backend, persistent_term:get({kernel, inet_backend}, inet)},
+        {inet_backend_env, application:get_env(kernel, inet_backend)}
+        | Config
+    ];
+init_per_testcase(_Case, Config) ->
+    Config.
+
+end_per_testcase(Case, Config) when
+    Case =:= unix_socket_on_the_socket_backend; Case =:= unix_socket_websocket_non_reader_closes
+->
+    ok = persistent_term:put({kernel, inet_backend}, ?config(inet_backend, Config)),
+    ok = restore_env(?config(inet_backend_env, Config)),
+    end_per_testcase(any, Config);
+end_per_testcase(_Case, _Config) ->
+    _ = persistent_term:erase({roadrunner_transport, slice_sends}),
+    ok.
+
+restore_env({ok, Backend}) -> application:set_env(kernel, inet_backend, Backend);
+restore_env(undefined) -> application:unset_env(kernel, inet_backend).
 
 any_serves(_Config) ->
     serves_on_loopback(bind_any, any).
@@ -260,6 +294,81 @@ unix_socket_leaves_a_file_another_server_took(Config) ->
         ok = roadrunner_listener:stop(bind_unix_new)
     end,
     ?assertEqual({error, enoent}, file:read_link_info(Path)).
+
+unix_socket_non_reader_closes(Config) ->
+    %% The kernel's `TCP_USER_TIMEOUT` does not exist on a Unix socket, so
+    %% the emulator has to close a client that takes nothing.
+    Path = unix_path(Config),
+    {ok, _} = roadrunner_listener:start_link(bind_unix, #{
+        port => 0,
+        ip => {local, Path},
+        send_timeout => 200,
+        routes => [
+            #{
+                path => ~"/:what",
+                handler => roadrunner_slow_reader_handler,
+                state => #{test => self(), file => none, size => 16 * 1024 * 1024}
+            }
+        ]
+    }),
+    try
+        {ok, Sock} = gen_tcp:connect({local, Path}, 0, [binary, {active, false}], 1000),
+        ok = gen_tcp:send(Sock, ~"GET /buffered HTTP/1.1\r\nHost: x\r\n\r\n"),
+        Conn =
+            receive
+                {roadrunner_slow_reader_handler, Pid} -> Pid
+            end,
+        Ref = monitor(process, Conn),
+        receive
+            {'DOWN', Ref, process, Conn, _Reason} -> ok
+        end,
+        ok = gen_tcp:close(Sock)
+    after
+        ok = roadrunner_listener:stop(bind_unix)
+    end.
+
+unix_socket_on_the_socket_backend(Config) ->
+    %% That backend refuses TCP's options on a Unix socket instead of
+    %% dropping them, which failed the start with `enotsup`.
+    ok = persistent_term:put({kernel, inet_backend}, socket),
+    ok = application:set_env(kernel, inet_backend, socket),
+    unix_socket_serves_http1(Config).
+
+unix_socket_websocket_non_reader_closes(Config) ->
+    %% A session ignores the result of its sends. On the `inet` backend a
+    %% message tells it that a timed-out send closed the socket; the `socket`
+    %% backend sends none, so the transport does.
+    lists:foreach(
+        fun(Backend) ->
+            ok = persistent_term:put({kernel, inet_backend}, Backend),
+            ok = application:set_env(kernel, inet_backend, Backend),
+            Path = unix_path(Config),
+            {ok, _} = roadrunner_listener:start_link(bind_unix_ws, #{
+                port => 0,
+                ip => {local, Path},
+                send_timeout => 200,
+                routes => {roadrunner_ws_push_handler, self()}
+            }),
+            {ok, Sock} = gen_tcp:connect({local, Path}, 0, [binary, {active, false}], 1000),
+            ok = gen_tcp:send(Sock, [
+                ~"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n",
+                ~"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            ]),
+            {ok, <<"HTTP/1.1 101 ", _/binary>>} = gen_tcp:recv(Sock, 0, 1000),
+            Session =
+                receive
+                    {roadrunner_ws_push_handler, Pid} -> Pid
+                end,
+            Ref = monitor(process, Session),
+            Session ! {push, binary:copy(~"x", 16 * 1024 * 1024)},
+            receive
+                {'DOWN', Ref, process, Session, _Reason} -> ok
+            end,
+            ok = gen_tcp:close(Sock),
+            ok = roadrunner_listener:stop(bind_unix_ws)
+        end,
+        [inet, socket]
+    ).
 
 %% An abstract socket (Linux: a path that starts with a zero byte) has no
 %% file to remove, given as a binary or as a string.

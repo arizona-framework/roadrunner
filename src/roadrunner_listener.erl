@@ -586,16 +586,20 @@ Optional middleware and timing knobs (durations in milliseconds):
   connection whose client is gone without a word closes once sent data
   has waited this long for its acknowledgement. On older Linux the
   kernel does not close a client that stops reading, so the emulator
-  enforces it as well, as it does on other systems: on each write,
-  which goes to the socket in slices of at most 256 KB, so a client is
-  closed when it takes less than about 256 KB in that time. A file sent
-  with `sendfile` (a static file on plain TCP) is not covered by the
-  emulator, so on those systems a client that stops reading one keeps
-  its connection open.
+  enforces it as well, as it does on other systems and, on every system,
+  for a Unix domain socket: on each write, which goes to the socket in
+  slices of at most 256 KB, so a client is closed when it takes less
+  than about 256 KB in that time. Once one listener needs that, every
+  listener of the node writes in such slices; clients get the same
+  bytes. A file sent
+  with `sendfile` (a static file without TLS) is not covered by the
+  emulator, so there a client that stops reading one keeps its
+  connection open.
 - `max_unsent_bytes`: the most bytes the kernel queues for a
   connection that it has not sent yet, or `infinity` to leave it to the
   kernel. Default `65536`. A write waits while more than this is queued
-  (Linux and macOS `TCP_NOTSENT_LOWAT`; other systems ignore it). A
+  (Linux and macOS `TCP_NOTSENT_LOWAT`; other systems ignore it, and so
+  does a Unix domain socket, whose kernel buffer does not grow). A
   client that stops reading holds at most about this much (plus one
   segment) in the server's kernel instead of a send buffer the kernel
   grows to megabytes. Bytes on their way to the client do not count, so
@@ -2795,14 +2799,23 @@ base_listen_opts(Opts, Buffer) ->
         {active, false},
         {reuseaddr, true},
         {packet, raw},
-        {nodelay, true},
         {backlog, maps:get(socket_backlog, Opts, ?DEFAULT_SOCKET_BACKLOG)}
-        | kernel_recv_buffer(Opts, [{buffer, Buffer} | send_opts(Opts, OsType, OsVersion)])
+        | nodelay(
+            Opts,
+            kernel_recv_buffer(Opts, [{buffer, Buffer} | send_opts(Opts, OsType, OsVersion)])
+        )
     ],
     %% Both `gen_tcp:listen/2` and `ssl:listen/2` accept the bind
     %% options, and the TLS path builds on this list, so a loopback bind
     %% covers HTTP and HTTPS alike.
     bind_opts(Opts, Base).
+
+%% `SocketOpts` with `nodelay`, except on a Unix domain socket: it has no TCP
+%% options. Erlang's `inet` backend drops them there without a word, and the
+%% `socket` one fails the listen with `enotsup`.
+-spec nodelay(opts(), [Opt]) -> [Opt | {nodelay, true}].
+nodelay(#{ip := {local, _}}, SocketOpts) -> SocketOpts;
+nodelay(_Opts, SocketOpts) -> [{nodelay, true} | SocketOpts].
 
 %% `SocketOpts` with the `recbuf` the `kernel_recv_buffer` opt sets, when
 %% set; every accepted socket inherits it from the listen socket. The inet
@@ -2853,9 +2866,13 @@ listen_os() ->
 %% static file of a few hundred KB sat in the kernel whole for each such
 %% connection). Bytes in flight are not counted, so a client that reads at
 %% full speed is not slowed. Accepted sockets inherit both from the listen
-%% socket.
+%% socket. Both kernel options are TCP's, so on a Unix domain socket the
+%% emulator enforces `send_timeout`, whatever the system, and the kernel's
+%% own fixed socket buffer bounds what is unsent.
 -doc false.
 -spec send_opts(opts(), {atom(), atom()}, os_version()) -> [gen_tcp:option()].
+send_opts(#{ip := {local, _}} = Opts, _OsType, _OsVersion) ->
+    send_timeout_opts(send_timeout(Opts), emulator, []);
 send_opts(Opts, OsType, OsVersion) ->
     send_timeout_opts(
         send_timeout(Opts),

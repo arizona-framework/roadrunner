@@ -249,6 +249,32 @@ port_on_closed_ssl_socket_returns_error_test() ->
 %% Fake transport — message-driven test backend.
 %% =============================================================================
 
+a_send_that_timed_out_reads_as_closed_on_the_socket_backend_test() ->
+    %% Both backends close the socket when a send waited `send_timeout`, but
+    %% only `inet` says so with a message of its own. Callers that ignore the
+    %% result of a send wait for that message.
+    {ok, LSock} = gen_tcp:listen(0, [
+        {inet_backend, socket},
+        binary,
+        {active, false},
+        {send_timeout, 50},
+        {send_timeout_close, true}
+    ]),
+    {ok, Port} = inet:port(LSock),
+    {ok, Client} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}], 1000),
+    {ok, Sock} = gen_tcp:accept(LSock, 1000),
+    %% Far more than both kernel buffers hold for a client that reads nothing.
+    Data = binary:copy(~"x", 32 * 1024 * 1024),
+    ?assertEqual({error, timeout}, roadrunner_transport:send({gen_tcp, Sock}, Data)),
+    Told =
+        receive
+            {tcp_closed, Sock} -> true
+        after 0 -> false
+        end,
+    ?assert(Told),
+    ok = gen_tcp:close(Client),
+    ok = gen_tcp:close(LSock).
+
 fake_send_forwards_to_owner_test() ->
     Sock = {fake, self()},
     ok = roadrunner_transport:send(Sock, [~"hello ", ~"world"]),
