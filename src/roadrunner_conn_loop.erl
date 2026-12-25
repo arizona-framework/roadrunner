@@ -1379,23 +1379,15 @@ dispatch_phase(#loop_state{socket = Socket} = S, Req, Resolved) ->
     roadrunner_req:request(),
     roadrunner_middleware:next()
 ) -> no_return().
-run_pipeline(#loop_state{socket = Socket} = S, Handler, Req, Pipeline) ->
+run_pipeline(#loop_state{requests_served = Served} = S0, Handler, Req, Pipeline) ->
+    S = S0#loop_state{requests_served = Served + 1},
     Span = roadrunner_event:request_start(Req),
-    try Pipeline(Req) of
-        {{send, Headers, Fun}, Req2} when is_list(Headers), is_function(Fun, 1), is_map(Req2) ->
-            S2 = raise_heap_floor(S#loop_state{requests_served = S#loop_state.requests_served + 1}),
-            send_phase(S2, Handler, Req2, Headers, Fun, Span);
-        {Response0, Req2} when is_map(Req2) ->
-            S2 = raise_heap_floor(S#loop_state{requests_served = S#loop_state.requests_served + 1}),
-            %% Decide keep-alive-vs-close BEFORE the response is sent so a
-            %% server-initiated close (count ceiling) lands on the wire as
-            %% `Connection: close` — see `ensure_close_signaled/3`.
-            %% A handler-returned 1xx becomes a 500 first, so the close
-            %% signal, the response sent and telemetry all see the 500.
-            Response = ensure_close_signaled(
-                S2, Req2, roadrunner_conn:final_response(h1, Handler, Response0)
-            ),
-            case dispatch_response(S2, Handler, Req2, Response) of
+    try checked_result(S, Handler, Pipeline(Req)) of
+        {{send, Headers, Fun}, Req2} ->
+            send_phase(raise_heap_floor(S), Handler, Req2, Headers, Fun, Span);
+        {Response, Req2} ->
+            S2 = raise_heap_floor(S),
+            case respond(S2, Handler, Req2, Response) of
                 {ws_upgrade, Run, S3} ->
                     %% The 101 is out: the WebSocket session now runs in
                     %% this process until it ends and calls the close path
@@ -1411,22 +1403,142 @@ run_pipeline(#loop_state{socket = Socket} = S, Handler, Req, Pipeline) ->
                         roadrunner_conn:response_status(Response),
                         roadrunner_conn:response_kind(Response)
                     ),
-                    finishing_phase(S3, Req2, Response)
+                    finishing_phase(S3, Req2, Response);
+                {unsent, Class, Reason, Stack} ->
+                    %% The response cannot be put on the wire (a header with
+                    %% CR, LF or NUL, say), found before any of it was sent.
+                    handler_crashed(S2, Handler, Req2, Span, Class, Reason, Stack);
+                {crashed, Class, Reason, Stack, S3} ->
+                    %% Part of the response may be out, so no 500 follows:
+                    %% the connection only closes.
+                    ok = report_crash(Handler, Span, Class, Reason, Stack),
+                    exit_unread(S3, Req2)
             end
     catch
         Class:Reason:Stack ->
-            ok = roadrunner_event:request_exception(Span, Class, Reason, Stack),
-            logger:error(#{
-                msg => "roadrunner handler crashed",
-                handler => Handler,
-                class => Class,
-                reason => Reason,
-                stacktrace => Stack
-            }),
-            S9 = flush_out(S),
-            _ = roadrunner_conn:send_internal_error(Socket),
-            exit_unread(S9, Req)
+            handler_crashed(S, Handler, Req, Span, Class, Reason, Stack)
     end.
+
+%% A handler crash: `request_exception`, the crash logged, then a 500
+%% after any queued pipelined responses, and the connection closes.
+-spec handler_crashed(
+    #loop_state{},
+    module(),
+    roadrunner_req:request(),
+    roadrunner_event_handler:span(),
+    error | exit | throw,
+    term(),
+    erlang:stacktrace()
+) -> no_return().
+handler_crashed(#loop_state{socket = Socket} = S0, Handler, Req, Span, Class, Reason, Stack) ->
+    ok = report_crash(Handler, Span, Class, Reason, Stack),
+    S = flush_out(S0),
+    _ = roadrunner_conn:send_internal_error(Socket),
+    exit_unread(S, Req).
+
+-spec report_crash(
+    module(), roadrunner_event_handler:span(), error | exit | throw, term(), erlang:stacktrace()
+) -> ok.
+report_crash(Handler, Span, Class, Reason, Stack) ->
+    ok = roadrunner_event:request_exception(Span, Class, Reason, Stack),
+    logger:error(#{
+        msg => "roadrunner handler crashed",
+        handler => Handler,
+        class => Class,
+        reason => Reason,
+        stacktrace => Stack
+    }).
+
+%% Send the response. A raise on the way, such as a stream fun's or a
+%% loop's `handle_info/3` once their client is gone, is returned, so the
+%% connection still ends through its close path and gives its slots back.
+%% An exit OTP takes for a stop on purpose (`sys:terminate/2` ends a loop
+%% with one) is no crash. A buffered response raises before any of it is
+%% queued (`unsent`); the others send what was queued before them first, so
+%% it is dropped rather than sent twice.
+-spec respond(#loop_state{}, module(), roadrunner_req:request(), roadrunner_handler:response()) ->
+    #loop_state{}
+    | {ws_upgrade, roadrunner_ws_session:run(), #loop_state{}}
+    | {unsent, error | exit | throw, term(), erlang:stacktrace()}
+    | {crashed, error | exit | throw, term(), erlang:stacktrace(), #loop_state{}}.
+respond(S, Handler, Req, Response) ->
+    try
+        dispatch_response(S, Handler, Req, Response)
+    catch
+        Class:Reason:Stack when is_integer(element(1, Response)) ->
+            {unsent, Class, Reason, Stack};
+        exit:Reason when Reason =:= normal; Reason =:= shutdown -> S#loop_state{out = []};
+        exit:{shutdown, _} ->
+            S#loop_state{out = []};
+        Class:Reason:Stack ->
+            {crashed, Class, Reason, Stack, S#loop_state{out = []}}
+    end.
+
+%% What every request map holds. A handler gives back the request it was
+%% called with; the conn reads it once more after the response.
+-define(IS_REQUEST(Req),
+    (is_map_key(method, Req) andalso is_map_key(version, Req) andalso is_map_key(headers, Req))
+).
+
+%% The handler's return, its response ready to be sent. It runs under the
+%% handler's `try`, so a return of another shape is answered as a crash of
+%% the handler, before any of it is sent.
+%%
+%% Keep-alive-vs-close is decided here, BEFORE the response is sent, so a
+%% server-initiated close (count ceiling) lands on the wire as
+%% `Connection: close` — see `ensure_close_signaled/3`. A handler-returned
+%% 1xx becomes a 500 first, so the close signal, the response sent and
+%% telemetry all see the 500.
+-spec checked_result(#loop_state{}, module(), roadrunner_handler:result()) ->
+    roadrunner_handler:result().
+checked_result(_S, _Handler, {{send, Headers, Fun}, Req} = Result) when
+    is_list(Headers), is_function(Fun, 1), ?IS_REQUEST(Req)
+->
+    Result;
+checked_result(S, Handler, {Response0, Req}) when ?IS_REQUEST(Req) ->
+    Response = checked_response(roadrunner_conn:final_response(h1, Handler, Response0)),
+    {ensure_close_signaled(S, Req, Response), Req}.
+
+%% The shapes `dispatch_response/4` can send.
+-spec checked_response(roadrunner_handler:response()) -> roadrunner_handler:response().
+checked_response({Status, _, _} = Response) when is_integer(Status) ->
+    Response;
+checked_response({stream, Status, _, Fun} = Response) when
+    is_integer(Status), is_function(Fun, 1)
+->
+    Response;
+checked_response({loop, Status, _, _} = Response) when is_integer(Status) ->
+    Response;
+checked_response({sendfile, Status, _, {_, Offset, Length}} = Response) when
+    is_integer(Status), is_integer(Offset), is_integer(Length)
+->
+    Response;
+checked_response({websocket, Mod, _} = Response) when is_atom(Mod) ->
+    Response;
+checked_response({websocket, Mod, _, Opts} = Response) when is_atom(Mod), is_map(Opts) ->
+    Response.
+
+%% Run a `{send, ...}` fun. One that does not return the request, or that
+%% caught a crash of the writer, is a crash of the handler too, and what went
+%% out is unknown then, so the connection only closes.
+-spec run_sender(
+    module(),
+    roadrunner_send:sender(),
+    roadrunner_http:headers(),
+    roadrunner_req:request(),
+    roadrunner_send_writer:emit()
+) -> roadrunner_send_writer:outcome().
+run_sender(Handler, Fun, Headers, Req, Emit) ->
+    try
+        checked_outcome(roadrunner_send_writer:run(Handler, Fun, Headers, Req, Emit))
+    catch
+        Class:Reason:Stack -> {crashed, Class, Reason, Stack, open}
+    end.
+
+-spec checked_outcome(roadrunner_send_writer:outcome()) -> roadrunner_send_writer:outcome().
+checked_outcome({done, _Sent, Req} = Outcome) when ?IS_REQUEST(Req) -> Outcome;
+checked_outcome({closed, _Sent} = Outcome) -> Outcome;
+checked_outcome({crashed, _, _, _, _} = Outcome) -> Outcome.
 
 %% A `{send, Headers, Fun}` response: the fun writes the wire itself, as
 %% it runs, through `send_emit/2`; this process then finishes the
@@ -1445,7 +1557,7 @@ run_pipeline(#loop_state{socket = Socket} = S, Handler, Req, Pipeline) ->
 send_phase(S0, Handler, Req, Headers, Fun, Span) ->
     %% Queued pipelined responses go out ahead of anything the fun sends.
     #loop_state{socket = Socket} = S = flush_out(S0),
-    case roadrunner_send_writer:run(Handler, Fun, Headers, Req, send_emit(S, Handler)) of
+    case run_sender(Handler, Fun, Headers, Req, send_emit(S, Handler)) of
         {done, {websocket, _Status, {session, Upgrade, Run}}, Req2} ->
             %% The fun answered with an upgrade: run the session here, as
             %% for a returned one; `request_stop` fires when it ends.
@@ -1459,14 +1571,7 @@ send_phase(S0, Handler, Req, Headers, Fun, Span) ->
             ok = roadrunner_event:request_stop(Span, Status, Kind),
             exit_unread(S, Req);
         {crashed, Class, Reason, Stack, Sent} ->
-            ok = roadrunner_event:request_exception(Span, Class, Reason, Stack),
-            logger:error(#{
-                msg => "roadrunner handler crashed",
-                handler => Handler,
-                class => Class,
-                reason => Reason,
-                stacktrace => Stack
-            }),
+            ok = report_crash(Handler, Span, Class, Reason, Stack),
             _ = crash_answer(Sent, Socket),
             exit_unread(S, Req)
     end.
