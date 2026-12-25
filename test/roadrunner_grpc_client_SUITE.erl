@@ -69,6 +69,12 @@ module is this one) and a client-side codec (`proto` subtype) whose
     request_header_order/1,
     message_in_small_frames/1,
     size_limit_in_small_frames/1,
+    stuck_server_holds_no_deadline/1,
+    stuck_server_holds_no_close/1,
+    stuck_server_holds_no_owner_exit/1,
+    stuck_server_answers/1,
+    failed_write_ends_calls/1,
+    writer_ends_with_the_connection/1,
     deadline_timer_stops/1,
     concurrent_reads_are_busy/1,
     stream_ids_run_out/1
@@ -132,7 +138,13 @@ groups() ->
             interim_and_status_precedence,
             request_header_order,
             message_in_small_frames,
-            size_limit_in_small_frames
+            size_limit_in_small_frames,
+            stuck_server_holds_no_deadline,
+            stuck_server_holds_no_close,
+            stuck_server_holds_no_owner_exit,
+            stuck_server_answers,
+            failed_write_ends_calls,
+            writer_ends_with_the_connection
         ]},
         {misc, [], [
             options_are_checked, connect_failures, hosts, caller_death_ends_connect
@@ -545,9 +557,8 @@ codecs(Config) ->
 deadline_exceeded(Config) ->
     true = register(?WATCHER, self()),
     Conn = connect(Config),
-    %% A deadline that passes after its call ended does nothing; one too
-    %% long for milliseconds goes out in seconds.
-    {ok, Done} = roadrunner_grpc_client:stream(Conn, path(~"Echo"), #{timeout => 20}),
+    %% A deadline too long for milliseconds goes out in seconds.
+    {ok, Done} = roadrunner_grpc_client:stream(Conn, path(~"Echo"), #{timeout => 60_000}),
     ok = roadrunner_grpc_client:send(Done, ~"x"),
     ok = roadrunner_grpc_client:close_send(Done),
     {ok, ~"x"} = roadrunner_grpc_client:recv(Done),
@@ -564,7 +575,12 @@ deadline_exceeded(Config) ->
     receive
         {cancelled, _} -> ok
     end,
-    %% The first call ended before its deadline, which then did nothing.
+    %% The first call ended but was not read to its end: a deadline that
+    %% passes then, played here by its timer's message, does nothing.
+    Pid = conn_pid(Conn),
+    ok = until(fun() -> ended(Pid) end),
+    [#stream{cfg = #call_cfg{ref = Ref, timer = Timer}}] = streams(Pid),
+    Pid ! {timeout, Timer, {deadline, Ref}},
     {eof, []} = roadrunner_grpc_client:recv(Done).
 
 cancel(Config) ->
@@ -1734,6 +1750,239 @@ in_bytes(Bytes, P0) ->
         ])
     ),
     closed = drain(headers(P2, Id, [{~"grpc-status", ~"0"}], 1)).
+
+%% =============================================================================
+%% A server that stops reading
+%% =============================================================================
+
+%% A call's `timeout` holds while a server takes none of what the client
+%% writes, for the call whose message is being written and for the calls
+%% behind it, over TCP and TLS.
+stuck_server_holds_no_deadline(_Config) ->
+    lists:foreach(
+        fun(Transport) ->
+            {Conn, Server} = stuck(Transport),
+            {ok, Filler} = roadrunner_grpc_client:stream(Conn, ~"/t/Hang"),
+            {ok, S} = roadrunner_grpc_client:stream(Conn, ~"/t/Hang", #{timeout => 500}),
+            ok = fill(Conn, Filler),
+            Send = async(fun() -> roadrunner_grpc_client:send(S, big()) end),
+            ?assertEqual({error, closed}, answer(Send)),
+            Exceeded = {error, {grpc, deadline_exceeded, ~"deadline exceeded", []}},
+            ?assertEqual(Exceeded, answer(async(fun() -> roadrunner_grpc_client:recv(S) end))),
+            Behind = async(fun() ->
+                roadrunner_grpc_client:unary(Conn, ~"/t/Hang", ~"", #{timeout => 50})
+            end),
+            ?assertEqual(Exceeded, answer(Behind)),
+            %% The calls that ended wait for nothing any more.
+            #state{queue = Queue, held = Held} = sys:get_state(conn_pid(Conn)),
+            ?assert(queue:is_empty(Queue)),
+            ?assertEqual(#{}, Held),
+            ok = close_stuck(Conn, Server)
+        end,
+        [gen_tcp, ssl]
+    ).
+
+%% `cancel/1` and `close/1` work meanwhile, and every caller on the
+%% connection gets its error: the one whose message is being written, one
+%% whose message waits for that, and one that reads.
+stuck_server_holds_no_close(_Config) ->
+    {Conn, Server} = stuck(gen_tcp),
+    Pid = conn_pid(Conn),
+    {ok, S1} = roadrunner_grpc_client:stream(Conn, ~"/t/Hang"),
+    {ok, S2} = roadrunner_grpc_client:stream(Conn, ~"/t/Hang"),
+    {ok, S3} = roadrunner_grpc_client:stream(Conn, ~"/t/Hang"),
+    ok = fill(Conn, S3),
+    Writing = async(fun() -> roadrunner_grpc_client:send(S1, big()) end),
+    ok = until(fun() -> writing(Pid, S1) end),
+    Waiting = async(fun() -> roadrunner_grpc_client:send(S2, ~"x") end),
+    ok = until(fun() -> sending(Pid) end),
+    Cancelled = async(fun() -> roadrunner_grpc_client:send(S3, ~"x") end),
+    Reading = async(fun() -> roadrunner_grpc_client:recv(S2) end),
+    ok = until(fun() -> reading(Pid) end),
+    ok = answer(async(fun() -> roadrunner_grpc_client:cancel(S3) end)),
+    ?assertEqual({error, closed}, answer(Cancelled)),
+    ok = close_stuck(Conn, Server),
+    ?assertEqual({error, closed}, answer(Writing)),
+    ?assertEqual({error, closed}, answer(Waiting)),
+    ?assertEqual({error, closed}, answer(Reading)).
+
+%% The connection closes when its owner exits, stuck or not.
+stuck_server_holds_no_owner_exit(_Config) ->
+    Self = self(),
+    {Owner, OwnerMon} = spawn_monitor(fun() ->
+        Self ! {stuck, stuck(gen_tcp)},
+        receive
+            stop -> ok
+        end
+    end),
+    {Conn, Server} =
+        receive
+            {stuck, Stuck} -> Stuck
+        end,
+    Pid = conn_pid(Conn),
+    Mon = monitor(process, Pid),
+    {ok, S} = roadrunner_grpc_client:stream(Conn, ~"/t/Hang"),
+    ok = fill(Conn, S),
+    Send = async(fun() -> roadrunner_grpc_client:send(S, big()) end),
+    ok = until(fun() -> writing(Pid, S) end),
+    Owner ! stop,
+    receive
+        {'DOWN', OwnerMon, process, Owner, normal} -> ok
+    end,
+    ?assertEqual({error, closed}, answer(Send)),
+    ok = gone(Mon),
+    ok = server_sees_close(Server).
+
+%% What a server that takes nothing still sends is read: its end of a call
+%% ends it, and the `send/2` whose message is being written returns.
+stuck_server_answers(_Config) ->
+    {Conn, Server} = stuck(gen_tcp),
+    Pid = conn_pid(Conn),
+    {ok, S} = roadrunner_grpc_client:stream(Conn, ~"/t/Hang"),
+    ok = fill(Conn, S),
+    Send = async(fun() -> roadrunner_grpc_client:send(S, big()) end),
+    ok = until(fun() -> writing(Pid, S) end),
+    Server ! {send, {rst_stream, 1, cancel}},
+    ?assertEqual(
+        {error, {reset, cancel}}, answer(async(fun() -> roadrunner_grpc_client:recv(S) end))
+    ),
+    ?assertEqual(ok, answer(Send)),
+    ok = close_stuck(Conn, Server).
+
+%% A write that fails is the end of the connection, also when nothing else
+%% says so: the socket is closed here behind the client's back.
+failed_write_ends_calls(_Config) ->
+    Port = fake(fun drain/1),
+    {ok, Conn} = roadrunner_grpc_client:connect({127, 0, 0, 1}, Port, #{}),
+    Pid = conn_pid(Conn),
+    ok = until(fun() -> idle(Pid) end),
+    #state{socket = {gen_tcp, Socket}} = sys:get_state(Pid),
+    ok = gen_tcp:close(Socket),
+    {ok, S} = roadrunner_grpc_client:stream(Conn, ~"/t/Hang"),
+    ?assertEqual({error, closed}, answer(async(fun() -> roadrunner_grpc_client:recv(S) end))),
+    ?assertEqual({error, closed}, roadrunner_grpc_client:stream(Conn, ~"/t/Hang")).
+
+%% The process that writes for a connection ends with it, however the
+%% connection ends.
+writer_ends_with_the_connection(_Config) ->
+    Port = fake(fun drain/1),
+    {ok, Conn} = roadrunner_grpc_client:connect({127, 0, 0, 1}, Port, #{}),
+    #state{writer = Writer} = sys:get_state(conn_pid(Conn)),
+    Mon = monitor(process, Writer),
+    ok = sys:terminate(conn_pid(Conn), normal),
+    ok = gone(Mon).
+
+%% More than the socket buffers between the client and a server hold.
+big() ->
+    binary:copy(~"x", 16_000_000).
+
+%% Fill the socket with a message on `S`, once every call is out. The
+%% socket's driver takes all of it and the `send/2` returns; the next write
+%% is the one the server holds up.
+fill(Conn, S) ->
+    ok = until(fun() ->
+        #state{writing = Writing, queue = Queue} = sys:get_state(conn_pid(Conn)),
+        not Writing andalso queue:is_empty(Queue)
+    end),
+    answer(async(fun() -> roadrunner_grpc_client:send(S, big()) end)).
+
+%% A connection to a server that lets the client send all it wants and
+%% reads nothing after the preface, until it is told to.
+stuck(Transport) ->
+    {ok, _} = application:ensure_all_started(ssl),
+    TlsOpts = [{alpn_preferred_protocols, [~"h2"]} | roadrunner_test_certs:server_opts()],
+    {ListenOpts, ClientOpts} =
+        case Transport of
+            gen_tcp -> {[], #{}};
+            ssl -> {TlsOpts, #{tls => [{verify, verify_none}]}}
+        end,
+    {ok, Listen} = Transport:listen(0, [binary, {active, false}, {recbuf, 65_536} | ListenOpts]),
+    {ok, {_, Port}} =
+        case Transport of
+            gen_tcp -> inet:sockname(Listen);
+            ssl -> ssl:sockname(Listen)
+        end,
+    Server = spawn(fun() ->
+        {ok, Accepted} =
+            case Transport of
+                gen_tcp -> gen_tcp:accept(Listen);
+                ssl -> ssl:transport_accept(Listen)
+            end,
+        {ok, Sock} =
+            case Transport of
+                gen_tcp -> {ok, Accepted};
+                ssl -> ssl:handshake(Accepted)
+            end,
+        {ok, ?PREFACE} = Transport:recv(Sock, 24),
+        ok = Transport:send(Sock, [
+            roadrunner_http2_frame:encode({settings, 0, [{4, ?MAX_WINDOW}]}),
+            roadrunner_http2_frame:encode({window_update, 0, ?MAX_WINDOW - ?DEFAULT_WINDOW})
+        ]),
+        stuck_server(Transport, Sock)
+    end),
+    {ok, Conn} = roadrunner_grpc_client:connect({127, 0, 0, 1}, Port, ClientOpts),
+    Pid = conn_pid(Conn),
+    ok = until(fun() -> (sys:get_state(Pid))#state.send_window =:= ?MAX_WINDOW end),
+    {Conn, Server}.
+
+stuck_server(Transport, Sock) ->
+    receive
+        {send, Frame} ->
+            ok = Transport:send(Sock, roadrunner_http2_frame:encode(Frame)),
+            stuck_server(Transport, Sock);
+        {read, From} ->
+            ok = read_to_close(Transport, Sock),
+            From ! {self(), closed}
+    end.
+
+read_to_close(Transport, Sock) ->
+    case Transport:recv(Sock, 0) of
+        {ok, _} -> read_to_close(Transport, Sock);
+        {error, _} -> ok
+    end.
+
+%% Close a stuck connection: `close/1` returns, the connection process ends
+%% and its socket closes, all before the server reads again.
+close_stuck(Conn, Server) ->
+    Mon = monitor(process, conn_pid(Conn)),
+    ok = answer(async(fun() -> roadrunner_grpc_client:close(Conn) end)),
+    ok = gone(Mon),
+    server_sees_close(Server).
+
+server_sees_close(Server) ->
+    Server ! {read, self()},
+    receive
+        {Server, closed} -> ok
+    end.
+
+gone(Mon) ->
+    receive
+        {'DOWN', Mon, process, _, normal} -> ok
+    after 30_000 -> ct:fail(still_running)
+    end.
+
+%% Whether the writer is at the message of a `send/2` on `S`.
+writing(Pid, S) ->
+    #state{writing = Writing, sent = Sent} = sys:get_state(Pid),
+    Writing andalso lists:keymember(element(3, S), 1, Sent).
+
+%% Whether the writer has nothing to do.
+idle(Pid) ->
+    not (sys:get_state(Pid))#state.writing.
+
+%% Run a client call in a process of its own, and wait for its answer: one
+%% that never comes fails the case here.
+async(Fun) ->
+    Self = self(),
+    Ref = make_ref(),
+    _ = spawn_link(fun() -> Self ! {Ref, Fun()} end),
+    Ref.
+
+answer(Ref) ->
+    receive
+        {Ref, Answer} -> Answer
+    after 10_000 -> ct:fail(no_answer)
+    end.
 
 %% A call that ends stops its deadline's timer; a deadline that fires after
 %% its call ended is dropped.
