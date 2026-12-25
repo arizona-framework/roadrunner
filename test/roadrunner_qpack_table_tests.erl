@@ -102,3 +102,24 @@ increments_and_acknowledgments_test() ->
     ?assertMatch({1, _}, ?T:take_increment(Acked)),
     %% An acknowledgment below what the encoder knows changes nothing.
     ?assertMatch({2, _}, ?T:take_increment(?T:acknowledge(1, Three))).
+
+%% RFC 9204 §4.3.4: a duplicate is a new entry with the old one's name and
+%% value, which the two share rather than each holding a copy.
+duplicate_shares_the_entry_test() ->
+    Value = binary:copy(~"v", 1000),
+    Table = insert(~"b", ~"2", insert(~"a", Value, table(4096))),
+    {ok, Twice} = ?T:duplicate(1, Table),
+    ?assertEqual(3, ?T:insert_count(Twice)),
+    {ok, {~"a", Old}} = ?T:relative(2, Twice),
+    {ok, {~"a", New}} = ?T:relative(0, Twice),
+    ?assertEqual(Value, New),
+    ?assert(erts_debug:same(Old, New)),
+    ?assertEqual(error, ?T:duplicate(3, Twice)).
+
+%% A duplicate evicts like any insert, the entry it duplicates included.
+duplicate_evicts_test() ->
+    Table = insert(~"a", ~"1", table(34)),
+    {ok, Again} = ?T:duplicate(0, Table),
+    ?assertEqual({ok, {~"a", ~"1"}}, ?T:relative(0, Again)),
+    ?assertEqual(error, ?T:relative(1, Again)),
+    ?assertEqual(2, ?T:insert_count(Again)).

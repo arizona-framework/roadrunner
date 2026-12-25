@@ -18,7 +18,7 @@
 %% `roadrunner_qpack`'s, which calls in here for the table state.
 
 -export([new/1]).
--export([set_capacity/2, insert/3, relative/2, absolute/2]).
+-export([set_capacity/2, insert/3, duplicate/2, relative/2, absolute/2]).
 -export([insert_count/1, max_capacity/1, capacity/1, max_entries/1]).
 -export([acknowledge/2, take_increment/1]).
 
@@ -71,16 +71,34 @@ insert(Name, Value, #qpack_table{capacity = Capacity} = Table) ->
         true ->
             {error, entry_too_large};
         false ->
-            #qpack_table{entries = Entries, count = Count, size = Size, inserted = Inserted} =
-                Evicted = evict_to(Capacity - EntrySize, Table),
-            Entry = {binary:copy(Name), binary:copy(Value)},
-            {ok, Evicted#qpack_table{
-                entries = erlang:insert_element(1, Entries, Entry),
-                count = Count + 1,
-                size = Size + EntrySize,
-                inserted = Inserted + 1
-            }}
+            {ok, add({binary:copy(Name), binary:copy(Value)}, EntrySize, Table)}
     end.
+
+%% Duplicate (§4.3.4): add the entry with relative index `Index` again. Its
+%% name and value are the table's own already, so both entries share them,
+%% and a one-byte instruction copies no more than the table's tuple.
+-doc false.
+-spec duplicate(non_neg_integer(), t()) -> {ok, t()} | error.
+duplicate(Index, Table) ->
+    case relative(Index, Table) of
+        {ok, {Name, Value} = Entry} ->
+            {ok, add(Entry, byte_size(Name) + byte_size(Value) + 32, Table)};
+        error ->
+            error
+    end.
+
+%% Add an entry of `EntrySize`, at most the capacity, as the newest, evicting
+%% the oldest ones until it fits.
+-spec add({binary(), binary()}, pos_integer(), t()) -> t().
+add(Entry, EntrySize, #qpack_table{capacity = Capacity} = Table) ->
+    #qpack_table{entries = Entries, count = Count, size = Size, inserted = Inserted} =
+        Evicted = evict_to(Capacity - EntrySize, Table),
+    Evicted#qpack_table{
+        entries = erlang:insert_element(1, Entries, Entry),
+        count = Count + 1,
+        size = Size + EntrySize,
+        inserted = Inserted + 1
+    }.
 
 %% The entry an encoder instruction names by relative index (§3.2.5): 0 is
 %% the newest entry.

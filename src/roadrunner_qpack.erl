@@ -568,8 +568,8 @@ encoder_instruction(<<2#000:3, Index:5, Rest/binary>>, Table) ->
     %% 000xxxxx: Duplicate (§4.3.4) the entry at a relative index.
     maybe
         {ok, Relative, After} ?= stream_integer(Index, 16#1F, Rest),
-        {ok, {Name, Value}} ?= relative_entry(Relative, Table),
-        insert_entry(Name, Value, Table, After)
+        {ok, Table1} ?= duplicate_entry(Relative, Table),
+        {ok, Table1, After}
     end;
 encoder_instruction(<<>>, _Table) ->
     more.
@@ -591,6 +591,14 @@ insert_name(0, Index, Table) ->
     {ok, header()} | {error, instruction_error()}.
 relative_entry(Index, Table) ->
     case roadrunner_qpack_table:relative(Index, Table) of
+        {ok, _} = Ok -> Ok;
+        error -> {error, {qpack, invalid_dynamic_index, Index}}
+    end.
+
+-spec duplicate_entry(non_neg_integer(), roadrunner_qpack_table:t()) ->
+    {ok, roadrunner_qpack_table:t()} | {error, instruction_error()}.
+duplicate_entry(Index, Table) ->
+    case roadrunner_qpack_table:duplicate(Index, Table) of
         {ok, _} = Ok -> Ok;
         error -> {error, {qpack, invalid_dynamic_index, Index}}
     end.
