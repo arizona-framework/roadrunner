@@ -145,6 +145,10 @@
 %% enough for the client to migrate and probe a path more, while every one is
 %% a routing row in the listener's registry.
 -define(ACTIVE_CID_LIMIT, 4).
+%% The RETIRE_CONNECTION_ID frames a client may have waiting to be sent for
+%% the first time (RFC 9000 §5.1.2: an endpoint SHOULD limit them, to no
+%% fewer than twice its active_connection_id_limit, which is 2 here).
+-define(UNSENT_RETIRE_LIMIT, 16).
 %% RFC 9000 §8.2.1 / §8.2.2: a datagram carrying PATH_CHALLENGE or
 %% PATH_RESPONSE is expanded to the smallest allowed maximum datagram size.
 -define(MIN_PATH_DATAGRAM, 1200).
@@ -280,6 +284,11 @@
     %% The sequence number the next issued connection id takes (§5.1.1: each
     %% one increases by 1).
     next_cid_seq = 1 :: pos_integer(),
+    %% The NEW_CONNECTION_ID and RETIRE_CONNECTION_ID frames not sent for the
+    %% first time yet, newest first. The client cannot know of an id in one,
+    %% and what one draws from us stays bounded (`retire_cid/2`,
+    %% `excess_retires/1`), however long our packets are held back.
+    unsent_cid_frames = [] :: [roadrunner_quic_frame:frame()],
     %% The client's connection ids we may address (RFC 9000 §5.1.2), by
     %% sequence number: its handshake Source Connection ID is 0, the rest came
     %% in NEW_CONNECTION_ID frames. `peer_cid_seq` is the one `peer_scid`
@@ -1880,10 +1889,34 @@ issue_cid(#state{cfg = #quic_cfg{reset_key = Key}, cids = Cids, next_cid_seq = S
     State1 = queue_effect(
         {register_cid, CID}, State#state{cids = Cids#{Seq => CID}, next_cid_seq = Seq + 1}
     ),
-    queue_frame(application, {new_connection_id, Seq, 0, CID, Token}, State1).
+    queue_cid_frame({new_connection_id, Seq, 0, CID, Token}, State1).
+
+%% Queue a connection-id frame, noted as unsent until a packet takes it.
+-spec queue_cid_frame(roadrunner_quic_frame:frame(), t()) -> t().
+queue_cid_frame(Frame, #state{unsent_cid_frames = Unsent} = State) ->
+    queue_frame(application, Frame, State#state{unsent_cid_frames = [Frame | Unsent]}).
+
+%% Ask the client to retire its id numbered `Seq`, unless that is already
+%% waiting to be asked.
+-spec queue_retire(non_neg_integer(), t()) -> t().
+queue_retire(Seq, #state{unsent_cid_frames = Unsent} = State) ->
+    Frame = {retire_connection_id, Seq},
+    case lists:member(Frame, Unsent) of
+        true -> State;
+        false -> queue_cid_frame(Frame, State)
+    end.
+
+%% Whether the client made us retire more ids than we may wait to tell it of
+%% (RFC 9000 §5.1.2), as one that keeps replacing its ids while it takes in
+%% nothing of ours would.
+-spec excess_retires(t()) -> boolean().
+excess_retires(#state{unsent_cid_frames = Unsent}) ->
+    length([Seq || {retire_connection_id, Seq} <- Unsent]) > ?UNSENT_RETIRE_LIMIT.
 
 %% The client retires one of our connection ids (RFC 9000 §19.16). A
-%% sequence number we never issued is a PROTOCOL_VIOLATION (a MUST). So is
+%% sequence number we never sent it is a PROTOCOL_VIOLATION (a MUST), one
+%% whose NEW_CONNECTION_ID still waits to go out included: retiring those
+%% would draw a new one each time, all of them held here. So is
 %% retiring the id the datagram itself was sent to, which the client MUST
 %% NOT do; §19.16 lets us treat it as one, and we do, since a client that
 %% retires the id it is using is left addressing an id it gave up. An id
@@ -1897,9 +1930,16 @@ retire_cid(Seq, #state{cids = Cids, rx_dcid = RxDCID} = State) ->
         #{Seq := RxDCID} ->
             connection_fatal(application, protocol_violation, State);
         #{Seq := CID} ->
-            issue_cids(
-                queue_effect({unregister_cid, CID}, State#state{cids = maps:remove(Seq, Cids)})
-            );
+            case lists:keymember(CID, 4, State#state.unsent_cid_frames) of
+                true ->
+                    connection_fatal(application, protocol_violation, State);
+                false ->
+                    issue_cids(
+                        queue_effect(
+                            {unregister_cid, CID}, State#state{cids = maps:remove(Seq, Cids)}
+                        )
+                    )
+            end;
         #{} ->
             State
     end.
@@ -1916,7 +1956,8 @@ retire_cid(Seq, #state{cids = Cids, rx_dcid = RxDCID} = State) ->
 %% its stateless reset token routed here (§10.3.1), and then the ids below
 %% its Retire Prior To are retired (§5.1.2). More active ids than we
 %% advertised in active_connection_id_limit is a CONNECTION_ID_LIMIT_ERROR
-%% (§5.1.1 MUST).
+%% (§5.1.1 MUST), and so is making us retire more than ?UNSENT_RETIRE_LIMIT
+%% ids before we can tell the client of the first (§5.1.2 MAY).
 -spec new_peer_cid(non_neg_integer(), non_neg_integer(), binary(), <<_:128>>, t()) -> t().
 new_peer_cid(_Seq, _Prior, _CID, _Token, #state{peer_scid = <<>>} = State) ->
     connection_fatal(application, protocol_violation, State);
@@ -1933,7 +1974,11 @@ new_peer_cid(
         #{Seq := _Other} ->
             connection_fatal(application, protocol_violation, State);
         #{} when Seq < Retired ->
-            queue_frame(application, {retire_connection_id, Seq}, State);
+            State1 = queue_retire(Seq, State),
+            case excess_retires(State1) of
+                true -> connection_fatal(application, connection_id_limit_error, State1);
+                false -> State1
+            end;
         #{} ->
             case lists:member(Seq, Dropped) of
                 true -> State;
@@ -1954,7 +1999,10 @@ add_peer_cid(
         Limit when map_size(Active) > Limit ->
             connection_fatal(application, connection_id_limit_error, State1);
         _Limit ->
-            State1
+            case excess_retires(State1) of
+                true -> connection_fatal(application, connection_id_limit_error, State1);
+                false -> State1
+            end
     end.
 
 %% Honour an increased Retire Prior To (RFC 9000 §5.1.2): stop using every
@@ -1987,7 +2035,7 @@ retire_prior(
     ),
     State1 = lists:foldl(
         fun(Seq, S) ->
-            queue_frame(application, {retire_connection_id, Seq}, forget_reset_token(Seq, S))
+            queue_retire(Seq, forget_reset_token(Seq, S))
         end,
         State#state{
             peer_cids = Kept,
@@ -2043,9 +2091,8 @@ release_peer_cid(Seq, #state{peer_cids = PeerCids, peer_cids_retired = Dropped} 
         true ->
             State;
         false ->
-            queue_frame(
-                application,
-                {retire_connection_id, Seq},
+            queue_retire(
+                Seq,
                 forget_reset_token(Seq, State#state{
                     peer_cids = maps:remove(Seq, PeerCids), peer_cids_retired = [Seq | Dropped]
                 })
@@ -3607,11 +3654,23 @@ build_level(Level, Now, State) ->
                     frames_size(AckFrames),
             {Frames, Rest} = fit_frames(Pending, Room),
             build_entry(
-                Level, prepend_ack(AckFrames, Frames), Space#space{ack = Ack, pending = Rest}, State
+                Level,
+                prepend_ack(AckFrames, Frames),
+                Space#space{ack = Ack, pending = Rest},
+                cid_frames_sent(Frames, State)
             );
         [] ->
             build_data(Level, AckFrames, ack_due(Level, Now, Space), Space#space{ack = Ack}, State)
     end.
+
+%% The connection-id frames among `Frames` go out for the first time. The
+%% state of a packet that is held back after all is dropped with it, so they
+%% stay unsent then.
+-spec cid_frames_sent([roadrunner_quic_frame:frame()], t()) -> t().
+cid_frames_sent(_Frames, #state{unsent_cid_frames = []} = State) ->
+    State;
+cid_frames_sent(Frames, #state{unsent_cid_frames = Unsent} = State) ->
+    State#state{unsent_cid_frames = [Frame || Frame <- Unsent, not lists:member(Frame, Frames)]}.
 
 %% Take frames in order while they fit `Room` bytes. A STREAM or CRYPTO frame
 %% that does not fit is split at a byte offset so the packet fills up, the

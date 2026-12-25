@@ -769,6 +769,40 @@ retire_issued_connection_id_test() ->
     ?assertEqual([], registers(Effects2)),
     ?assertEqual([], new_cids(Effects2, ServerApSecret)).
 
+retire_unsent_connection_id_closes_test() ->
+    %% RFC 9000 §19.16: retiring a sequence number never sent to the client is
+    %% a PROTOCOL_VIOLATION, one issued but still waiting to go out included,
+    %% here the replacement for the id retired in the same packet.
+    {State, ClientApSecret, _ServerApSecret} = connect_owned(),
+    Retire = app_datagram(
+        [{retire_connection_id, 1}, {retire_connection_id, 2}], 0, ClientApSecret
+    ),
+    {State1, Effects} = ?M:handle_datagram(?NOW, ?PEER, Retire, State),
+    ?assertEqual(draining, ?M:phase(State1)),
+    ?assertEqual([{emit, self(), {closed, {local, protocol_violation}}}], emits(Effects)).
+
+connection_id_held_back_by_the_window_stays_unsent_test() ->
+    %% The replacement is unsent as long as the congestion window holds its
+    %% packet back, and can be retired once it went out.
+    {State0, ClientApSecret, ServerApSecret} = connect_owned(),
+    Payload = binary:copy(~"x", 100000),
+    {State, Sent} = ?M:handle_send(self(), make_ref(), 0, Payload, false, ?NOW, State0),
+    Retire = fun(Seq, PN, S) ->
+        Datagram = app_datagram([{retire_connection_id, Seq}], PN, ClientApSecret),
+        ?M:handle_datagram(?NOW, ?PEER, Datagram, S)
+    end,
+    {Held, Effects} = Retire(1, 0, State),
+    ?assertEqual([], new_cids(Effects, ServerApSecret)),
+    {Early, _} = Retire(2, 1, Held),
+    ?assertEqual(draining, ?M:phase(Early)),
+
+    Largest = largest_app_pn(Sent, ServerApSecret),
+    Ack = app_datagram([{ack, Largest, 0, Largest, [], undefined}], 1, ClientApSecret),
+    {Out, Released} = ?M:handle_datagram(?NOW, ?PEER, Ack, Held),
+    ?assertMatch([{new_connection_id, 2, 0, _, _}], new_cids(Released, ServerApSecret)),
+    {Later, _} = Retire(2, 2, Out),
+    ?assertEqual(connected, ?M:phase(Later)).
+
 retire_handshake_connection_id_test() ->
     %% The handshake's id (sequence number 0) can be retired too, from a
     %% packet sent to another of the server's ids.
@@ -935,6 +969,30 @@ client_connection_id_errors_test_() ->
             )
         )
     ].
+
+client_ids_retired_up_to_a_limit_test() ->
+    %% RFC 9000 §5.1.2: the client may make us retire ids faster than we can
+    %% tell it so, up to a limit: 16 waiting here, whether each id replaces
+    %% the last or comes below the largest Retire Prior To.
+    Replacing = [{new_connection_id, S, S, <<(100 + S):64>>, <<S:128>>} || S <- lists:seq(1, 17)],
+    assert_client_cids_retired(lists:seq(0, 15), lists:sublist(Replacing, 16)),
+    assert_client_cids_close(Replacing, connection_id_limit_error),
+
+    Newest = {new_connection_id, 90, 90, <<190:64>>, <<90:128>>},
+    Late = [{new_connection_id, S, 0, <<(100 + S):64>>, <<S:128>>} || S <- lists:seq(1, 16)],
+    assert_client_cids_retired(lists:seq(0, 15), [Newest | lists:sublist(Late, 15)]),
+    assert_client_cids_close([Newest | Late], connection_id_limit_error),
+    %% A repeated frame asks for nothing more while the first answer waits.
+    assert_client_cids_retired([0, 1], [Newest | lists:duplicate(20, hd(Late))]).
+
+assert_client_cids_retired(Seqs, Frames) ->
+    {State, ClientApSecret, ServerApSecret} = connect_owned(),
+    {State1, Effects} = ?M:handle_datagram(
+        ?NOW, ?PEER, app_datagram(Frames, 0, ClientApSecret), State
+    ),
+    ?assertEqual(connected, ?M:phase(State1)),
+    Retired = [Seq || {retire_connection_id, Seq} <- sent_app_frames(Effects, ServerApSecret)],
+    ?assertEqual(Seqs, lists:sort(Retired)).
 
 assert_client_cids_close(Frames, Reason) ->
     {State, ApSecret} = connected_with_owner(),
