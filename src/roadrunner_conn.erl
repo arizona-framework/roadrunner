@@ -292,8 +292,15 @@ register_for_drain(_Pid, #proto_opts{drain_table = undefined}) ->
 register_for_drain(Pid, #proto_opts{drain_table = Table, slot_cell = Cell}) ->
     %% The row carries the conn's in-flight cell, so the listener's reaper
     %% can reclaim the slots of a conn that died without its exit path.
-    true = ets:insert(Table, {Pid, Cell}),
-    ok.
+    try ets:insert(Table, {Pid, Cell}) of
+        true -> ok
+    catch
+        error:badarg ->
+            %% The listener ended, and the registry with it, while an acceptor
+            %% still had this connection in hand. Nobody else would tell it.
+            Pid ! {roadrunner_drain, erlang:monotonic_time(millisecond)},
+            ok
+    end.
 
 -doc """
 Remove the calling process from its listener's drain registry, paired

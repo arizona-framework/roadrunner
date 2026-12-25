@@ -1,8 +1,9 @@
 -module(roadrunner_drain_registry_SUITE).
 -moduledoc """
-What `roadrunner_listener:drain/2` does to a process added with
-`roadrunner_listener:register_for_drain/2`: it is told, killed if it is
-still alive at the deadline, and never waited on.
+Who `roadrunner_listener:drain/2` tells. A process added with
+`roadrunner_listener:register_for_drain/2` is told, killed if it is still
+alive at the deadline, and never waited on. A connection that an acceptor
+had in hand as the drain began is told like the others.
 """.
 
 -behaviour(ct_suite).
@@ -13,7 +14,16 @@ still alive at the deadline, and never waited on.
 -export([suite/0, all/0, init_per_suite/1, end_per_suite/1]).
 -export([
     registered_process_is_killed_at_the_deadline/1,
-    registered_process_outlives_a_drain_that_ends_early/1
+    registered_process_outlives_a_drain_that_ends_early/1,
+    a_drain_waits_for_its_acceptors/1,
+    a_drain_without_time_waits_for_them_too/1,
+    a_stop_waits_for_its_acceptors/1,
+    a_stop_during_a_drain_waits_for_them_too/1,
+    a_connection_without_a_registry_is_told_to_end/1,
+    an_acceptor_that_dies_in_a_drain_does_no_harm/1,
+    a_stuck_acceptor_holds_no_drain_up/1,
+    a_stuck_acceptor_holds_no_stop_up/1,
+    a_listen_socket_closed_from_outside_ends_the_listener/1
 ]).
 
 suite() ->
@@ -22,7 +32,16 @@ suite() ->
 all() ->
     [
         registered_process_is_killed_at_the_deadline,
-        registered_process_outlives_a_drain_that_ends_early
+        registered_process_outlives_a_drain_that_ends_early,
+        a_drain_waits_for_its_acceptors,
+        a_drain_without_time_waits_for_them_too,
+        a_stop_waits_for_its_acceptors,
+        a_stop_during_a_drain_waits_for_them_too,
+        a_connection_without_a_registry_is_told_to_end,
+        an_acceptor_that_dies_in_a_drain_does_no_harm,
+        a_stuck_acceptor_holds_no_drain_up,
+        a_stuck_acceptor_holds_no_stop_up,
+        a_listen_socket_closed_from_outside_ends_the_listener
     ].
 
 init_per_suite(Config) ->
@@ -72,7 +91,187 @@ registered_process_outlives_a_drain_that_ends_early(_Config) ->
         {'DOWN', Mon, process, Pid, Reason} -> ?assertEqual(normal, Reason)
     end.
 
+a_drain_waits_for_its_acceptors(_Config) ->
+    %% An acceptor can have a connection in hand when the listen socket
+    %% closes, and registers it only after that. So the listener tells the
+    %% connections once its acceptors have ended, and answers calls until
+    %% then.
+    with_held_acceptor(drain_registry_wait, fun(Name, Listener, Acceptor) ->
+        Drain = in_background(fun() -> roadrunner_listener:drain(Name, 5000) end),
+        ok = draining(Name),
+        Acceptor ! go,
+        ?assertEqual(acceptor_ended, first_of(Listener, Acceptor)),
+        ?assertEqual({ok, drained}, result(Drain))
+    end).
+
+a_drain_without_time_waits_for_them_too(_Config) ->
+    %% Or the listener would end with a connection still in hand, which then
+    %% nobody tells.
+    with_held_acceptor(drain_registry_zero, fun(Name, Listener, Acceptor) ->
+        Drain = in_background(fun() -> roadrunner_listener:drain(Name, 0) end),
+        ok = draining(Name),
+        %% The timer of a drain that did not wait would have run out by now.
+        receive
+            {trace, Listener, send, {roadrunner_drain, _}, _Conn} -> error(told_too_early)
+        after 100 -> ok
+        end,
+        Acceptor ! go,
+        ?assertEqual(acceptor_ended, first_of(Listener, Acceptor)),
+        ?assertMatch({_, _}, result(Drain))
+    end).
+
+a_stop_during_a_drain_waits_for_them_too(_Config) ->
+    process_flag(trap_exit, true),
+    with_held_acceptor(drain_registry_both, fun(Name, Listener, Acceptor) ->
+        {_Drainer, _Mon} = in_background(fun() -> roadrunner_listener:drain(Name, 5000) end),
+        ok = draining(Name),
+        Stop = in_background(fun() -> roadrunner_listener:stop(Name) end),
+        receive
+            {trace, Listener, 'receive', {system, _From, {terminate, _Reason}}} -> ok
+        end,
+        Acceptor ! go,
+        ?assertEqual(acceptor_ended, first_of(Listener, Acceptor)),
+        ?assertEqual(ok, result(Stop))
+    end).
+
+a_connection_without_a_registry_is_told_to_end(_Config) ->
+    %% An acceptor can be so late that the listener is gone, and its registry
+    %% with it, when it starts the connection it had in hand.
+    Table = ets:new(?MODULE, [public]),
+    Opts = roadrunner_test_proto_opts:new(#{drain_table => Table, graceful_drain => true}),
+    ok = roadrunner_conn:register_for_drain(self(), Opts),
+    ?assertMatch([{Pid, _}] when Pid =:= self(), ets:tab2list(Table)),
+    true = ets:delete(Table),
+    ok = roadrunner_conn:register_for_drain(self(), Opts),
+    Told =
+        receive
+            {roadrunner_drain, _Deadline} -> true
+        after 0 -> false
+        end,
+    ?assert(Told).
+
+a_stop_waits_for_its_acceptors(_Config) ->
+    with_held_acceptor(drain_registry_stop, fun(Name, Listener, Acceptor) ->
+        Stop = in_background(fun() -> roadrunner_listener:stop(Name) end),
+        receive
+            {trace, Listener, 'receive', {system, _From, {terminate, _Reason}}} -> ok
+        end,
+        Acceptor ! go,
+        ?assertEqual(acceptor_ended, first_of(Listener, Acceptor)),
+        ?assertEqual(ok, result(Stop))
+    end).
+
+an_acceptor_that_dies_in_a_drain_does_no_harm(_Config) ->
+    %% It was to end anyway. Taking the listener down with it would end the
+    %% connections the drain still waits for.
+    with_held_acceptor(drain_registry_dies, fun(Name, Listener, Acceptor) ->
+        Drain = in_background(fun() -> roadrunner_listener:drain(Name, 5000) end),
+        ok = draining(Name),
+        true = exit(Acceptor, kill),
+        ?assertEqual(acceptor_ended, first_of(Listener, Acceptor)),
+        ?assertEqual({ok, drained}, result(Drain))
+    end).
+
+a_stuck_acceptor_holds_no_drain_up(_Config) ->
+    %% The connections are told after a second though the acceptor is still
+    %% held. It ends later, which the listener has no use for.
+    with_held_acceptor(drain_registry_stuck, fun(Name, Listener, Acceptor) ->
+        Drain = in_background(fun() -> roadrunner_listener:drain(Name, 5000) end),
+        ?assertEqual(connections_told, first_of(Listener, Acceptor)),
+        ?assertEqual({ok, drained}, result(Drain)),
+        Acceptor ! go
+    end).
+
+a_stuck_acceptor_holds_no_stop_up(_Config) ->
+    Stuck = spawn_link(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    ?assertEqual(ok, roadrunner_listener:await_acceptors([Stuck], 0)),
+    ?assertEqual({monitors, []}, process_info(self(), monitors)),
+    Stuck ! stop,
+    ok.
+
+a_listen_socket_closed_from_outside_ends_the_listener(_Config) ->
+    %% Its acceptors end then, and nobody would take a client any more. It
+    %% goes down, so its supervisor starts it afresh.
+    process_flag(trap_exit, true),
+    {ok, Listener} = roadrunner_listener:start_link(drain_registry_closed, #{
+        port => 0, num_acceptors => 1, routes => roadrunner_hello_handler
+    }),
+    [LSocket] = element(2, sys:get_state(Listener)),
+    ok = roadrunner_transport:close(LSocket),
+    receive
+        {'EXIT', Listener, Reason} -> ?assertEqual(listen_socket_closed, Reason)
+    end.
+
 %% --- helpers ---
+
+%% Run `Fun` with a listener that serves one idle client and whose one
+%% acceptor is held, in the event of a second client it refuses, until it is
+%% told `go`. The messages the listener gets and sends are traced.
+with_held_acceptor(Name, Fun) ->
+    {ok, _} = roadrunner_test_event_handler:start(),
+    {ok, Listener} = roadrunner:start_listener(Name, #{
+        port => 0, num_acceptors => 1, max_clients => 1, routes => roadrunner_keepalive_handler
+    }),
+    Port = roadrunner_listener:port(Name),
+    {ok, Served} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}], 1000),
+    ok = gen_tcp:send(Served, ~"GET / HTTP/1.1\r\nHost: x\r\n\r\n"),
+    ?assertMatch({ok, <<"HTTP/1.1 200 ", _/binary>>}, gen_tcp:recv(Served, 0, 2000)),
+    Self = self(),
+    HandlerId = {?MODULE, make_ref()},
+    ok = telemetry:attach(
+        HandlerId,
+        [roadrunner, listener, conn_rejected],
+        fun(_Event, _Measure, #{listener_name := Of}, _Cfg) ->
+            Of =:= Name andalso held(Self)
+        end,
+        undefined
+    ),
+    try
+        {ok, Refused} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}], 1000),
+        Acceptor =
+            receive
+                {held, Pid} -> Pid
+            end,
+        1 = erlang:trace(Listener, true, [send, 'receive']),
+        _ = Fun(Name, Listener, Acceptor),
+        [ok = gen_tcp:close(S) || S <- [Served, Refused]],
+        ok
+    after
+        ok = telemetry:detach(HandlerId)
+    end.
+
+held(Test) ->
+    Test ! {held, self()},
+    receive
+        go -> ok
+    end.
+
+%% What a traced listener does first: hear that its acceptor ended, or tell
+%% a connection of the drain.
+first_of(Listener, Acceptor) ->
+    receive
+        {trace, Listener, 'receive', {'EXIT', Acceptor, _}} -> acceptor_ended;
+        {trace, Listener, 'receive', {'DOWN', _, process, Acceptor, _}} -> acceptor_ended;
+        {trace, Listener, send, {roadrunner_drain, _}, _Conn} -> connections_told
+    end.
+
+draining(Name) ->
+    case roadrunner_listener:status(Name) of
+        draining -> ok;
+        accepting -> draining(Name)
+    end.
+
+in_background(Fun) ->
+    spawn_monitor(fun() -> exit({result, Fun()}) end).
+
+result({Pid, Mon}) ->
+    receive
+        {'DOWN', Mon, process, Pid, {result, Result}} -> Result
+    end.
 
 %% Pass on each message but `stop` to `To`, tagged with this process.
 told(To) ->

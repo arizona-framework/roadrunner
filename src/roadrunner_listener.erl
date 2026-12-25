@@ -53,6 +53,8 @@ reason (a bad route or middleware entry has an error of its own).
 -export([send_opts/3]).
 %% Exported for a direct test of the listen socket count on each system.
 -export([port_sharing/2, checked_sharing/3, num_listen_sockets/3]).
+%% Exported for a direct test of an acceptor that does not end in time.
+-export([await_acceptors/2]).
 
 -export_type([
     opts/0,
@@ -187,6 +189,11 @@ least one must have needed to raise it (`min`).
 -define(DEFAULT_CONTROL_FRAME_POLICY, #{max => 1000, window => 10000}).
 %% `Retry-After` seconds on a request shed at the in-flight ceiling.
 -define(DEFAULT_SHED_RETRY_AFTER, 1).
+%% The longest a listener that closed its listen sockets waits for its
+%% acceptors to end before it tells the connections. It takes them well under
+%% a millisecond, or one trip through the run queue on a server with more
+%% work than it can do.
+-define(ACCEPTORS_END_MS, 1000).
 -define(DEFAULT_MIN_BYTES_PER_SECOND, 100).
 %% TCP listen backlog (kernel SYN/accept queue depth). OTP defaults to 5,
 %% which a burst of concurrent connects overflows; 1024 matches cowboy.
@@ -1543,7 +1550,13 @@ the listener's sessions share, for its own session
     %% result. The listener keeps answering calls (`status/1`, `info/1`)
     %% and checks its connections on a timer (`drain_check`).
     drain = undefined ::
-        undefined | #{deadline := integer(), waiters := [gen_server:from(), ...]},
+        undefined
+        | #{
+            deadline := integer(),
+            waiters := [gen_server:from(), ...],
+            %% Whether the connections were told (`tell_draining/1`).
+            told := boolean()
+        },
     %% The routes' ceilings: a keeper per route with a
     %% `max_concurrent_requests`, those the table has dropped among them
     %% until they drain, and the keys of the table's own, in table order.
@@ -1555,7 +1568,10 @@ the listener's sessions share, for its own session
     route_stopping = #{} :: #{pid() => roadrunner_route_keeper:table()},
     %% The file a listener on a Unix domain socket made when it bound
     %% (`unix_socket_file/1`), removed when it closes its socket.
-    unix_socket_file = undefined :: unix_socket_file()
+    unix_socket_file = undefined :: unix_socket_file(),
+    %% The acceptors on `listen_sockets` that have not ended yet: they do once
+    %% those close.
+    acceptors = [] :: [pid()]
 }).
 
 -doc """
@@ -1616,7 +1632,8 @@ stop(Name) ->
 
 -doc """
 Graceful shutdown. Closes the listen sockets immediately so no new
-connections are accepted, broadcasts `{roadrunner_drain, Deadline}` to
+connections are accepted (one that still waits in the kernel's listen
+queue is dropped), broadcasts `{roadrunner_drain, Deadline}` to
 every active conn, and then polls the live-connection counter until it
 hits zero or `Timeout` milliseconds elapse. Conns still alive at the
 deadline are hard-killed via `exit(Pid, kill)`, which a conn running
@@ -1913,13 +1930,14 @@ init(#{port := Port} = Opts) ->
     %% has no TCP socket (`none`), and a TCP-only listener no QUIC pid.
     QuicAcceptGate = new_quic_accept_gate(Protocols),
     case start_tcp(Port, Opts, Protocols, ProtoOpts) of
-        {ok, LSockets} ->
+        {ok, LSockets, Acceptors} ->
             UnixFile = unix_socket_file(Opts),
             case start_quic(Port, QuicCert, Opts, ProtoOpts, QuicAcceptGate) of
                 {ok, QuicListener} ->
                     ok = setup_rate_limit_sweep(ProtoOpts),
                     {ok, #state{
                         listen_sockets = LSockets,
+                        acceptors = Acceptors,
                         unix_socket_file = UnixFile,
                         quic_listener = QuicListener,
                         port = bound_port(Opts, LSockets, QuicListener),
@@ -1959,11 +1977,11 @@ ensure_ssl_started(#{}) ->
 %% the TCP socket entirely and returns `none`.
 -spec start_tcp(
     inet:port_number(), opts(), [protocol(), ...], roadrunner_conn:proto_opts()
-) -> {ok, [roadrunner_transport:socket(), ...] | none} | {error, term()}.
+) -> {ok, [roadrunner_transport:socket(), ...] | none, [pid()]} | {error, term()}.
 start_tcp(Port, Opts, Protocols, ProtoOpts) ->
     case [P || P <- Protocols, P =/= http3] of
         [] ->
-            {ok, none};
+            {ok, none, []};
         TcpProtocols ->
             Acceptors =
                 case Opts of
@@ -1984,8 +2002,8 @@ start_tcp(Port, Opts, Protocols, ProtoOpts) ->
                 {ok, LSockets} ->
                     %% Every socket needs an acceptor, or the connections the
                     %% kernel gives it would never be taken.
-                    ok = spawn_acceptors(LSockets, ProtoOpts, max(Acceptors, NumSockets)),
-                    {ok, LSockets};
+                    Pids = spawn_acceptors(LSockets, ProtoOpts, max(Acceptors, NumSockets)),
+                    {ok, LSockets, Pids};
                 {error, _} = Error ->
                     Error
             end
@@ -2317,6 +2335,28 @@ close_tcp(closed, _UnixFile) ->
 close_tcp(LSockets, UnixFile) ->
     _ = [ok = roadrunner_transport:close(LSocket) || LSocket <- LSockets],
     remove_unix_socket(UnixFile).
+
+%% Wait for the acceptors to end, `Ms` milliseconds at most, for a stop: a
+%% drain hears of it as they end (`linked_exit/3`). Each ends at its next
+%% accept once its listen socket is closed, and has by then registered every
+%% connection it took (`roadrunner_conn_loop:start/2`), so what is sent to
+%% the registry afterwards reaches them all. Exported for a direct test.
+-doc false.
+-spec await_acceptors([pid()], non_neg_integer()) -> ok.
+await_acceptors(Acceptors, Ms) ->
+    Refs = [monitor(process, Pid) || Pid <- Acceptors],
+    await_acceptors_until(Refs, erlang:monotonic_time(millisecond) + Ms).
+
+-spec await_acceptors_until([reference()], integer()) -> ok.
+await_acceptors_until([], _Deadline) ->
+    ok;
+await_acceptors_until([Ref | Refs], Deadline) ->
+    receive
+        {'DOWN', Ref, process, _Pid, _Reason} -> ok
+    after max(0, Deadline - erlang:monotonic_time(millisecond)) ->
+        true = demonitor(Ref, [flush])
+    end,
+    await_acceptors_until(Refs, Deadline).
 
 %% The file a Unix domain socket listener made at its path when it bound,
 %% as `{Path, Inode, Device}`, so that closing removes that file and no
@@ -2983,7 +3023,7 @@ default_num_acceptors() ->
 %% to one of them.
 -spec spawn_acceptors(
     [roadrunner_transport:socket(), ...], roadrunner_conn:proto_opts(), pos_integer()
-) -> ok.
+) -> [pid(), ...].
 spawn_acceptors(LSockets, ProtoOpts, N) ->
     spawn_acceptors_loop(LSockets, LSockets, ProtoOpts, 1, N).
 
@@ -2993,14 +3033,14 @@ spawn_acceptors(LSockets, ProtoOpts, N) ->
     roadrunner_conn:proto_opts(),
     pos_integer(),
     pos_integer()
-) -> ok.
+) -> [pid()].
 spawn_acceptors_loop(_Next, _LSockets, _ProtoOpts, I, N) when I > N ->
-    ok;
+    [];
 spawn_acceptors_loop([], LSockets, ProtoOpts, I, N) ->
     spawn_acceptors_loop(LSockets, LSockets, ProtoOpts, I, N);
 spawn_acceptors_loop([LSocket | Next], LSockets, ProtoOpts, I, N) ->
-    {ok, _Pid} = roadrunner_acceptor:start_link(LSocket, ProtoOpts, I),
-    spawn_acceptors_loop(Next, LSockets, ProtoOpts, I + 1, N).
+    {ok, Pid} = roadrunner_acceptor:start_link(LSocket, ProtoOpts, I),
+    [Pid | spawn_acceptors_loop(Next, LSockets, ProtoOpts, I + 1, N)].
 
 %% Queue and shed modes only mean something when there is a ceiling to
 %% queue behind or shed at, so asking for either without
@@ -4447,16 +4487,16 @@ reload_compiled(State, Routes, Name, ProtoOpts, RouteBuckets, ListenerMws) ->
             }
     end.
 
-%% Stop taking new connections and tell the open ones to wind down; the
-%% `drain_check` timer then waits for them, so the listener keeps answering
-%% calls while they finish.
+%% Stop taking new connections, and tell the open ones to wind down once the
+%% acceptors have ended (`tell_draining/1`): until then one can still have a
+%% new connection in hand. The listener keeps answering calls meanwhile.
 -spec start_drain(#state{}, non_neg_integer(), gen_server:from()) -> #state{}.
 start_drain(
     #state{
         listen_sockets = LSockets,
+        acceptors = Acceptors,
         unix_socket_file = UnixFile,
-        quic_accept_gate = QuicAcceptGate,
-        proto_opts = #proto_opts{drain_table = Table}
+        quic_accept_gate = QuicAcceptGate
     } = State,
     Timeout,
     From
@@ -4465,18 +4505,74 @@ start_drain(
     %% listen sockets so accept fails and acceptors exit, and close the QUIC
     %% accept gate so a new client's Initial is dropped. Existing TCP conns
     %% keep their own sockets, and existing h3 conns keep routing, so both
-    %% drain below. A connection started after the broadcast would never
-    %% hear it and would hold the drain to its deadline.
+    %% drain below.
     ok = close_tcp(LSockets, UnixFile),
     ok = close_quic_accept_gate(QuicAcceptGate),
-    Deadline = erlang:monotonic_time(millisecond) + Timeout,
-    notify_conns(Table, Deadline),
-    self() ! drain_check,
-    State#state{
+    Draining = State#state{
         listen_sockets = closed,
         phase = draining,
-        drain = #{deadline => Deadline, waiters => [From]}
-    }.
+        drain = #{
+            deadline => erlang:monotonic_time(millisecond) + Timeout,
+            waiters => [From],
+            told => false
+        }
+    },
+    case Acceptors of
+        [] ->
+            tell_draining(Draining);
+        [_ | _] ->
+            %% Also with a shorter `Timeout`: a connection still in hand then
+            %% would be left behind, untold, when the listener ends.
+            _ = erlang:send_after(?ACCEPTORS_END_MS, self(), acceptors_late),
+            Draining
+    end.
+
+%% Tell the open connections to wind down; the `drain_check` timer then
+%% waits for them. A connection started after this would never hear it and
+%% would hold the drain to its deadline, so it runs once every acceptor has
+%% ended, each having registered the connections it took, or when they take
+%% too long (`acceptors_late`).
+-spec tell_draining(#state{}) -> #state{}.
+tell_draining(
+    #state{
+        proto_opts = #proto_opts{drain_table = Table},
+        drain = #{deadline := Deadline, told := false} = Drain
+    } = State
+) ->
+    ok = notify_conns(Table, Deadline),
+    self() ! drain_check,
+    State#state{drain = Drain#{told := true}};
+tell_draining(State) ->
+    State.
+
+%% Whether a drain has told the connections (`tell_draining/1`).
+-spec told(undefined | #{told := boolean(), _ => _}) -> boolean().
+told(#{told := Told}) -> Told;
+told(undefined) -> false.
+
+%% A linked process other than a route keeper ended: an acceptor, the
+%% overload queue or the QUIC pool.
+-spec linked_exit(pid(), term(), #state{}) -> {noreply, #state{}} | {stop, term(), #state{}}.
+linked_exit(Pid, Reason, #state{phase = Phase, acceptors = Acceptors} = State) ->
+    case lists:member(Pid, Acceptors) of
+        true when Phase =:= draining ->
+            %% Its listen socket is closed, so it was to end, however it did.
+            case lists:delete(Pid, Acceptors) of
+                [] -> {noreply, tell_draining(State#state{acceptors = []})};
+                Left -> {noreply, State#state{acceptors = Left}}
+            end;
+        true when Reason =:= normal ->
+            %% It found its listen socket closed, though nothing here closed
+            %% it: no client would be taken any more, with no sign of it.
+            {stop, listen_socket_closed, State};
+        _ when Reason =:= normal ->
+            {noreply, State};
+        _ ->
+            %% The listener goes down with it, as it would without trapping
+            %% exits, but through `terminate/2`, and its supervisor restarts
+            %% it.
+            {stop, Reason, State}
+    end.
 
 %% Check the draining connections: all gone, or past the deadline (the
 %% rest are killed), ends the drain; otherwise check again shortly.
@@ -4533,6 +4629,8 @@ handle_cast(_Msg, State) ->
 
 -doc false.
 -spec handle_info(term(), #state{}) -> {noreply, #state{}} | {stop, term(), #state{}}.
+handle_info(acceptors_late, #state{phase = draining} = State) ->
+    {noreply, tell_draining(State)};
 handle_info(drain_check, #state{phase = draining} = State) ->
     check_drain(State);
 handle_info(reconcile_slots, #state{reconciliation = disabled} = State) ->
@@ -4637,15 +4735,8 @@ handle_info({'EXIT', Pid, Reason}, #state{route_keepers = Keepers} = State) ->
                         route_keepers = Keepers#{Key := Keeper#route_keeper{pid = NewPid}}
                     }}
             end;
-        error when Reason =:= normal ->
-            %% An acceptor ends normally once its listen socket is closed.
-            {noreply, State};
         error ->
-            %% A linked acceptor, overload queue or QUIC pool died: the
-            %% listener goes down with it, as it would without trapping
-            %% exits, but through `terminate/2`, and its supervisor restarts
-            %% it.
-            {stop, Reason, State}
+            linked_exit(Pid, Reason, State)
     end;
 handle_info(_Msg, State) ->
     {noreply, State}.
@@ -4704,6 +4795,8 @@ reclaim_request_slots(Cell, #proto_opts{
 terminate(_Reason, #state{
     phase = Phase,
     listen_sockets = LSockets,
+    acceptors = Acceptors,
+    drain = Drain,
     unix_socket_file = UnixFile,
     quic_listener = QuicListener,
     proto_opts = #proto_opts{drain_table = Table} = ProtoOpts,
@@ -4715,7 +4808,9 @@ terminate(_Reason, #state{
     %% serving without the routes, limits and registry that go with this
     %% process. `drain/2` already closed the TCP sockets on its way out
     %% (`closed`), and an HTTP/3-only listener never had one (`none`).
+    %% The acceptors finish first, unless a drain has waited for them already.
     ok = close_tcp(LSockets, UnixFile),
+    ok = await_acceptors([Pid || not told(Drain), Pid <- Acceptors], ?ACCEPTORS_END_MS),
     ok = tell_conns_of_stop(Phase, Table),
     ok = erase_routes(ProtoOpts),
     Loops = watch_http3_loops(QuicListener, ProtoOpts),

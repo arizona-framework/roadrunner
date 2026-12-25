@@ -118,8 +118,9 @@ the number of handshakes in flight is bounded by `max_clients`
 rather than by `num_acceptors`.
 
 Errors here are about the LISTEN socket: `closed` means the listener
-is going away, anything else is a transient accept failure the
-acceptor reports and retries.
+is going away, as does `einval` once the socket is closed (Erlang's
+`socket` backend says that to a call made after the close). Anything
+else is a transient accept failure the acceptor reports and retries.
 """.
 -spec accept(socket()) -> {ok, socket()} | {error, term()}.
 accept({gen_tcp, LSock}) ->
@@ -128,9 +129,18 @@ accept({gen_tcp, LSock}) ->
         {error, _} = Err -> Err
     end;
 accept({ssl, LSock}) ->
-    case ssl:transport_accept(LSock) of
+    try ssl:transport_accept(LSock) of
         {ok, S} -> {ok, {ssl, S}};
         {error, _} = Err -> Err
+    catch
+        %% `ssl` asks a process of its own for the listen socket's options
+        %% once it has the connection (`get_emulated_opts` in older patch
+        %% releases of OTP 27 to 29). That process ends as the socket is
+        %% closed, so a client accepted right before finds it gone.
+        exit:{_Reason, {gen_server, call, [_Pid, Asked | _]}} when
+            Asked =:= accept_options; Asked =:= get_emulated_opts
+        ->
+            {error, closed}
     end.
 
 -doc """
