@@ -253,6 +253,9 @@
 -type response_crashed() ::
     {response_crashed, error | exit | throw, term(), erlang:stacktrace(), #loop_state{}}.
 
+-type writer_crashed() ::
+    {writer_crashed, error | exit | throw, term(), erlang:stacktrace(), #loop_state{}}.
+
 %% How a connection reads its first HTTP/1.1 request head: `read_now` when
 %% its acceptor found its socket holding more than an ordinary first
 %% request (`read_sent/2`), `wait` otherwise.
@@ -1981,6 +1984,12 @@ run_pipeline(S, Handler, Req, Pipeline) ->
                     %% with CR, LF or NUL, a value that is not a binary): a
                     %% handler bug, found before any of it was sent.
                     handler_crashed(S3, Handler, Req2, Span, Class, Reason, Stack);
+                {writer_crashed, Class, Reason, Stack, S3} ->
+                    %% A stream fun or a loop's `handle_info/3` raised with
+                    %% the head already sent, often on a write to a client
+                    %% that is gone: the connection only closes.
+                    ok = report_crash(Handler, Span, Class, Reason, Stack),
+                    exit_unread(S3, Req2);
                 #loop_state{} = S3 ->
                     ok = roadrunner_event:request_stop(
                         Span,
@@ -2321,14 +2330,16 @@ flush_out(#loop_state{cfg = #h1_cfg{socket = Socket}, out = Out, out_size = OutS
 %% `{ws_crashed, ...}` when its options could not be run with, or
 %% `{response_crashed, ...}` when the response's head could not be
 %% encoded (`roadrunner_http1:encode_headers/1` refuses a header with CR,
-%% LF or NUL, or one that is not a binary). The encode runs under its own
-%% `try`, so a valid response pays for no separate check.
+%% LF or NUL, or one that is not a binary), or `{writer_crashed, ...}` when
+%% a stream or a loop raised after its head went out (`run_writer/2`). The
+%% encode runs under its own `try`, so a valid response pays for no
+%% separate check.
 -spec dispatch_response(
     #loop_state{},
     module(),
     roadrunner_req:request(),
     roadrunner_handler:response()
-) -> #loop_state{} | ws_upgrade() | response_crashed().
+) -> #loop_state{} | ws_upgrade() | response_crashed() | writer_crashed().
 dispatch_response(S0, _Handler, Req, {websocket, Mod, State}) when is_atom(Mod) ->
     dispatch_websocket(S0, Req, Mod, State, #{});
 dispatch_response(S0, _Handler, Req, {websocket, Mod, State, Opts}) when
@@ -2352,8 +2363,7 @@ dispatch_response(
         Head ->
             S = flush_out(disarm(reset_heap_floor(S0))),
             ok = roadrunner_conn:continue_before_stream(Req),
-            _ = roadrunner_stream_response:run(Socket, Head, Fun),
-            S
+            run_writer(S, fun() -> roadrunner_stream_response:run(Socket, Head, Fun) end)
     catch
         Class:Reason:Stack -> {response_crashed, Class, Reason, Stack, S0}
     end;
@@ -2371,8 +2381,9 @@ dispatch_response(
         Head ->
             S = flush_out(disarm(reset_heap_floor(S0))),
             ok = roadrunner_conn:continue_before_stream(Req),
-            _ = roadrunner_loop_response:run(Socket, Head, Handler, LoopState),
-            S
+            run_writer(S, fun() ->
+                roadrunner_loop_response:run(Socket, Head, Handler, LoopState)
+            end)
     catch
         Class:Reason:Stack -> {response_crashed, Class, Reason, Stack, S0}
     end;
@@ -2455,6 +2466,20 @@ dispatch_response(
         Resp -> queue_response(S, Resp, Size)
     catch
         Class:Reason:Stack -> {response_crashed, Class, Reason, Stack, S}
+    end.
+
+%% Run a stream's or a loop's writer, the handler's code in this process:
+%% a raise is returned, so the connection still ends through its close path
+%% and gives its slots back. An exit OTP takes for a stop on purpose
+%% (`sys:terminate/2` ends a loop with one) is no crash.
+-spec run_writer(#loop_state{}, fun(() -> term())) -> #loop_state{} | writer_crashed().
+run_writer(S, Run) ->
+    try Run() of
+        _ -> S
+    catch
+        exit:Reason when Reason =:= normal; Reason =:= shutdown -> S;
+        exit:{shutdown, _} -> S;
+        Class:Reason:Stack -> {writer_crashed, Class, Reason, Stack, S}
     end.
 
 %% A buffered response with neither `content-length` nor

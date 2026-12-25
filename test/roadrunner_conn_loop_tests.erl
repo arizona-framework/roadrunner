@@ -859,6 +859,89 @@ handler_crash_writes_500_and_fires_request_exception_test() ->
     detach_telemetry(Tag),
     Sink ! stop.
 
+stream_crash_closes_the_conn_and_releases_the_slot_test() ->
+    %% A stream fun that raises once its head is out, as one that matches
+    %% `ok = Send(...)` does when the client is gone: the request ends as an
+    %% exception, nothing more is written, and the conn leaves through its
+    %% close path with its slot released.
+    Fun = fun(Send) ->
+        ok = Send(~"part", nofin),
+        error(client_gone)
+    end,
+    {Sent, Events} = writer_ends(roadrunner_stream_handler, Fun, fun(_Conn) -> ok end),
+    ?assertMatch(<<"HTTP/1.1 200", _/binary>>, Sent),
+    ?assertEqual(nomatch, binary:match(Sent, ~"HTTP/1.1 500")),
+    ?assertEqual(nomatch, binary:match(Sent, ~"0\r\n\r\n")),
+    ?assertMatch([{exception, #{kind := error, reason := client_gone}}, {conn_close, _}], Events).
+
+stream_shutdown_exit_ends_the_request_as_a_stop_test() ->
+    %% `{shutdown, _}` is the OTP way to stop on purpose: no exception.
+    Fun = fun(_Send) -> exit({shutdown, done}) end,
+    {_Sent, Events} = writer_ends(roadrunner_stream_handler, Fun, fun(_Conn) -> ok end),
+    ?assertMatch([{stop, #{status := 200}}, {conn_close, _}], Events).
+
+loop_crash_closes_the_conn_and_releases_the_slot_test() ->
+    {_Sent, Events} = writer_ends(
+        roadrunner_crashing_loop_handler, loop, fun(Conn) -> Conn ! boom end
+    ),
+    ?assertMatch([{exception, #{kind := error, reason := boom}}, {conn_close, _}], Events).
+
+loop_terminated_by_sys_ends_the_request_as_a_stop_test() ->
+    {_Sent, Events} = writer_ends(
+        roadrunner_crashing_loop_handler, loop, fun(Conn) -> sys:terminate(Conn, shutdown) end
+    ),
+    ?assertMatch([{stop, #{status := 200}}, {conn_close, _}], Events).
+
+%% Run one request answered by a stream (`Fun`) or a loop response, call
+%% `Then` with the conn, and return what it sent and the events it ended
+%% with, once it exited normally with its slot released.
+writer_ends(Handler, Writer, Then) ->
+    Self = self(),
+    Tag = make_ref(),
+    attach_telemetry(Tag, [
+        [roadrunner, request, stop],
+        [roadrunner, request, exception],
+        [roadrunner, listener, conn_close]
+    ]),
+    Sink = spawn_active_sink_with_send_log(Self, Tag, ~"GET / HTTP/1.1\r\nHost: x\r\n\r\n"),
+    Counter = counters:new(1, [write_concurrency]),
+    ok = counters:add(Counter, 1, 1),
+    Handle =
+        case Writer of
+            loop -> fun Handler:handle/1;
+            Fun -> fun(Req) -> {{stream, 200, [], Fun}, Req} end
+        end,
+    Opts = fake_opts(writer_ends, #{
+        client_counter => Counter,
+        dispatch => {handler, Handler, Handle, undefined}
+    }),
+    {ok, Conn} = roadrunner_conn_loop:start({fake, Sink}, Opts),
+    Ref = monitor(process, Conn),
+    Conn ! shoot,
+    %% The head is out, so the writer runs from here on.
+    Head =
+        receive
+            {Tag, sent, Data} -> Data
+        after 2000 -> error(no_head)
+        end,
+    _ = Then(Conn),
+    receive
+        {'DOWN', Ref, process, Conn, Reason} -> ?assertEqual(normal, Reason)
+    after 2000 -> error(no_exit)
+    end,
+    ?assertEqual(0, counters:get(Counter, 1)),
+    Sent = iolist_to_binary([Head | collect_sends(Tag, 100)]),
+    Events = [
+        begin
+            {[roadrunner, _, Name], Meta} = next_event(Tag, 2000),
+            {Name, Meta}
+        end
+     || _ <- [request, conn]
+    ],
+    detach_telemetry(Tag),
+    Sink ! stop,
+    {Sent, Events}.
+
 interim_buffered_response_writes_500_test() ->
     %% A handler returning a 1xx status is a misuse (RFC 9110 §15.2), in
     %% any response shape: the conn loop answers 500 rather than put an
