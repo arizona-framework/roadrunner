@@ -55,6 +55,7 @@ module is this one) and a client-side codec (`proto` subtype) whose
     options_are_checked/1,
     connect_failures/1,
     hosts/1,
+    caller_death_ends_connect/1,
     ping/1,
     settings_and_flow_control/1,
     responses_gRPC_rejects/1,
@@ -133,7 +134,9 @@ groups() ->
             message_in_small_frames,
             size_limit_in_small_frames
         ]},
-        {misc, [], [options_are_checked, connect_failures, hosts]}
+        {misc, [], [
+            options_are_checked, connect_failures, hosts, caller_death_ends_connect
+        ]}
     ].
 
 init_per_group(Group, Config) ->
@@ -946,6 +949,55 @@ hosts(_Config) ->
         {ok, ~"api.example:1", _}, roadrunner_grpc_client:unary(Conn, ~"/t/Authority", ~"")
     ),
     ?assertMatch({error, _}, roadrunner_grpc_client:connect({0, 0, 0, 0, 0, 0, 0, 1}, 1, #{})).
+
+%% A caller killed while it waits in `connect/3` leaves nothing behind,
+%% whatever the `connect_timeout`: the connecting process ends and its
+%% socket closes, while it waits for the server's SETTINGS and in the TLS
+%% handshake alike.
+caller_death_ends_connect(_Config) ->
+    lists:foreach(
+        fun(Opts) ->
+            {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}]),
+            {ok, Port} = inet:port(Listen),
+            {Caller, CallerMon} = spawn_monitor(fun() ->
+                roadrunner_grpc_client:connect({127, 0, 0, 1}, Port, Opts)
+            end),
+            {ok, Sock} = gen_tcp:accept(Listen),
+            %% The preface, or the TLS ClientHello: the client then waits
+            %% for a server that never answers.
+            {ok, _} = gen_tcp:recv(Sock, 24),
+            [Pid] = connecting(Port),
+            Mon = monitor(process, Pid),
+            true = exit(Caller, kill),
+            receive
+                {'DOWN', CallerMon, process, Caller, killed} -> ok
+            end,
+            receive
+                {'DOWN', Mon, process, Pid, _} -> ok
+            after 10_000 -> ct:fail({left_behind, Pid, Opts})
+            end,
+            ok = until_closed(Sock)
+        end,
+        [
+            #{connect_timeout => infinity},
+            #{connect_timeout => infinity, tls => [{verify, verify_none}]}
+        ]
+    ).
+
+%% The connection processes to `Port`, by their label.
+connecting(Port) ->
+    [
+        Pid
+     || Pid <- processes(),
+        {roadrunner_grpc_client, _, P} <- [proc_lib:get_label(Pid)],
+        P =:= Port
+    ].
+
+until_closed(Sock) ->
+    case gen_tcp:recv(Sock, 0) of
+        {ok, _} -> until_closed(Sock);
+        {error, _} -> ok
+    end.
 
 %% =============================================================================
 %% A scripted HTTP/2 server

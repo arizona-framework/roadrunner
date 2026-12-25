@@ -870,6 +870,8 @@ unbase64(Name, Part) ->
     ok.
 init(Owner, Host, Port, Opts) ->
     proc_lib:set_label({?MODULE, Host, Port}),
+    Conn = self(),
+    Guard = spawn(fun() -> guard_connect(Owner, Conn) end),
     MaxList = opt(max_header_list_size, Opts, ?MAX_HEADER_LIST),
     case open_socket(socket_host(Host), Port, Opts) of
         {ok, Socket} ->
@@ -879,9 +881,29 @@ init(Owner, Host, Port, Opts) ->
                 roadrunner_http2_frame:encode({settings, 0, Settings}),
                 roadrunner_http2_frame:encode({window_update, 0, ?CONN_WINDOW - ?DEFAULT_WINDOW})
             ]),
-            handshake(Socket, Owner, Opts, MaxList, <<>>);
+            handshake(Socket, Owner, Guard, Opts, MaxList, <<>>);
         {error, _} = Error ->
             proc_lib:init_ack(Error)
+    end.
+
+%% The process that called `connect/3` may be killed while it waits, and
+%% then nothing ends the connect: `connect_timeout` is kept by the caller.
+%% The connecting process blocks in the socket's own calls, so this one
+%% watches the caller for it, and ends once the connection watches the
+%% caller itself or is gone. A link would do it too, but a crash while
+%% connecting would then take the caller along.
+-spec guard_connect(pid(), pid()) -> ok.
+guard_connect(Owner, Conn) ->
+    OwnerMon = erlang:monitor(process, Owner),
+    ConnMon = erlang:monitor(process, Conn),
+    receive
+        {?MODULE, connected} ->
+            ok;
+        {'DOWN', ConnMon, process, _, _} ->
+            ok;
+        {'DOWN', OwnerMon, process, _, _} ->
+            true = exit(Conn, kill),
+            ok
     end.
 
 -spec socket_host(inet:hostname() | inet:ip_address() | binary()) ->
@@ -923,16 +945,20 @@ open_socket(Host, Port, _Opts) ->
     end.
 
 %% RFC 9113 §3.4: the server's preface is a SETTINGS frame, first.
--spec handshake(roadrunner_transport:socket(), pid(), connect_opts(), pos_integer(), binary()) ->
+-spec handshake(
+    roadrunner_transport:socket(), pid(), pid(), connect_opts(), pos_integer(), binary()
+) ->
     ok.
-handshake(Socket, Owner, Opts, MaxList, Buf) ->
+handshake(Socket, Owner, Guard, Opts, MaxList, Buf) ->
     case roadrunner_http2_frame:parse(Buf, ?MAX_FRAME) of
         {ok, {settings, 0, _Params}, _Rest} ->
+            OwnerMon = erlang:monitor(process, Owner),
+            Guard ! {?MODULE, connected},
             proc_lib:init_ack({ok, self()}),
             loop(
                 frames(#state{
                     socket = Socket,
-                    owner = erlang:monitor(process, Owner),
+                    owner = OwnerMon,
                     max = opt(max_message_size, Opts, ?MAX_MESSAGE),
                     max_list = MaxList,
                     buf = Buf,
@@ -943,7 +969,7 @@ handshake(Socket, Owner, Opts, MaxList, Buf) ->
         {more, _} ->
             case roadrunner_transport:recv(Socket, 0, infinity) of
                 {ok, Data} ->
-                    handshake(Socket, Owner, Opts, MaxList, <<Buf/binary, Data/binary>>);
+                    handshake(Socket, Owner, Guard, Opts, MaxList, <<Buf/binary, Data/binary>>);
                 {error, _} ->
                     ok = roadrunner_transport:close(Socket),
                     proc_lib:init_ack({error, closed})
