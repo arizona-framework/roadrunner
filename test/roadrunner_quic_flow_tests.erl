@@ -55,18 +55,19 @@ recv_side_rejects_overrun_test() ->
     ?assertEqual({error, flow_control_error}, ?M:on_data_received(1001, Flow)).
 
 %% A new limit is granted once more than a quarter of the window
-%% (1000 - 1000*3/4 = 250) has been consumed.
+%% (1000 - 1000*3/4 = 250) has been delivered in order; received bytes that
+%% wait on a gap do not count.
 should_send_max_data_threshold_test() ->
     Flow = ?M:new(1000, 786432),
-    {ok, Below} = ?M:on_data_received(250, Flow),
-    ?assertNot(?M:should_send_max_data(Below)),
-    {ok, Above} = ?M:on_data_received(251, Flow),
-    ?assert(?M:should_send_max_data(Above)).
+    {ok, Received} = ?M:on_data_received(900, Flow),
+    ?assertNot(?M:should_send_max_data(Received)),
+    ?assertNot(?M:should_send_max_data(?M:on_data_delivered(250, Received))),
+    ?assert(?M:should_send_max_data(?M:on_data_delivered(251, Received))).
 
 grant_extends_window_test() ->
     Flow = ?M:new(1000, 786432),
     {ok, Flow1} = ?M:on_data_received(300, Flow),
-    {NewMax, Flow2} = ?M:grant_max_data(Flow1),
+    {NewMax, Flow2} = ?M:grant_max_data(?M:on_data_delivered(300, Flow1)),
     ?assertEqual(1300, NewMax),
     ?assertEqual(1000, ?M:recv_window(Flow2)),
     ?assertNot(?M:should_send_max_data(Flow2)).
@@ -76,10 +77,10 @@ grant_extends_window_test() ->
 %% =============================================================================
 
 held_window_grants_on_consumption_test() ->
-    %% Received bytes alone grant nothing; consumed ones count instead.
+    %% Received and delivered bytes grant nothing; consumed ones count instead.
     Flow = ?M:hold(?M:new(1000, 786432)),
     {ok, Received} = ?M:on_data_received(600, Flow),
-    ?assertNot(?M:should_send_max_data(Received)),
+    ?assertNot(?M:should_send_max_data(?M:on_data_delivered(600, Received))),
     Consumed = ?M:on_data_consumed(300, Received),
     ?assert(?M:should_send_max_data(Consumed)),
     {NewMax, Granted} = ?M:grant_max_data(Consumed),

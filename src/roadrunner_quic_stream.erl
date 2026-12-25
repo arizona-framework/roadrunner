@@ -62,7 +62,7 @@
 
 -record(stream, {
     %% Next byte to deliver: the length of the contiguous prefix already
-    %% handed to the application.
+    %% handed to the application, or the final size once reset.
     offset = 0 :: non_neg_integer(),
     %% Data held above a gap: highest run first, as most out-of-order data
     %% arrives at the end, no two touching, every one strictly above `offset`.
@@ -141,8 +141,9 @@ receive_data(Offset, Data, Fin, #stream{offset = Cursor} = Stream) ->
 -doc """
 Abort the receive side on a RESET_STREAM, validating its final size
 against what was already received (RFC 9000 §4.5). On success the receive
-side is terminal: buffered data is discarded and later STREAM frames
-deliver nothing (RFC 9000 §3.2). Returns `{error, final_size_error}` on a
+side is terminal: buffered data is discarded, later STREAM frames deliver
+nothing (RFC 9000 §3.2), and `recv_offset/1` is the final size, all of it
+accounted for. Returns `{error, final_size_error}` on a
 conflicting or too-small final size.
 """.
 -spec reset(non_neg_integer(), t()) -> {ok, t()} | {error, final_size_error}.
@@ -151,8 +152,12 @@ reset(FinalSize, #stream{final_size = Existing} = Stream) ->
         (Existing =/= undefined andalso FinalSize =/= Existing) orelse
             FinalSize < highest_received(Stream)
     of
-        true -> {error, final_size_error};
-        false -> {ok, Stream#stream{final_size = FinalSize, runs = [], gaps = 0, aborted = true}}
+        true ->
+            {error, final_size_error};
+        false ->
+            {ok, Stream#stream{
+                offset = FinalSize, final_size = FinalSize, runs = [], gaps = 0, aborted = true
+            }}
     end.
 
 -doc """
@@ -320,7 +325,7 @@ send_offset(#stream{send_offset = Offset}) -> Offset.
 
 -doc """
 The receive offset: the length of the contiguous prefix already delivered, so
-every buffered out-of-order byte lies above it.
+every buffered out-of-order byte lies above it; the final size once reset.
 """.
 -spec recv_offset(t()) -> non_neg_integer().
 recv_offset(#stream{offset = Offset}) -> Offset.

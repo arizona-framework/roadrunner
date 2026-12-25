@@ -427,6 +427,12 @@ with `H3_INTERNAL_ERROR`, as does a limit too small for even the 500. A
 request served before the client's SETTINGS arrive has no limit (RFC
 9114 §7.2.4.2).
 
+A client is granted more flow-control credit (RFC 9000 §4.1) for the data
+that has arrived in order, not for data that waits behind a gap, so what a
+stream holds out of order stays within its window (256 KB), and what all
+of a connection's streams hold so within the connection's (1 MB). A stream
+the client resets gives the connection its credit back (§4.5).
+
 Data that arrives ahead of a lost packet waits for it, and each gap left
 in a stream makes the frames after it more work to place. A client may
 leave up to 1000 gaps in one stream and 4000 in all of a connection's

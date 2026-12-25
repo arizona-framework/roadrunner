@@ -267,11 +267,12 @@
     %% `#state.max_streams_bidi`. Never raised.
     max_streams_uni :: non_neg_integer(),
     %% When a request stream's receive credit is granted back: as its data
-    %% arrives (`on_receipt`), or as the owner consumes it (`on_read`,
-    %% `handle_consumed/4`), so a request body is held to one window past
-    %% what the owner reports consumed. Connection-level credit is always
-    %% granted on receipt, so one slow reader never stalls the connection's
-    %% other streams.
+    %% arrives in order (`on_receipt`), or as the owner consumes it
+    %% (`on_read`, `handle_consumed/4`), so a request body is held to one
+    %% window past what the owner reports consumed. Connection-level credit
+    %% is always granted as data arrives in order, so one slow reader never
+    %% stalls the connection's other streams. Data past a gap earns none at
+    %% either level until the gap is filled.
     stream_credit = on_receipt :: on_receipt | on_read
 }).
 
@@ -569,7 +570,7 @@ certificate chain (leaf first) and private key, the ALPN protocol, the base
 transport parameters (each connection adds its connection ids and reset
 token), the key the stateless reset tokens of its connection ids derive from,
 the key its NEW_TOKEN tokens are sealed under, and when a request stream's
-receive credit is granted back: as its data arrives (`on_receipt`), or as its
+receive credit is granted back: as its data arrives in order (`on_receipt`), or as its
 owner consumes it (`on_read`, `roadrunner_quic:consumed/3`).
 """.
 -spec settings(
@@ -2839,9 +2840,8 @@ apply_cc_signal(
 %% ({closed, {local, Reason}}), not a crash (transmitting a CONNECTION_CLOSE to
 %% the peer is a later slice). Emits {stream_opened, Sid} on a peer stream's
 %% first frame and {stream_data, Sid,
-%% Bin, Fin} (including the FIN-only {<<>>, true}). Granting more credit
-%% (MAX_DATA / MAX_STREAM_DATA) and seeding the windows from the advertised
-%% transport parameters are send-side follow-ups.
+%% Bin, Fin} (including the FIN-only {<<>>, true}). The bytes this delivers in
+%% order earn the peer fresh credit (MAX_DATA / MAX_STREAM_DATA).
 -spec process_stream(non_neg_integer(), non_neg_integer(), binary(), boolean(), t()) -> t().
 process_stream(Sid, _Offset, _Data, _Fin, State) when Sid rem 4 =:= 1; Sid rem 4 =:= 3 ->
     connection_fatal(application, stream_state_error, State);
@@ -2872,8 +2872,15 @@ process_stream(Sid, Offset, Data, Fin, State) ->
                 {ok, Deliverable, FinReached, Stream1} ?=
                     roadrunner_quic_stream:receive_data(Offset, Data, Fin, Stream0),
                 {ok, State2} ?= count_gaps(Stream0, Stream1, State1),
-                {ConnFlow2, State3} = grant_conn_credit(ConnFlow1, State2),
-                {StreamFlow2, State4} = grant_stream_credit(Sid, StreamFlow1, State3),
+                {ConnFlow2, State3} = grant_conn_credit(
+                    roadrunner_quic_flow:on_data_delivered(byte_size(Deliverable), ConnFlow1),
+                    State2
+                ),
+                {StreamFlow2, State4} = grant_stream_credit(
+                    Sid,
+                    roadrunner_quic_flow:on_data_delivered(byte_size(Deliverable), StreamFlow1),
+                    State3
+                ),
                 State5 = put_stream(Sid, Stream1, StreamFlow2, State4#state{conn_flow = ConnFlow2}),
                 deliver_stream(Sid, Deliverable, FinReached, Stream1, State5)
             else
@@ -2923,7 +2930,9 @@ grant_stream_credit(Sid, StreamFlow, State) ->
             {StreamFlow, State}
     end.
 
-%% A RESET_STREAM aborts the peer's send side and surfaces the abort code. On
+%% A RESET_STREAM aborts the peer's send side and surfaces the abort code. Its
+%% final size is charged to both windows, as data up to there would be (RFC
+%% 9000 §4.5), and the connection gets back what was not delivered of it. On
 %% a server-initiated id it is the peer resetting a stream it cannot send on
 %% (RFC 9000 §19.4 STREAM_STATE_ERROR).
 -spec process_reset_stream(non_neg_integer(), non_neg_integer(), non_neg_integer(), t()) -> t().
@@ -2944,13 +2953,21 @@ process_reset_stream(Sid, ErrorCode, FinalSize, State) ->
         closed ->
             %% Late/reordered RESET_STREAM for a pruned stream (RFC 9000 §3).
             State;
-        {ok, Stream0, Flow, State1} ->
-            case roadrunner_quic_stream:reset(FinalSize, Stream0) of
-                {ok, Stream1} ->
-                    {ok, State2} = count_gaps(Stream0, Stream1, State1),
-                    emit({stream_reset, Sid, ErrorCode}, put_stream(Sid, Stream1, Flow, State2));
-                {error, Reason} ->
-                    connection_fatal(application, Reason, State)
+        {ok, Stream0, Flow, #state{conn_flow = ConnFlow} = State1} ->
+            Delta = max(0, FinalSize - roadrunner_quic_flow:bytes_received(Flow)),
+            maybe
+                {ok, Stream1} ?= roadrunner_quic_stream:reset(FinalSize, Stream0),
+                {ok, ConnFlow1} ?= roadrunner_quic_flow:on_data_received(Delta, ConnFlow),
+                {ok, Flow1} ?= roadrunner_quic_flow:on_data_received(Delta, Flow),
+                {ok, State2} = count_gaps(Stream0, Stream1, State1),
+                Undelivered = FinalSize - roadrunner_quic_stream:recv_offset(Stream0),
+                {ConnFlow2, State3} = grant_conn_credit(
+                    roadrunner_quic_flow:on_data_delivered(Undelivered, ConnFlow1), State2
+                ),
+                State4 = put_stream(Sid, Stream1, Flow1, State3#state{conn_flow = ConnFlow2}),
+                emit({stream_reset, Sid, ErrorCode}, State4)
+            else
+                {error, Reason} -> connection_fatal(application, Reason, State)
             end
     end.
 

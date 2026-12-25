@@ -2714,6 +2714,198 @@ recv_window_refilled_with_max_data_and_max_stream_data_test() ->
     ?assert(lists:member({max_data, 600 + ?CONN_RECV_WINDOW}, Frames)),
     ?assert(lists:member({max_stream_data, 0, 600 + ?STREAM_RECV_WINDOW}, Frames)).
 
+%% Bytes past a gap earn no credit at either level until the gap is filled
+%% (RFC 9000 §4.1), then they all do.
+credit_waits_for_the_gap_test() ->
+    {State, ClientApSecret, ServerApSecret} = connect_owned(),
+    Later = [{stream, 0, 1, binary:copy(~"u", 599), false}],
+    {State1, Effects1} = ?M:handle_datagram(
+        ?NOW, ?PEER, app_datagram(Later, 0, ClientApSecret), State
+    ),
+    ?assertEqual([], grants(Effects1, ServerApSecret)),
+    {_State2, Effects2} = ?M:handle_datagram(
+        ?NOW, ?PEER, app_datagram([{stream, 0, 0, ~"u", false}], 1, ClientApSecret), State1
+    ),
+    ?assertEqual(
+        [{max_stream_data, 0, 600 + ?STREAM_RECV_WINDOW}, {max_data, 600 + ?CONN_RECV_WINDOW}],
+        grants(Effects2, ServerApSecret)
+    ).
+
+%% A client that never sends a stream's first byte is held to the first
+%% window: the stream's own, or the connection's over several streams.
+held_bytes_stay_within_the_windows_test() ->
+    lists:foreach(
+        fun(Sids) ->
+            {State, ClientApSecret, _} = connect_owned(),
+            Frames = [
+                {stream, Sid, Offset, binary:copy(~"u", 100), false}
+             || Offset <- lists:seq(1, 801, 100), Sid <- Sids
+            ],
+            {Held, State1} = feed_until_closed(Frames, 0, ClientApSecret, State),
+            ?assertEqual(draining, ?M:phase(State1)),
+            ?assert(Held =< ?CONN_RECV_WINDOW)
+        end,
+        [[0, 4, 8], [0, 4, 8, 12]]
+    ),
+    {State0, Secret, _} = connect_owned(),
+    One = [{stream, 0, Offset, binary:copy(~"u", 100), false} || Offset <- lists:seq(1, 2001, 100)],
+    {OneHeld, State2} = feed_until_closed(One, 0, Secret, State0),
+    ?assertEqual(draining, ?M:phase(State2)),
+    ?assert(OneHeld =< ?STREAM_RECV_WINDOW).
+
+%% In order, each level is granted a fresh window once per quarter consumed,
+%% no more often.
+in_order_credit_grants_test() ->
+    {State, ClientApSecret, ServerApSecret} = connect_owned(),
+    {_, _, Grants} = lists:foldl(
+        fun(Offset, {S, PN, Acc}) ->
+            Frame = {stream, 0, Offset, binary:copy(~"u", 100), false},
+            {S1, Effects} = ?M:handle_datagram(
+                ?NOW, ?PEER, app_datagram([Frame], PN, ClientApSecret), S
+            ),
+            {S1, PN + 1, [grants(Effects, ServerApSecret) | Acc]}
+        end,
+        {State, 0, []},
+        lists:seq(0, 1100, 100)
+    ),
+    ?assertEqual(
+        [
+            {max_stream_data, 0, 1300},
+            {max_stream_data, 0, 1600},
+            {max_data, 2600},
+            {max_stream_data, 0, 1900},
+            {max_stream_data, 0, 2200},
+            {max_data, 3200}
+        ],
+        lists:append(lists:reverse(Grants))
+    ).
+
+%% A reset ends its stream at the final size: the bytes held past a gap, and
+%% those that will never come, give the connection its credit back, once
+%% (RFC 9000 §4.5).
+reset_stream_returns_connection_credit_test() ->
+    {State, ClientApSecret, ServerApSecret} = connect_owned(),
+    Held = [{stream, 0, 1, binary:copy(~"u", 599), false}],
+    {State1, Effects1} = ?M:handle_datagram(
+        ?NOW, ?PEER, app_datagram(Held, 0, ClientApSecret), State
+    ),
+    ?assertEqual([], grants(Effects1, ServerApSecret)),
+    Reset = [{reset_stream, 0, 0, 900}],
+    {State2, Effects2} = ?M:handle_datagram(
+        ?NOW, ?PEER, app_datagram(Reset, 1, ClientApSecret), State1
+    ),
+    ?assertEqual([{max_data, 900 + ?CONN_RECV_WINDOW}], grants(Effects2, ServerApSecret)),
+    {_State3, Effects3} = ?M:handle_datagram(
+        ?NOW, ?PEER, app_datagram(Reset, 2, ClientApSecret), State2
+    ),
+    ?assertEqual([], grants(Effects3, ServerApSecret)).
+
+%% A final size past the credit the client was given breaks flow control as
+%% the data would have (RFC 9000 §4.5).
+reset_stream_final_size_over_credit_closes_test() ->
+    {State, ClientApSecret, _} = connect_owned(),
+    Reset = [{reset_stream, 0, 0, ?STREAM_RECV_WINDOW + 1}],
+    {State1, Effects} = ?M:handle_datagram(
+        ?NOW, ?PEER, app_datagram(Reset, 0, ClientApSecret), State
+    ),
+    ?assertEqual(draining, ?M:phase(State1)),
+    ?assertEqual([{emit, self(), {closed, {local, flow_control_error}}}], emits(Effects)).
+
+%% A client that keeps to its credit, loses every third packet, sees the rest
+%% reordered and resends what was lost, finishes two uploads several windows
+%% long without running out of things it may send.
+lossy_uploads_never_stall_test() ->
+    {State, ClientApSecret, ServerApSecret} = connect_owned(),
+    Size = 10000,
+    Upload = #{
+        conn => ?CONN_RECV_WINDOW,
+        0 => {0, ?STREAM_RECV_WINDOW},
+        4 => {0, ?STREAM_RECV_WINDOW}
+    },
+    Delivered = lossy_upload(Size, Upload, [], 0, {ClientApSecret, ServerApSecret}, State, #{
+        0 => 0, 4 => 0
+    }),
+    ?assertEqual(#{0 => Size, 4 => Size}, Delivered).
+
+%% One round: all the client may send, in reverse, less every third frame,
+%% then the frames lost in the round before. Returns the bytes delivered per
+%% stream once nothing is left to send.
+lossy_upload(Size, Upload, Lost, PN, {ClientApSecret, ServerApSecret} = Keys, State, Delivered) ->
+    {New, Upload1} = may_send(Size, [0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4], Upload),
+    {Arrive, Lost1} = lists:partition(
+        fun({N, _Frame}) -> N rem 3 =/= 0 end, lists:enumerate(New)
+    ),
+    case lists:reverse([Frame || {_N, Frame} <- Arrive]) ++ Lost of
+        [] when Lost1 =:= [] ->
+            Delivered;
+        Frames ->
+            {State1, PN1, Effects} = lists:foldl(
+                fun(Frame, {S, P, Acc}) ->
+                    {S1, E} = ?M:handle_datagram(
+                        ?NOW, ?PEER, app_datagram([Frame], P, ClientApSecret), S
+                    ),
+                    {S1, P + 1, Acc ++ E}
+                end,
+                {State, PN, []},
+                Frames
+            ),
+            Upload2 = lists:foldl(fun raise_limit/2, Upload1, grants(Effects, ServerApSecret)),
+            Delivered1 = lists:foldl(
+                fun({Sid, Bytes}, Acc) -> maps:update_with(Sid, fun(N) -> N + Bytes end, Acc) end,
+                Delivered,
+                [{Sid, byte_size(Bin)} || {emit, _, {stream_data, Sid, Bin, _}} <- Effects]
+            ),
+            lossy_upload(
+                Size, Upload2, [F || {_N, F} <- Lost1], PN1, Keys, State1, Delivered1
+            )
+    end.
+
+%% A 100-byte frame for each listed stream that has both credits for it.
+may_send(_Size, [], Upload) ->
+    {[], Upload};
+may_send(Size, [Sid | Sids], #{conn := Conn} = Upload) ->
+    case Upload of
+        #{Sid := {Offset, Max}} when Offset < Size, Offset + 100 =< Max, Conn >= 100 ->
+            Frame = {stream, Sid, Offset, binary:copy(~"u", 100), Offset + 100 =:= Size},
+            {Frames, Upload1} = may_send(
+                Size, Sids, Upload#{Sid := {Offset + 100, Max}, conn := Conn - 100}
+            ),
+            {[Frame | Frames], Upload1};
+        #{} ->
+            may_send(Size, Sids, Upload)
+    end.
+
+%% `conn` is the credit left: the limit less what both streams have sent.
+raise_limit({max_data, Max}, #{0 := {Sent0, _}, 4 := {Sent4, _}, conn := Conn} = Upload) ->
+    Upload#{conn := max(Conn, Max - Sent0 - Sent4)};
+raise_limit({max_stream_data, Sid, Max}, Upload) ->
+    #{Sid := {Offset, Old}} = Upload,
+    Upload#{Sid := {Offset, max(Old, Max)}}.
+
+%% The credit frames among the 1-RTT frames sent.
+grants(Effects, ServerApSecret) ->
+    lists:filter(
+        fun
+            ({max_data, _}) -> true;
+            ({max_stream_data, _, _}) -> true;
+            (_) -> false
+        end,
+        sent_app_frames(Effects, ServerApSecret)
+    ).
+
+%% Feed one frame a datagram until the connection closes; the bytes taken.
+feed_until_closed([], _PN, _Secret, State) ->
+    {0, State};
+feed_until_closed([{stream, _, _, Data, _} = Frame | Frames], PN, Secret, State) ->
+    {State1, _} = ?M:handle_datagram(?NOW, ?PEER, app_datagram([Frame], PN, Secret), State),
+    case ?M:phase(State1) of
+        connected ->
+            {Held, State2} = feed_until_closed(Frames, PN + 1, Secret, State1),
+            {Held + byte_size(Data), State2};
+        _ ->
+            {0, State1}
+    end.
+
 %% With `stream_credit => on_read` a request stream's credit waits for its
 %% owner to consume the data (`handle_consumed/4`): the connection's MAX_DATA
 %% still goes out on receipt, MAX_STREAM_DATA only once 600 bytes are read.
