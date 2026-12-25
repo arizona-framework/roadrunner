@@ -8,7 +8,8 @@ where the handshake runs: a failed handshake is reported as an
 `accept_error` and frees its `max_clients` slot, a silent peer is cut
 off by `tls_handshake_timeout` without ever firing `accept`, and
 parked peers do not stop other connections from being accepted. Also
-checks that only a TLS listener starts the `ssl` application.
+checks that a client turned away at `max_clients` leaves nothing behind,
+and that only a TLS listener starts the `ssl` application.
 
 Lives as a CT suite so every case gets its own process and its own
 listener, and a parked connection left by one case cannot leak into
@@ -23,6 +24,7 @@ the next.
     garbage_hello_reports_accept_error_and_releases_slot/1,
     silent_peer_times_out_without_accept_telemetry/1,
     parked_handshakes_do_not_block_accepting/1,
+    client_refused_at_max_clients_is_closed/1,
     tls_listener_starts_ssl/1,
     plain_listener_leaves_ssl_stopped/1
 ]).
@@ -35,6 +37,7 @@ all() ->
         garbage_hello_reports_accept_error_and_releases_slot,
         silent_peer_times_out_without_accept_telemetry,
         parked_handshakes_do_not_block_accepting,
+        client_refused_at_max_clients_is_closed,
         tls_listener_starts_ssl,
         plain_listener_leaves_ssl_stopped
     ].
@@ -118,6 +121,45 @@ parked_handshakes_do_not_block_accepting(_Config) ->
     ok = wait_for_labels({roadrunner_conn, tls_handshake, ?MODULE}, 3),
     ?assertMatch(<<"HTTP/1.1 200 OK", _/binary>>, tls_get(Port, 2000)),
     lists:foreach(fun gen_tcp:close/1, Parked).
+
+client_refused_at_max_clients_is_closed(_Config) ->
+    %% `ssl` has set up a connection of its own by the time the acceptor
+    %% turns the client away, and does not close one whose handshake has not
+    %% begun. The client must see it closed, after the TLS alerts `ssl` sends,
+    %% and nothing of it may stay.
+    Port = start_listener(#{max_clients => 1}),
+    {ok, Served} = ssl:connect(
+        {127, 0, 0, 1},
+        Port,
+        [{verify, verify_none} | roadrunner_test_certs:client_opts()] ++ [binary, {active, false}],
+        5000
+    ),
+    receive
+        {accept, _Meta} -> ok
+    end,
+    Before = supervisor:which_children(tls_connection_sup),
+    {ok, Refused} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}], 1000),
+    ?assertEqual({error, closed}, recv_after_alerts(Refused)),
+    ?assertMatch(#{rejected := 1}, roadrunner_listener:info(?MODULE)),
+    ok = wait_until(fun() -> supervisor:which_children(tls_connection_sup) -- Before =:= [] end),
+    ok = gen_tcp:close(Refused),
+    ok = ssl:close(Served).
+
+%% A TLS alert is a record of type 21.
+recv_after_alerts(Sock) ->
+    case gen_tcp:recv(Sock, 0, 5000) of
+        {ok, <<21, _/binary>>} -> recv_after_alerts(Sock);
+        Other -> Other
+    end.
+
+wait_until(Fun) ->
+    case Fun() of
+        true ->
+            ok;
+        false ->
+            true = erlang:yield(),
+            wait_until(Fun)
+    end.
 
 tls_listener_starts_ssl(_Config) ->
     %% `ssl` is not a start-up application of roadrunner's: a TLS listener
