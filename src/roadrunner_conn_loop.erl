@@ -2207,7 +2207,11 @@ send_emit(#loop_state{cfg = #h1_cfg{socket = Socket, alt_svc = AltSvc}} = S, Han
                     {ok, Status, Headers};
                 {cut, _S} ->
                     %% Nothing can follow, as for a returned one. The client
-                    %% learns it now, whatever the fun still does.
+                    %% learns it now, whatever the fun still does. A TLS
+                    %% socket closed while active says nothing more, so it is
+                    %% made passive first: a read of the rest of the request
+                    %% body then ends at once.
+                    #loop_state{} = disarm(S),
                     _ = roadrunner_transport:close(Socket),
                     {ok, Status, with_close(Req, Headers)}
             end;
