@@ -1982,6 +1982,16 @@ run_pipeline(S, Handler, Req, Pipeline) ->
                     %% that is gone: the connection only closes.
                     ok = report_crash(Handler, Span, Class, Reason, Stack),
                     exit_unread(S3, Req2);
+                {cut, S3} ->
+                    %% The file could not be sent to its end (it is shorter
+                    %% than its length, or the socket failed): the client was
+                    %% told of more than it gets, so nothing can follow.
+                    ok = roadrunner_event:request_stop(
+                        Span,
+                        roadrunner_conn:response_status(Response),
+                        roadrunner_conn:response_kind(Response)
+                    ),
+                    exit_unread(S3, Req2);
                 #loop_state{} = S3 ->
                     ok = roadrunner_event:request_stop(
                         Span,
@@ -2192,8 +2202,15 @@ send_emit(#loop_state{cfg = #h1_cfg{socket = Socket, alt_svc = AltSvc}} = S, Han
         ({sendfile, Status, Headers0, Spec}, Req) ->
             ok = roadrunner_conn:skip_continue(Req),
             Headers = with_close_if_closing(S, Req, Headers0),
-            #loop_state{} = dispatch_response(S, Handler, Req, {sendfile, Status, Headers, Spec}),
-            {ok, Status, Headers};
+            case dispatch_response(S, Handler, Req, {sendfile, Status, Headers, Spec}) of
+                #loop_state{} ->
+                    {ok, Status, Headers};
+                {cut, _S} ->
+                    %% Nothing can follow, as for a returned one. The client
+                    %% learns it now, whatever the fun still does.
+                    _ = roadrunner_transport:close(Socket),
+                    {ok, Status, with_close(Req, Headers)}
+            end;
         ({websocket, Mod, State, Opts} = Upgrade, Req) ->
             case dispatch_websocket(S, Req, Mod, State, Opts) of
                 {ws_upgrade, Run, _S} ->
@@ -2397,7 +2414,7 @@ flush_out(#loop_state{cfg = #h1_cfg{socket = Socket}, out = Out, out_size = OutS
     module(),
     roadrunner_req:request(),
     roadrunner_handler:response()
-) -> #loop_state{} | ws_upgrade() | response_crashed() | writer_crashed().
+) -> #loop_state{} | {cut, #loop_state{}} | ws_upgrade() | response_crashed() | writer_crashed().
 dispatch_response(S0, _Handler, Req, {websocket, Mod, State}) when is_atom(Mod) ->
     dispatch_websocket(S0, Req, Mod, State, #{});
 dispatch_response(S0, _Handler, Req, {websocket, Mod, State, Opts}) when
@@ -2461,31 +2478,17 @@ dispatch_response(
             _ = roadrunner_event:response_send(
                 roadrunner_transport:send(Socket, Head, 0), sendfile_response_head
             ),
-            ok =
-                case roadrunner_req:method(Req) of
-                    ~"HEAD" ->
-                        ok;
-                    _ ->
-                        SendResult = roadrunner_transport:sendfile(
-                            Socket, Filename, Offset, Length
-                        ),
-                        _ = roadrunner_event:response_send(SendResult, sendfile_body),
-                        %% A `{error, _}` here means the wire is mid-framing
-                        %% (short write, socket error, etc.). With keep-alive
-                        %% enabled on sendfile responses, the client would
-                        %% otherwise hang waiting for missing body bytes until
-                        %% its own timeout. Close the socket so the next
-                        %% read_request_phase recv returns `{error, closed}`
-                        %% and the conn exits normally instead of idling.
-                        case SendResult of
-                            ok ->
-                                ok;
-                            {error, _} ->
-                                _ = roadrunner_transport:close(Socket),
-                                ok
-                        end
-                end,
-            S
+            case roadrunner_req:method(Req) of
+                ~"HEAD" ->
+                    S;
+                _ ->
+                    SendResult = roadrunner_transport:sendfile(Socket, Filename, Offset, Length),
+                    _ = roadrunner_event:response_send(SendResult, sendfile_body),
+                    case SendResult of
+                        ok -> S;
+                        {error, _} -> {cut, S}
+                    end
+            end
     catch
         Class:Reason:Stack -> {response_crashed, Class, Reason, Stack, S0}
     end;
