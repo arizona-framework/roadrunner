@@ -406,6 +406,10 @@ request with `roadrunner_req:private/2`, the `request_id`, and any header,
 reading: the call reads the request body itself, so read the requests
 with `recv/1` or `recv_async/1`, not through the request.
 
+A call over HTTP/3 never has a client certificate, as the server asks for
+none there. A listener whose `tls` requires one does not start with
+`http3` among its protocols.
+
 ```erlang
 whoami(_Request, Stream) ->
     case roadrunner_req:peercert(roadrunner_grpc:request(Stream)) of
