@@ -78,7 +78,7 @@ routes_health_test() ->
                 path => ~"/grpc.health.v1.Health/:method",
                 handler => ?M,
                 methods => [~"POST"],
-                state => #{service => roadrunner_grpc_health}
+                state => #{service => roadrunner_grpc_health, max_message_size => 4096}
             }
         ],
         ?M:routes(#{services => [], health => true})

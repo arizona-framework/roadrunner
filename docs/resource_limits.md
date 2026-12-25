@@ -202,6 +202,7 @@ it. See the [gRPC guide](grpc.md).
 | Limit | Default | What it bounds |
 |---|---|---|
 | `max_message_size` | 4 MB | one request message, both as it arrives and after it is decompressed; over it the call ends with `RESOURCE_EXHAUSTED` |
+| the health and reflection services' messages | 4 KB and 16 KB, not configurable | one request message of `health => true` and `reflection => true`, which only name what they ask about; over it the call ends with `RESOURCE_EXHAUSTED` |
 | `max_content_length` | `infinity` | all of a call's request messages together, set on each gRPC route; over it the call ends with `RESOURCE_EXHAUSTED`. With `body_buffering => auto` a route at `infinity` keeps the listener's cap, and a body over it is answered 413 |
 | `max_concurrent_requests` | none | the calls each service runs at once, set on each service's route; over it a call is answered `503` (`UNAVAILABLE`), or waits in queue mode. See [A ceiling per route](#a-ceiling-per-route) |
 

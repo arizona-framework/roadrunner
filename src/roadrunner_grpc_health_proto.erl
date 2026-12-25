@@ -12,9 +12,8 @@
 %% protobuf message are `malformed`.
 -spec service(binary()) -> {ok, binary()} | malformed.
 service(Request) ->
-    try fields(Request) of
-        #{1 := Service} -> {ok, Service};
-        #{} -> {ok, <<>>}
+    try service(Request, <<>>) of
+        Service -> {ok, Service}
     catch
         error:_ -> malformed
     end.
@@ -40,18 +39,16 @@ field(Number, Value) ->
 varint(N) when N < 128 -> <<N>>;
 varint(N) -> <<1:1, (N band 127):7, (varint(N bsr 7))/binary>>.
 
-%% The length-delimited fields of a message by number, the last one of a
-%% number winning; other wire types are skipped. Malformed bytes raise.
--spec fields(binary()) -> #{pos_integer() => binary()}.
-fields(<<>>) ->
-    #{};
-fields(Bytes) ->
+%% Field 1's string, the last one winning; every other field is skipped.
+%% Malformed bytes raise.
+-spec service(binary(), binary()) -> binary().
+service(<<>>, Service) ->
+    Service;
+service(Bytes, Service) ->
     {Key, Rest} = read_varint(Bytes, 0, 0),
-    {Value, Rest1} = skip(Key band 7, Rest),
-    Fields = fields(Rest1),
-    case Key band 7 of
-        2 when not is_map_key(Key bsr 3, Fields) -> Fields#{Key bsr 3 => Value};
-        _ -> Fields
+    case skip(Key band 7, Rest) of
+        {Value, Rest1} when Key =:= (1 bsl 3) bor 2 -> service(Rest1, Value);
+        {_Value, Rest1} -> service(Rest1, Service)
     end.
 
 -spec skip(0..7, binary()) -> {binary(), binary()}.
