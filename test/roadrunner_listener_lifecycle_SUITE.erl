@@ -81,8 +81,10 @@ crashed_acceptor_restarts_the_listener(_Config) ->
     ok = roadrunner:stop_listener(lifecycle_crash).
 
 normal_exit_of_a_linked_process_is_ignored(_Config) ->
+    %% Any but an acceptor: one that ends takes the listener down
+    %% (`roadrunner_drain_registry_SUITE`).
     {ok, Pid} = roadrunner:start_listener(lifecycle_normal, opts(0)),
-    Pid ! {'EXIT', acceptor(Pid), normal},
+    Pid ! {'EXIT', spawn(fun() -> ok end), normal},
     ?assertEqual(Pid, whereis(lifecycle_normal)),
     ?assert(is_integer(roadrunner_listener:port(lifecycle_normal))),
     ok = roadrunner:stop_listener(lifecycle_normal).

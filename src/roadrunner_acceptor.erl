@@ -6,12 +6,13 @@
 %% Acceptor process — spins on `gen_tcp:accept/1` for a listen socket
 %% and hands each accepted connection off to a `roadrunner_conn` worker.
 %%
-%% Spawn-linked to the owning `roadrunner_listener`: a listener stop closes
-%% the listen socket, the acceptor's `accept/1` returns `{error, closed}`,
-%% and the acceptor exits cleanly. Every other accept error is reported
-%% via telemetry and retried, so the pool never silently drains (the
-%% listener doesn't supervise acceptors — a quiet exit would leave it
-%% permanently down one acceptor). How the retry paces depends on the
+%% Spawn-linked to the owning `roadrunner_listener`: a listener stop
+%% closes the listen socket, the acceptor's `accept/1` says so
+%% (`listen_socket_closed/2`), and the acceptor exits cleanly. Every
+%% other accept error is reported via telemetry and retried, so the
+%% pool never silently drains (the listener doesn't supervise
+%% acceptors: one that ends while it serves takes it down, for its
+%% supervisor to start afresh). How the retry paces depends on the
 %% error class (`accept_error_class/1`): per-connection failures — an
 %% aborted connection — retry immediately, since they arrive at
 %% connection rate and sleeping per event would throttle the whole
@@ -108,6 +109,8 @@
 -export([start_link/3]).
 -export([
     accept_error_class/1,
+    listen_socket_closed/2,
+    hand_over/3,
     pace_after_error/1,
     priority_after/2,
     held/2,
@@ -155,21 +158,41 @@ loop(LSocket, ProtoOpts, Priority, Pace) ->
         {ok, Socket} ->
             {Next, Pace1} = handle_accepted(Socket, ProtoOpts, Priority, Pace),
             loop(LSocket, ProtoOpts, Next, Pace1);
-        {error, closed} ->
-            %% Listen socket was closed — the listener is stopping. Exit
-            %% cleanly; the linked listener tears the rest of the pool down.
-            ok;
         {error, Reason} ->
-            %% Any other accept error: surface it and keep accepting —
-            %% exiting here would silently drain the pool and leave the
-            %% listener permanently deaf with no diagnostic. Pacing is
-            %% per error class; see `accept_error_class/1`.
-            ok = roadrunner_event:listener_accept_error(
-                ProtoOpts#proto_opts.listener_name, Reason
-            ),
-            ok = pace_after_error(accept_error_class(Reason)),
-            loop(LSocket, ProtoOpts, Priority, Pace)
+            case listen_socket_closed(Reason, LSocket) of
+                true ->
+                    %% The listener closed it: it is stopping. Exit cleanly;
+                    %% the linked listener tears the rest of the pool down.
+                    ok;
+                false ->
+                    %% Any other accept error: surface it and keep accepting —
+                    %% exiting here would silently drain the pool and leave the
+                    %% listener permanently deaf with no diagnostic. Pacing is
+                    %% per error class; see `accept_error_class/1`.
+                    ok = roadrunner_event:listener_accept_error(
+                        ProtoOpts#proto_opts.listener_name, Reason
+                    ),
+                    ok = pace_after_error(accept_error_class(Reason)),
+                    loop(LSocket, ProtoOpts, Priority, Pace)
+            end
     end.
+
+%% Whether an accept error means that the listener closed its listen
+%% socket. An acceptor waiting in `accept/1` is told `closed`. Erlang's
+%% `socket` backend answers a call made after the close with `einval`,
+%% which other causes give too, so there the socket itself is asked.
+%% Exported for exhaustive unit coverage; not part of any public API.
+-doc false.
+-spec listen_socket_closed(term(), roadrunner_transport:socket()) -> boolean().
+listen_socket_closed(closed, _LSocket) ->
+    true;
+listen_socket_closed(einval, LSocket) ->
+    case roadrunner_transport:port(LSocket) of
+        {ok, _Port} -> false;
+        {error, _Closed} -> true
+    end;
+listen_socket_closed(_Reason, _LSocket) ->
+    false.
 
 %% The priority an acceptor takes after handing off (`admitted`) or
 %% turning away (`rejected`) a connection. A rejection means the listener
@@ -236,8 +259,7 @@ handle_accepted(Socket, ProtoOpts, Priority, Pace) ->
             Next = set_priority(Priority, priority_after(admitted, Priority)),
             {Over, Pace1} = check(Next, Socket, ProtoOpts, Pace),
             {ok, ConnPid} = roadrunner_conn:start(Socket, ProtoOpts),
-            ok = roadrunner_transport:controlling_process(Socket, ConnPid),
-            ConnPid ! shoot(Over),
+            ok = hand_over(Socket, ConnPid, shoot(Over)),
             {Next, pace(Next, ProtoOpts, Pace1)};
         false ->
             %% Over max_clients — drop the new connection on the floor, but
@@ -253,6 +275,18 @@ handle_accepted(Socket, ProtoOpts, Priority, Pace) ->
             _ = roadrunner_transport:close(Socket),
             {Next, Pace}
     end.
+
+%% Give a connection process its socket and tell it to start. A drain that
+%% begins right now can reach the process first: it then closes the socket,
+%% gives its slot back and ends, so the socket is gone here. That is no
+%% reason to crash, which would take the draining listener down with every
+%% connection it still waits for. Exported for a direct test.
+-doc false.
+-spec hand_over(roadrunner_transport:socket(), pid(), shoot | {shoot, read_now}) -> ok.
+hand_over(Socket, ConnPid, Shoot) ->
+    _ = roadrunner_transport:controlling_process(Socket, ConnPid),
+    ConnPid ! Shoot,
+    ok.
 
 %% How much kernel memory a socket's receive queue holds: Linux's
 %% `SO_MEMINFO`, read on plain TCP. Taken before the connection process

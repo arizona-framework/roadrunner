@@ -150,6 +150,86 @@ acceptor_retries_on_transient_accept_error_test() ->
     ok = telemetry:detach(HandlerId),
     ok = gen_tcp:close(LSock).
 
+acceptor_ends_when_its_socket_closed_between_two_accepts_test() ->
+    %% Erlang's `socket` backend answers an accept made after the close with
+    %% `einval`, not `closed`. The acceptor has to end then too, or it would
+    %% retry for ever after its listener is gone.
+    {ok, LSock} = gen_tcp:listen(0, [{inet_backend, socket}, binary, {active, false}]),
+    ok = gen_tcp:close(LSock),
+    {ok, Pid} = roadrunner_acceptor:start_link(
+        {gen_tcp, LSock},
+        roadrunner_test_proto_opts:new(#{
+            listener_name => acceptor_test_closed_between, tls_handshake_timeout => 5000
+        }),
+        1
+    ),
+    MRef = erlang:monitor(process, Pid),
+    receive
+        %% `noproc` when it ended before the monitor was set.
+        {'DOWN', MRef, process, Pid, Reason} -> ?assert(lists:member(Reason, [normal, noproc]))
+    after 2000 ->
+        error(acceptor_did_not_stop)
+    end.
+
+a_tls_socket_whose_options_are_gone_is_closed_test() ->
+    %% `ssl` keeps the listen socket's options in a process that ends with
+    %% it. A client accepted right before the close finds it gone, and the
+    %% call into it exits. Here the process alone is ended.
+    {ok, _} = application:ensure_all_started(ssl),
+    Before = supervisor:which_children(ssl_listen_tracker_sup),
+    {ok, LSock} = ssl:listen(0, roadrunner_test_certs:server_opts()),
+    [{_, Tracker, _, _}] = supervisor:which_children(ssl_listen_tracker_sup) -- Before,
+    MRef = erlang:monitor(process, Tracker),
+    true = exit(Tracker, kill),
+    receive
+        {'DOWN', MRef, process, Tracker, _} -> ok
+    end,
+    {ok, {_, Port}} = ssl:sockname(LSock),
+    {ok, Client} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}], 1000),
+    ?assertEqual({error, closed}, roadrunner_transport:accept({ssl, LSock})),
+    ok = gen_tcp:close(Client),
+    ok = ssl:close(LSock).
+
+listen_socket_closed_test() ->
+    {ok, LSock} = gen_tcp:listen(0, [binary, {active, false}]),
+    Socket = {gen_tcp, LSock},
+    ?assert(roadrunner_acceptor:listen_socket_closed(closed, Socket)),
+    ?assertNot(roadrunner_acceptor:listen_socket_closed(emfile, Socket)),
+    ?assertNot(roadrunner_acceptor:listen_socket_closed(einval, Socket)),
+    ok = gen_tcp:close(LSock),
+    ?assert(roadrunner_acceptor:listen_socket_closed(einval, Socket)).
+
+hand_over_to_a_connection_that_a_drain_ended_test() ->
+    %% The drain reached the connection before its socket did, so it closed
+    %% the socket and ended. The acceptor goes on: a crash here would take
+    %% down the listener that is draining.
+    {ok, LSock} = gen_tcp:listen(0, [binary, {active, false}]),
+    {ok, Port} = inet:port(LSock),
+    {ok, Client} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}], 1000),
+    {ok, Sock} = gen_tcp:accept(LSock, 1000),
+    %% The slot the acceptor took for the connection.
+    Slots = counters:new(1, []),
+    ok = counters:add(Slots, 1, 1),
+    {ok, Conn} = roadrunner_conn:start(
+        {gen_tcp, Sock},
+        roadrunner_test_proto_opts:new(#{
+            listener_name => acceptor_test_hand_over,
+            tls_handshake_timeout => 5000,
+            client_counter => Slots
+        })
+    ),
+    MRef = erlang:monitor(process, Conn),
+    Conn ! {roadrunner_drain, erlang:monotonic_time(millisecond)},
+    receive
+        {'DOWN', MRef, process, Conn, normal} -> ok
+    after 2000 ->
+        error(connection_did_not_end)
+    end,
+    ?assertEqual(ok, roadrunner_acceptor:hand_over({gen_tcp, Sock}, Conn, shoot)),
+    ?assertEqual(0, counters:get(Slots, 1)),
+    [ok = gen_tcp:close(S) || S <- [Client, LSock]],
+    ok.
+
 accept_error_class_test() ->
     %% Per-connection failures retry immediately; resource exhaustion
     %% and unknowns back off. Exhaustive over the classifier's clauses.

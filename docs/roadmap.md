@@ -427,19 +427,6 @@ acceptor pool's design.
 
 **Scope:** medium.
 
-### A drain that reaches a connection before its handoff — small
-
-**What:** an acceptor hands a new socket to its connection process with
-`controlling_process`. A drain broadcast can reach the connection in the
-microseconds before that call, and the handoff can then fail, so the
-acceptor exits and takes the listener with it. A connection told to
-drain before it owns its socket should wait for the handoff first.
-
-**Why deferred:** found by reading the code, not reproduced; the window
-is a few microseconds at a drain's start.
-
-**Scope:** small.
-
 ### Routes and route rate limits scoped to one listener run — medium
 
 **What:** a listener publishes its routes and their `rate_limit` stores
