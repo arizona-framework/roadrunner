@@ -969,7 +969,7 @@ log_crash(Class, Reason, Stack, Mod) ->
         handler => Mod,
         class => Class,
         reason => Reason,
-        stacktrace => Stack
+        stacktrace => roadrunner_event:without_args(Stack)
     }).
 
 -spec terminate(roadrunner_ws_handler:terminate_reason(), #data{}) -> ok.
