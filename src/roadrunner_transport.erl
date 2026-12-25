@@ -49,6 +49,7 @@
     recv/3,
     send/2,
     close/1,
+    refuse/1,
     shutdown/2,
     peername/1,
     sockname/1,
@@ -243,6 +244,21 @@ close({ssl, S}) ->
 close({fake, Pid}) ->
     Pid ! {roadrunner_fake_close, self()},
     ok.
+
+-doc """
+Close a socket from `accept/1` that no connection process gets, because
+the listener is at `max_clients`. `ssl` does not close a TLS connection
+whose handshake has not begun: `close/1` would leave it, with its socket
+and processes, for as long as its owner lives, and the acceptor lives as
+long as the listener. `ssl` does end one whose owner is gone, so it goes
+to a process that ends at once.
+""".
+-spec refuse(socket()) -> ok.
+refuse({ssl, S}) ->
+    _ = ssl:controlling_process(S, spawn(fun() -> ok end)),
+    ok;
+refuse(Socket) ->
+    close(Socket).
 
 -doc """
 Shut the socket down for writing, reading, or both, as `gen_tcp:shutdown/2`
