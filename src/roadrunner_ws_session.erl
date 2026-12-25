@@ -408,6 +408,12 @@
 %% (`0..16#7FFFFFFF`), checked here because upgrade options are not
 %% validated before they reach the session.
 -define(WS_SIZE_LIMIT, 16#7FFFFFFF).
+%% A message of at least `?LARGE_MESSAGE` bytes is collected
+%% `?COLLECT_AFTER` milliseconds later (`collect_later/1`); the process
+%% dictionary key holds the timer armed for it.
+-define(LARGE_MESSAGE, 65536).
+-define(COLLECT_AFTER, 1000).
+-define(COLLECT_TIMER, '$roadrunner_ws_collect_timer').
 -define(BUF_SMALL_RUN, '$roadrunner_ws_buf_small_run').
 -define(HEAP_FLOOR_LEFT, '$roadrunner_ws_heap_floor_left').
 %% The cells of an `unfinished_budget()`'s counts, and the process
@@ -913,6 +919,10 @@ recv_loop(
             end;
         {timeout, IdleTimer, ws_idle} ->
             idle_check(Data);
+        {timeout, _Timer, ws_collect} ->
+            _ = erase(?COLLECT_TIMER),
+            true = erlang:garbage_collect(),
+            recv_loop(Data);
         {roadrunner_drain, Deadline} ->
             %% Drain broadcast — dispatch to optional handle_drain/2 and
             %% drop. Drain messages never reach handle_info/2 so handlers
@@ -930,7 +940,7 @@ recv_loop(
         %% the continuation straight back into this receive. With the
         %% default `infinity` this clause never fires. The heap floor
         %% drops first, or the session would wake at it.
-        erlang:hibernate(?MODULE, resume, [reset_heap_floor(Data)])
+        hibernate(Data)
     end.
 
 %% Give back what the session holds of an unfinished message to the
@@ -1098,8 +1108,13 @@ dispatch_whole_frame(Opcode, false, Payload, Rest, Data, Hibernate) ->
 dispatch_whole_frame(Opcode, true, Compressed, Rest, Data, Hibernate) ->
     ok = roadrunner_event:ws_frame_in(Data#data.cfg#ws_cfg.span, Opcode, byte_size(Compressed)),
     case complete_message(Opcode, true, Compressed, Data) of
-        {ok, Payload} -> dispatch_message(Opcode, Payload, Rest, Data, Hibernate);
-        finished -> finished
+        {ok, Payload} ->
+            %% Only an inflated message can be large here: an uncompressed
+            %% one over 64 KB takes the general path.
+            ok = collect_later(byte_size(Payload)),
+            dispatch_message(Opcode, Payload, Rest, Data, Hibernate);
+        finished ->
+            finished
     end.
 
 %% Hand a complete message to the handler. When the reply is the only
@@ -1754,8 +1769,37 @@ flush_and_wait(Data, Hibernate) ->
 %% Back to `recv_loop/1`, hibernating first when a handler asked, with the
 %% heap floor dropped so the session wakes at its base.
 -spec wait(#data{}, boolean()) -> finished.
-wait(Data, true) -> erlang:hibernate(?MODULE, resume, [reset_heap_floor(Data)]);
+wait(Data, true) -> hibernate(Data);
 wait(Data, false) -> recv_loop(Data).
+
+%% Hibernating collects, so a collection still to come (`collect_later/1`)
+%% would only wake the session for nothing.
+-spec hibernate(#data{}) -> no_return().
+hibernate(Data) ->
+    _ =
+        case erase(?COLLECT_TIMER) of
+            undefined -> ok;
+            Timer -> erlang:cancel_timer(Timer)
+        end,
+    erlang:hibernate(?MODULE, resume, [reset_heap_floor(Data)]).
+
+%% Have the session collect once, a second after a large message. The
+%% handler is done with the message by then, but its bytes, and those it
+%% was read and reassembled from, are garbage a process that runs nothing
+%% never collects: an idle session kept its last large message for good,
+%% outside the listener's budget for unfinished ones. Waiting costs a busy
+%% session at most one collection a second, whatever it receives.
+-spec collect_later(non_neg_integer()) -> ok.
+collect_later(Size) when Size < ?LARGE_MESSAGE ->
+    ok;
+collect_later(_Size) ->
+    case get(?COLLECT_TIMER) of
+        undefined ->
+            _ = put(?COLLECT_TIMER, erlang:start_timer(?COLLECT_AFTER, self(), ws_collect)),
+            ok;
+        _Timer ->
+            ok
+    end.
 
 %% Under full sweeps a session's heap starts each event small and grows
 %% over several collections to what the event needs, so a handler that
@@ -2274,7 +2318,12 @@ control_frame(
     process_buffer(Data, Hibernate).
 
 -spec dispatch_data_frame(roadrunner_ws:frame(), #data{}, boolean()) -> finished.
-dispatch_data_frame(Frame, #data{cfg = #ws_cfg{mod = Mod}, mod_state = State} = Data, Hibernate) ->
+dispatch_data_frame(
+    #{payload := Payload} = Frame,
+    #data{cfg = #ws_cfg{mod = Mod}, mod_state = State} = Data,
+    Hibernate
+) ->
+    ok = collect_later(byte_size(Payload)),
     apply_handler_result(
         Mod:handle_frame(Frame, State), Data, Hibernate, fun process_buffer/2, normal
     ).

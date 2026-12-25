@@ -3103,6 +3103,108 @@ replies_to_frames_read_together_go_out_as_they_add_up_test() ->
     ?assertEqual(binary:copy(Reply, 20), iolist_to_binary(Sends)),
     ?assertEqual([7, 7, 6], [byte_size(Send) div byte_size(Reply) || Send <- Sends]).
 
+a_large_message_is_not_kept_by_an_idle_session_test_() ->
+    %% The handler is done with the message, but a process that runs nothing
+    %% collects nothing: the session collects once itself.
+    Size = 1000000,
+    Payload = binary:copy(~"b", Size),
+    Half = Size div 2,
+    <<First:Half/binary, Second/binary>> = Payload,
+    Fragmented = iolist_to_binary([
+        <<16#02, 16#FF, Half:64, 1, 2, 3, 4>>,
+        mask(First, <<1, 2, 3, 4>>),
+        <<16#80, 16#FF, Half:64, 1, 2, 3, 4>>,
+        mask(Second, <<1, 2, 3, 4>>)
+    ]),
+    Compressed = pmd_compress(Payload),
+    Deflated = iolist_to_binary([
+        <<16#C2, 16#FE, (byte_size(Compressed)):16, 1, 2, 3, 4>>,
+        mask(Compressed, <<1, 2, 3, 4>>)
+    ]),
+    [
+        {What,
+            {timeout, 30, fun() ->
+                Sink = self(),
+                {ok, Pid} = start_ws_session(
+                    roadrunner_ws_session,
+                    {
+                        {fake, Sink},
+                        roadrunner_ws_multi_frame_handler,
+                        undefined,
+                        ws_ctx(),
+                        Negotiated,
+                        <<>>,
+                        ws_proto_opts()
+                    },
+                    []
+                ),
+                1 = erlang:trace(Pid, true, [garbage_collection]),
+                Pid ! socket_ready,
+                receive
+                    {roadrunner_fake_setopts, Pid, _} ->
+                        Pid ! {roadrunner_fake_data, self(), Bytes}
+                after 2000 -> error(not_armed)
+                end,
+                %% Armed again: the message was handled.
+                receive
+                    {roadrunner_fake_setopts, Pid, _} -> ok
+                after 5000 -> error(not_armed_again)
+                end,
+                ?assertEqual(ok, await_binaries_gone(Pid)),
+                ok = stop_ws_session(Pid)
+            end}}
+     || {What, Bytes, Negotiated} <- [
+            {"one frame", frame64(binary, Payload), none},
+            {"in fragments", Fragmented, none},
+            {"compressed", Deflated, pmd_negotiated()}
+        ]
+    ].
+
+hibernating_after_a_large_message_drops_its_collection_test() ->
+    %% Hibernating collects already: the timer would only wake the session.
+    Frame = frame64(binary, binary:copy(~"b", 100000)),
+    {ok, Pid} = start_ws_session(
+        roadrunner_ws_session,
+        {
+            {fake, self()},
+            roadrunner_ws_multi_frame_handler,
+            undefined,
+            ws_ctx(),
+            none,
+            <<>>,
+            ws_proto_opts_with(#{ws_hibernate_after => 100})
+        },
+        []
+    ),
+    Pid ! socket_ready,
+    receive
+        {roadrunner_fake_setopts, Pid, _} -> Pid ! {roadrunner_fake_data, self(), Frame}
+    after 2000 -> error(not_armed)
+    end,
+    %% Armed again: the message was handled.
+    receive
+        {roadrunner_fake_setopts, Pid, _} -> ok
+    after 5000 -> error(not_armed_again)
+    end,
+    ?assert(is_hibernating(Pid, 5000)),
+    {dictionary, Dictionary} = process_info(Pid, dictionary),
+    ?assertNot(lists:keymember('$roadrunner_ws_collect_timer', 1, Dictionary)),
+    ok = stop_ws_session(Pid).
+
+%% Wait until the session refers to no binaries worth 64 KB, looking again
+%% after each collection it runs: `{kept, Bytes}` when none comes.
+await_binaries_gone(Pid) ->
+    {binary, Refs} = process_info(Pid, binary),
+    case lists:sum([Size || {_Id, Size, _Count} <- Refs]) of
+        Held when Held < 65536 ->
+            ok;
+        Held ->
+            receive
+                {trace, Pid, gc_major_end, _Info} -> await_binaries_gone(Pid)
+            after 10000 -> {kept, Held}
+            end
+    end.
+
 %% The proc_lib loop speaks the OTP sys protocol via `roadrunner_loop_sys`
 %% (mirroring the conn loops): `sys:get_state/1` works, a stray
 %% `gen_server:call/2` fails fast instead of hanging, and a

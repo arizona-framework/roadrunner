@@ -143,7 +143,11 @@ Notes:
   started after it
 - what `max_unfinished_bytes` does not count: a frame still arriving,
   which `max_frame_size` bounds per connection, and the copy a message
-  makes once its final fragment arrives, before the handler gets it
+  makes once its final fragment arrives, before the handler gets it. The
+  session gives a message of 64 KB or more back to the system within
+  about a second of handling it, also when nothing else arrives; an idle
+  session can keep a few hundred KB of smaller ones until it next
+  collects or hibernates (`ws.hibernate_after`)
 - `roadrunner_listener:info/1` reports the budget under `ws`: the bytes
   counted against it now (`unfinished_bytes`, which a fragment being
   refused can take over the budget for an instant) and how many sessions
