@@ -163,7 +163,7 @@ a_route_may_spell_its_literals_either_way_test_() ->
             {ok, h, #{}, _},
             match_no_pipeline(~"/my%20docs", roadrunner_router:compile([{Path, h, undefined}], []))
         )
-     || Path <- [~"/my docs", ~"/my%20docs", ~"/./m%79%20docs"]
+     || Path <- [~"/my docs", ~"/my%20docs", ~"/./m%79%20docs", ~"/%2E/my docs"]
     ].
 
 dots_in_a_segment_are_kept_test() ->

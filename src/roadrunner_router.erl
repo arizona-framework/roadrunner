@@ -667,7 +667,10 @@ add_end(Index, Methods, {none, ByMethod, Allow}) ->
 
 -spec compile_path(binary()) -> [segment()].
 compile_path(Path) ->
-    [compile_segment(S) || S <- raw_segments(Path), S =/= ~"."].
+    [
+        Segment
+     || Raw <- raw_segments(Path), Segment <- [compile_segment(Raw)], Segment =/= {literal, ~"."}
+    ].
 
 -spec compile_segment(binary()) -> segment().
 compile_segment(<<":", Name/binary>>) -> {param, Name};
