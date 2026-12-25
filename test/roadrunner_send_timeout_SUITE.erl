@@ -174,6 +174,11 @@ socket_options_per_os(_Config) ->
         [{send_timeout, 1000}, {send_timeout_close, true}],
         roadrunner_listener:send_opts(Opts, {win32, nt}, {10, 0, 19045})
     ),
+    %% A Unix domain socket has no TCP options.
+    ?assertEqual(
+        [{send_timeout, 1000}, {send_timeout_close, true}],
+        roadrunner_listener:send_opts(Opts#{ip => {local, ~"x.sock"}}, {unix, linux}, {6, 1, 0})
+    ),
     ?assertEqual(
         [{raw, 6, 18, <<60000:32/native>>}, {raw, 6, 25, <<65536:32/native>>}],
         roadrunner_listener:send_opts(#{}, {unix, linux}, {6, 1, 0})

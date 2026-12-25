@@ -254,7 +254,7 @@ slice, goes with 0.
 """.
 -spec send(socket(), iodata(), non_neg_integer()) -> ok | {error, term()}.
 send({gen_tcp, S}, Data, Size) when Size =< ?SEND_SLICE ->
-    gen_tcp:send(S, Data);
+    tcp_send(S, Data);
 send({ssl, S}, Data, Size) when Size =< ?SEND_SLICE ->
     ssl:send(S, Data);
 send({fake, Pid}, Data, _Size) ->
@@ -269,9 +269,10 @@ send(Socket, Data, _Size) ->
 -doc """
 Turn on sliced sends (`send/2`) when `ListenOpts`, the options a
 listener opens its listen socket with (the user's `tls` ones among them),
-carry the emulator's own `send_timeout`. The listener sets it off Linux
-and on a Linux kernel whose `TCP_USER_TIMEOUT` does not close a client
-that stops reading (`roadrunner_listener:send_opts/3`). Only that timeout
+carry the emulator's own `send_timeout`. The listener sets it off Linux,
+on a Linux kernel whose `TCP_USER_TIMEOUT` does not close a client that
+stops reading, and for a Unix domain socket, which has no such option
+(`roadrunner_listener:send_opts/3`). Only that timeout
 needs slices: the kernel's `TCP_USER_TIMEOUT` starts its wait over
 whenever the client takes more, however large the write. Once on, it
 stays on for every connection of the node. A `persistent_term` update is
@@ -286,9 +287,25 @@ slice_sends(ListenOpts) ->
 
 -spec send_whole(net_socket(), iodata()) -> ok | {error, term()}.
 send_whole({gen_tcp, S}, Data) ->
-    gen_tcp:send(S, Data);
+    tcp_send(S, Data);
 send_whole({ssl, S}, Data) ->
     ssl:send(S, Data).
+
+%% A send that waited `send_timeout` for its client has closed the socket.
+%% Erlang's `inet` backend tells the owner of a socket in active mode so with
+%% a `tcp_closed` message, its `socket` one tells nobody. Callers that ignore
+%% the result of a send wait for that message, so the process that sends gets
+%% it from here: the connection itself, unless a handler gave its send
+%% function to another process.
+-spec tcp_send(gen_tcp:socket(), iodata()) -> ok | {error, term()}.
+tcp_send(S, Data) ->
+    case gen_tcp:send(S, Data) of
+        {error, timeout} = Timeout when not is_port(S) ->
+            self() ! {tcp_closed, S},
+            Timeout;
+        Result ->
+            Result
+    end.
 
 %% Send `Data` a slice at a time. The emulator queues a whole write and
 %% arms `send_timeout` when a later send finds that queue full, disarming
