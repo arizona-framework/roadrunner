@@ -1389,6 +1389,36 @@ path_challenge_answered_test() ->
     %% The datagram carrying it fills 1200 bytes (§8.2.2 MUST).
     ?assertEqual([1200], [byte_size(D) || D <- path_datagrams(sends(Effects), ServerApSecret)]).
 
+only_the_latest_path_challenge_answered_test() ->
+    %% Each answer fills a datagram, so a packet full of challenges draws one:
+    %% the latest one's.
+    {State, ClientApSecret, ServerApSecret} = connect_owned(),
+    Challenges = [{path_challenge, <<N:64>>} || N <- lists:seq(1, 20)],
+    {_State1, Effects} = ?M:handle_datagram(
+        ?NOW, ?PEER, app_datagram(Challenges, 0, ClientApSecret), State
+    ),
+    ?assertEqual([{path_response, <<20:64>>}], path_frames(sends(Effects), ServerApSecret)).
+
+path_response_waits_for_the_congestion_window_test() ->
+    %% On the current path the answer counts in the bytes in flight, so with
+    %% the window full it waits, one at most, and goes out once an ACK makes
+    %% room.
+    {State0, ClientApSecret, ServerApSecret} = connect_owned(),
+    Payload = binary:copy(~"x", 100000),
+    {State, Sent} = ?M:handle_send(self(), make_ref(), 0, Payload, false, ?NOW, State0),
+    Challenge = fun(N, S) ->
+        ?M:handle_datagram(
+            ?NOW, ?PEER, app_datagram([{path_challenge, <<N:64>>}], N, ClientApSecret), S
+        )
+    end,
+    {Held1, Effects1} = Challenge(0, State),
+    {Held2, Effects2} = Challenge(1, Held1),
+    ?assertEqual([], path_frames(sends(Effects1) ++ sends(Effects2), ServerApSecret)),
+    Largest = largest_app_pn(Sent, ServerApSecret),
+    Ack = app_datagram([{ack, Largest, 0, Largest, [], undefined}], 2, ClientApSecret),
+    {_State1, Effects3} = ?M:handle_datagram(?NOW, ?PEER, Ack, Held2),
+    ?assertEqual([{path_response, <<1:64>>}], path_frames(sends(Effects3), ServerApSecret)).
+
 replayed_packet_is_discarded_test() ->
     %% RFC 9000 §12.3: a packet whose number was already processed in its
     %% space is discarded once it is unprotected, so a copy (one an attacker

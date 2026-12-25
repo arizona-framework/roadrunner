@@ -334,7 +334,8 @@
     validation = undefined :: undefined | #validation{},
     %% Probing packets the next send pass sends ahead of everything else,
     %% newest-first: frames for a path, or `challenge`, a fresh PATH_CHALLENGE
-    %% validating the current path.
+    %% validating the current path. One answer to the client's challenges at
+    %% most waits per path (`queue_answer/3`).
     path_out = [] :: [challenge | {path(), [roadrunner_quic_frame:frame()]}],
     phase = handshaking :: phase(),
     tls :: roadrunner_quic_tls_server:t(),
@@ -2316,20 +2317,33 @@ queue_path(Path, Frames, #state{path_out = Out} = State) ->
 %% it, on the path it arrived on (MUST). From an address the connection is
 %% not on, the answer is a probing packet there (§9.1), addressed with a
 %% client id kept for that address (§9.5), and dropped when the client left
-%% none for it.
+%% none for it. Each answer fills a datagram (§8.2.2), whatever the size of
+%% the challenge, so only the latest one is answered when several come before
+%% an answer goes out: a client needs one to validate the path.
 -spec answer_challenge(binary(), t()) -> t().
 answer_challenge(Data, #state{rx_peer = Peer, peer = Peer} = State) ->
-    queue_path(current, [{path_response, Data}], State);
+    queue_answer(current, Data, State);
 answer_challenge(
     Data, #state{rx_peer = Addr, prev_path = {Addr, Seq, _PathDcid}, peer_cids = PeerCids} = State
 ) ->
     #{Seq := DCID} = PeerCids,
-    queue_path({validated, Addr, DCID}, [{path_response, Data}], State);
+    queue_answer({validated, Addr, DCID}, Data, State);
 answer_challenge(Data, State) ->
     case probe_path(State) of
         none -> State;
-        State1 -> queue_path(probe, [{path_response, Data}], State1)
+        State1 -> queue_answer(probe, Data, State1)
     end.
+
+%% Queue the PATH_RESPONSE echoing `Data` on `Path`, in place of one still
+%% waiting there.
+-spec queue_answer(path(), binary(), t()) -> t().
+queue_answer(Path, Data, #state{path_out = Out} = State) ->
+    Others = [Queued || Queued <- Out, not is_answer(Path, Queued)],
+    queue_path(Path, [{path_response, Data}], State#state{path_out = Others}).
+
+-spec is_answer(path(), challenge | {path(), [roadrunner_quic_frame:frame()]}) -> boolean().
+is_answer(Path, {Path, [{path_response, _Data}]}) -> true;
+is_answer(_Path, _Queued) -> false.
 
 %% Keep a client id for the address the client probes from (RFC 9000 §9.5),
 %% with an anti-amplification account of its own (§8.1) that this datagram
@@ -3497,11 +3511,47 @@ release_all(Result, #state{parked = Parked} = State) ->
 %% datagram cannot be sent. Returns the send effects newest-first (the caller
 %% reverses them and adds the timer effect).
 -spec drain_send(integer(), t(), [effect()]) -> {t(), [effect()]}.
-drain_send(Now, State, Acc) ->
+drain_send(Now, #state{phase = Phase, path_out = Out} = State0, Acc0) ->
     %% The present encryption levels are invariant across a send burst (spaces
     %% are added or discarded only on the receive path), so resolve them once
     %% here rather than on every packet built in the loop.
-    drain_send(Now, present_levels(State), State, Acc).
+    case send_paths(Now, Out, State0#state{path_out = []}, Acc0) of
+        {#state{phase = Phase} = State, Acc} ->
+            drain_send(Now, present_levels(State), State, Acc);
+        Closed ->
+            Closed
+    end.
+
+%% Send the queued probing packets first, each through the same key-limit
+%% check as every packet. They bypass the congestion window, like a probe
+%% (RFC 9002 §7.5), so a path validation never waits on it, all but an
+%% answer on the current path: that is a full datagram the client can draw at
+%% will, so it waits for room in the window as data does (§7), and goes ahead
+%% of the data in the pass that finds some.
+-spec send_paths(
+    integer(), [challenge | {path(), [roadrunner_quic_frame:frame()]}], t(), [effect()]
+) -> {t(), [effect()]}.
+send_paths(_Now, [], State, Acc) ->
+    {State, Acc};
+send_paths(Now, [Path | Rest], #state{sealed = Sealed, phase = Phase} = State0, Acc) ->
+    case is_answer(current, Path) andalso not window_open(State0) of
+        true ->
+            {State1, Acc1} = send_paths(Now, Rest, State0, Acc),
+            {State1#state{path_out = [Path | State1#state.path_out]}, Acc1};
+        false ->
+            case key_limit(Sealed, Now, State0) of
+                #state{phase = Phase} = State ->
+                    {State1, Acc1} = send_path(Now, Path, State, Acc),
+                    send_paths(Now, Rest, State1, Acc1);
+                Closed ->
+                    {Closed, Acc}
+            end
+    end.
+
+%% Whether the congestion window has room for an ack-eliciting packet.
+-spec window_open(t()) -> boolean().
+window_open(#state{cc = Cc} = State) ->
+    roadrunner_quic_cc_newreno:can_send(total_bytes_in_flight(State), Cc).
 
 -spec drain_send(integer(), [level()], t(), [effect()]) -> {t(), [effect()]}.
 drain_send(Now, Levels, #state{sealed = Sealed, phase = Phase} = State0, Acc) ->
@@ -3511,19 +3561,13 @@ drain_send(Now, Levels, #state{sealed = Sealed, phase = Phase} = State0, Acc) ->
     end.
 
 -spec drain_built(integer(), [level()], t(), [effect()]) -> {t(), [effect()]}.
-drain_built(Now, Levels, #state{path_out = [Path | Rest]} = State, Acc) ->
-    %% A queued probing packet goes first, through the same key-limit check
-    %% as every packet; it bypasses the congestion window, like a probe
-    %% (RFC 9002 §7.5), so a path validation never waits on it.
-    {State1, Acc1} = send_path(Now, Path, State#state{path_out = Rest}, Acc),
-    drain_send(Now, Levels, State1, Acc1);
 drain_built(Now, Levels, State, Acc) ->
     case build_first(Levels, Now, State) of
         none ->
             {State, Acc};
         {Entries, Built} ->
             #state{
-                cfg = #quic_cfg{scid = SCID}, peer_scid = DCID, amp = Amp, cc = Cc, probes = Probes
+                cfg = #quic_cfg{scid = SCID}, peer_scid = DCID, amp = Amp, probes = Probes
             } = State,
             {Datagram, Sent} = roadrunner_quic_send:datagram(Entries, DCID, SCID),
             %% Gate ack-eliciting datagrams on the congestion window (RFC 9002
@@ -3533,8 +3577,7 @@ drain_built(Now, Levels, State, Acc) ->
             %% slice stays pending for the next pass.
             AckEliciting = lists:any(fun(#quic_sent{ack_eliciting = Elicit}) -> Elicit end, Sent),
             CcOk =
-                not AckEliciting orelse Probes > 0 orelse
-                    roadrunner_quic_cc_newreno:can_send(total_bytes_in_flight(State), Cc),
+                not AckEliciting orelse Probes > 0 orelse window_open(State),
             case {roadrunner_quic_amp:can_send(byte_size(Datagram) + reserve(State), Amp), CcOk} of
                 {false, _} ->
                     %% The anti-amplification limit holds the datagram back

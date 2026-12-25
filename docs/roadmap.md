@@ -138,9 +138,12 @@ cost a little work each. A budget per connection, counted the same way
 and closing the connection past it, would match HTTP/2.
 
 **Why deferred:** a QUIC flood costs the client one encrypted packet per
-1200 bytes or so of frames, every answer is as large as what it answers,
-and acknowledgments are already sent per packet, not per frame, so the
-work stays in proportion to the bytes received.
+1200 bytes or so of frames, and acknowledgments are already sent per
+packet, not per frame. The one large answer is a PATH_RESPONSE, a full
+datagram however small its PATH_CHALLENGE: at most one goes out per
+datagram received, only to an address the client has validated or within
+three times what came from it, and on the current path only while the
+congestion window has room.
 
 ### Throughput levers identified by profiling
 
