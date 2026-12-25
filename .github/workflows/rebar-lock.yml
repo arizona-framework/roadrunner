@@ -112,6 +112,8 @@ jobs:
           git config user.name "arizona[bot]"
           git config user.email "arizona_bot_@user.noreply.github.com"
           git add rebar.lock
+          # The branch may have got the same lock in the meantime.
+          git diff --cached --quiet && exit 0
           git commit -m "[automation] update \`rebar.lock\` after Renovate"
           git push
         env:
