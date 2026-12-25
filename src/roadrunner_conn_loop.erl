@@ -2549,19 +2549,34 @@ dispatch_websocket(
 start_websocket(S0, Req, Mod, State, Handshake) ->
     %% Queued pipelined responses must precede the 101 (or the 400, 426
     %% or 500 reject) on the wire. The session arms the socket itself, so it
-    %% starts from a passive one, with what was already read in
-    %% `Buffered`.
-    #loop_state{cfg = #h1_cfg{socket = Socket}, buffered = Buffered} = S = flush_out(disarm(S0)),
+    %% starts from a passive one, with what was already read past the
+    %% request in `Buffered`.
+    #loop_state{cfg = #h1_cfg{socket = Socket}} = S = flush_out(disarm(S0)),
     %% `start/6` returns right after the 101 with the session to run in
     %% this process (`Run`). A rejected upgrade (400/426/500 already sent,
     %% `connection: close`) falls through to the normal websocket
     %% finishing path, which reports the status it was refused with.
-    case roadrunner_ws_session:start(Socket, Req, Mod, State, Handshake, Buffered) of
-        %% The flushed state rides along so the caller never re-flushes
-        %% the already-written batch from a stale pre-flush state.
-        {upgrade, Run} -> {ws_upgrade, Run, S};
-        {rejected, Status} -> {ws_rejected, Status, S}
+    case past_request(S, Req) of
+        {ok, Buffered} ->
+            case roadrunner_ws_session:start(Socket, Req, Mod, State, Handshake, Buffered) of
+                %% The flushed state rides along so the caller never re-flushes
+                %% the already-written batch from a stale pre-flush state.
+                {upgrade, Run} -> {ws_upgrade, Run, S};
+                {rejected, Status} -> {ws_rejected, Status, S}
+            end;
+        {error, _} ->
+            _ = roadrunner_conn:send_bad_request(Socket),
+            {ws_rejected, 400, S}
     end.
+
+%% The bytes read past the upgrade request, the client's first frames. The
+%% session begins once the request is complete (RFC 9110 §7.8), so in manual
+%% mode its body is taken to the end first: left there, it would be read as
+%% frames. One that cannot be, cut short or malformed, leaves no place for
+%% a session to start from.
+-spec past_request(#loop_state{}, roadrunner_req:request()) -> {ok, binary()} | {error, term()}.
+past_request(_S, #{body_reader := Reader}) -> roadrunner_conn:finish_body(Reader);
+past_request(#loop_state{buffered = Buffered}, _Req) -> {ok, Buffered}.
 
 %% --- finishing phase ---
 %%
@@ -2705,10 +2720,8 @@ ws_finish(
         %% sends before it reads the close frame. Closing over them makes
         %% the kernel reset the connection, which can wipe the close frame
         %% before the client reads it, so the close lingers as an HTTP/1.1
-        %% one does (`roadrunner_conn:linger/3`). That also drops the rest
-        %% of any request body the handler upgraded without reading. The
-        %% linger reads passively, and the session may have left the socket
-        %% armed.
+        %% one does (`roadrunner_conn:linger/3`). The linger reads
+        %% passively, and the session may have left the socket armed.
         _ = roadrunner_transport:setopts(Socket, [{active, false}]),
         ok = roadrunner_conn:linger(Socket, Linger, Budget),
         exit_clean(Socket, Close, ConnSpan, Served, normal)
