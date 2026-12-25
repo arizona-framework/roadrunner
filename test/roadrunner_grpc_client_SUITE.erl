@@ -1953,6 +1953,7 @@ server_sees_close(Server) ->
     Server ! {read, self()},
     receive
         {Server, closed} -> ok
+    after 30_000 -> ct:fail({server_sees_no_close, process_info(Server, current_stacktrace)})
     end.
 
 gone(Mon) ->
