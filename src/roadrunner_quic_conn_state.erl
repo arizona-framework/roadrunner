@@ -177,6 +177,9 @@
 %% The ACK Delay field's scale: microseconds shifted right by the default
 %% ack_delay_exponent of 3, since none is advertised (RFC 9000 §18.2).
 -define(ACK_DELAY_EXPONENT, 3).
+%% The longest a closed connection stays to absorb late packets, in
+%% milliseconds: three PTOs of a path with a round trip of about a second.
+-define(MAX_DRAIN, 10000).
 %% Idle-timeout fallback (RFC 9000 §10.1): used only when neither endpoint
 %% advertises a max_idle_timeout, so a dead peer cannot pin the connection. The
 %% live value is the negotiated minimum of the two advertised limits.
@@ -3040,10 +3043,14 @@ closing_phase(#state{phase = connected}) -> draining;
 closing_phase(_State) -> closed.
 
 %% The absolute time the drain window ends: three PTOs from now (RFC 9000 §10.2),
-%% the largest across the still-present spaces.
+%% the largest across the still-present spaces, before any backoff: a client
+%% that stopped answering would double it with every probe, and the connection
+%% has given its slot back by now. For the same reason the client's
+%% acknowledgments, which set the RTT it is made of, cannot take it past
+%% ?MAX_DRAIN.
 -spec drain_deadline(integer(), t()) -> integer().
 drain_deadline(Now, State) ->
-    Now + 3 * max_pto(State).
+    Now + min(3 * max_pto_period(State), ?MAX_DRAIN).
 
 -spec max_pto_period(t()) -> non_neg_integer().
 max_pto_period(#state{spaces = Spaces}) ->
@@ -3051,14 +3058,6 @@ max_pto_period(#state{spaces = Spaces}) ->
         fun(_Level, #space{loss = Loss}, Acc) ->
             max(Acc, roadrunner_quic_loss:pto_period(Loss))
         end,
-        0,
-        Spaces
-    ).
-
--spec max_pto(t()) -> non_neg_integer().
-max_pto(#state{spaces = Spaces}) ->
-    maps:fold(
-        fun(_Level, #space{loss = Loss}, Acc) -> max(Acc, roadrunner_quic_loss:get_pto(Loss)) end,
         0,
         Spaces
     ).

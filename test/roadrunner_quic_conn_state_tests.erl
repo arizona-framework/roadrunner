@@ -3952,6 +3952,40 @@ coalesced_initial_error_then_handshake_does_not_crash_test() ->
     ?assertEqual(closed, ?M:phase(State2)),
     ?assertEqual([{emit, self(), {closed, {local, protocol_violation}}}], emits(Effects)).
 
+drain_window_leaves_out_the_probe_backoff_test() ->
+    %% RFC 9000 §10.2: the drain lasts three PTOs. Unanswered probes double
+    %% the PTO each time, and none of that lengthens the drain.
+    {State0, ApSecret} = connected_with_owner(),
+    {State, _} = ?M:handle_send(self(), make_ref(), 0, ~"x", true, ?NOW, State0),
+    Probed = lists:foldl(
+        fun(_, S) ->
+            {S1, _} = ?M:handle_timeout(?NOW, pto, S),
+            S1
+        end,
+        State,
+        lists:seq(1, 12)
+    ),
+    Close = app_datagram([{connection_close, transport, 0, 0, <<>>}], 0, ApSecret),
+    [At] = drain_deadlines(?M:handle_datagram(?NOW, ?PEER, Close, State)),
+    ?assertEqual([At], drain_deadlines(?M:handle_datagram(?NOW, ?PEER, Close, Probed))).
+
+drain_window_is_capped_test() ->
+    %% A client that acknowledges late raises the RTT and so the PTO: the
+    %% drain ends within 10 s all the same.
+    {State0, ApSecret, ServerApSecret} = connect_owned(),
+    {State, Sent} = ?M:handle_send(self(), make_ref(), 0, ~"x", true, ?NOW, State0),
+    Largest = largest_app_pn(Sent, ServerApSecret),
+    Ack = app_datagram([{ack, Largest, 0, 0, [], undefined}], 0, ApSecret),
+    {Slow, _} = ?M:handle_datagram(?NOW + 20000, ?PEER, Ack, State),
+    Close = app_datagram([{connection_close, transport, 0, 0, <<>>}], 1, ApSecret),
+    ?assertEqual(
+        [?NOW + 20000 + 10000],
+        drain_deadlines(?M:handle_datagram(?NOW + 20000, ?PEER, Close, Slow))
+    ).
+
+drain_deadlines({_State, Effects}) ->
+    [At || {arm_timer, drain, At} <- Effects].
+
 late_packet_during_draining_is_absorbed_test() ->
     %% A packet arriving during the drain window is absorbed silently (RFC 9000
     %% §10.2.2): the phase stays draining, the late frame is not reprocessed,
