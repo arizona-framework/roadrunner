@@ -325,8 +325,9 @@
     %% alongside `frame_validated`.
     unmasked_buf = <<>> :: binary(),
     %% Encoded outbound frames queued during the current buffer-drain
-    %% pass, written in ONE send by `flush_out/1` before every park and
-    %% before a close-frame exit. Order is dispatch order. Always empty
+    %% pass, written in ONE send by `flush_out/1` before every park,
+    %% before a close-frame exit and whenever the replies queued reach
+    %% `?FLUSH_SIZE` bytes. Order is dispatch order. Always empty
     %% while the session is idle in `recv_loop/1`.
     out = [] :: iodata(),
     %% About how many bytes `out` holds (its payloads), so its send does not
@@ -375,6 +376,10 @@
 %% The pongs a session queues between two flushes before it answers only
 %% the latest ping (`#data.pongs`).
 -define(MAX_PONGS, 16).
+
+%% The payload bytes queued on `out` that write it before the drain pass
+%% ends (`queue_reply/4`).
+-define(FLUSH_SIZE, 65536).
 
 %% Least charge (bytes) a fragment adds to the running message size.
 %% Without a floor a flood of empty continuation frames would never
@@ -2436,6 +2441,10 @@ queue_frames(#data{cfg = #ws_cfg{span = Span}, out = Out, out_size = OutSize} = 
 %% buffer the session continues from, in a single `#data{}` update: on
 %% a small-frame stream each extra record copy is a large share of what
 %% the session allocates per message.
+%% What is queued is written once it reaches `?FLUSH_SIZE` bytes, so a
+%% client that sends many small frames in one read, each with a large
+%% reply, and does not read, has the session wait on its socket
+%% (`send_timeout`) instead of holding every reply.
 %% A `close` frame in the list ends it, as in `queue_frames/2`.
 -spec queue_reply(#data{}, binary(), [{roadrunner_ws:opcode(), iodata()}], term()) ->
     #data{} | {close, #data{}, iodata()}.
@@ -2446,13 +2455,20 @@ queue_reply(
     NewState
 ) ->
     case encode_frames(Data, Span, OutFrames) of
-        {Encoded, Size} ->
+        {Encoded, Size} when OutSize + Size < ?FLUSH_SIZE ->
             Data#data{
                 buffer = Buffer,
                 mod_state = NewState,
                 out = [Out | Encoded],
                 out_size = OutSize + Size
             };
+        {Encoded, Size} ->
+            flush_out(Data#data{
+                buffer = Buffer,
+                mod_state = NewState,
+                out = [Out | Encoded],
+                out_size = OutSize + Size
+            });
         {Encoded, Size, {close, Payload}} ->
             {close,
                 Data#data{
@@ -2465,8 +2481,8 @@ queue_reply(
     end.
 
 %% Write everything queued since the last flush in ONE `send` and reset
-%% the accumulator. Called before every park (`arm_and_recv/2`) and
-%% before a close-frame exit, so a buffer-drain pass that dispatched
+%% the accumulator. Called before every park (`arm_and_recv/2`), before a
+%% close-frame exit and when `?FLUSH_SIZE` bytes are queued, so a buffer-drain pass that dispatched
 %% many frames pays one write instead of one per reply — under bursty
 %% inbound traffic (a pipelined client, a fragmented delivery carrying
 %% several frames) the syscall count drops by the batch factor. A send

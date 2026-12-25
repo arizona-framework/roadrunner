@@ -3035,6 +3035,17 @@ echo_sends(Script) ->
     Sink ! stop,
     Sends.
 
+replies_to_frames_read_together_go_out_as_they_add_up_test() ->
+    %% One read of many frames with a reply each: the replies are not held
+    %% until the last frame, which is as much memory as the handler's
+    %% replies take, but written each time they pass 64 KB, in order.
+    Payload = binary:copy(~"r", 10000),
+    Frames = binary:copy(frame16(text, Payload), 20),
+    Sends = echo_sends([{recv, Frames}, {error, closed}]),
+    Reply = <<16#81, 126, 10000:16, Payload/binary>>,
+    ?assertEqual(binary:copy(Reply, 20), iolist_to_binary(Sends)),
+    ?assertEqual([7, 7, 6], [byte_size(Send) div byte_size(Reply) || Send <- Sends]).
+
 %% The proc_lib loop speaks the OTP sys protocol via `roadrunner_loop_sys`
 %% (mirroring the conn loops): `sys:get_state/1` works, a stray
 %% `gen_server:call/2` fails fast instead of hanging, and a

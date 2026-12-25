@@ -157,6 +157,10 @@ Notes:
 - permessage-deflate is inflated in bounded chunks against
   `max_message_size`, so a small high-ratio frame cannot expand into
   gigabytes before the cap fires
+- the replies to frames that arrived together are written together, but
+  never held past about 64 KB plus one reply, so a client that sends many
+  small frames with large replies and reads nothing makes the session
+  wait on the socket, as one reply would
 - a session answers up to 16 pings per write with a pong each; past that
   it answers only the latest (RFC 6455 §5.5.3), so a client that floods
   pings and reads nothing has a few pongs queued per write, not one per
