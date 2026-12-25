@@ -33,7 +33,10 @@ A compressed response gets a `Content-Encoding` header, and its
 weak one (`"v1"` goes out as `W/"v1"`): a strong one names one exact
 sequence of bytes, the handler's (RFC 9110 §8.8.1). The client sends the
 weak one back in `If-None-Match`, which is compared without the `W/`
-(RFC 9110 §13.1.2), as `roadrunner_etag` does.
+(RFC 9110 §13.1.2), as `roadrunner_etag` does, and a `304` to it carries the
+weak one too. `If-Match` and `If-Range` compare strongly, so a weak tag never
+satisfies them: a resource clients update with `If-Match` needs its `ETag`
+sent uncompressed.
 
 A `{stream, ...}` response is compressed chunk by chunk whenever an
 encoding is negotiated, it has no `Content-Encoding` yet and it is not part
@@ -112,6 +115,8 @@ call(Req, Next, _State) ->
     roadrunner_handler:response().
 transform(_Req, {206, Headers, Body}) ->
     {206, vary_unencoded(Headers), Body};
+transform(Req, {304, Headers, Body}) ->
+    {304, vary_unencoded(sent_etag(Req, Headers)), Body};
 transform(_Req, {stream, 206, Headers, Fun}) when is_function(Fun, 1) ->
     {stream, 206, vary_unencoded(Headers), Fun};
 transform(Req, {Status, Headers, Body}) when is_integer(Status), Status >= 100, Status =< 599 ->
@@ -125,6 +130,21 @@ transform(_Req, Other) ->
     %% intercept the per-message Push fun in `roadrunner_loop_response`,
     %% which isn't wired through the response shape; defer until needed.
     Other.
+
+%% A 304 carries the `ETag` its 200 had (RFC 9110 §15.4.5), which was made
+%% weak if that one was compressed. Whether it was, the client says: it sends
+%% back the tag it got.
+-spec sent_etag(roadrunner_req:request(), roadrunner_http:headers()) -> roadrunner_http:headers().
+sent_etag(Req, Headers) ->
+    maybe
+        {_, <<$", _/binary>> = Strong} ?= lists:keyfind(~"etag", 1, Headers),
+        <<_/binary>> = Sent ?= roadrunner_req:header_normalized(~"if-none-match", Req),
+        true ?= binary:match(Sent, <<"W/", Strong/binary>>) =/= nomatch,
+        true ?= negotiate_whole(Req, Headers) =/= none,
+        weaken_etag(Headers)
+    else
+        _ -> Headers
+    end.
 
 %% A 206 is never compressed (its ranges may be named inside a
 %% `multipart/byteranges` body, with no `Content-Range`), but the whole

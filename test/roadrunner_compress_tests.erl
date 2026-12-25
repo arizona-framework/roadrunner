@@ -380,6 +380,44 @@ leaves_part_of_a_representation_alone_test_() ->
         )
     ].
 
+a_304_carries_the_etag_its_200_had_test_() ->
+    %% RFC 9110 §15.4.5. The tag the client sent back tells which of the two
+    %% it was: a response this middleware leaves alone, such as a file's,
+    %% keeps its strong one.
+    Etag = fun(IfNoneMatch, Accepts, Tag) ->
+        {{304, Headers, ~""}, _} = roadrunner_compress:call(
+            req([{~"if-none-match", IfNoneMatch} | Accepts]),
+            fun(R) -> {{304, [{~"etag", Tag}], ~""}, R} end,
+            undefined
+        ),
+        ?assertEqual(~"Accept-Encoding", header(~"vary", Headers)),
+        header(~"etag", Headers)
+    end,
+    Gzip = [{~"accept-encoding", ~"gzip"}],
+    [
+        ?_assertEqual(~"W/\"v1\"", Etag(~"W/\"v1\"", Gzip, ~"\"v1\"")),
+        ?_assertEqual(~"W/\"v1\"", Etag(~"\"v0\", W/\"v1\"", Gzip, ~"\"v1\"")),
+        ?_assertEqual(~"W/\"v1\"", Etag(~"W/\"v1\"", Gzip, ~"W/\"v1\"")),
+        ?_assertEqual(~"\"v1\"", Etag(~"\"v1\"", Gzip, ~"\"v1\"")),
+        ?_assertEqual(~"\"v1\"", Etag(~"*", Gzip, ~"\"v1\"")),
+        ?_assertEqual(~"\"v1\"", Etag(~"W/\"v1\"", [], ~"\"v1\""))
+    ].
+
+a_304_without_an_etag_or_a_condition_is_left_alone_test() ->
+    Accepts = [{~"accept-encoding", ~"gzip"}],
+    Call = fun(Headers) ->
+        element(
+            1,
+            roadrunner_compress:call(
+                req(Accepts), fun(R) -> {{304, Headers, ~""}, R} end, undefined
+            )
+        )
+    end,
+    Vary = {~"vary", ~"Accept-Encoding"},
+    ?assertEqual({304, [Vary], ~""}, Call([])),
+    ?assertEqual({304, [Vary, {~"etag", ~"\"v1\""}], ~""}, Call([{~"etag", ~"\"v1\""}])),
+    ?assertEqual({304, [{~"content-encoding", ~"br"}], ~""}, Call([{~"content-encoding", ~"br"}])).
+
 weakens_a_strong_etag_when_it_compresses_test_() ->
     %% RFC 9110 §8.8.1: a strong validator names one exact sequence of bytes.
     Etag = fun(Request, Tag) ->
