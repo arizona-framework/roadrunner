@@ -317,11 +317,18 @@ and the first entry in the list runs outermost:
 
 ```erlang
 auth(Req, Next, _State) ->
-    case roadrunner_req:header(~"authorization", Req) of
-        undefined -> {roadrunner_resp:unauthorized(), Req};
-        _ -> Next(Req)
+    maybe
+        <<"Bearer ", Token/binary>> ?= roadrunner_req:header(~"authorization", Req),
+        true ?= my_tokens:valid(Token),
+        Next(Req)
+    else
+        _ -> {roadrunner_resp:unauthorized(), Req}
     end.
 ```
+
+`my_tokens:valid/1` is yours: compare secrets with `crypto:hash_equals/2`, and
+attach the middleware to the routes it protects (`middlewares` of a route)
+rather than testing the path in it.
 
 Built-in middleware:
 

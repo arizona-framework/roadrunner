@@ -467,7 +467,8 @@ one it got from `roadrunner_req`.
 ## Middlewares and stream handlers
 
 A Cowboy middleware runs between the router and the handler. To answer early
-it replies and returns `{stop, Req}`:
+it replies and returns `{stop, Req}` (both examples only look for the header:
+a real one checks what it holds):
 
 ```erlang
 -module(auth_mw).
