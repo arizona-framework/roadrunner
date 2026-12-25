@@ -38,6 +38,7 @@ an outer guard. The pure routing decision (`classify/2`) is unit-tested in
     retry_validates_the_client_first/1,
     client_with_a_token_gets_no_retry/1,
     invalid_retry_token_is_refused/1,
+    token_too_long_to_be_ours_is_none/1,
     second_half_of_a_retried_hello_starts_nothing/1,
     first_initial_is_not_decoded_by_the_listener/1,
     uses_injected_registry/1,
@@ -76,6 +77,7 @@ all() ->
         retry_validates_the_client_first,
         client_with_a_token_gets_no_retry,
         invalid_retry_token_is_refused,
+        token_too_long_to_be_ours_is_none,
         second_half_of_a_retried_hello_starts_nothing,
         first_initial_is_not_decoded_by_the_listener,
         uses_injected_registry,
@@ -898,6 +900,35 @@ invalid_retry_token_is_refused(_Config) ->
             8
         )
     ),
+    ?assertEqual([], flushed_conns()),
+    ok = roadrunner_quic_socket:close(Client),
+    ok = roadrunner_quic_listener:stop(Listener).
+
+%% A valid Initial with a token over the 512 bytes a server token can take is
+%% a client without one: here, with no budget left, it is sent a Retry and
+%% starts nothing.
+token_too_long_to_be_ours_is_none(_Config) ->
+    Test = self(),
+    Handler = fun(ConnPid) ->
+        Test ! {server_conn, ConnPid},
+        {ok, spawn(fun drain/0)}
+    end,
+    {ok, Listener} = roadrunner_quic_listener:start_link(
+        (listener_opts(0, Handler))#{unvalidated_budget => spent_budget()}
+    ),
+    Port = roadrunner_quic_listener:get_port(Listener),
+    {ok, Client} = roadrunner_quic_socket:open(0),
+    DCID = ~"longtokn",
+    Initial = roadrunner_quic_test_client:seal_initial(
+        0,
+        roadrunner_quic_keys:initial_client(DCID),
+        [ping],
+        DCID,
+        ~"client01",
+        binary:copy(~"t", 513)
+    ),
+    ok = roadrunner_quic_socket:send(Client, ?LOOPBACK, Port, Initial),
+    ?assertMatch(<<2#1111:4, _:4, _/binary>>, receive_datagram(Client)),
     ?assertEqual([], flushed_conns()),
     ok = roadrunner_quic_socket:close(Client),
     ok = roadrunner_quic_listener:stop(Listener).
