@@ -38,6 +38,8 @@ an outer guard. The pure routing decision (`classify/2`) is unit-tested in
     retry_validates_the_client_first/1,
     client_with_a_token_gets_no_retry/1,
     invalid_retry_token_is_refused/1,
+    second_half_of_a_retried_hello_starts_nothing/1,
+    first_initial_is_not_decoded_by_the_listener/1,
     uses_injected_registry/1,
     conn_death_before_set_owner_does_not_wedge/1,
     conn_down_is_cleaned_up/1
@@ -74,6 +76,8 @@ all() ->
         retry_validates_the_client_first,
         client_with_a_token_gets_no_retry,
         invalid_retry_token_is_refused,
+        second_half_of_a_retried_hello_starts_nothing,
+        first_initial_is_not_decoded_by_the_listener,
         uses_injected_registry,
         conn_death_before_set_owner_does_not_wedge,
         conn_down_is_cleaned_up
@@ -763,7 +767,7 @@ retry_validates_the_client_first(_Config) ->
         {ok, spawn(fun drain/0)}
     end,
     {ok, Listener} = roadrunner_quic_listener:start_link(
-        (listener_opts(0, Handler))#{unvalidated_rate => 0}
+        (listener_opts(0, Handler))#{unvalidated_budget => spent_budget()}
     ),
     Port = roadrunner_quic_listener:get_port(Listener),
     {ok, Conn} = roadrunner_quic_test_conn:connect(?LOOPBACK, Port),
@@ -777,7 +781,7 @@ retry_validates_the_client_first(_Config) ->
 %% rate; and below the rate no client is asked to retry.
 client_with_a_token_gets_no_retry(_Config) ->
     {ok, Listener} = roadrunner_quic_listener:start_link(
-        (listener_opts(0, drain_handler()))#{unvalidated_rate => 0}
+        (listener_opts(0, drain_handler()))#{unvalidated_budget => spent_budget()}
     ),
     Port = roadrunner_quic_listener:get_port(Listener),
     {ok, First} = roadrunner_quic_test_conn:connect(?LOOPBACK, Port),
@@ -789,7 +793,9 @@ client_with_a_token_gets_no_retry(_Config) ->
     ok = roadrunner_quic_listener:stop(Listener),
 
     {ok, Calm} = roadrunner_quic_listener:start_link(
-        (listener_opts(0, drain_handler()))#{unvalidated_rate => 1000}
+        (listener_opts(0, drain_handler()))#{
+            unvalidated_budget => roadrunner_quic_listener:new_unvalidated_budget(1000, 5000)
+        }
     ),
     {ok, Conn} = roadrunner_quic_test_conn:connect(
         ?LOOPBACK, roadrunner_quic_listener:get_port(Calm)
@@ -797,6 +803,64 @@ client_with_a_token_gets_no_retry(_Config) ->
     ?assertNot(roadrunner_quic_test_conn:retried(Conn)),
     ok = roadrunner_quic_test_conn:close(Conn),
     ok = roadrunner_quic_listener:stop(Calm).
+
+%% A ClientHello in two datagrams, the budget spent at the first and not at
+%% the second: both draw a Retry. The second half alone would start a
+%% connection the client left with the first Retry.
+second_half_of_a_retried_hello_starts_nothing(_Config) ->
+    Test = self(),
+    Handler = fun(ConnPid) ->
+        Test ! {server_conn, ConnPid},
+        {ok, spawn(fun drain/0)}
+    end,
+    {Ref, _Interval, _Burst} = Budget = spent_budget(),
+    {ok, Listener} = roadrunner_quic_listener:start_link(
+        (listener_opts(0, Handler))#{unvalidated_budget => Budget}
+    ),
+    Port = roadrunner_quic_listener:get_port(Listener),
+    {ok, Client} = roadrunner_quic_socket:open(0),
+    DCID = ~"splithel",
+    Half = fun(PN, Offset) ->
+        Initial = roadrunner_quic_test_client:seal(
+            initial,
+            PN,
+            roadrunner_quic_keys:initial_client(DCID),
+            [{crypto, Offset, binary:copy(~"h", 1000)}],
+            DCID,
+            ~"client01"
+        ),
+        ok = roadrunner_quic_socket:send(Client, ?LOOPBACK, Port, Initial),
+        receive_datagram(Client)
+    end,
+    ?assertMatch(<<2#1111:4, _:4, _/binary>>, Half(0, 0)),
+    ok = atomics:put(Ref, 1, erlang:monotonic_time(microsecond)),
+    ?assertMatch(<<2#1111:4, _:4, _/binary>>, Half(1, 1000)),
+    ?assertEqual([], flushed_conns()),
+    ok = roadrunner_quic_socket:close(Client),
+    ok = roadrunner_quic_listener:stop(Listener).
+
+%% The listener serves every client, so it only checks that a first Initial
+%% is authentic and leaves its frames, of which a large datagram holds tens
+%% of thousands, to the connection.
+first_initial_is_not_decoded_by_the_listener(_Config) ->
+    {Listener, Port} = start_listener(drain_handler()),
+    1 = erlang:trace(Listener, true, [call]),
+    1 = erlang:trace_pattern({roadrunner_quic_frame, decode_all, 1}, true, [global]),
+    {ok, Conn} = roadrunner_quic_test_conn:connect(?LOOPBACK, Port),
+    Delivered = erlang:trace_delivered(Listener),
+    receive
+        {trace_delivered, Listener, Delivered} -> ok
+    end,
+    1 = erlang:trace_pattern({roadrunner_quic_frame, decode_all, 1}, false, [global]),
+    ?assertEqual(
+        [],
+        receive
+            {trace, Listener, call, Call} -> [Call]
+        after 0 -> []
+        end
+    ),
+    ok = roadrunner_quic_test_conn:close(Conn),
+    ok = roadrunner_quic_listener:stop(Listener).
 
 %% RFC 9000 §8.1.3: an Initial with a Retry token that is not good (here one
 %% sent to another port) is closed with INVALID_TOKEN, and starts nothing.
@@ -865,6 +929,14 @@ uses_injected_registry(_Config) ->
 %% =============================================================================
 %% Helpers
 %% =============================================================================
+
+%% A budget with nothing left for an hour, so every client not validated is
+%% sent a Retry.
+spent_budget() ->
+    {Ref, _Interval, _Burst} = Budget = roadrunner_quic_listener:new_unvalidated_budget(1, 3600000),
+    Now = atomics:get(Ref, 1),
+    true = roadrunner_quic_listener:take_unvalidated(Budget, Now, Now),
+    Budget.
 
 start_listener(Handler) ->
     {ok, Listener} = roadrunner_quic_listener:start_link(listener_opts(0, Handler)),

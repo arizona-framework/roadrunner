@@ -36,8 +36,10 @@
 %% Retry answered, which the server keeps nowhere else, and authenticates the
 %% client's IP address and port and the Retry's own Source Connection ID, so
 %% it opens only for the client it was sent to, on the id that Retry gave.
-%% The client answers a Retry at once, so its token is good for
-%% ?RETRY_LIFETIME seconds only. That bounds a second use (§8.1.4) without
+%% The client answers a Retry at once, and an expired token closes its
+%% connection for good (it takes no second Retry), so one is good for
+%% ?RETRY_LIFETIME seconds: longer than a client whose packets are all lost
+%% keeps trying to connect. That bounds a second use (§8.1.4) without
 %% remembering the token: it takes the same address, port and id, all within
 %% those seconds, and gains no more than answering another Retry would. Its
 %% format is four bytes long, so that a NEW_TOKEN token from elsewhere is not
@@ -52,7 +54,7 @@
 -define(TAG_LEN, 16).
 %% How long a token is accepted, in seconds.
 -define(LIFETIME, 3600).
--define(RETRY_LIFETIME, 10).
+-define(RETRY_LIFETIME, 30).
 %% How far in the future an issue time may be (another server's clock may be
 %% a little ahead), in seconds.
 -define(CLOCK_SKEW, 60).

@@ -1204,23 +1204,27 @@ handle_consumed(Sid, Bytes, Now, #state{streams = Streams} = State) ->
 %% CONNECTION_CLOSE (0x1d, carrying the h3 error code and reason phrase) at the
 %% 1-RTT level and linger in `draining` for 3x PTO so the peer's reordered
 %% packets are absorbed before the shell tears down. The owner triggered this, so
-%% no {closed, _} is emitted back; this runs only once the connection is
-%% established (1-RTT keys present), which is the only state the owner has a
-%% connection to close in. Distinct from connection_fatal/send_close (a
+%% no {closed, _} is emitted back. A connection still in its handshake (the
+%% owner refused it, or its time ran out) closes at once instead: it has no
+%% streams whose packets could still arrive, and a client that never answers
+%% must not keep the process. If the client was sent Handshake packets it is
+%% told in one, with APPLICATION_ERROR, as the owner's own code may not show
+%% there (§10.2.3), and within the §8.1 limit (`send_close/1`); a 1-RTT close
+%% could not be read yet. Before that there is nothing it could read, and it
+%% times out. Distinct from connection_fatal/send_close (a
 %% locally-detected transport error during datagram processing): this is the
 %% application-variant close and never coalesces with other frames.
 -spec owner_close(non_neg_integer(), binary(), integer(), t()) -> {t(), [effect()]}.
-owner_close(ErrorCode, Reason, Now, #state{send_keys = SendKeys} = State) ->
-    case SendKeys of
-        #{application := _} ->
-            send_owner_close(ErrorCode, Reason, Now, State);
-        #{} ->
-            %% The owner closed before the handshake completed (e.g. the
-            %% connection_handler refusing on max_clients): there are no 1-RTT
-            %% keys to carry an application CONNECTION_CLOSE, so close silently
-            %% and let the client time out. No 1-RTT packets exist to drain.
-            {State#state{phase = closed}, []}
-    end.
+owner_close(
+    _ErrorCode, _Reason, _Now, #state{phase = handshaking, send_keys = #{handshake := _}} = State
+) ->
+    Code = roadrunner_quic_error:code_int(application_error),
+    {State1, Effects} = send_close(State#state{pending_close = {handshake, Code}}),
+    {State1#state{phase = closed, pending_close = undefined}, Effects};
+owner_close(_ErrorCode, _Reason, _Now, #state{phase = handshaking} = State) ->
+    {State#state{phase = closed}, []};
+owner_close(ErrorCode, Reason, Now, State) ->
+    send_owner_close(ErrorCode, Reason, Now, State).
 
 -spec send_owner_close(non_neg_integer(), binary(), integer(), t()) -> {t(), [effect()]}.
 send_owner_close(
@@ -3067,8 +3071,7 @@ close_code(_TlsReason) ->
 %% Build and send exactly one CONNECTION_CLOSE at the recorded level (the
 %% triggering packet's level, which the peer can decrypt), advancing that
 %% space's packet number. Only the close travels (RFC 9000 §10.2.3); no other
-%% queued frame is drained. The close always fits the §8.1 budget: it answers a
-%% received packet, so 3x bytes-received covers a <=1200-byte close.
+%% queued frame is drained, and nothing goes out past the §8.1 budget.
 -spec send_close(t()) -> {t(), [effect()]}.
 send_close(
     #state{
@@ -3085,8 +3088,9 @@ send_close(
     {Datagram, _Sent} = roadrunner_quic_send:datagram(Entry, DCID, SCID),
     case roadrunner_quic_amp:can_send(byte_size(Datagram), Amp) of
         false ->
-            %% An Initial close is padded to 1200; for an undersized or spoofed
-            %% peer Initial that would exceed the §8.1 3x budget, so drop it
+            %% An Initial close is padded to 1200, and the first flight may
+            %% have spent the §8.1 3x budget on a client not validated yet: a
+            %% close that does not fit is dropped
             %% (no amplification reflector). The connection still closes and the
             %% owner still learns via the {closed, _} emit, same as a silent
             %% close.

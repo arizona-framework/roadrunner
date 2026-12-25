@@ -425,9 +425,10 @@ known to be its own once it answers. A listener that starts many
 connections a second for clients not known yet asks further ones to prove
 their address first, with a QUIC Retry (RFC 9000 §8.1.2): it costs such a
 client one round trip, and the server neither a process nor a slot. The
-rate is set so that handshakes from unproven addresses hold about a quarter
-of `max_clients` at most: with the defaults, 102 connections a second for
-each of the 8 QUIC listeners. Below it no client is sent a Retry, nor is
+rate, shared by the QUIC listeners, is set so that handshakes from unproven
+addresses hold a quarter of `max_clients` at most (one slot below 4): with
+the defaults, about 680 connections a second. Below it no client is sent a
+Retry, nor is
 one that returns with a token from an earlier connection. A higher
 `max_clients` or a shorter `tls_handshake_timeout` raises it.
 

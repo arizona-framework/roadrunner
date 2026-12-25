@@ -110,6 +110,19 @@ coalesced_datagram_test() ->
         )
     ).
 
+%% A packet is authentic when it opens with the keys, whatever it holds.
+authentic_test() ->
+    Keys = #{initial => initial_keys()},
+    {Plaintext, _Frames} = frames_for([{crypto, 0, ~"client hello"}]),
+    ?assert(?M:authentic(seal_long(initial, 0, initial_keys(), Plaintext), ?DCID_LEN, Keys)),
+    Malformed = <<16#21, 0:160>>,
+    ?assert(?M:authentic(seal_long(initial, 0, initial_keys(), Malformed), ?DCID_LEN, Keys)),
+    Other = seal_long(initial, 0, handshake_keys(), Plaintext),
+    ?assertNot(?M:authentic(Other, ?DCID_LEN, Keys)),
+    ?assertNot(
+        ?M:authentic(seal_long(handshake, 0, handshake_keys(), Plaintext), ?DCID_LEN, Keys)
+    ).
+
 %% Trailing zero padding after a packet ends the datagram cleanly (no extra
 %% outcome).
 trailing_padding_test() ->

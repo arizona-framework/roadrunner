@@ -87,8 +87,8 @@ open_retry_refuses_other_tokens_test() ->
     ?assertEqual(invalid, Open(?KEY, {?IP, 4434}, ?RETRY_SCID, ?NOW)),
     ?assertEqual(invalid, Open(?KEY, ?PEER, ~"otherscd", ?NOW)),
     ?assertEqual(invalid, Open(<<4:256>>, ?PEER, ?RETRY_SCID, ?NOW)),
-    ?assertMatch({ok, _}, Open(?KEY, ?PEER, ?RETRY_SCID, ?NOW + 10)),
-    ?assertEqual(invalid, Open(?KEY, ?PEER, ?RETRY_SCID, ?NOW + 11)),
+    ?assertMatch({ok, _}, Open(?KEY, ?PEER, ?RETRY_SCID, ?NOW + 30)),
+    ?assertEqual(invalid, Open(?KEY, ?PEER, ?RETRY_SCID, ?NOW + 31)),
     ?assertMatch({ok, _}, Open(?KEY, ?PEER, ?RETRY_SCID, ?NOW - 60)),
     ?assertEqual(invalid, Open(?KEY, ?PEER, ?RETRY_SCID, ?NOW - 61)),
     lists:foreach(

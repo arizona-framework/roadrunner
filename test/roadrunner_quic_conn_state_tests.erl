@@ -2899,6 +2899,44 @@ owner_close_before_connected_closes_silently_test() ->
     ?assertEqual(closed, ?M:phase(State1)),
     ?assertEqual([], sends(Effects)).
 
+%% Once the client was sent Handshake packets, a close before the handshake
+%% completes tells it in one, with APPLICATION_ERROR (RFC 9000 §10.2.3), and
+%% ends the connection at once: no drain timer keeps its process.
+owner_close_while_handshaking_ends_at_once_test() ->
+    #{state1 := State1, server_hs_secret := ServerHsSecret, aead := Aead} = connect(),
+    {State2, Effects} = ?M:handle_call(
+        self(), make_ref(), {close, 16#0100, ~"handshake timeout"}, ?NOW, State1
+    ),
+    ?assertEqual(closed, ?M:phase(State2)),
+    ?assertEqual([], [Timer || {arm_timer, _, _} = Timer <- Effects]),
+    Code = roadrunner_quic_error:code_int(application_error),
+    ?assertEqual(
+        [{connection_close, transport, Code, 0, <<>>}],
+        ?TC:frames(
+            sends(Effects),
+            handshake,
+            #{handshake => roadrunner_quic_keys:traffic_keys(Aead, ServerHsSecret)},
+            byte_size(?DCID)
+        )
+    ).
+
+%% To a client not validated yet, a handshake's packets and its close stay
+%% together within three times what it sent (RFC 9000 §8.1), whatever part of
+%% that the certificate left.
+handshake_close_keeps_the_amplification_limit_test_() ->
+    [
+        ?_test(assert_close_within_limit(CertSize))
+     || CertSize <- lists:seq(2600, 2900, 10) ++ [100, 1000, 4000]
+    ].
+
+assert_close_within_limit(CertSize) ->
+    {State0, Ctx} = new_conn([binary:copy(~"c", CertSize)]),
+    {Initial, _Hello} = client_hello_datagram(Ctx),
+    {State1, Effects1} = ?M:handle_datagram(?NOW, ?PEER, Initial, State0),
+    {State2, Effects2} = ?M:handle_call(self(), make_ref(), {close, 16#0100}, ?NOW, State1),
+    ?assert(iolist_size(sends(Effects1) ++ sends(Effects2)) =< 3 * byte_size(Initial)),
+    ?assertEqual(closed, ?M:phase(State2)).
+
 shutdown_sends_application_close_before_replying_test() ->
     %% The listener's shutdown call sends one application CONNECTION_CLOSE
     %% with the given code and lingers in draining, as an owner close does,
