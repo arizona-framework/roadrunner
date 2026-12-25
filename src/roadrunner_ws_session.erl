@@ -369,6 +369,11 @@
         | undefined
 }).
 
+%% The rounds of inflating a message takes for free, and what each further
+%% one adds, at least, toward `max_message_size` (`bounded_inflate/6`).
+-define(FREE_INFLATE_ROUNDS, 16).
+-define(INFLATE_ROUND_OVERHEAD, 64).
+
 %% Per-message DEFLATE trailer (RFC 7692 §7.2.1). Sender strips it
 %% from the deflate output; receiver appends it before inflating to
 %% terminate the deflate block.
@@ -2183,23 +2188,46 @@ finalize_message(
 -spec bounded_inflate(zlib:zstream(), iodata(), non_neg_integer()) ->
     {ok, binary()} | {error, {message_too_big, non_neg_integer()}}.
 bounded_inflate(Z, Compressed, Max) ->
-    bounded_inflate(zlib:safeInflate(Z, Compressed), Z, Max, 0, []).
+    bounded_inflate(zlib:safeInflate(Z, Compressed), Z, Max, 0, 0, []).
 
+%% A round ends when its output buffer is full (16 KB), or at a block with
+%% BFINAL set, which ends a deflate stream (`init_pmd/1`): a message of tiny
+%% streams takes a round for every two bytes, with little or nothing to show
+%% for it. So past the few rounds a message may take that way, each counts
+%% as `?INFLATE_ROUND_OVERHEAD` bytes at least, which bounds the rounds by
+%% `max_message_size` as well. A full round is far over that, so what an
+%% ordinary message is charged is its size.
 -spec bounded_inflate(
-    {continue | finished, iolist()}, zlib:zstream(), non_neg_integer(), non_neg_integer(), iolist()
+    {continue | finished, iolist()},
+    zlib:zstream(),
+    non_neg_integer(),
+    non_neg_integer(),
+    non_neg_integer(),
+    iolist()
 ) -> {ok, binary()} | {error, {message_too_big, non_neg_integer()}}.
-bounded_inflate({continue, Output}, Z, Max, Total, Acc) ->
-    NewTotal = Total + iolist_size(Output),
-    case NewTotal > Max of
-        true -> {error, {message_too_big, NewTotal}};
-        false -> bounded_inflate(zlib:safeInflate(Z, []), Z, Max, NewTotal, [Acc, Output])
+bounded_inflate({continue, Output}, Z, Max, Total, Rounds, Acc) ->
+    case Total + round_charge(Rounds, iolist_size(Output)) of
+        NewTotal when NewTotal > Max ->
+            {error, {message_too_big, NewTotal}};
+        NewTotal ->
+            bounded_inflate(
+                zlib:safeInflate(Z, []), Z, Max, NewTotal, Rounds + 1, gather(Acc, Output)
+            )
     end;
-bounded_inflate({finished, Output}, _Z, Max, Total, Acc) ->
+bounded_inflate({finished, Output}, _Z, Max, Total, _Rounds, Acc) ->
     Final = Total + iolist_size(Output),
     case Final > Max of
         true -> {error, {message_too_big, Final}};
         false -> {ok, iolist_to_binary([Acc, Output])}
     end.
+
+-spec round_charge(non_neg_integer(), non_neg_integer()) -> non_neg_integer().
+round_charge(Rounds, Size) when Rounds < ?FREE_INFLATE_ROUNDS -> Size;
+round_charge(_Rounds, Size) -> max(Size, ?INFLATE_ROUND_OVERHEAD).
+
+-spec gather(iolist(), iolist()) -> iolist().
+gather(Acc, []) -> Acc;
+gather(Acc, Output) -> [Acc, Output].
 
 %% RFC 6455 §7.4: 1002 = protocol error.
 -spec close_protocol_error() -> binary().

@@ -3001,11 +3001,48 @@ pmd_final_blocks_count_toward_the_message_cap_test() ->
     ),
     <<16#C1, _/binary>> = pmd_echoes([Message], ws_proto_opts(1800, 1800)).
 
+pmd_empty_final_blocks_count_toward_the_message_cap_test() ->
+    %% Each final block costs a round of inflating, whatever comes out of
+    %% it, so a message made of empty ones is over the cap long before its
+    %% output is.
+    Empty = <<3, 0>>,
+    ?assertEqual(
+        <<16#88, 2, 1009:16>>,
+        pmd_echoes([<<(binary:copy(Empty, 5000))/binary, 0>>], ws_proto_opts(100000, 100000))
+    ),
+    %% A few are no reason to refuse a message.
+    ?assertMatch(
+        <<16#C1, _/binary>>, pmd_echoes([<<(binary:copy(Empty, 10))/binary, 0>>], ws_proto_opts())
+    ).
+
+pmd_a_message_at_the_cap_is_taken_test_() ->
+    %% Rounds are charged only once a message takes more of them than its
+    %% size explains: one of exactly the cap passes, in one deflate stream or
+    %% ended by a final block, and a byte more does not.
+    Cap = 200000,
+    Deflated = fun(Size, Flush) ->
+        Z = zlib:open(),
+        ok = zlib:deflateInit(Z, default, deflated, -15, 8, default),
+        Bin = iolist_to_binary(zlib:deflate(Z, binary:copy(~"a", Size), Flush)),
+        ok = zlib:close(Z),
+        case Flush of
+            sync -> binary:part(Bin, 0, byte_size(Bin) - 4);
+            finish -> <<Bin/binary, 0>>
+        end
+    end,
+    [
+        ?_assertMatch(
+            <<First, _/binary>> when First =:= Want,
+            pmd_echoes([Deflated(Size, Flush)], ws_proto_opts(Cap, Cap))
+        )
+     || Flush <- [sync, finish], {Size, Want} <- [{Cap, 16#C1}, {Cap + 1, 16#88}]
+    ].
+
 %% What an echo session writes for compressed text messages, until the
 %% client goes.
 pmd_echoes(Messages, ProtoOpts) ->
     Tag = make_ref(),
-    Script = [{recv, pmd_frame(text, Message)} || Message <- Messages] ++ [{error, closed}],
+    Script = [{recv, pmd_text(Message)} || Message <- Messages] ++ [{error, closed}],
     Sink = spawn_active_sink(self(), Tag, Script),
     {ok, Pid} = start_ws_session(
         roadrunner_ws_session,
@@ -3026,6 +3063,12 @@ pmd_echoes(Messages, ProtoOpts) ->
     Sent = iolist_to_binary(collect_sends(Tag, 1000)),
     Sink ! stop,
     Sent.
+
+%% A compressed text message in one frame, of any size up to 64 KB.
+pmd_text(Message) when byte_size(Message) < 126 ->
+    pmd_frame(text, Message);
+pmd_text(Message) ->
+    <<16#C1, 16#FE, (byte_size(Message)):16, 1, 2, 3, 4, (mask(Message, <<1, 2, 3, 4>>))/binary>>.
 
 %% The frames a server wrote (unmasked, short payloads): first byte and
 %% payload.
