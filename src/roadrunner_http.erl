@@ -55,6 +55,7 @@ accessors that operate on it.
     expectation/1,
     body_length_fits/3,
     append_body/2,
+    append_body/3,
     build_request/7
 ]).
 
@@ -825,6 +826,12 @@ append_body([Before | Gathered], Payload) when is_binary(Gathered) ->
     [Before | <<Gathered/binary, Payload/binary>>];
 append_body(Body, Payload) ->
     [Body | Payload].
+
+%% The same for a payload of `Size` bytes that may be an iolist.
+-doc false.
+-spec append_body(iolist(), iodata(), non_neg_integer()) -> iolist().
+append_body(Body, Payload, Size) when Size >= ?GATHER_BELOW -> [Body, Payload];
+append_body(Body, Payload, _Size) -> append_body(Body, iolist_to_binary(Payload)).
 
 %% What a request's `Expect` field value asks of the server (RFC 9110
 %% §10.1.1): `continue` for `100-continue`, the only expectation HTTP

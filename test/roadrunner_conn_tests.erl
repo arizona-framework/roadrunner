@@ -2176,6 +2176,37 @@ consume_state_chunked_full_drain_test() ->
     {ok, Bytes, _} = roadrunner_conn:consume_body_reader(State, all),
     ?assertEqual(~"hello", iolist_to_binary(Bytes)).
 
+consume_state_small_chunks_are_held_together_test() ->
+    %% A chunk of one byte costs about one byte: the bytes are gathered, not
+    %% kept in a list cell and a binary each.
+    Chunks = [binary:copy(~"1\r\na\r\n", 1000), ~"0\r\n\r\n"],
+    State = chunked_state(iolist_to_binary(Chunks), fun() -> error(unused) end),
+    {ok, Bytes, _} = roadrunner_conn:consume_body_reader(State, all),
+    assert_gathered(1000, Bytes).
+
+consume_stream_small_pieces_are_held_together_test() ->
+    %% The same for a read that waits as DATA of one byte at a time comes in.
+    Conn = spawn_link(fun() -> one_byte_at_a_time(1000) end),
+    Deadline = erlang:monotonic_time(millisecond) + 5000,
+    Reader = roadrunner_conn:stream_body_reader(Conn, 1, Deadline, 10000, false),
+    {ok, Bytes, _} = roadrunner_conn:consume_body_reader(Reader, all),
+    assert_gathered(1000, Bytes).
+
+one_byte_at_a_time(0) ->
+    ok;
+one_byte_at_a_time(Left) ->
+    receive
+        {roadrunner_body_demand, Reader, StreamId} ->
+            Reader ! {roadrunner_body, StreamId, [[], ~"a"], Left =:= 1},
+            one_byte_at_a_time(Left - 1)
+    end.
+
+%% In words, a binary's bytes not counted; pieces kept apart take several
+%% thousand.
+assert_gathered(Size, Bytes) ->
+    ?assertEqual(binary:copy(~"a", Size), iolist_to_binary(Bytes)),
+    ?assert(erts_debug:flat_size(Bytes) < 100).
+
 consume_state_chunked_error_propagates_test() ->
     State = chunked_state(~"xyz\r\nhello\r\n", fun() -> error(unused) end),
     ?assertEqual({error, bad_chunk_size}, roadrunner_conn:consume_body_reader(State, all)).
