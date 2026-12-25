@@ -776,22 +776,23 @@ refill_part(Reader, Req0, Length, Scanned, _Eof) ->
         {error, _} = Error -> Error
     end.
 
-%% The part's body up to the delimiter, at most `Length` bytes a call.
+%% The part's body up to the delimiter, at most `Length` bytes a call. A
+%% delimiter is looked for only where it ends a piece this call can return:
+%% one that starts past `Length` is a later call's to find, and in auto mode
+%% the buffer holds the whole body, which small pieces would else have
+%% searched again each time.
 -spec part_body(#reader{}, roadrunner_req:request(), pos_integer(), non_neg_integer()) ->
     {ok, binary(), roadrunner_req:request()}
     | {more, binary(), roadrunner_req:request()}
     | {error, term()}.
 part_body(#reader{buf = Buf, delim = Delim} = Reader, Req0, Length, Scanned) ->
-    case
-        binary:match(Buf, Reader#reader.delim_cp, [{scope, {Scanned, byte_size(Buf) - Scanned}}])
-    of
-        {Pos, _} when Pos =< Length ->
+    End = min(byte_size(Buf), Length + byte_size(Delim)),
+    case binary:match(Buf, Reader#reader.delim_cp, [{scope, {Scanned, End - Scanned}}]) of
+        {Pos, _} ->
             %% The rest starts with the delimiter, which `read_part/1,2`
             %% finds right away.
             <<Data:Pos/binary, Rest/binary>> = Buf,
             {ok, Data, Req0#{multipart => Reader#reader{stage = seek, buf = Rest}}};
-        {_Pos, _} ->
-            more(Reader, Req0, Length);
         nomatch ->
             %% The last bytes may be the start of the delimiter.
             Safe = max(0, byte_size(Buf) - (byte_size(Delim) - 1)),
