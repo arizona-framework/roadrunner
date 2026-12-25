@@ -24,6 +24,8 @@ roadrunner_listener:start_link(my_app, #{
 | `referrer-policy` | `strict-origin-when-cross-origin` | `referrer_policy` |
 
 Each key takes a binary to override the value, or `false` to drop the header.
+A key that is not in `t:config/0`, such as a misspelled one, stops the
+listener from starting with `{unknown_security_header_opt, Key}`.
 
 ## Opt-in headers
 
@@ -80,6 +82,12 @@ belong on a protocol switch.
 
 -export_type([config/0, state/0]).
 
+%% The keys of `config()` and `hsts_config()`.
+-define(KEYS, [
+    content_type_options, frame_options, referrer_policy, hsts, content_security_policy
+]).
+-define(HSTS_KEYS, [max_age, include_subdomains, preload]).
+
 %% The compiled header set `init/1` produces: `static` is the pre-built,
 %% false-filtered list of the scheme-independent defaults, prepended onto the
 %% handler's headers as-is per request. `hsts` is the pre-built
@@ -98,6 +106,7 @@ belong on a protocol switch.
 -doc "Build the header set once, when the pipeline compiles (`roadrunner_middleware` callback).".
 -spec init(config()) -> state().
 init(Config) ->
+    ok = known_keys(Config, ?KEYS),
     Static = roadrunner_http:drop_unset([
         {~"x-content-type-options", opt(content_type_options, Config, ~"nosniff")},
         {~"x-frame-options", opt(frame_options, Config, ~"SAMEORIGIN")},
@@ -111,9 +120,20 @@ init(Config) ->
 -spec compile_hsts(config()) -> binary() | false.
 compile_hsts(Config) ->
     case opt(hsts, Config, false) of
-        false -> false;
-        true -> hsts_value(#{});
-        HstsConfig when is_map(HstsConfig) -> hsts_value(HstsConfig)
+        false ->
+            false;
+        true ->
+            hsts_value(#{});
+        HstsConfig when is_map(HstsConfig) ->
+            ok = known_keys(HstsConfig, ?HSTS_KEYS),
+            hsts_value(HstsConfig)
+    end.
+
+-spec known_keys(map(), [atom()]) -> ok.
+known_keys(Config, Known) ->
+    case maps:keys(maps:without(Known, Config)) of
+        [] -> ok;
+        [Key | _] -> error({unknown_security_header_opt, Key})
     end.
 
 -doc "Add the headers the handler's response does not set (`roadrunner_middleware` callback).".

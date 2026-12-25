@@ -100,6 +100,9 @@ with one of:
 - `{invalid_cookie_attr, AttrName, Bin}` — `Domain`, `Path`, or
   `Expires` contains a CTL or `;` (the bytes that would let a
   malicious caller smuggle attributes or split the header line)
+- `{invalid_cookie_opt, Key, Value}` — an option that is none of
+  `t:serialize_opts/0`, or has a value of the wrong type, so that a
+  misspelled `http_only` does not leave a cookie open to scripts
 
 Crashing matches the discipline applied elsewhere in the framework:
 a programmer bug echoing user input into a cookie turns into a 500, not
@@ -109,6 +112,7 @@ a wire-level vulnerability.
 serialize(Name, Value, Opts) when is_binary(Name), is_binary(Value), is_map(Opts) ->
     ok = valid_name(Name),
     ok = valid_value(Value, Value),
+    ok = maps:foreach(fun valid_opt/2, Opts),
     [
         Name,
         $=,
@@ -121,6 +125,20 @@ serialize(Name, Value, Opts) when is_binary(Name), is_binary(Value), is_map(Opts
         attr_http_only(Opts),
         attr_same_site(Opts)
     ].
+
+-spec valid_opt(term(), term()) -> ok.
+valid_opt(Key, Value) when
+    (Key =:= domain orelse Key =:= path orelse Key =:= expires), is_binary(Value)
+->
+    ok;
+valid_opt(max_age, Value) when is_integer(Value), Value >= 0 ->
+    ok;
+valid_opt(Key, Value) when (Key =:= secure orelse Key =:= http_only), is_boolean(Value) ->
+    ok;
+valid_opt(same_site, Value) when Value =:= strict; Value =:= lax; Value =:= none ->
+    ok;
+valid_opt(Key, Value) ->
+    error({invalid_cookie_opt, Key, Value}).
 
 -spec attr_domain(serialize_opts()) -> iodata().
 attr_domain(#{domain := D}) when is_binary(D) ->
