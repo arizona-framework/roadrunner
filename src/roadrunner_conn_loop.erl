@@ -2025,9 +2025,15 @@ report_crash(Handler, Span, Class, Reason, Stack) ->
         stacktrace => Stack
     }).
 
+%% What every request map holds. A handler gives back the request it was
+%% called with; the conn reads it once more after the response.
+-define(IS_REQUEST(Req),
+    (is_map_key(method, Req) andalso is_map_key(version, Req) andalso is_map_key(headers, Req))
+).
+
 %% The handler's return, its response ready to be sent. It runs under the
 %% handler's `try`, so a return of another shape is answered as a crash of
-%% the handler.
+%% the handler, before any of it is sent.
 %%
 %% Keep-alive-vs-close is decided here, BEFORE the response is sent, so a
 %% server-initiated close (count ceiling) lands on the wire as
@@ -2037,15 +2043,35 @@ report_crash(Handler, Span, Class, Reason, Stack) ->
 -spec checked_result(#loop_state{}, module(), roadrunner_handler:result()) ->
     roadrunner_handler:result().
 checked_result(_S, _Handler, {{send, Headers, Fun}, Req} = Result) when
-    is_list(Headers), is_function(Fun, 1), is_map(Req)
+    is_list(Headers), is_function(Fun, 1), ?IS_REQUEST(Req)
 ->
     Result;
-checked_result(S, Handler, {Response, Req}) when is_map(Req) ->
-    {ensure_close_signaled(S, Req, roadrunner_conn:final_response(h1, Handler, Response)), Req}.
+checked_result(S, Handler, {Response0, Req}) when ?IS_REQUEST(Req) ->
+    Response = checked_response(roadrunner_conn:final_response(h1, Handler, Response0)),
+    {ensure_close_signaled(S, Req, Response), Req}.
+
+%% The shapes `dispatch_response/4` can send.
+-spec checked_response(roadrunner_handler:response()) -> roadrunner_handler:response().
+checked_response({Status, _, _} = Response) when is_integer(Status) ->
+    Response;
+checked_response({stream, Status, _, Fun} = Response) when
+    is_integer(Status), is_function(Fun, 1)
+->
+    Response;
+checked_response({loop, Status, _, _} = Response) when is_integer(Status) ->
+    Response;
+checked_response({sendfile, Status, _, {_, Offset, Length}} = Response) when
+    is_integer(Status), is_integer(Offset), is_integer(Length)
+->
+    Response;
+checked_response({websocket, Mod, _} = Response) when is_atom(Mod) ->
+    Response;
+checked_response({websocket, Mod, _, Opts} = Response) when is_atom(Mod), is_map(Opts) ->
+    Response.
 
 %% Run a `{send, ...}` fun. One that does not return the request, or that
-%% caught a crash of the writer, raises out of `roadrunner_send_writer:run/5`:
-%% what went out is unknown then, so the connection only closes.
+%% caught a crash of the writer, is a crash of the handler too, and what went
+%% out is unknown then, so the connection only closes.
 -spec run_sender(
     module(),
     roadrunner_send:sender(),
@@ -2055,10 +2081,15 @@ checked_result(S, Handler, {Response, Req}) when is_map(Req) ->
 ) -> roadrunner_send_writer:outcome().
 run_sender(Handler, Fun, Headers, Req, Emit) ->
     try
-        roadrunner_send_writer:run(Handler, Fun, Headers, Req, Emit)
+        checked_outcome(roadrunner_send_writer:run(Handler, Fun, Headers, Req, Emit))
     catch
         Class:Reason:Stack -> {crashed, Class, Reason, Stack, open}
     end.
+
+-spec checked_outcome(roadrunner_send_writer:outcome()) -> roadrunner_send_writer:outcome().
+checked_outcome({done, _Sent, Req} = Outcome) when ?IS_REQUEST(Req) -> Outcome;
+checked_outcome({closed, _Sent} = Outcome) -> Outcome;
+checked_outcome({crashed, _, _, _, _} = Outcome) -> Outcome.
 
 %% A `{send, Headers, Fun}` response: the fun writes the wire itself, as
 %% it runs, through `send_emit/2`; this process then finishes the

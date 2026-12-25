@@ -892,35 +892,54 @@ loop_terminated_by_sys_ends_the_request_as_a_stop_test() ->
     ),
     ?assertMatch([{stop, #{status := 200}}, {conn_close, _}], Events).
 
-handler_return_of_another_shape_is_answered_500_test_() ->
-    %% A return that is no response with a request is a crash of the handler:
-    %% a 500, and the conn closes with its slot released.
+handler_return_that_cannot_be_sent_is_answered_500_test_() ->
+    %% A return that is no response with its request is a crash of the
+    %% handler, as is a header value with a line break. The response queued
+    %% before it still goes out, once and first, then a 500, and the conn
+    %% closes with its slot released.
     [
-        ?_assertMatch(<<"HTTP/1.1 500", _/binary>>, crash_answer(Handle, ~""))
-     || Handle <- [
+        ?_assertMatch(
+            [<<"HTTP/1.1 200", _/binary>>, <<" 500", _/binary>>],
+            binary:split(
+                crash_answer(
+                    fun
+                        (#{target := ~"/first"} = Req) -> {{200, [], ~"first"}, Req};
+                        (Req) -> Return(Req)
+                    end,
+                    ~"GET /first HTTP/1.1\r\nHost: x\r\n\r\n"
+                ),
+                ~"firstHTTP/1.1",
+                [global]
+            )
+        )
+     || Return <- [
             fun(_Req) -> not_a_result end,
             fun(_Req) -> {{200, [], ~"ok"}, not_a_request} end,
-            fun(Req) -> {{not_a, response}, Req} end
+            fun(_Req) -> {{200, [], ~"ok"}, #{}} end,
+            fun(_Req) -> {{send, [], fun(Req) -> Req end}, #{}} end,
+            fun(Req) -> {{not_a, response}, Req} end,
+            fun(Req) -> {{stream, 200, [], not_a_fun}, Req} end,
+            fun(Req) -> {{loop, not_a_status, [], state}, Req} end,
+            fun(Req) -> {{sendfile, 200, [], not_a_file}, Req} end,
+            fun(Req) -> {{websocket, "not_a_module", state}, Req} end,
+            fun(Req) -> {{websocket, roadrunner_ws_lifecycle_handler, state, not_opts}, Req} end,
+            fun(Req) -> {{200, [{~"x-a", ~"b\r\nc: d"}], ~"ok"}, Req} end
         ]
     ].
-
-response_that_cannot_be_sent_is_answered_500_test() ->
-    %% A header value with a line break raises as the head is encoded. The
-    %% response queued before it still goes out, once and first.
-    Handle = fun
-        (#{target := ~"/first"} = Req) -> {{200, [], ~"first"}, Req};
-        (Req) -> {{200, [{~"x-a", ~"b\r\nc: d"}], ~"ok"}, Req}
-    end,
-    Sent = crash_answer(Handle, ~"GET /first HTTP/1.1\r\nHost: x\r\n\r\n"),
-    ?assertMatch(
-        [<<"HTTP/1.1 200", _/binary>>, <<" 500", _/binary>>],
-        binary:split(Sent, ~"firstHTTP/1.1", [global])
-    ).
 
 send_fun_that_returns_no_request_closes_the_conn_test() ->
     %% What went out is unknown, so nothing follows.
     Handle = fun(Req) -> {{send, [], fun(_) -> not_a_request end}, Req} end,
     ?assertEqual(~"", crash_answer(Handle, ~"")).
+
+send_fun_that_answers_and_returns_no_request_closes_the_conn_test() ->
+    Fun = fun(Req) ->
+        ok = roadrunner_send:reply(200, [], ~"done", Req),
+        #{}
+    end,
+    Sent = crash_answer(fun(Req) -> {{send, [], Fun}, Req} end, ~""),
+    ?assertMatch(<<"HTTP/1.1 200", _/binary>>, Sent),
+    ?assertEqual(nomatch, binary:match(Sent, ~" 500")).
 
 %% What the client is sent when `Handle` fails on the last request, after the
 %% ones in `Before`. The conn must end normally, its slot released, with one
