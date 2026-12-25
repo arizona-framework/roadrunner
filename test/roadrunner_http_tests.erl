@@ -429,3 +429,27 @@ valid_host_rejects_values_outside_the_grammar_test() ->
             <<"a", 0>>
         ]
     ].
+
+append_body_test_() ->
+    Large = binary:copy(~"L", 512),
+    Append = fun(Payloads) -> lists:foldl(fun flip_append/2, [], Payloads) end,
+    [
+        {"small payloads in a row become one binary",
+            ?_assertEqual([[] | ~"abc"], Append([~"a", ~"b", ~"c"]))},
+        {"a large payload is held as it came", ?_assertEqual([[], Large], Append([Large]))},
+        {"small payloads after a large one are gathered apart from it",
+            ?_assertEqual([[[], Large] | ~"ab"], Append([Large, ~"a", ~"b"]))},
+        {"a large payload ends the run",
+            ?_assertEqual(
+                [[[[] | ~"ab"], Large] | ~"c"], Append([~"a", ~"b", Large, ~"c"])
+            )},
+        {"an empty payload adds nothing to a run",
+            ?_assertEqual([[] | ~"a"], Append([~"a", ~"", ~""]))},
+        {"the bytes keep their order",
+            ?_assertEqual(
+                <<"ab", Large/binary, Large/binary, "cd">>,
+                iolist_to_binary(Append([~"a", ~"b", Large, Large, ~"c", ~"d"]))
+            )}
+    ].
+
+flip_append(Payload, Body) -> roadrunner_http:append_body(Body, Payload).

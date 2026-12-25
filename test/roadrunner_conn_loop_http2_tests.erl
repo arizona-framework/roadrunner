@@ -83,6 +83,8 @@ all_test_() ->
         fun router_404_returns_not_found/0,
         fun router_405_returns_method_not_allowed/0,
         fun data_without_end_stream_continues_loop/0,
+        fun small_data_frames_are_held_together/0,
+        fun small_data_frames_are_held_together_for_a_reader/0,
         fun continuation_without_end_headers_continues_loop/0,
         fun idle_timeout_emits_goaway/0,
         fun settings_ack_first_frame_triggers_goaway/0,
@@ -1891,6 +1893,86 @@ data_without_end_stream_continues_loop() ->
     serve_recv(ConnPid, Df2),
     _ = expect_send(),
     cleanup(Pid, Ref).
+
+small_data_frames_are_held_together() ->
+    %% A body sent in small DATA frames reaches the handler in about the
+    %% memory of its bytes, not in a list cell and a binary per frame.
+    Self = self(),
+    ConnPid = post_small_frames(
+        fun(Req) ->
+            Self ! {body, roadrunner_req:body(Req)},
+            {roadrunner_resp:text(200, ~"ok"), Req}
+        end,
+        auto
+    ),
+    serve_recv(ConnPid, data_frame(16#01, ~"!")),
+    assert_small_frames_body().
+
+small_data_frames_are_held_together_for_a_reader() ->
+    %% The same for a manual-mode handler that reads once they arrived.
+    Self = self(),
+    ConnPid = post_small_frames(
+        fun(Req) ->
+            Self ! {reader, self()},
+            receive
+                read -> ok
+            end,
+            {ok, Body, Req2} = roadrunner_req:read_body(Req),
+            Self ! {body, Body},
+            {roadrunner_resp:text(200, ~"ok"), Req2}
+        end,
+        manual
+    ),
+    serve_recv(ConnPid, data_frame(16#01, ~"!")),
+    %% The answer to a PING sent after the DATA says the conn took it all.
+    serve_recv(ConnPid, iolist_to_binary(roadrunner_http2_frame:encode({ping, 0, <<7:64>>}))),
+    _ = expect_send(),
+    receive
+        {reader, Worker} -> Worker ! read
+    end,
+    assert_small_frames_body().
+
+%% Open a POST answered by `Handle` and send 1000 one-byte DATA frames of
+%% its body, leaving it open.
+post_small_frames(Handle, BodyBuffering) ->
+    {_Pid, _Ref, ConnPid} = start_http2_conn(#{
+        dispatch => {handler, ?MODULE, Handle, undefined},
+        body_buffering => BodyBuffering,
+        request_timeout => 5000
+    }),
+    _ = expect_send(),
+    serve_recv(ConnPid, ?PREFACE),
+    serve_recv(ConnPid, ?EMPTY_SETTINGS_FRAME),
+    _ = expect_send(),
+    {Hpack, _} = roadrunner_http2_hpack:encode(
+        [
+            {~":method", ~"POST"},
+            {~":scheme", ~"https"},
+            {~":authority", ~"x"},
+            {~":path", ~"/"}
+        ],
+        roadrunner_http2_hpack:new_encoder(4096)
+    ),
+    serve_recv(
+        ConnPid,
+        iolist_to_binary(
+            roadrunner_http2_frame:encode({headers, 1, 16#04, undefined, iolist_to_binary(Hpack)})
+        )
+    ),
+    serve_recv(ConnPid, binary:copy(data_frame(0, ~"a"), 1000)),
+    ConnPid.
+
+data_frame(Flags, Payload) ->
+    iolist_to_binary(roadrunner_http2_frame:encode({data, 1, Flags, Payload})).
+
+assert_small_frames_body() ->
+    receive
+        {body, Body} ->
+            ?assertEqual(<<(binary:copy(~"a", 1000))/binary, "!">>, iolist_to_binary(Body)),
+            %% In words, a binary's bytes not counted; 1000 frames kept
+            %% apart take several thousand.
+            ?assert(erts_debug:flat_size(Body) < 100)
+    end.
 
 continuation_without_end_headers_continues_loop() ->
     %% HEADERS without END_HEADERS, CONTINUATION without END_HEADERS,

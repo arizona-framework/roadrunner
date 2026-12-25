@@ -1620,9 +1620,9 @@ consume_reader(#{framing := chunked} = BS, all) ->
     %% remaining chunks, accumulated in one return. Iodata stays unflattened
     %% so callers that only need `iolist_size/1` or want to forward via
     %% `gen_tcp:send/2` skip a flatten.
-    chunked_collect(BS, infinity);
+    chunked_collect(BS, infinity, []);
 consume_reader(#{framing := chunked} = BS, {length, N}) ->
-    chunked_collect(BS, N);
+    chunked_collect(BS, N, []);
 consume_reader(#{framing := chunked} = BS, next_chunk) ->
     next_chunk(BS).
 %% Non-chunked framing (none, content_length) is handled by the
@@ -1635,7 +1635,7 @@ consume_reader(#{framing := chunked} = BS, next_chunk) ->
 %% The result is `ok` once the body has ended with nothing left over, else
 %% `more`.
 -spec stream_collect(
-    roadrunner_req:body_reader(), infinity | non_neg_integer(), iodata(), non_neg_integer()
+    roadrunner_req:body_reader(), infinity | non_neg_integer(), iolist(), non_neg_integer()
 ) ->
     {ok, iodata(), roadrunner_req:body_reader()}
     | {more, iodata(), roadrunner_req:body_reader()}
@@ -1658,8 +1658,11 @@ stream_collect(#{buffered := Buf, done := Done} = BS, Want, Acc, Got) ->
             {ok, [Acc, Buf], BS#{buffered := <<>>}};
         _ ->
             case stream_pull(BS) of
-                {ok, BS1} -> stream_collect(BS1, Want, [Acc, Buf], Got + Size);
-                {error, _} = E -> E
+                {ok, BS1} ->
+                    Acc1 = roadrunner_http:append_body(Acc, Buf, Size),
+                    stream_collect(BS1, Want, Acc1, Got + Size);
+                {error, _} = E ->
+                    E
             end
     end.
 
@@ -1707,11 +1710,11 @@ stream_pull(#{recv := Recv, bytes_read := Read, max := Max} = BS) ->
 %% integer (caller asked for `{length, N}`). Returns
 %% `{ok | more, Bytes, BS2}` with Bytes as iodata (propagated through
 %% `consume_body_reader` to the public API unflattened).
--spec chunked_collect(roadrunner_req:body_reader(), infinity | non_neg_integer()) ->
+-spec chunked_collect(roadrunner_req:body_reader(), infinity | non_neg_integer(), iolist()) ->
     {ok, iodata(), roadrunner_req:body_reader()}
     | {more, iodata(), roadrunner_req:body_reader()}
     | {error, term()}.
-chunked_collect(#{pending := Pending} = BS, Want) when
+chunked_collect(#{pending := Pending} = BS, Want, Acc) when
     Want =/= infinity, byte_size(Pending) >= Want
 ->
     %% Pending alone satisfies the request — no need to look at the
@@ -1719,23 +1722,17 @@ chunked_collect(#{pending := Pending} = BS, Want) when
     %% `more` here and let the next call detect end-of-body via the
     %% `done` clause below.
     <<Take:Want/binary, RestPending/binary>> = Pending,
-    {more, [Take], BS#{pending := RestPending}};
-chunked_collect(#{pending := Pending} = BS, Want) when byte_size(Pending) > 0 ->
+    {more, [Acc, Take], BS#{pending := RestPending}};
+chunked_collect(#{pending := Pending} = BS, Want, Acc) when byte_size(Pending) > 0 ->
     %% Take everything pending, then try to fill more from the wire.
-    %% Cons `Pending` in front of the recursion's result on the way
-    %% out — body recursion replaces the old `[Pending | Acc]` /
-    %% `lists:reverse` shape.
     NewWant =
         case Want of
             infinity -> infinity;
             N -> N - byte_size(Pending)
         end,
-    case chunked_collect(BS#{pending := <<>>}, NewWant) of
-        {Tag, RestIo, BS2} -> {Tag, [Pending | RestIo], BS2};
-        {error, _} = E -> E
-    end;
-chunked_collect(#{done := true} = BS, _Want) ->
-    {ok, [], BS};
+    chunked_collect(BS#{pending := <<>>}, NewWant, roadrunner_http:append_body(Acc, Pending));
+chunked_collect(#{done := true} = BS, _Want, Acc) ->
+    {ok, Acc, BS};
 chunked_collect(
     #{
         buffered := Buf,
@@ -1744,19 +1741,20 @@ chunked_collect(
         bytes_read := Read,
         trailer_limits := TrailerLimits
     } = BS,
-    Want
+    Want,
+    Acc
 ) ->
     case roadrunner_http1:parse_chunk(Buf, TrailerLimits, Max - Read) of
         {ok, Data, Rest} ->
             NewRead = Read + byte_size(Data),
             BS2 = BS#{buffered := Rest, bytes_read := NewRead, pending := Data},
-            chunked_collect(BS2, Want);
+            chunked_collect(BS2, Want, Acc);
         {ok, last, _Trailers, Rest} ->
-            chunked_collect(BS#{buffered := Rest, done := true}, Want);
+            chunked_collect(BS#{buffered := Rest, done := true}, Want, Acc);
         {more, _} ->
             case Recv() of
                 {ok, More} ->
-                    chunked_collect(BS#{buffered := roadrunner_bin:append(Buf, More)}, Want);
+                    chunked_collect(BS#{buffered := roadrunner_bin:append(Buf, More)}, Want, Acc);
                 {error, _} = E ->
                     E
             end;
