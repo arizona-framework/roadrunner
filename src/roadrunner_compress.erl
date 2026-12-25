@@ -22,19 +22,27 @@ these hold:
 - `Accept-Encoding` accepts `gzip` or `deflate` with a qvalue above 0
   (RFC 9110 §12.5.3). When both have the same qvalue, `gzip` wins.
 - The response has no `Content-Encoding` header yet.
+- It is not part of a representation: its status is not `206` and it has no
+  `Content-Range` header, as ranges count the bytes of the representation
+  they name (RFC 9110 §14.4).
 - The body is at least 860 bytes. Below that, the compression overhead
   outweighs the saving.
 
 A compressed response gets a `Content-Encoding` header, and its
-`Content-Length` is set to the compressed size.
+`Content-Length` is set to the compressed size. A strong `ETag` becomes a
+weak one (`"v1"` goes out as `W/"v1"`): a strong one names one exact
+sequence of bytes, the handler's (RFC 9110 §8.8.1). The client sends the
+weak one back in `If-None-Match`, which is compared without the `W/`
+(RFC 9110 §13.1.2), as `roadrunner_etag` does.
 
 A `{stream, ...}` response is compressed chunk by chunk whenever an
-encoding is negotiated and it has no `Content-Encoding` yet, whatever its
-size. Trailers pass through unchanged.
+encoding is negotiated, it has no `Content-Encoding` yet and it is not part
+of a representation, whatever its size. Trailers pass through unchanged.
 
 Every response without its own `Content-Encoding` gets
 `Vary: Accept-Encoding`, compressed or not, so caches keep the variants
-apart (RFC 9110 §12.5.5).
+apart (RFC 9110 §12.5.5). A `Vary` it already has gets `Accept-Encoding`
+added, unless that names it or is `*`.
 
 ## Not covered
 
@@ -102,6 +110,10 @@ call(Req, Next, _State) ->
 
 -spec transform(roadrunner_req:request(), roadrunner_handler:response()) ->
     roadrunner_handler:response().
+transform(_Req, {206, Headers, Body}) ->
+    {206, vary_unencoded(Headers), Body};
+transform(_Req, {stream, 206, Headers, Fun}) when is_function(Fun, 1) ->
+    {stream, 206, vary_unencoded(Headers), Fun};
 transform(Req, {Status, Headers, Body}) when is_integer(Status), Status >= 100, Status =< 599 ->
     transform_buffered(Req, Status, Headers, Body);
 transform(Req, {stream, Status, Headers, Fun}) when
@@ -113,6 +125,16 @@ transform(_Req, Other) ->
     %% intercept the per-message Push fun in `roadrunner_loop_response`,
     %% which isn't wired through the response shape; defer until needed.
     Other.
+
+%% A 206 is never compressed (its ranges may be named inside a
+%% `multipart/byteranges` body, with no `Content-Range`), but the whole
+%% representation varies, so it says so too.
+-spec vary_unencoded(roadrunner_http:headers()) -> roadrunner_http:headers().
+vary_unencoded(Headers) ->
+    case has_header(~"content-encoding", Headers) of
+        true -> Headers;
+        false -> add_vary(Headers)
+    end.
 
 %% Buffered (3-tuple) responses. RFC 9110 §12.5.5 — a resource that
 %% varies its representation based on a request header MUST emit a
@@ -135,10 +157,11 @@ transform_buffered(Req, Status, Headers, Body) ->
 Apply the middleware's rules to a whole response body the caller sends
 itself: returns the headers and body to send. The body is compressed
 when the request accepts `gzip` or `deflate`, the headers carry no
-`Content-Encoding` and the body is at least 860 bytes; then
-`Content-Encoding` is added and any `Content-Length` set to the
-compressed size. Headers without a `Content-Encoding` get
-`Vary: Accept-Encoding` either way.
+`Content-Encoding` and no `Content-Range`, and the body is at least 860
+bytes; then `Content-Encoding` is added, any `Content-Length` set to the
+compressed size and a strong `ETag` made weak. Headers without a
+`Content-Encoding` get `Vary: Accept-Encoding` either way. The status is
+not known here: do not pass the body of a `multipart/byteranges` `206`.
 """.
 -spec buffered(roadrunner_req:request(), roadrunner_http:headers(), iodata()) ->
     {roadrunner_http:headers(), iodata()}.
@@ -157,7 +180,7 @@ buffered(Req, Headers, Body) ->
                     %% (~435 ns for `gzip, deflate, br, zstd`) outright.
                     {HeadersWithVary, Body};
                 _ ->
-                    case negotiate_encoding(Req) of
+                    case negotiate_whole(Req, Headers) of
                         none ->
                             %% No encoding negotiated → skip the `iolist_size`
                             %% walk over the body entirely.
@@ -190,7 +213,8 @@ The headers for a response body the caller sends in chunks, and the
 encoding to compress the chunks with (`stream_deflate/1`), or `none`.
 Headers that already carry a `Content-Encoding` come back as they are,
 with `none`. Otherwise they get `Vary: Accept-Encoding`, and, when the
-request accepts `gzip` or `deflate`, `Content-Encoding`. A chunked body
+request accepts `gzip` or `deflate` and they carry no `Content-Range`,
+`Content-Encoding`, with a strong `ETag` made weak. A chunked body
 is compressed whatever its size, as the middleware does.
 """.
 -spec stream_headers(roadrunner_req:request(), roadrunner_http:headers()) ->
@@ -202,12 +226,40 @@ stream_headers(Req, Headers) ->
             {Headers, none};
         false ->
             HeadersWithVary = add_vary(Headers),
-            case negotiate_encoding(Req) of
+            case negotiate_whole(Req, Headers) of
                 none ->
                     {HeadersWithVary, none};
                 Encoding ->
-                    {[{~"content-encoding", encoding_token(Encoding)} | HeadersWithVary], Encoding}
+                    {encoded(Encoding, HeadersWithVary), Encoding}
             end
+    end.
+
+%% The encoding to compress a whole representation with; `none` for part
+%% of one (`Content-Range`).
+-spec negotiate_whole(roadrunner_req:request(), roadrunner_http:headers()) -> encoding().
+negotiate_whole(Req, Headers) ->
+    case negotiate_encoding(Req) of
+        none ->
+            none;
+        Encoding ->
+            case has_header(~"content-range", Headers) of
+                true -> none;
+                false -> Encoding
+            end
+    end.
+
+%% The headers of a response compressed with `Encoding`.
+-spec encoded(gzip | deflate, roadrunner_http:headers()) -> roadrunner_http:headers().
+encoded(Encoding, Headers) ->
+    [{~"content-encoding", encoding_token(Encoding)} | weaken_etag(Headers)].
+
+-spec weaken_etag(roadrunner_http:headers()) -> roadrunner_http:headers().
+weaken_etag(Headers) ->
+    case lists:keyfind(~"etag", 1, Headers) of
+        {_, <<$", _/binary>> = Strong} ->
+            lists:keyreplace(~"etag", 1, Headers, {~"etag", <<"W/", Strong/binary>>});
+        _ ->
+            Headers
     end.
 
 -doc """
@@ -271,8 +323,7 @@ compress(Headers, Body, Size, Encoding) ->
     %% Content-Encoding. Vary is already on `Headers` — added by
     %% the caller (`buffered/3`) before this fires.
     Headers1 = lists:keystore(~"content-length", 1, Headers, {~"content-length", NewLength}),
-    Headers2 = [{~"content-encoding", encoding_token(Encoding)} | Headers1],
-    {Headers2, Compressed}.
+    {encoded(Encoding, Headers1), Compressed}.
 
 %% A whole buffered body in one deflate call, with the window sized to the
 %% body: deflate never looks further back than the bytes it has, so a
@@ -457,12 +508,40 @@ zero_fraction(_Digits, Default) ->
 has_header(Name, Headers) ->
     lists:keymember(Name, 1, Headers).
 
+%% `Accept-Encoding` in the response's `Vary`: a field of its own when it
+%% has none, else added to the first, unless one names it already or is `*`.
 -spec add_vary(roadrunner_http:headers()) -> roadrunner_http:headers().
 add_vary(Headers) ->
-    case has_header(~"vary", Headers) of
-        true -> Headers;
-        false -> [{~"vary", ~"Accept-Encoding"} | Headers]
+    case lists:keyfind(~"vary", 1, Headers) of
+        false ->
+            [{~"vary", ~"Accept-Encoding"} | Headers];
+        {_, First} ->
+            case lists:any(fun varies_by_encoding/1, Headers) of
+                true ->
+                    Headers;
+                false ->
+                    Value = <<First/binary, ", Accept-Encoding">>,
+                    lists:keyreplace(~"vary", 1, Headers, {~"vary", Value})
+            end
     end.
+
+-spec varies_by_encoding({binary(), binary()}) -> boolean().
+varies_by_encoding({~"vary", Value}) ->
+    Names = binary:split(
+        roadrunner_bin:ascii_lowercase(Value), persistent_term:get(?COMMA_CP_KEY), [global]
+    ),
+    lists:any(
+        fun(Name) ->
+            case roadrunner_bin:trim_ows(Name) of
+                ~"accept-encoding" -> true;
+                ~"*" -> true;
+                _ -> false
+            end
+        end,
+        Names
+    );
+varies_by_encoding(_Header) ->
+    false.
 
 %% `-on_load` callback. Compiles the Accept-Encoding token splitter
 %% pattern once and stashes it in `persistent_term` so the per-request

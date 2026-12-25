@@ -324,17 +324,76 @@ body_at_threshold_compressed_test() ->
     ?assertEqual(~"gzip", header(~"content-encoding", Headers)),
     ?assertEqual(Body, zlib:gunzip(iolist_to_binary(OutBody))).
 
-does_not_duplicate_vary_when_handler_already_set_it_test() ->
-    %% Body below threshold, but client accepts gzip — middleware would
-    %% normally add Vary. Handler already set Vary, so we must not add a
-    %% second one.
-    Req = req([{~"accept-encoding", ~"gzip"}]),
-    Body = ~"tiny",
-    Headers0 = [{~"vary", ~"Cookie"}],
-    Next = fun(R) -> {{200, Headers0, Body}, R} end,
-    {{200, Headers, _OutBody}, _Req2} = roadrunner_compress:call(Req, Next, undefined),
-    Varys = [V || {N, V} <- Headers, N =:= ~"vary"],
-    ?assertEqual([~"Cookie"], Varys).
+adds_accept_encoding_to_the_vary_already_there_test_() ->
+    %% RFC 9110 §12.5.5: a `Vary` that leaves out `Accept-Encoding` lets a
+    %% cache serve the compressed variant to a client that did not ask for
+    %% it. One field, not a second one.
+    Vary = fun(Values) ->
+        Headers = [{~"vary", V} || V <- Values],
+        Next = fun(R) -> {{200, Headers, big_body()}, R} end,
+        {{200, Buffered, _}, _} = roadrunner_compress:call(
+            req([{~"accept-encoding", ~"gzip"}]), Next, undefined
+        ),
+        {Stream, gzip} = roadrunner_compress:stream_headers(
+            req([{~"accept-encoding", ~"gzip"}]), Headers
+        ),
+        Got = proplists:get_all_values(~"vary", Stream),
+        ?assertEqual(Got, proplists:get_all_values(~"vary", Buffered)),
+        Got
+    end,
+    [
+        ?_assertEqual(Want, Vary(Values))
+     || {Values, Want} <- [
+            {[~"Origin"], [~"Origin, Accept-Encoding"]},
+            {[~"Origin", ~"Cookie"], [~"Origin, Accept-Encoding", ~"Cookie"]},
+            {[~"Origin", ~"Cookie , accept-encoding"], [~"Origin", ~"Cookie , accept-encoding"]},
+            {[~"*"], [~"*"]},
+            %% A longer name that holds the token is another field.
+            {[~"X-Accept-Encoding"], [~"X-Accept-Encoding, Accept-Encoding"]}
+        ]
+    ].
+
+leaves_part_of_a_representation_alone_test_() ->
+    %% RFC 9110 §14.4: a range counts the bytes of the representation it
+    %% names, so its part cannot change encoding on its own.
+    Accepts = req([{~"accept-encoding", ~"gzip"}]),
+    Range = [{~"content-range", ~"bytes 0-1999/5000"}],
+    Body = iolist_to_binary(big_body()),
+    Varied = [{~"vary", ~"Accept-Encoding"} | Range],
+    Call = fun(Response) ->
+        element(1, roadrunner_compress:call(Accepts, fun(R) -> {Response, R} end, undefined))
+    end,
+    Fun = fun(Send) -> Send(Body, fin) end,
+    [
+        ?_assertEqual({206, Varied, Body}, Call({206, Range, Body})),
+        %% `multipart/byteranges` names its ranges inside the body.
+        ?_assertEqual({206, [{~"vary", ~"Accept-Encoding"}], Body}, Call({206, [], Body})),
+        ?_assertEqual({stream, 206, Varied, Fun}, Call({stream, 206, Range, Fun})),
+        ?_assertEqual(
+            {stream, 206, [{~"vary", ~"Accept-Encoding"}], Fun}, Call({stream, 206, [], Fun})
+        ),
+        ?_assertEqual({Varied, Body}, roadrunner_compress:buffered(Accepts, Range, Body)),
+        ?_assertEqual({Varied, none}, roadrunner_compress:stream_headers(Accepts, Range)),
+        ?_assertEqual(
+            {206, [{~"content-encoding", ~"br"}], Body},
+            Call({206, [{~"content-encoding", ~"br"}], Body})
+        )
+    ].
+
+weakens_a_strong_etag_when_it_compresses_test_() ->
+    %% RFC 9110 §8.8.1: a strong validator names one exact sequence of bytes.
+    Etag = fun(Request, Tag) ->
+        {Buffered, _} = roadrunner_compress:buffered(Request, [{~"etag", Tag}], big_body()),
+        {Stream, _} = roadrunner_compress:stream_headers(Request, [{~"etag", Tag}]),
+        ?assertEqual(header(~"etag", Buffered), header(~"etag", Stream)),
+        header(~"etag", Stream)
+    end,
+    Accepts = req([{~"accept-encoding", ~"gzip"}]),
+    [
+        ?_assertEqual(~"W/\"v1\"", Etag(Accepts, ~"\"v1\"")),
+        ?_assertEqual(~"W/\"v1\"", Etag(Accepts, ~"W/\"v1\"")),
+        ?_assertEqual(~"\"v1\"", Etag(req([]), ~"\"v1\""))
+    ].
 
 stream_response_passes_through_when_client_does_not_accept_gzip_test() ->
     Req = req([]),
