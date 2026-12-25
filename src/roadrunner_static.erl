@@ -19,8 +19,15 @@ it answers gets that file:
 
 Both read the file from disk, set `Content-Type` from its extension, and
 answer 404 when the file is missing (or is not a regular file). A
-directory route also answers 404 for any path that contains `..`. Every
-other feature below works the same way in both modes.
+directory route also answers 404 for any path that contains `..`, or a
+`%2F` in one of its segments. Only `GET` and `HEAD` are answered; any
+other method gets a 405. Every other feature below works the same way in
+both modes.
+
+A directory route serves every file under `dir`, the ones whose name
+starts with a dot (`.env`, `.git/config`) included: keep what is not
+public out of it. For `X-Content-Type-Options: nosniff`, which files
+uploaded by users need, add `m:roadrunner_security_headers` to the route.
 
 ## Options
 
@@ -176,12 +183,14 @@ how symlinks inside the docroot of a `dir` route are handled. The policy applies
 every part of the requested path below `dir`, the directories included, and to
 the precompressed sibling served in a file's place.
 
-- `refuse_escapes` (default) — symlinks whose target resolves
-  inside `dir` are followed; symlinks that leave it (e.g. an
-  absolute target like `/etc/passwd`, or a relative target whose
-  `..` segments climb past `dir`) return 404. Every link of a chain
-  is checked, so a link to an in-docroot link that points outside is
-  refused too. Stricter than nginx/Apache defaults
+- `refuse_escapes` (default) — symlinks that stay inside `dir` are
+  followed; symlinks that leave it (e.g. an absolute target like
+  `/etc/passwd`, or a relative target whose `..` segments climb past
+  `dir`) return 404, even if the target leads back in. An absolute
+  target counts as inside when it starts with `dir` as configured, so
+  with a `dir` that is itself behind a symlink, link to files in it by
+  relative targets. Every link of a chain is checked, so a link to an
+  in-docroot link that points outside is refused too. Stricter than nginx/Apache defaults
   but matches what an operator typically wants for a public
   docroot.
 - `follow` — every symlink is followed regardless of where it
@@ -202,7 +211,9 @@ each regular file in a node-global ETS table for `N` milliseconds. Hot
 paths skip the per-request `read_link_info` syscall after the
 first hit. A path that goes through a symlink bypasses the cache,
 because the policy gate needs the un-followed lookup (a `file`
-route's symlinked file too).
+route's symlinked file too); with `follow`, only a symlinked file
+does. Routes share an entry only when their `dir` and policy are the
+same.
 
 The default is `0` (disabled). Enabling the cache assumes files
 are **immutable during the TTL window**: the cached `size` feeds
@@ -374,7 +385,7 @@ init_route(Opts) when is_map(Opts) ->
         #{dir := _, file := _} ->
             error({static_opt_conflict, dir, file});
         #{dir := Dir} ->
-            Path = resolve_path(dir, Dir),
+            Path = without_dots(resolve_path(dir, Dir)),
             #static{
                 mode = dir,
                 path = Path,
@@ -407,7 +418,7 @@ init_route(Opts) ->
 
 -doc "Serve the route's file or directory (`roadrunner_handler` callback).".
 -spec handle(roadrunner_req:request()) -> roadrunner_handler:result().
-handle(Req) ->
+handle(#{method := Method} = Req) when Method =:= ~"GET"; Method =:= ~"HEAD" ->
     case roadrunner_req:state(Req) of
         #static{mode = file, path = File} = State ->
             {serve(File, State, Req), Req};
@@ -421,7 +432,9 @@ handle(Req) ->
                 ok -> {serve(filename:join([Dir | Segments]), State, Req), Req};
                 traversal -> {roadrunner_resp:not_found(), Req}
             end
-    end.
+    end;
+handle(Req) ->
+    {{405, [{~"allow", ~"GET, HEAD"}, {~"content-length", ~"0"}], ~""}, Req}.
 
 %% Serve `FilePath` and add the route's `Cache-Control` where it applies.
 -spec serve(binary(), state(), roadrunner_req:request()) -> roadrunner_handler:response().
@@ -556,7 +569,7 @@ maybe_cache_control(Resp, _Value) ->
 
 -spec serve_file(binary(), state(), roadrunner_req:request()) -> roadrunner_handler:response().
 serve_file(FilePath, #static{cache_ttl_ms = TtlMs} = State, Req) ->
-    case cached_lookup(FilePath, TtlMs) of
+    case cached_lookup(cache_key(FilePath, State), TtlMs) of
         {ok, Size, Mtime, ETag, LastMod, Siblings} ->
             serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, Siblings, Req);
         miss ->
@@ -568,12 +581,18 @@ serve_file(FilePath, #static{cache_ttl_ms = TtlMs} = State, Req) ->
 %% the cache. `infinity` entries stay a hit until cleared. Symlinks
 %% always bypass the cache because the policy gate needs the un-followed
 %% `read_link_info` result.
--spec cached_lookup(file:filename_all(), timeout()) ->
+-spec cached_lookup(roadrunner_static_cache:key(), timeout()) ->
     {ok, non_neg_integer(), integer(), binary(), binary(), siblings()} | miss.
-cached_lookup(_FilePath, TtlMs) when is_integer(TtlMs), TtlMs =< 0 ->
+cached_lookup(_Key, TtlMs) when is_integer(TtlMs), TtlMs =< 0 ->
     miss;
-cached_lookup(FilePath, _TtlMs) ->
-    roadrunner_static_cache:lookup(FilePath).
+cached_lookup(Key, _TtlMs) ->
+    roadrunner_static_cache:lookup(Key).
+
+%% What a route may serve at a path depends on its docroot and policy, so
+%% they are part of the key.
+-spec cache_key(binary(), state()) -> roadrunner_static_cache:key().
+cache_key(FilePath, #static{root = Root, symlink_policy = Policy}) ->
+    {FilePath, Root, Policy}.
 
 %% Stat the file, populate the cache when applicable, and dispatch on
 %% what is there. Used on cache miss and for paths through a symlink (which
@@ -619,7 +638,8 @@ serve_and_maybe_cache(FilePath, Size, Mtime, ETag, LastMod, TtlMs, State, Req) w
     serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, State, Req);
 serve_and_maybe_cache(FilePath, Size, Mtime, ETag, LastMod, TtlMs, State, Req) ->
     Siblings = stat_siblings(FilePath, State),
-    ok = roadrunner_static_cache:store(FilePath, Size, Mtime, ETag, LastMod, Siblings, TtlMs),
+    Key = cache_key(FilePath, State),
+    ok = roadrunner_static_cache:store(Key, Size, Mtime, ETag, LastMod, Siblings, TtlMs),
     serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, Siblings, Req).
 
 -spec serve_regular_file(
@@ -988,9 +1008,10 @@ range_not_satisfiable(Size, ETag, LastMod) ->
 %%   - `/static/%2fetc%2fpasswd` decodes to one absolute `<<"/etc/passwd">>`.
 %% An absolute segment is the more dangerous case: `filename:join/1` drops the
 %% docroot entirely as soon as a later component is absolute, so the join
-%% escapes without ever going through `..`. Reject a segment that is absolute or
-%% that carries a `..` component; a bare `S =:= ~".."` would miss both. Empty
-%% segments are already stripped by `roadrunner_router:path_segments/1`.
+%% escapes without ever going through `..`. A `/` inside a segment is in no
+%% file's name either, and `private%2fs.txt` would reach a file by a path that
+%% the routes in front of this one did not match, so a segment has to be a
+%% single name. Empty segments are already stripped by the router.
 -spec validate_segments([binary()]) -> ok | traversal.
 validate_segments(Segments) ->
     case lists:any(fun segment_traverses/1, Segments) of
@@ -1001,7 +1022,15 @@ validate_segments(Segments) ->
 -spec segment_traverses(binary()) -> boolean().
 segment_traverses(Segment) ->
     filename:pathtype(Segment) =/= relative orelse
-        lists:member(~"..", filename:split(Segment)).
+        Segment =:= ~".." orelse
+        filename:split(Segment) =/= [Segment].
+
+%% A path without its `.` segments, which `filename:join/1` drops from the
+%% paths below it: `dir => ~"."` is the working directory with one at its
+%% end.
+-spec without_dots(binary()) -> binary().
+without_dots(Path) ->
+    filename:join([Segment || Segment <- filename:split(Path), Segment =/= ~"."]).
 
 %% The docroot with one `/` at its end, which every path below it starts
 %% with (`filename:absname/1` strips trailing slashes, but for `/` itself).
@@ -1068,8 +1097,8 @@ walk(Dir, [Segment | Rest], Root, Policy, Hops, Via) ->
         {ok, #file_info{type = directory}} ->
             walk([Segment | Dir], Rest, Root, Policy, Hops, Via);
         {ok, #file_info{type = symlink}} when Policy =:= refuse_escapes, Hops > 0 ->
-            {ok, Target} = file:read_link(Path),
-            follow(name_to_binary(Target), Dir, Rest, Root, Hops - 1);
+            {ok, Target} = file:read_link_all(Path),
+            follow(raw_name(Target), Dir, Rest, Root, Hops - 1);
         _ ->
             none
     end.
@@ -1082,12 +1111,33 @@ follow(Target, Dir, Rest, Root, Hops) ->
     RootSize = byte_size(Root),
     case Target of
         <<Root:RootSize/binary, Path/binary>> ->
-            walk([], filename:split(Path) ++ Rest, Root, refuse_escapes, Hops, linked);
+            walk([], target_segments(Path, Rest), Root, refuse_escapes, Hops, linked);
+        <<$/, _/binary>> when <<Target/binary, $/>> =:= Root ->
+            %% The docroot itself.
+            walk([], Rest, Root, refuse_escapes, Hops, linked);
         <<$/, _/binary>> ->
             none;
         _ ->
-            walk(Dir, filename:split(Target) ++ Rest, Root, refuse_escapes, Hops, linked)
+            walk(Dir, target_segments(Target, Rest), Root, refuse_escapes, Hops, linked)
     end.
+
+%% A symlink target's segments, then the rest of the path. A `/` at its end
+%% makes it a directory, as a `.` segment after it does.
+-spec target_segments(binary(), [binary()]) -> [binary()].
+target_segments(<<>>, Rest) ->
+    Rest;
+target_segments(Target, Rest) ->
+    case binary:last(Target) of
+        $/ -> filename:split(Target) ++ [~"." | Rest];
+        _ -> filename:split(Target) ++ Rest
+    end.
+
+%% The bytes of a name the file system gave: `file` hands out a string in the
+%% VM's file name encoding, or a binary for a name that is not valid in it.
+%% A binary path is passed to the kernel as it is.
+-spec raw_name(file:name_all()) -> binary().
+raw_name(Name) when is_binary(Name) -> Name;
+raw_name(Name) -> unicode:characters_to_binary(Name, unicode, file:native_name_encoding()).
 
 %% The path of the segments `Dir`, the last one first, below `Root`.
 -spec below(binary(), [binary(), ...]) -> binary().
