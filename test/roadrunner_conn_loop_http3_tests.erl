@@ -89,8 +89,19 @@ empty_data_adds_nothing_to_the_body_test() ->
     %% stream of them holds no memory.
     Empty = binary:copy(df(<<>>), 100),
     {ok, Stream} = decode(<<(hf(~"blk"))/binary, Empty/binary, (df(~"hi"))/binary>>, 1000),
-    ?assertEqual([[], ~"hi"], maps:get(body, fields(Stream))),
+    ?assertEqual([[] | ~"hi"], maps:get(body, fields(Stream))),
     ?assertEqual(2, maps:get(body_len, fields(Stream))).
+
+small_data_frames_gather_into_one_binary_test() ->
+    %% A body sent a byte per DATA frame is held as one binary, not as a cell
+    %% and a binary per byte.
+    {ok, Stream} = decode(<<(hf(~"blk"))/binary, (byte_frames(~"abcdefgh"))/binary>>, 1000),
+    ?assertEqual([[] | ~"abcdefgh"], maps:get(body, fields(Stream))),
+    ?assertEqual(8, maps:get(body_len, fields(Stream))).
+
+%% Each byte of `Bytes` in a DATA frame of its own.
+byte_frames(Bytes) ->
+    <<<<(df(<<C>>))/binary>> || <<C>> <= Bytes>>.
 
 closed_reason_maps_each_quic_close_test() ->
     ?assertEqual(peer_closed, roadrunner_conn_loop_http3:closed_reason({peer, 0})),
@@ -262,6 +273,7 @@ route_cap_test_() ->
         end,
         fun(_) -> persistent_term:erase({roadrunner_routes, h3_route_cap}) end, [
             fun raises_to_route_cap/0,
+            fun raise_keeps_small_frames_together/0,
             fun route_cap_still_too_small/0,
             fun route_without_cap/0,
             fun undecodable_block_on_raise/0,
@@ -287,6 +299,12 @@ raises_to_route_cap() ->
     Buf = <<(hf(req_block(~"/up")))/binary, (df(binary:copy(~"x", 20)))/binary>>,
     {ok, Stream} = roadrunner_conn_loop_http3:decode_request_frames(Buf, new(8), ?ROUTER),
     ?assertMatch(#{body_len := 20, body_cap := 64, headers := [_ | _]}, fields(Stream)).
+
+raise_keeps_small_frames_together() ->
+    %% The frame that raises the cap joins the ones before and after it.
+    Buf = <<(hf(req_block(~"/up")))/binary, (byte_frames(~"abcdefghijkl"))/binary>>,
+    {ok, Stream} = roadrunner_conn_loop_http3:decode_request_frames(Buf, new(8), ?ROUTER),
+    ?assertMatch(#{body_cap := 64, body := [[] | ~"abcdefghijkl"]}, fields(Stream)).
 
 route_cap_still_too_small() ->
     Buf = <<(hf(req_block(~"/up")))/binary, (df(binary:copy(~"x", 65)))/binary>>,

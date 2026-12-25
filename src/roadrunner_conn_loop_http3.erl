@@ -1844,8 +1844,11 @@ apply_frame(
     #h3_stream{body = Body, body_len = Len, body_cap = Cap} = Stream,
     NewLen = Len + byte_size(Payload),
     case NewLen > Cap of
-        true -> raise_body_cap(Stream, Payload, NewLen, ProtoOpts, Qpack);
-        false -> {ok, Stream#h3_stream{body = [Body, Payload], body_len = NewLen}}
+        true ->
+            raise_body_cap(Stream, Payload, NewLen, ProtoOpts, Qpack);
+        false ->
+            Body1 = roadrunner_http:append_body(Body, Payload),
+            {ok, Stream#h3_stream{body = Body1, body_len = NewLen}}
     end;
 apply_frame({unknown, _Type, _Payload}, Stream, _ProtoOpts, _MaxHdrBlock, _Qpack) ->
     {ok, Stream};
@@ -1914,7 +1917,8 @@ route_body_cap(
 ) ->
     case roadrunner_conn:route_body_cap(Dispatch, Headers, Cap) of
         RouteCap when NewLen =< RouteCap ->
-            {ok, Stream#h3_stream{body = [Body, Payload], body_len = NewLen, body_cap = RouteCap}};
+            Body1 = roadrunner_http:append_body(Body, Payload),
+            {ok, Stream#h3_stream{body = Body1, body_len = NewLen, body_cap = RouteCap}};
         _ ->
             too_large
     end.
