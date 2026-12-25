@@ -894,7 +894,7 @@ run(Kind, Service, Function, Stream) ->
                     function => Function,
                     class => Class,
                     reason => Reason,
-                    stacktrace => Stacktrace
+                    stacktrace => roadrunner_event:without_args(Stacktrace)
                 },
                 #{domain => [roadrunner, grpc]}
             ),

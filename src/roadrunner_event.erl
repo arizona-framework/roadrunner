@@ -35,7 +35,8 @@
     ws_frame_rejected/3,
     grpc_call_start/4,
     grpc_call_stop/6,
-    grpc_call_exception/6
+    grpc_call_exception/6,
+    without_args/1
 ]).
 
 -define(HANDLER_KEY, {?MODULE, handler}).
@@ -68,6 +69,17 @@ enabled() ->
 handler() ->
     persistent_term:get(?HANDLER_KEY, roadrunner_event_noop).
 
+%% A stacktrace to log or report. The frame of a call that matched no
+%% clause, or that has no function, holds the arguments: a request there
+%% would put its `Authorization` and `Cookie` headers in the log. Their
+%% number takes their place, as in every other frame.
+-doc false.
+-spec without_args(erlang:stacktrace()) -> erlang:stacktrace().
+without_args([{Mod, Fun, Args, Location} | Rest]) when is_list(Args) ->
+    [{Mod, Fun, length(Args), Location} | Rest];
+without_args(Stack) ->
+    Stack.
+
 %% Hand one event to the handler. The handler is someone else's code
 %% running in a connection process, so a raise is contained here: an
 %% observability bug must not drop a request or a connection. The
@@ -97,7 +109,7 @@ disable_handler(Handler, Event, Class, Reason, Stack) ->
                 event => Event,
                 class => Class,
                 reason => Reason,
-                stacktrace => Stack
+                stacktrace => without_args(Stack)
             });
         _Replaced ->
             ok
@@ -123,7 +135,7 @@ request_stop(Span, Status, Kind) ->
     roadrunner_event_handler:span(), error | exit | throw, term(), erlang:stacktrace()
 ) -> ok.
 request_exception(Span, Class, Reason, Stacktrace) ->
-    _ = dispatch(request_exception, {Span, Class, Reason, Stacktrace}),
+    _ = dispatch(request_exception, {Span, Class, Reason, without_args(Stacktrace)}),
     ok.
 
 -doc """
@@ -261,5 +273,8 @@ grpc_call_stop(Span, Status, Message, Reason, Messages, Encodings) ->
     roadrunner_event_handler:grpc_encodings()
 ) -> ok.
 grpc_call_exception(Span, Class, Reason, Stacktrace, Messages, Encodings) ->
-    _ = dispatch(grpc_call_exception, {Span, Class, Reason, Stacktrace, Messages, Encodings}),
+    _ = dispatch(
+        grpc_call_exception,
+        {Span, Class, Reason, without_args(Stacktrace), Messages, Encodings}
+    ),
     ok.

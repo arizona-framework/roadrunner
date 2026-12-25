@@ -2021,7 +2021,7 @@ report_crash(Handler, Span, Class, Reason, Stack) ->
         handler => Handler,
         class => Class,
         reason => Reason,
-        stacktrace => Stack
+        stacktrace => roadrunner_event:without_args(Stack)
     }).
 
 %% A `{send, Headers, Fun}` response: the fun writes the wire itself, as

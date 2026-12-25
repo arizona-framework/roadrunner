@@ -490,7 +490,7 @@ invoke(
                 handler => Handler,
                 class => Class,
                 reason => Reason,
-                stacktrace => Stack
+                stacktrace => roadrunner_event:without_args(Stack)
             }),
             ok = Worker:send_buffered(
                 Conn, StreamId, 500, [{~"content-type", ~"text/plain"}], ~"Internal Server Error"
@@ -559,7 +559,7 @@ run_send(Worker, Protocol, Conn, StreamId, Handler, Req, Headers, Fun, Span, Hea
                 handler => Handler,
                 class => Class,
                 reason => Reason,
-                stacktrace => Stack
+                stacktrace => roadrunner_event:without_args(Stack)
             }),
             crash_answer(Sent, Worker, Conn, StreamId)
     end.

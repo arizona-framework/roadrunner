@@ -151,12 +151,16 @@ Handlers have the same hook for their route state, under the name
 ## Examples
 
 ```erlang
-%% Stateless auth check — halt with 401 when missing. Wire it as a
-%% bare `fun ?MODULE:auth/3`.
+%% Stateless auth check — halt with 401 without a valid token. Wire it as
+%% a bare `fun ?MODULE:auth/3`. `my_tokens:valid/1` is yours: compare
+%% secrets with `crypto:hash_equals/2`.
 auth(Req, Next, _State) ->
-    case roadrunner_req:header(~"authorization", Req) of
-        undefined -> {roadrunner_resp:unauthorized(), Req};
-        _ -> Next(Req)
+    maybe
+        <<"Bearer ", Token/binary>> ?= roadrunner_req:header(~"authorization", Req),
+        true ?= my_tokens:valid(Token),
+        Next(Req)
+    else
+        _ -> {roadrunner_resp:unauthorized(), Req}
     end.
 
 %% Around: time the whole request including the response write.
