@@ -66,6 +66,8 @@ module is this one) and a client-side codec (`proto` subtype) whose
     header_list_cap/1,
     interim_and_status_precedence/1,
     request_header_order/1,
+    message_in_small_frames/1,
+    size_limit_in_small_frames/1,
     deadline_timer_stops/1,
     concurrent_reads_are_busy/1,
     stream_ids_run_out/1
@@ -127,7 +129,9 @@ groups() ->
             server_closes_mid_call,
             header_list_cap,
             interim_and_status_precedence,
-            request_header_order
+            request_header_order,
+            message_in_small_frames,
+            size_limit_in_small_frames
         ]},
         {misc, [], [options_are_checked, connect_failures, hosts]}
     ].
@@ -1623,6 +1627,61 @@ request_header_order(_Config) ->
         iolist_to_binary(["grpc-erlang-roadrunner/", Vsn]),
         proplists:get_value(~"user-agent", Fields)
     ).
+
+%% A message in 1-byte DATA frames is looked for once per byte of its
+%% 5-byte prefix and once when it is whole, not once per frame: each look
+%% makes the next frame copy all that came before it.
+message_in_small_frames(_Config) ->
+    Message = binary:copy(~"0123456789", 100),
+    Port = fake(fun(P) -> in_bytes(message(Message), P) end),
+    Decode = {roadrunner_grpc_frame, decode, 2},
+    {module, _} = code:ensure_loaded(roadrunner_grpc_frame),
+    1 = erlang:trace_pattern(Decode, true, [call_count]),
+    {ok, Conn} = roadrunner_grpc_client:connect({127, 0, 0, 1}, Port, #{}),
+    ?assertMatch({ok, Message, _}, roadrunner_grpc_client:unary(Conn, ~"/t/Bytes", ~"")),
+    {call_count, Looks} = erlang:trace_info(Decode, call_count),
+    1 = erlang:trace_pattern(Decode, false, [call_count]),
+    ?assertEqual(6, Looks).
+
+%% In 1-byte DATA frames too, a message of `max_message_size` bytes is
+%% taken, and one byte more is refused on its prefix alone, as is a bad
+%% Compressed-Flag on its own byte.
+size_limit_in_small_frames(_Config) ->
+    Call = fun(Bytes) ->
+        Port = fake(fun(P) -> in_bytes(Bytes, P) end),
+        {ok, Conn} = roadrunner_grpc_client:connect({127, 0, 0, 1}, Port, #{
+            max_message_size => 10
+        }),
+        roadrunner_grpc_client:unary(Conn, ~"/t/Bytes", ~"")
+    end,
+    ?assertMatch({ok, ~"0123456789", _}, Call(message(~"0123456789"))),
+    ?assertMatch({ok, ~"", _}, Call(message(~""))),
+    ?assertEqual(
+        {error, {grpc, resource_exhausted, ~"message larger than max_message_size", []}},
+        Call(<<0, 11:32>>)
+    ),
+    ?assertEqual({error, {grpc, internal, ~"bad Compressed-Flag", []}}, Call(<<2>>)),
+    ?assertEqual(
+        {error, {grpc, internal, ~"stream ended in the middle of a message", []}},
+        Call(<<0, 3:32, "ab">>)
+    ).
+
+%% Answer a call with `Bytes` as its body, each in a DATA frame of its own
+%% and an empty one after it, then the trailers.
+in_bytes(Bytes, P0) ->
+    {{headers, Id, _, _}, P1} = until_frame(P0, headers),
+    P2 = headers(P1, Id, grpc_headers(), 0),
+    ok = send(
+        P2,
+        iolist_to_binary([
+            [
+                roadrunner_http2_frame:encode({data, Id, 0, <<Byte>>}),
+                roadrunner_http2_frame:encode({data, Id, 0, <<>>})
+            ]
+         || <<Byte>> <= Bytes
+        ])
+    ),
+    closed = drain(headers(P2, Id, [{~"grpc-status", ~"0"}], 1)).
 
 %% A call that ends stops its deadline's timer; a deadline that fires after
 %% its call ended is dropped.

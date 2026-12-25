@@ -48,6 +48,9 @@
     out = queue:new() :: queue:queue({binary(), boolean(), undefined | {pid(), reference()}}),
     recv_window = ?STREAM_WINDOW :: integer(),
     buf = <<>> :: binary(),
+    %% How many bytes `buf` has to hold before it is worth looking for a
+    %% message in it.
+    need = 1 :: pos_integer(),
     encoding = unsupported :: gzip | deflate | unsupported,
     msgs = queue:new() :: queue:queue(wire_message()),
     %% The bytes of the messages in `msgs`, which the client credits back

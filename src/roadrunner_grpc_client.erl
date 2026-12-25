@@ -1714,8 +1714,13 @@ data(Id, Flags, Body, FlowLen, #state{streams = Streams, max = Max} = State) ->
             on_closed(Closed, State)
     end.
 
-%% Take the whole messages off the stream's body.
+%% Take the whole messages off the stream's body, once it holds the bytes
+%% that can tell more than the last look did. Until then the body is only
+%% appended to: matching on a binary makes the next append copy it, which
+%% for a large message in small DATA frames would be a copy per frame.
 -spec deframe(#stream{}, non_neg_integer()) -> {ok, #stream{}} | {error, error()}.
+deframe(#stream{buf = Buf, need = Need} = S, _Max) when byte_size(Buf) < Need ->
+    {ok, S};
 deframe(#stream{buf = Buf, msgs = Msgs, held = Held, encoding = Encoding} = S, Max) ->
     case roadrunner_grpc_frame:decode(Buf, Max) of
         {ok, Compressed, Message, Rest} ->
@@ -1727,18 +1732,26 @@ deframe(#stream{buf = Buf, msgs = Msgs, held = Held, encoding = Encoding} = S, M
             deframe(
                 S#stream{
                     buf = Rest,
+                    need = 1,
                     msgs = queue:in(Wire, Msgs),
                     held = Held + 5 + byte_size(Message)
                 },
                 Max
             );
         more ->
-            {ok, S};
+            {ok, S#stream{need = needed(Buf)}};
         {error, message_too_large} ->
             {error, {grpc, resource_exhausted, ~"message larger than max_message_size", []}};
         {error, bad_compressed_flag} ->
             {error, {grpc, internal, ~"bad Compressed-Flag", []}}
     end.
+
+%% How long the body has to be for the next look at it: the whole message
+%% once its length is known, else one more byte of its 5-byte prefix, so a
+%% bad flag or a length over the limit is refused as soon as it is there.
+-spec needed(binary()) -> pos_integer().
+needed(<<_Flag, Len:32, _/binary>>) -> 5 + Len;
+needed(Buf) -> byte_size(Buf) + 1.
 
 %% Credit the stream's window back as its messages are read: once it is
 %% half spent, back to its full size less what is held unread. A message
