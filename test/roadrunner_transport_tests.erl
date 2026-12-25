@@ -544,10 +544,10 @@ sendfile_via_ssl_send_error_returns_error_test() ->
         file:delete(Path)
     end.
 
-sendfile_via_ssl_with_length_past_eof_stops_at_eof_test() ->
+sendfile_via_ssl_with_length_past_eof_is_a_short_write_test() ->
     %% Covers the `eof` branch in `sendfile_chunked_loop`: caller asks
-    %% for more bytes than the file holds, so the loop reads what's
-    %% available and stops.
+    %% for more bytes than the file holds, so the loop sends what's
+    %% available and reports the short write, as plain TCP does.
     {ok, _} = application:ensure_all_started(ssl),
     Path = tmp_path(?FUNCTION_NAME),
     Payload = ~"only-three-and-some-bytes",
@@ -571,7 +571,7 @@ sendfile_via_ssl_with_length_past_eof_stops_at_eof_test() ->
                 [binary, {active, false}],
         {ok, ClientSock} = ssl:connect({127, 0, 0, 1}, Port, ClientOpts, 5000),
         try
-            ok = roadrunner_transport:sendfile(
+            {error, short_write} = roadrunner_transport:sendfile(
                 {ssl, ClientSock}, Path, 0, byte_size(Payload) + 1024
             )
         after
@@ -585,6 +585,21 @@ sendfile_via_ssl_with_length_past_eof_stops_at_eof_test() ->
     after
         file:delete(Path)
     end.
+
+sendfile_of_no_bytes_sends_nothing_test() ->
+    %% The file holds bytes by now: a length of 0 is still 0 of them.
+    Path = tmp_path(?FUNCTION_NAME),
+    ok = file:write_file(Path, ~"grown"),
+    {ok, LSock} = gen_tcp:listen(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}]),
+    {ok, Port} = inet:port(LSock),
+    {ok, Client} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}]),
+    {ok, Server} = gen_tcp:accept(LSock),
+    ?assertEqual(ok, roadrunner_transport:sendfile({gen_tcp, Server}, Path, 0, 0)),
+    ok = gen_tcp:close(Server),
+    ?assertEqual({error, closed}, gen_tcp:recv(Client, 0, 5000)),
+    ok = gen_tcp:close(Client),
+    ok = gen_tcp:close(LSock),
+    ok = file:delete(Path).
 
 tmp_path(Suffix) ->
     filename:join(
