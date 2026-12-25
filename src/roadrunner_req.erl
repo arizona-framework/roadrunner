@@ -275,7 +275,9 @@ Return the path component of the request-target.
 
 If the target contains a `?` query separator, only the bytes before it
 are returned. The path is **not** percent-decoded — that's the
-router's job.
+router's job. It is as the client spelled it: `/%61dmin`, `/./admin` and
+`//admin` reach the route of `/admin` too, so a check on this value is
+no way to protect one (see `m:roadrunner_router`).
 """.
 -spec path(request()) -> binary().
 path(#{path := P}) ->
