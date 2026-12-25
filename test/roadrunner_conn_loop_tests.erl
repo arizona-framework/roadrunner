@@ -892,6 +892,66 @@ loop_terminated_by_sys_ends_the_request_as_a_stop_test() ->
     ),
     ?assertMatch([{stop, #{status := 200}}, {conn_close, _}], Events).
 
+handler_return_of_another_shape_is_answered_500_test_() ->
+    %% A return that is no response with a request is a crash of the handler:
+    %% a 500, and the conn closes with its slot released.
+    [
+        ?_assertMatch(<<"HTTP/1.1 500", _/binary>>, crash_answer(Handle, ~""))
+     || Handle <- [
+            fun(_Req) -> not_a_result end,
+            fun(_Req) -> {{200, [], ~"ok"}, not_a_request} end,
+            fun(Req) -> {{not_a, response}, Req} end
+        ]
+    ].
+
+response_that_cannot_be_sent_is_answered_500_test() ->
+    %% A header value with a line break raises as the head is encoded. The
+    %% response queued before it still goes out, once and first.
+    Handle = fun
+        (#{target := ~"/first"} = Req) -> {{200, [], ~"first"}, Req};
+        (Req) -> {{200, [{~"x-a", ~"b\r\nc: d"}], ~"ok"}, Req}
+    end,
+    Sent = crash_answer(Handle, ~"GET /first HTTP/1.1\r\nHost: x\r\n\r\n"),
+    ?assertMatch(
+        [<<"HTTP/1.1 200", _/binary>>, <<" 500", _/binary>>],
+        binary:split(Sent, ~"firstHTTP/1.1", [global])
+    ).
+
+send_fun_that_returns_no_request_closes_the_conn_test() ->
+    %% What went out is unknown, so nothing follows.
+    Handle = fun(Req) -> {{send, [], fun(_) -> not_a_request end}, Req} end,
+    ?assertEqual(~"", crash_answer(Handle, ~"")).
+
+%% What the client is sent when `Handle` fails on the last request, after the
+%% ones in `Before`. The conn must end normally, its slot released, with one
+%% `request_exception`.
+crash_answer(Handle, Before) ->
+    Self = self(),
+    Tag = make_ref(),
+    attach_telemetry(Tag, [[roadrunner, request, exception]]),
+    Sink = spawn_active_sink_with_send_log(
+        Self, Tag, <<Before/binary, "GET / HTTP/1.1\r\nHost: x\r\n\r\n">>
+    ),
+    Counter = counters:new(1, [write_concurrency]),
+    ok = counters:add(Counter, 1, 1),
+    Opts = fake_opts(crash_answer, #{
+        client_counter => Counter,
+        dispatch => {handler, roadrunner_hello_handler, Handle, undefined}
+    }),
+    {ok, Conn} = roadrunner_conn_loop:start({fake, Sink}, Opts),
+    Ref = monitor(process, Conn),
+    Conn ! shoot,
+    receive
+        {'DOWN', Ref, process, Conn, Reason} -> ?assertEqual(normal, Reason)
+    after 2000 -> error(no_exit)
+    end,
+    ?assertEqual(0, counters:get(Counter, 1)),
+    Sent = iolist_to_binary(collect_sends(Tag, 100)),
+    ?assertMatch({[roadrunner, request, exception], #{kind := error}}, next_event(Tag, 2000)),
+    detach_telemetry(Tag),
+    Sink ! stop,
+    Sent.
+
 %% Run one request answered by a stream (`Fun`) or a loop response, call
 %% `Then` with the conn, and return what it sent and the events it ended
 %% with, once it exited normally with its slot released.

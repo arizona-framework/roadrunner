@@ -1943,19 +1943,11 @@ dispatch_phase(#loop_state{cfg = #h1_cfg{socket = Socket}} = S, Req, Resolved) -
 ) -> no_return().
 run_pipeline(S, Handler, Req, Pipeline) ->
     Span = roadrunner_event:request_start(Req),
-    try Pipeline(Req) of
-        {{send, Headers, Fun}, Req2} when is_list(Headers), is_function(Fun, 1), is_map(Req2) ->
+    try checked_result(S, Handler, Pipeline(Req)) of
+        {{send, Headers, Fun}, Req2} ->
             send_phase(raise_heap_floor(S), Handler, Req2, Headers, Fun, Span);
-        {Response0, Req2} when is_map(Req2) ->
+        {Response, Req2} ->
             S2 = raise_heap_floor(S),
-            %% Decide keep-alive-vs-close BEFORE the response is sent so a
-            %% server-initiated close (count ceiling) lands on the wire as
-            %% `Connection: close` — see `ensure_close_signaled/3`.
-            %% A handler-returned 1xx becomes a 500 first, so the close
-            %% signal, the response sent and telemetry all see the 500.
-            Response = ensure_close_signaled(
-                S2, Req2, roadrunner_conn:final_response(h1, Handler, Response0)
-            ),
             case dispatch_response(S2, Handler, Req2, Response) of
                 {ws_upgrade, Run, S3} ->
                     %% The 101 is out: the WebSocket session now runs in
@@ -2033,6 +2025,41 @@ report_crash(Handler, Span, Class, Reason, Stack) ->
         stacktrace => Stack
     }).
 
+%% The handler's return, its response ready to be sent. It runs under the
+%% handler's `try`, so a return of another shape is answered as a crash of
+%% the handler.
+%%
+%% Keep-alive-vs-close is decided here, BEFORE the response is sent, so a
+%% server-initiated close (count ceiling) lands on the wire as
+%% `Connection: close` — see `ensure_close_signaled/3`. A handler-returned
+%% 1xx becomes a 500 first, so the close signal, the response sent and
+%% telemetry all see the 500.
+-spec checked_result(#loop_state{}, module(), roadrunner_handler:result()) ->
+    roadrunner_handler:result().
+checked_result(_S, _Handler, {{send, Headers, Fun}, Req} = Result) when
+    is_list(Headers), is_function(Fun, 1), is_map(Req)
+->
+    Result;
+checked_result(S, Handler, {Response, Req}) when is_map(Req) ->
+    {ensure_close_signaled(S, Req, roadrunner_conn:final_response(h1, Handler, Response)), Req}.
+
+%% Run a `{send, ...}` fun. One that does not return the request, or that
+%% caught a crash of the writer, raises out of `roadrunner_send_writer:run/5`:
+%% what went out is unknown then, so the connection only closes.
+-spec run_sender(
+    module(),
+    roadrunner_send:sender(),
+    roadrunner_http:headers(),
+    roadrunner_req:request(),
+    roadrunner_send_writer:emit()
+) -> roadrunner_send_writer:outcome().
+run_sender(Handler, Fun, Headers, Req, Emit) ->
+    try
+        roadrunner_send_writer:run(Handler, Fun, Headers, Req, Emit)
+    catch
+        Class:Reason:Stack -> {crashed, Class, Reason, Stack, open}
+    end.
+
 %% A `{send, Headers, Fun}` response: the fun writes the wire itself, as
 %% it runs, through `send_emit/2`; this process then finishes the
 %% request on what it sent, as it does for the shape that was sent. The fun
@@ -2050,7 +2077,7 @@ report_crash(Handler, Span, Class, Reason, Stack) ->
 send_phase(S0, Handler, Req, Headers, Fun, Span) ->
     %% Queued pipelined responses go out ahead of anything the fun sends.
     #loop_state{cfg = #h1_cfg{socket = Socket}} = S = flush_out(S0),
-    case roadrunner_send_writer:run(Handler, Fun, Headers, Req, send_emit(S, Handler)) of
+    case run_sender(Handler, Fun, Headers, Req, send_emit(S, Handler)) of
         {done, {websocket, _Status, {session, Upgrade, Run}}, _Req2} ->
             %% The fun answered with an upgrade: run the session here, as
             %% for a returned one; `request_stop` fires when it ends.
