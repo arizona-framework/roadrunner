@@ -138,7 +138,7 @@ application_min_packet_size_test() ->
     {Small, _} = ?M:datagram(#{application => Entry#quic_entry{pad_to = 10}}, <<>>, ?SCID),
     ?assertEqual(30, byte_size(Small)),
     ?assertMatch(
-        [{ok, #quic_decoded{level = application, frames = [ping, padding]}}],
+        [{ok, #quic_decoded{level = application, frames = [ping]}}],
         roadrunner_quic_recv:datagram(Datagram, 0, #{application => application_keys()}, #{})
     ).
 

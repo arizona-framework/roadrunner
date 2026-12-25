@@ -417,11 +417,8 @@ decode_ack_ecn(Largest, AckDelay, FirstRange, Ranges, ecn, Bin) ->
 -spec decode_all(binary()) -> {ok, [frame()]} | {error, term()}.
 decode_all(<<>>) ->
     {ok, []};
-decode_all(<<?PADDING, Rest/binary>>) ->
-    %% PADDING is a no-op (RFC 9000 §19.1) and packets pad in long runs (a
-    %% client Initial is padded to 1200 bytes), so collapse a whole run into a
-    %% single `padding` frame rather than decoding each zero byte on its own.
-    decode_all_padding(Rest);
+decode_all(<<Type, _/binary>> = Bin) when Type =:= ?PADDING; Type =:= ?PING ->
+    decode_run(Bin, padding);
 decode_all(Bin) ->
     maybe
         {ok, Frame, Rest} ?= decode(Bin),
@@ -429,18 +426,25 @@ decode_all(Bin) ->
         {ok, [Frame | Frames]}
     end.
 
-%% Skip the rest of a PADDING run, then emit one `padding` frame ahead of
-%% whatever follows it. Pad runs are long (a client Initial pads ~1150 bytes),
-%% so step a machine word at a time and fall back to single bytes at the tail.
--spec decode_all_padding(binary()) -> {ok, [frame()]} | {error, term()}.
-decode_all_padding(<<0:64, Rest/binary>>) ->
-    decode_all_padding(Rest);
-decode_all_padding(<<?PADDING, Rest/binary>>) ->
-    decode_all_padding(Rest);
-decode_all_padding(Bin) ->
+%% Collapse a run of PADDING and PING frames, in any mix, into one frame ahead
+%% of whatever follows it: `ping` when it holds one, else `padding`. PADDING
+%% does nothing (RFC 9000 §19.1) and a PING only asks for an ACK of its packet
+%% (§19.2), once however many there are. Packets pad in long runs (a client
+%% Initial pads ~1150 bytes), and a client may fill one with PINGs, so step a
+%% machine word at a time and fall back to single bytes elsewhere.
+-spec decode_run(binary(), padding | ping) -> {ok, [frame()]} | {error, term()}.
+decode_run(<<0:64, Rest/binary>>, Frame) ->
+    decode_run(Rest, Frame);
+decode_run(<<16#0101010101010101:64, Rest/binary>>, _Frame) ->
+    decode_run(Rest, ping);
+decode_run(<<?PADDING, Rest/binary>>, Frame) ->
+    decode_run(Rest, Frame);
+decode_run(<<?PING, Rest/binary>>, _Frame) ->
+    decode_run(Rest, ping);
+decode_run(Bin, Frame) ->
     maybe
         {ok, Frames} ?= decode_all(Bin),
-        {ok, [padding | Frames]}
+        {ok, [Frame | Frames]}
     end.
 
 %% =============================================================================
