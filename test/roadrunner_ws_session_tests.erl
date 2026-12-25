@@ -3239,44 +3239,102 @@ hibernating_drops_a_collection_that_is_already_due_test_() ->
     %% mailbox when the handler asks to hibernate, and would wake the
     %% session at once.
     {timeout, 30, fun() ->
-        {ok, Pid} = start_ws_session(
-            roadrunner_ws_session,
-            {
-                {fake, self()},
-                roadrunner_ws_gate_handler,
-                self(),
-                ws_ctx(),
-                none,
-                <<>>,
-                ws_proto_opts()
-            },
-            []
-        ),
-        Pid ! socket_ready,
-        Armed = fun() ->
-            receive
-                {roadrunner_fake_setopts, Pid, _} -> ok
-            after 5000 -> error(not_armed)
-            end
-        end,
-        ok = Armed(),
+        Pid = start_gate_session(),
+        ok = armed(Pid),
         1 = erlang:trace(Pid, true, ['receive']),
         Pid ! {roadrunner_fake_data, self(), frame64(binary, binary:copy(~"b", 100000))},
-        ok = Armed(),
+        ok = armed(Pid),
         Pid ! {roadrunner_fake_data, self(), frame(text, ~"wait")},
-        receive
-            {waiting, Pid} -> ok
-        after 5000 -> error(not_waiting)
-        end,
+        ok = waiting(Pid),
         receive
             {trace, Pid, 'receive', {timeout, _, ws_collect}} -> ok
         after 10000 -> error(no_collection_due)
         end,
         Pid ! go,
-        ok = Armed(),
+        ok = armed(Pid),
         ?assertNotEqual({current_function, {roadrunner_ws_session, recv_loop, 1}}, parked(Pid)),
         ok = stop_ws_session(Pid)
     end}.
+
+hibernating_when_the_handler_took_the_due_collection_test_() ->
+    %% The timer fired, but the handler emptied its mailbox: the session
+    %% hibernates without its message, and serves the next frame.
+    {timeout, 30, fun() ->
+        Pid = start_gate_session(),
+        ok = armed(Pid),
+        1 = erlang:trace(Pid, true, ['receive']),
+        Pid ! {roadrunner_fake_data, self(), frame64(binary, binary:copy(~"b", 100000))},
+        ok = armed(Pid),
+        Pid ! {roadrunner_fake_data, self(), frame(text, ~"flush")},
+        ok = waiting(Pid),
+        receive
+            {trace, Pid, 'receive', {timeout, _, ws_collect}} -> ok
+        after 10000 -> error(no_collection_due)
+        end,
+        Pid ! go,
+        ok = armed(Pid),
+        ?assertNotEqual({current_function, {roadrunner_ws_session, recv_loop, 1}}, parked(Pid)),
+        Pid ! {roadrunner_fake_data, self(), frame(text, ~"wait")},
+        ?assertEqual(ok, waiting(Pid)),
+        Pid ! go,
+        ok = armed(Pid),
+        ok = stop_ws_session(Pid)
+    end}.
+
+large_messages_in_a_row_share_one_collection_test() ->
+    %% The four frames come in one read, so the session takes no message of
+    %% its own between them: the collection the first large one asked for is
+    %% still to come at the second, which does not ask for another.
+    Pid = start_gate_session(),
+    ok = armed(Pid),
+    Large = frame64(binary, binary:copy(~"b", 100000)),
+    Wait = frame(text, ~"wait"),
+    Pid ! {roadrunner_fake_data, self(), iolist_to_binary([Large, Wait, Large, Wait])},
+    ok = waiting(Pid),
+    First = collect_timer(Pid),
+    Pid ! go,
+    ok = waiting(Pid),
+    ?assert(is_reference(First)),
+    ?assertEqual(First, collect_timer(Pid)),
+    Pid ! go,
+    ok = armed(Pid),
+    ok = stop_ws_session(Pid).
+
+start_gate_session() ->
+    {ok, Pid} = start_ws_session(
+        roadrunner_ws_session,
+        {
+            {fake, self()},
+            roadrunner_ws_gate_handler,
+            self(),
+            ws_ctx(),
+            none,
+            <<>>,
+            ws_proto_opts()
+        },
+        []
+    ),
+    Pid ! socket_ready,
+    Pid.
+
+%% The session asked its socket for more: what it read is handled.
+armed(Pid) ->
+    receive
+        {roadrunner_fake_setopts, Pid, _} -> ok
+    after 5000 -> error(not_armed)
+    end.
+
+%% The session is in `roadrunner_ws_gate_handler`, held there until `go`.
+waiting(Pid) ->
+    receive
+        {waiting, Pid} -> ok
+    after 5000 -> error(not_waiting)
+    end.
+
+%% The timer of the collection still to come.
+collect_timer(Pid) ->
+    {dictionary, Dictionary} = process_info(Pid, dictionary),
+    proplists:get_value('$roadrunner_ws_collect_timer', Dictionary).
 
 %% Where the session waits, once it does.
 parked(Pid) ->

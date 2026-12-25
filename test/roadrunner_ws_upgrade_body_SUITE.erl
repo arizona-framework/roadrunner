@@ -17,6 +17,7 @@ the handler or not, so none of its bytes are taken for WebSocket frames
 -export([
     unread_body_is_no_frame/1,
     unread_chunked_body_is_no_frame/1,
+    long_unread_body_is_no_frame/1,
     body_the_handler_read_is_no_frame/1,
     expected_body_is_asked_for_first/1,
     malformed_body_is_refused/1,
@@ -39,6 +40,7 @@ groups() ->
     Cases = [
         unread_body_is_no_frame,
         unread_chunked_body_is_no_frame,
+        long_unread_body_is_no_frame,
         body_the_handler_read_is_no_frame,
         expected_body_is_asked_for_first,
         malformed_body_is_refused,
@@ -126,6 +128,13 @@ unread_chunked_body_is_no_frame(Config) ->
         ~"\r\n0\r\n\r\n",
         frame(~"first")
     ]),
+    ~"101" = status(Config),
+    ?assertEqual(~"first", echoed(Config)).
+
+%% Longer than the server takes in one read.
+long_unread_body_is_no_frame(Config) ->
+    Body = binary:copy(frame(~"body"), 20000),
+    ok = send(Config, ~"/", [length_of(Body), ~"\r\n\r\n", Body, frame(~"first")]),
     ~"101" = status(Config),
     ?assertEqual(~"first", echoed(Config)).
 

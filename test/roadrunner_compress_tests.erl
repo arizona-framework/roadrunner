@@ -353,6 +353,16 @@ adds_accept_encoding_to_the_vary_already_there_test_() ->
         ]
     ].
 
+only_a_vary_field_varies_by_encoding_test() ->
+    %% Another field that names `Accept-Encoding` says nothing about how the
+    %% response varies: `Vary` still has to.
+    Allow = {~"access-control-allow-headers", ~"Accept-Encoding"},
+    {Headers, gzip} = roadrunner_compress:stream_headers(
+        req([{~"accept-encoding", ~"gzip"}]), [Allow, {~"vary", ~"Origin"}]
+    ),
+    ?assertEqual(~"Origin, Accept-Encoding", header(~"vary", Headers)),
+    ?assertEqual(~"Accept-Encoding", header(~"access-control-allow-headers", Headers)).
+
 leaves_part_of_a_representation_alone_test_() ->
     %% RFC 9110 §14.4: a range counts the bytes of the representation it
     %% names, so its part cannot change encoding on its own.
