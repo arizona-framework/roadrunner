@@ -1920,10 +1920,8 @@ sendfile_at_keep_alive_ceiling_signals_close_test() ->
 sendfile_dispatch_closes_socket_on_error_test() ->
     %% Sendfile responses honor keep-alive (per finishing_phase/3), so a
     %% mid-write failure would otherwise leave the conn idling for a
-    %% truncated request the client will never send. dispatch_response/4
-    %% must force-close the socket on `roadrunner_transport:sendfile/4`
-    %% errors so the keep-alive loop sees `closed` on its next recv and
-    %% the conn exits normally.
+    %% truncated request the client will never send. The conn closes
+    %% instead.
     %%
     %% We trigger the error by returning a sendfile response pointing at
     %% a missing path: `roadrunner_transport:sendfile/4` returns

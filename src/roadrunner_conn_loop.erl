@@ -1397,6 +1397,16 @@ run_pipeline(#loop_state{requests_served = Served} = S0, Handler, Req, Pipeline)
                     Run(
                         ws_finish(release_request_slot(reset_heap_floor(S3)), Req2, Span, Response)
                     );
+                {cut, S3} ->
+                    %% The file could not be sent to its end (it is shorter
+                    %% than its length, or the socket failed): the client was
+                    %% told of more than it gets, so nothing can follow.
+                    ok = roadrunner_event:request_stop(
+                        Span,
+                        roadrunner_conn:response_status(Response),
+                        roadrunner_conn:response_kind(Response)
+                    ),
+                    exit_unread(S3, Req2);
                 #loop_state{} = S3 ->
                     ok = roadrunner_event:request_stop(
                         Span,
@@ -1459,6 +1469,7 @@ report_crash(Handler, Span, Class, Reason, Stack) ->
 -spec respond(#loop_state{}, module(), roadrunner_req:request(), roadrunner_handler:response()) ->
     #loop_state{}
     | {ws_upgrade, roadrunner_ws_session:run(), #loop_state{}}
+    | {cut, #loop_state{}}
     | {unsent, error | exit | throw, term(), erlang:stacktrace()}
     | {crashed, error | exit | throw, term(), erlang:stacktrace(), #loop_state{}}.
 respond(S, Handler, Req, Response) ->
@@ -1629,8 +1640,19 @@ send_emit(#loop_state{socket = Socket, alt_svc = AltSvc} = S, Handler) ->
         ({sendfile, Status, Headers0, Spec}, Req) ->
             ok = roadrunner_conn:skip_continue(Req),
             Headers = with_close_if_closing(S, Req, Headers0),
-            #loop_state{} = dispatch_response(S, Handler, Req, {sendfile, Status, Headers, Spec}),
-            {ok, Status, Headers};
+            case dispatch_response(S, Handler, Req, {sendfile, Status, Headers, Spec}) of
+                #loop_state{} ->
+                    {ok, Status, Headers};
+                {cut, _S} ->
+                    %% Nothing can follow, as for a returned one. The client
+                    %% learns it now, whatever the fun still does. A TLS
+                    %% socket closed while active says nothing more, so it is
+                    %% made passive first: a read of the rest of the request
+                    %% body then ends at once.
+                    #loop_state{} = disarm(S),
+                    _ = roadrunner_transport:close(Socket),
+                    {ok, Status, with_close(Req, Headers)}
+            end;
         ({websocket, Mod, State, Opts} = Upgrade, Req) ->
             case dispatch_websocket(S, Req, Mod, State, Opts) of
                 {ws_upgrade, Run, _S} -> {ok, 101, {session, Upgrade, Run}};
@@ -1769,7 +1791,8 @@ flush_out(#loop_state{socket = Socket, out = Out} = S) ->
     module(),
     roadrunner_req:request(),
     roadrunner_handler:response()
-) -> #loop_state{} | {ws_upgrade, roadrunner_ws_session:run(), #loop_state{}}.
+) ->
+    #loop_state{} | {ws_upgrade, roadrunner_ws_session:run(), #loop_state{}} | {cut, #loop_state{}}.
 dispatch_response(S0, _Handler, Req, {websocket, Mod, State}) when is_atom(Mod) ->
     dispatch_websocket(S0, Req, Mod, State, #{});
 dispatch_response(S0, _Handler, Req, {websocket, Mod, State, Opts}) when
@@ -1820,31 +1843,17 @@ dispatch_response(
     _ = roadrunner_event:response_send(
         roadrunner_transport:send(Socket, Head), sendfile_response_head
     ),
-    ok =
-        case roadrunner_req:method(Req) of
-            ~"HEAD" ->
-                ok;
-            _ ->
-                SendResult = roadrunner_transport:sendfile(
-                    Socket, Filename, Offset, Length
-                ),
-                _ = roadrunner_event:response_send(SendResult, sendfile_body),
-                %% A `{error, _}` here means the wire is mid-framing
-                %% (short write, socket error, etc.). With keep-alive
-                %% enabled on sendfile responses, the client would
-                %% otherwise hang waiting for missing body bytes until
-                %% its own timeout. Close the socket so the next
-                %% read_request_phase recv returns `{error, closed}`
-                %% and the conn exits normally instead of idling.
-                case SendResult of
-                    ok ->
-                        ok;
-                    {error, _} ->
-                        _ = roadrunner_transport:close(Socket),
-                        ok
-                end
-        end,
-    S;
+    case roadrunner_req:method(Req) of
+        ~"HEAD" ->
+            S;
+        _ ->
+            SendResult = roadrunner_transport:sendfile(Socket, Filename, Offset, Length),
+            _ = roadrunner_event:response_send(SendResult, sendfile_body),
+            case SendResult of
+                ok -> S;
+                {error, _} -> {cut, S}
+            end
+    end;
 %% Buffered (3-tuple) response shape. RFC 9110 §9.3.2: HEAD must NOT
 %% include a message body — match on `method := ~"HEAD"` in the
 %% function head and emit the response with an empty body. Free
