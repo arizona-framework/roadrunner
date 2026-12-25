@@ -170,12 +170,13 @@
 %% ?CRYPTO_BUFFER_LIMIT takes about 60 packets, so losing every other one
 %% leaves half as many, and a ClientHello cut in shuffled pieces a dozen.
 -define(MAX_CRYPTO_GAPS, 64).
-%% Gaps a client may leave in one stream, and in all of a connection's
-%% streams together (RFC 9000 §21.7). Frames that touch leave none, and a
-%% lost packet one in each stream it carried, so a client comes near these
-%% only with that many packets missing at once.
--define(MAX_STREAM_GAPS, 1000).
--define(MAX_CONN_GAPS, 4000).
+%% Gaps a client may leave in its streams (RFC 9000 §21.7): one for each of
+%% these bytes of the window, a stream's own, or the connection's for all of
+%% them together, and at least ?MIN_GAPS. A megabyte is about 850 full
+%% packets, and losing every other one leaves half as many gaps, so honest
+%% loss stays under it; frames that touch leave none.
+-define(BYTES_PER_GAP, 1024).
+-define(MIN_GAPS, 256).
 %% How long a 1-RTT ACK may wait for a packet to ride in (RFC 9000 §13.2.1),
 %% in milliseconds: inside the 25 ms max_ack_delay a peer assumes when, as
 %% here, none is advertised (§18.2), with room for timer lateness.
@@ -399,8 +400,8 @@
     %% by stream id (peer-initiated on receive; server-initiated and client
     %% request streams on send).
     streams = #{} :: #{non_neg_integer() => stream()},
-    %% The gaps the client has left in all of `streams` (at most
-    %% ?MAX_CONN_GAPS).
+    %% The gaps the client has left in all of `streams` (bounded by
+    %% `count_gaps/4`).
     stream_gaps = 0 :: non_neg_integer(),
     %% The subset of `streams` ids with unsent data or an unsent FIN, kept
     %% ascending (RFC 9000 stream priority: lowest id first). The send pass
@@ -2871,7 +2872,7 @@ process_stream(Sid, Offset, Data, Fin, State) ->
                 {ok, StreamFlow1} ?= roadrunner_quic_flow:on_data_received(Delta, StreamFlow0),
                 {ok, Deliverable, FinReached, Stream1} ?=
                     roadrunner_quic_stream:receive_data(Offset, Data, Fin, Stream0),
-                {ok, State2} ?= count_gaps(Stream0, Stream1, State1),
+                {ok, State2} ?= count_gaps(Sid, Stream0, Stream1, State1),
                 {ConnFlow2, State3} = grant_conn_credit(
                     roadrunner_quic_flow:on_data_delivered(byte_size(Deliverable), ConnFlow1),
                     State2
@@ -2889,20 +2890,32 @@ process_stream(Sid, Offset, Data, Fin, State) ->
     end.
 
 %% Count the gaps a frame opened or filled. Each one held is work for every
-%% later frame above it, so past the limits the connection closes with
-%% INTERNAL_ERROR, no transport error naming this (RFC 9000 §20.1, §21.7).
--spec count_gaps(roadrunner_quic_stream:t(), roadrunner_quic_stream:t(), t()) ->
-    {ok, t()} | {error, internal_error}.
-count_gaps(Before, After, #state{stream_gaps = Total} = State) ->
+%% later frame below it, so past the limits (`max_gaps/1`) the connection
+%% closes with INTERNAL_ERROR, no transport error naming this (RFC 9000
+%% §20.1, §21.7).
+-spec count_gaps(
+    non_neg_integer(), roadrunner_quic_stream:t(), roadrunner_quic_stream:t(), t()
+) -> {ok, t()} | {error, internal_error}.
+count_gaps(Sid, Before, After, #state{stream_gaps = Total} = State) ->
     Gaps = roadrunner_quic_stream:gaps(After),
     case Gaps - roadrunner_quic_stream:gaps(Before) of
         0 ->
             {ok, State};
-        Opened when Opened > 0, (Gaps > ?MAX_STREAM_GAPS orelse Total + Opened > ?MAX_CONN_GAPS) ->
-            {error, internal_error};
+        Opened when Opened < 0 ->
+            {ok, State#state{stream_gaps = Total + Opened}};
         Opened ->
-            {ok, State#state{stream_gaps = Total + Opened}}
+            #state{cfg = #quic_cfg{params = Params}} = State,
+            MaxStream = max_gaps(stream_recv_window(Sid, Params)),
+            MaxConn = max_gaps(roadrunner_quic_transport_params:initial_max_data(Params)),
+            case Gaps =< MaxStream andalso Total + Opened =< MaxConn of
+                true -> {ok, State#state{stream_gaps = Total + Opened}};
+                false -> {error, internal_error}
+            end
     end.
+
+-spec max_gaps(non_neg_integer()) -> pos_integer().
+max_gaps(Window) ->
+    max(?MIN_GAPS, Window div ?BYTES_PER_GAP).
 
 %% Refill the connection-level receive window as the peer consumes it (RFC 9000
 %% §4.1): once more than the refill threshold is used, advertise a fresh window
@@ -2959,7 +2972,7 @@ process_reset_stream(Sid, ErrorCode, FinalSize, State) ->
                 {ok, Stream1} ?= roadrunner_quic_stream:reset(FinalSize, Stream0),
                 {ok, ConnFlow1} ?= roadrunner_quic_flow:on_data_received(Delta, ConnFlow),
                 {ok, Flow1} ?= roadrunner_quic_flow:on_data_received(Delta, Flow),
-                {ok, State2} = count_gaps(Stream0, Stream1, State1),
+                {ok, State2} = count_gaps(Sid, Stream0, Stream1, State1),
                 Undelivered = FinalSize - roadrunner_quic_stream:recv_offset(Stream0),
                 {ConnFlow2, State3} = grant_conn_credit(
                     roadrunner_quic_flow:on_data_delivered(Undelivered, ConnFlow1), State2

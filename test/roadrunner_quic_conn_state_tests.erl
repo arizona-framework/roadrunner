@@ -2613,25 +2613,35 @@ data_over_advertised_connection_flow_limit_closes_test() ->
     ?assertEqual(draining, ?M:phase(State1)),
     ?assertEqual([{emit, self(), {closed, {local, flow_control_error}}}], emits(Effects)).
 
-%% A stream may leave 1000 gaps in what it sent. The frame that opens one
-%% more closes the connection with INTERNAL_ERROR (RFC 9000 §21.7 leaves the
-%% limit to the receiver).
+%% A stream may leave 256 gaps in what it sent. The frame that opens one more
+%% closes the connection with INTERNAL_ERROR (RFC 9000 §21.7 leaves the limit
+%% to the receiver).
 stream_gaps_past_limit_close_test() ->
     {State0, ClientApSecret, _} = connect_owned(#{transport_params => wide_params()}),
-    {State1, PN} = feed_gaps(0, 1000, 1, ClientApSecret, State0),
+    {State1, PN} = feed_gaps(0, 256, 1, ClientApSecret, State0),
     ?assertEqual(connected, ?M:phase(State1)),
     {State2, Effects} = ?M:handle_datagram(
-        ?NOW, ?PEER, app_datagram([{stream, 0, 2002, ~"x", false}], PN, ClientApSecret), State1
+        ?NOW, ?PEER, app_datagram([{stream, 0, 514, ~"x", false}], PN, ClientApSecret), State1
     ),
     ?assertEqual(draining, ?M:phase(State2)),
     ?assertEqual([{emit, self(), {closed, {local, internal_error}}}], emits(Effects)).
 
-%% All of a connection's streams together may leave 4000. A stream reset, or
+%% A window raised past 256 KB raises the limit with it, a gap for each 1 KB.
+gap_limits_grow_with_the_window_test() ->
+    {State0, ClientApSecret, _} = connect_owned(#{transport_params => wide_params(524288)}),
+    {State1, PN} = feed_gaps(0, 512, 1, ClientApSecret, State0),
+    ?assertEqual(connected, ?M:phase(State1)),
+    {State2, _} = ?M:handle_datagram(
+        ?NOW, ?PEER, app_datagram([{stream, 0, 1026, ~"x", false}], PN, ClientApSecret), State1
+    ),
+    ?assertEqual(draining, ?M:phase(State2)).
+
+%% All of a connection's streams together may leave 1024. A stream reset, or
 %% whose gaps are filled, gives its own back.
 connection_gaps_past_limit_close_test() ->
     {State0, ClientApSecret, _} = connect_owned(#{transport_params => wide_params()}),
     {State1, PN1} = lists:foldl(
-        fun(Sid, {S, PN}) -> feed_gaps(Sid, 1000, PN, ClientApSecret, S) end,
+        fun(Sid, {S, PN}) -> feed_gaps(Sid, 256, PN, ClientApSecret, S) end,
         {State0, 1},
         [0, 4, 8, 12]
     ),
@@ -2641,13 +2651,13 @@ connection_gaps_past_limit_close_test() ->
     ),
     ?assertEqual(draining, ?M:phase(Over)),
     ?assertEqual([{emit, self(), {closed, {local, internal_error}}}], emits(Effects)),
-    Bytes = binary:copy(~"x", 2001),
+    Bytes = binary:copy(~"x", 513),
     lists:foreach(
         fun(Frame) ->
             {State2, _} = ?M:handle_datagram(
                 ?NOW, ?PEER, app_datagram([Frame], PN1, ClientApSecret), State1
             ),
-            {State3, PN2} = feed_gaps(16, 1000, PN1 + 1, ClientApSecret, State2),
+            {State3, PN2} = feed_gaps(16, 256, PN1 + 1, ClientApSecret, State2),
             ?assertEqual(connected, ?M:phase(State3)),
             {State4, _} = ?M:handle_datagram(
                 ?NOW,
@@ -2657,7 +2667,7 @@ connection_gaps_past_limit_close_test() ->
             ),
             ?assertEqual(draining, ?M:phase(State4))
         end,
-        [{reset_stream, 4, 0, 2001}, {stream, 4, 0, Bytes, false}]
+        [{reset_stream, 4, 0, 513}, {stream, 4, 0, Bytes, false}]
     ).
 
 %% Pieces that touch are one run, whatever order they came in, so tiny frames
@@ -2692,11 +2702,14 @@ feed_offsets(Sid, Offsets, PN, ClientApSecret, State) ->
 
 %% Windows wide enough that flow control never closes first.
 wide_params() ->
+    wide_params(262144).
+
+wide_params(StreamWindow) ->
     tp([
         {original_destination_connection_id, ?DCID},
         {initial_source_connection_id, ?SCID},
         {initial_max_data, 1048576},
-        {initial_max_stream_data_bidi_remote, 262144},
+        {initial_max_stream_data_bidi_remote, StreamWindow},
         {initial_max_stream_data_uni, 262144},
         {initial_max_streams_bidi, 100},
         {initial_max_streams_uni, 3}

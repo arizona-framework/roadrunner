@@ -379,49 +379,78 @@ trim(Offset, Data, Cursor) ->
     end.
 
 %% Take a piece at or above the read cursor: hold it when it leaves a gap,
-%% deliver it at the cursor, with the run it reaches if any. The bytes are
-%% copied out of the packet they came in, so what the owner keeps of a tiny
-%% piece does not hold the whole packet.
+%% deliver it at the cursor, with the run it reaches if any. What is
+%% delivered is a copy, so what the owner keeps of a tiny piece does not hold
+%% the packet it came in; what is held is copied by `own/1`.
 -spec hold_or_deliver(non_neg_integer(), binary(), t()) -> {binary(), non_neg_integer(), t()}.
 hold_or_deliver(_Offset, <<>>, #stream{offset = Cursor} = Stream) ->
     {<<>>, Cursor, Stream};
 hold_or_deliver(Cursor, Data, #stream{offset = Cursor, runs = []} = Stream) ->
     {binary:copy(Data), Cursor + byte_size(Data), Stream};
-hold_or_deliver(Offset, Data, #stream{offset = Cursor, runs = Runs} = Stream) ->
-    Runs1 = insert(Offset, Offset + byte_size(Data), Data, Runs),
-    case Offset of
-        Cursor ->
+hold_or_deliver(Offset, Data, #stream{offset = Cursor, runs = Runs, gaps = Gaps} = Stream) ->
+    case insert(Offset, Offset + byte_size(Data), Data, Runs, Gaps, []) of
+        held ->
+            {<<>>, Cursor, Stream};
+        {Runs1, Gaps1} when Offset =:= Cursor ->
             {{Cursor, End, RunData}, Rest} = take_lowest(Runs1),
-            {flatten(RunData), End, Stream#stream{runs = Rest, gaps = length(Rest)}};
-        _ ->
-            {<<>>, Cursor, Stream#stream{runs = Runs1, gaps = length(Runs1)}}
+            {flatten(RunData), End, Stream#stream{runs = Rest, gaps = Gaps1 - 1}};
+        {Runs1, Gaps1} ->
+            {<<>>, Cursor, Stream#stream{runs = Runs1, gaps = Gaps1}}
     end.
 
-%% Insert a piece into the runs, keeping the bytes already held where they
-%% overlap (the wire guarantees the bytes at an offset are identical, RFC
-%% 9000 §2.2). A piece that touches a run joins it: its bytes past the run go
-%% on the run's end, and those before it join the runs below first.
--spec insert(non_neg_integer(), non_neg_integer(), binary(), [run()]) -> [run(), ...].
-insert(Start, End, Data, [{RunStart, RunEnd, _} = Run | Rest]) when Start =< RunEnd ->
-    if
-        End < RunStart ->
-            [Run | insert(Start, End, Data, Rest)];
-        Start < RunStart ->
-            Before = binary:part(Data, 0, RunStart - Start),
-            [Below | Lower] = insert(Start, RunStart, Before, Rest),
-            [join(Below, extend(Run, Start, End, Data)) | Lower];
+%% Insert a piece into the runs, `held` when one has all its bytes already.
+%% `Above` holds the runs wholly above it that were passed, lowest first, and
+%% `Gaps` the number of runs.
+-spec insert(
+    non_neg_integer(), non_neg_integer(), binary(), [run()], non_neg_integer(), [run()]
+) -> {[run(), ...], pos_integer()} | held.
+insert(Start, End, Data, [{RunStart, _, _} = Run | Runs], Gaps, Above) when End < RunStart ->
+    insert(Start, End, Data, Runs, Gaps, [Run | Above]);
+insert(Start, End, _Data, [{RunStart, RunEnd, _} | _], _Gaps, _Above) when
+    RunStart =< Start, End =< RunEnd
+->
+    held;
+insert(Start, End, Data, Runs, Gaps, Above) ->
+    {Runs1, Gaps1} = place(Start, End, Data, Runs, Gaps),
+    {lists:reverse(Above, Runs1), Gaps1}.
+
+%% Place a piece above or against the highest of these runs, keeping the
+%% bytes already held where they overlap (the wire guarantees the bytes at an
+%% offset are identical, RFC 9000 §2.2). A piece that touches a run joins it:
+%% its bytes past the run go on the run's end, and those before it join the
+%% runs below first.
+-spec place(non_neg_integer(), non_neg_integer(), binary(), [run()], non_neg_integer()) ->
+    {[run(), ...], pos_integer()}.
+place(Start, End, Data, [{RunStart, RunEnd, _} = Run | Runs], Gaps) when Start =< RunEnd ->
+    Extended = extend(Run, Start, End, Data),
+    case Start < RunStart of
         true ->
-            [extend(Run, Start, End, Data) | Rest]
+            Before = binary:part(Data, 0, RunStart - Start),
+            {[Below | Lower], Gaps1} = place(Start, RunStart, Before, Runs, Gaps),
+            {[join(Below, Extended) | Lower], Gaps1 - 1};
+        false ->
+            {[Extended | Runs], Gaps}
     end;
-insert(Start, End, Data, Runs) ->
-    [{Start, End, Data} | Runs].
+place(Start, End, Data, Runs, Gaps) ->
+    {[{Start, End, own(Data)} | Runs], Gaps + 1}.
 
 %% Add to a run the bytes a piece has past its end, if any.
 -spec extend(run(), non_neg_integer(), non_neg_integer(), binary()) -> run().
 extend({_RunStart, RunEnd, _RunData} = Run, Start, End, Data) when End > RunEnd ->
-    join(Run, {RunEnd, End, binary:part(Data, RunEnd - Start, End - RunEnd)});
+    join(Run, {RunEnd, End, own(binary:part(Data, RunEnd - Start, End - RunEnd))});
 extend(Run, _Start, _End, _Data) ->
     Run.
+
+%% A piece is a view into the packet it came in and keeps all of it, up to
+%% 64 KB, while it is held. One that is less than half of what it keeps is
+%% copied out, so a stream holds at most about twice the bytes flow control
+%% counts.
+-spec own(binary()) -> binary().
+own(Data) ->
+    case binary:referenced_byte_size(Data) > 2 * byte_size(Data) of
+        true -> binary:copy(Data);
+        false -> Data
+    end.
 
 %% Join two runs, the second starting where the first ends.
 -spec join(run(), run()) -> run().
@@ -456,4 +485,4 @@ take_lowest([Run | Runs]) ->
 
 -spec flatten(run_data()) -> binary().
 flatten({First, Inner, Last}) -> iolist_to_binary([First, Inner, Last]);
-flatten(Data) -> binary:copy(Data).
+flatten(Data) -> Data.

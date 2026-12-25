@@ -435,11 +435,12 @@ the client resets gives the connection its credit back (§4.5).
 
 Data that arrives ahead of a lost packet waits for it, and each gap left
 in a stream makes the frames after it more work to place. A client may
-leave up to 1000 gaps in one stream and 4000 in all of a connection's
-streams together, and past that the connection is closed with
-`INTERNAL_ERROR` (RFC 9000 §21.7). Frames that touch leave no gap, and a
-lost packet leaves one in each stream it carried, so a client comes near
-these limits only with that many packets missing at once. The handshake's
+leave up to 256 gaps in one stream and 1024 in all of a connection's
+streams together, one for each KB of the window, and past that the
+connection is closed with `INTERNAL_ERROR` (RFC 9000 §21.7). Frames that
+touch leave no gap, and a lost packet leaves one in each stream it carried,
+so a client that fills the window with full packets and loses every other
+one leaves about half as many. The handshake's
 own messages may leave up to 64 gaps, within the 64 KB held of them, or the
 connection is closed with `CRYPTO_BUFFER_EXCEEDED` (§7.5). These limits are
 fixed.

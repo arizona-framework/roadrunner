@@ -114,6 +114,41 @@ large_runs_join_in_order_test() ->
      || Order <- Orders
     ].
 
+%% A held piece is not a view into the packet it came in, which would keep
+%% the whole packet: a new run, one joined on either side, and the part of a
+%% piece that was not held yet.
+held_pieces_do_not_keep_their_packet_test() ->
+    Packet = bytes(0, 60000),
+    Piece = fun(Offset, Len) -> binary:part(Packet, Offset, Len) end,
+    Hold = fun({Offset, Len}, S) ->
+        {ok, <<>>, false, S1} = ?M:receive_data(Offset, Piece(Offset, Len), false, S),
+        S1
+    end,
+    S = lists:foldl(Hold, ?M:new(), [
+        {5000, 1100}, {6100, 1100}, {3900, 1100}, {3800, 3600}, {20000, 65}, {9000, 900}
+    ]),
+    [?assert(binary:referenced_byte_size(Bin) =< 2 * byte_size(Bin)) || Bin <- binaries(S)],
+    {ok, D, false, _} = ?M:receive_data(0, Piece(0, 3800), false, S),
+    ?assertEqual(bytes(0, 7400), D),
+    ?assert(binary:referenced_byte_size(D) =< 2 * byte_size(D)).
+
+%% Bytes already held change nothing, however many gaps there are.
+held_bytes_again_change_nothing_test() ->
+    S = hold([4, 6, 7, 8, 12], ?M:new()),
+    [
+        begin
+            {ok, <<>>, false, S1} = ?M:receive_data(Offset, bytes(Offset, Len), false, S),
+            ?assertEqual(S, S1)
+        end
+     || {Offset, Len} <- [{4, 1}, {6, 3}, {7, 1}, {7, 2}, {12, 1}]
+    ].
+
+%% Every binary in a term.
+binaries(Bin) when is_binary(Bin) -> [Bin];
+binaries([Head | Tail]) -> binaries(Head) ++ binaries(Tail);
+binaries(Tuple) when is_tuple(Tuple) -> binaries(tuple_to_list(Tuple));
+binaries(_Term) -> [].
+
 %% Buffer the byte at each offset, delivering nothing.
 hold(Offsets, Stream) ->
     lists:foldl(
