@@ -3,6 +3,8 @@
 -include_lib("eunit/include/eunit.hrl").
 
 -define(M, roadrunner_quic_cc_newreno).
+%% More in flight than any window here: the window is in full use.
+-define(FULL, 1000000).
 
 %% =============================================================================
 %% Initial state (RFC 9002 §7.2).
@@ -22,17 +24,17 @@ new_test() ->
 %% =============================================================================
 
 slow_start_grows_by_acked_bytes_test() ->
-    Cc = ?M:on_packets_acked(1200, 0, ?M:new()),
+    Cc = ?M:on_packets_acked(1200, 0, ?FULL, ?M:new()),
     ?assertEqual(13200, ?M:cwnd(Cc)),
     ?assert(?M:in_slow_start(Cc)).
 
 congestion_avoidance_grows_by_one_datagram_per_window_test() ->
     %% After a loss the window leaves slow start; growth is
     %% max_datagram_size * acked div cwnd = 1200 * 1200 div 6600 = 218.
-    AfterLoss = ?M:on_congestion_event(5, 100, ?M:on_packets_acked(1200, 0, ?M:new())),
+    AfterLoss = ?M:on_congestion_event(5, 100, ?M:on_packets_acked(1200, 0, ?FULL, ?M:new())),
     ?assertEqual(6600, ?M:cwnd(AfterLoss)),
     ?assertNot(?M:in_slow_start(AfterLoss)),
-    Grown = ?M:on_packets_acked(1200, 200, AfterLoss),
+    Grown = ?M:on_packets_acked(1200, 200, ?FULL, AfterLoss),
     ?assertEqual(6818, ?M:cwnd(Grown)).
 
 %% =============================================================================
@@ -40,14 +42,14 @@ congestion_avoidance_grows_by_one_datagram_per_window_test() ->
 %% =============================================================================
 
 congestion_event_halves_window_test() ->
-    Cc = ?M:on_congestion_event(5, 100, ?M:on_packets_acked(1200, 0, ?M:new())),
+    Cc = ?M:on_congestion_event(5, 100, ?M:on_packets_acked(1200, 0, ?FULL, ?M:new())),
     ?assertEqual(6600, ?M:cwnd(Cc)),
     ?assertEqual(6600, ?M:ssthresh(Cc)).
 
 %% A second loss from a packet sent within the recovery period is ignored;
 %% one sent after it starts a new reduction.
 recovery_period_deduplicates_loss_test() ->
-    Cc = ?M:on_congestion_event(5, 100, ?M:on_packets_acked(1200, 0, ?M:new())),
+    Cc = ?M:on_congestion_event(5, 100, ?M:on_packets_acked(1200, 0, ?FULL, ?M:new())),
     Same = ?M:on_congestion_event(50, 200, Cc),
     ?assertEqual(6600, ?M:cwnd(Same)),
     Newer = ?M:on_congestion_event(150, 200, Cc),
@@ -55,8 +57,8 @@ recovery_period_deduplicates_loss_test() ->
 
 %% The window is held while the largest acked was sent during recovery.
 no_growth_during_recovery_test() ->
-    Cc = ?M:on_congestion_event(5, 100, ?M:on_packets_acked(1200, 0, ?M:new())),
-    Held = ?M:on_packets_acked(1200, 50, Cc),
+    Cc = ?M:on_congestion_event(5, 100, ?M:on_packets_acked(1200, 0, ?FULL, ?M:new())),
+    Held = ?M:on_packets_acked(1200, 50, ?FULL, Cc),
     ?assertEqual(6600, ?M:cwnd(Held)).
 
 %% Repeated losses floor the window at the minimum (2 * max_datagram_size).
@@ -77,12 +79,12 @@ minimum_window_floor_test() ->
 %% stays, and the next acknowledgement grows the window in slow start even
 %% for a packet sent before the event.
 persistent_congestion_collapses_window_test() ->
-    Lost = ?M:on_congestion_event(5, 100, ?M:on_packets_acked(1200, 0, ?M:new())),
+    Lost = ?M:on_congestion_event(5, 100, ?M:on_packets_acked(1200, 0, ?FULL, ?M:new())),
     Cc = ?M:on_persistent_congestion(Lost),
     ?assertEqual(2400, ?M:cwnd(Cc)),
     ?assertEqual(6600, ?M:ssthresh(Cc)),
     ?assert(?M:in_slow_start(Cc)),
-    ?assertEqual(3600, ?M:cwnd(?M:on_packets_acked(1200, 50, Cc))).
+    ?assertEqual(3600, ?M:cwnd(?M:on_packets_acked(1200, 50, ?FULL, Cc))).
 
 %% RFC 9000 §9.4: a new path's controller starts from the initial window,
 %% and the packets sent on the old path, before the reset, neither grow it
@@ -90,6 +92,22 @@ persistent_congestion_collapses_window_test() ->
 new_path_test() ->
     Cc = ?M:new_path(100),
     ?assertEqual(12000, ?M:cwnd(Cc)),
-    ?assertEqual(Cc, ?M:on_packets_acked(1200, 90, Cc)),
+    ?assertEqual(Cc, ?M:on_packets_acked(1200, 90, ?FULL, Cc)),
     ?assertEqual(Cc, ?M:on_congestion_event(100, 150, Cc)),
-    ?assertEqual(13200, ?M:cwnd(?M:on_packets_acked(1200, 110, Cc))).
+    ?assertEqual(13200, ?M:cwnd(?M:on_packets_acked(1200, 110, ?FULL, Cc))).
+
+%% RFC 9002 §7.8: a window that is not in use is not grown, however many
+%% acknowledgments come.
+barely_used_window_is_held_test_() ->
+    AckedOneByOne = fun(InFlight, Cc) ->
+        lists:foldl(
+            fun(_, Acc) -> ?M:on_packets_acked(1200, 200, InFlight, Acc) end, Cc, lists:seq(1, 1000)
+        )
+    end,
+    Avoidance = ?M:on_congestion_event(5, 100, ?M:new()),
+    [
+        ?_assertEqual(12000, ?M:cwnd(AckedOneByOne(1200, ?M:new()))),
+        ?_assertEqual(6000, ?M:cwnd(AckedOneByOne(1200, Avoidance))),
+        %% From half the window on it is in use, and grows until it is not.
+        ?_assertEqual(13200, ?M:cwnd(AckedOneByOne(6000, ?M:new())))
+    ].

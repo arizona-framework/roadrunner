@@ -38,15 +38,17 @@ check([Op | Rest], Clock, Cc) ->
     After >= ?MINIMUM_WINDOW andalso direction_ok(Op, Before, After) andalso
         check(Rest, Clock + 1, Next).
 
-direction_ok({acked, _}, Before, After) -> After >= Before;
+%% A window less than half in use is held (RFC 9002 §7.8).
+direction_ok({acked, _, InFlight}, Before, After) when 2 * InFlight < Before -> After =:= Before;
+direction_ok({acked, _, _}, Before, After) -> After >= Before;
 direction_ok(congestion, Before, After) -> After =< Before;
 direction_ok(persistent, _Before, After) -> After =:= ?MINIMUM_WINDOW.
 
 op() ->
-    oneof([{acked, integer(0, 5000)}, congestion, persistent]).
+    oneof([{acked, integer(0, 5000), integer(0, 40000)}, congestion, persistent]).
 
-apply_op({acked, AckedBytes}, Clock, Cc) ->
-    roadrunner_quic_cc_newreno:on_packets_acked(AckedBytes, Clock, Cc);
+apply_op({acked, AckedBytes, InFlight}, Clock, Cc) ->
+    roadrunner_quic_cc_newreno:on_packets_acked(AckedBytes, Clock, InFlight, Cc);
 apply_op(congestion, Clock, Cc) ->
     roadrunner_quic_cc_newreno:on_congestion_event(Clock, Clock, Cc);
 apply_op(persistent, Clock, Cc) ->
