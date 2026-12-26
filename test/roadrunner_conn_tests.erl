@@ -2371,6 +2371,20 @@ unregister_for_drain_after_listener_gone_is_noop_test() ->
         )
     ).
 
+close_that_raises_gives_the_slot_back_test() ->
+    %% The slot comes back, and once, and the row goes, whatever the close
+    %% of the socket does.
+    Table = ets:new(close_that_raises, [set, public]),
+    Counter = counters:new(1, []),
+    ok = counters:add(Counter, 1, 1),
+    ProtoOpts = roadrunner_test_proto_opts:new(#{drain_table => Table, client_counter => Counter}),
+    ok = roadrunner_conn:register_for_drain(self(), ProtoOpts),
+    ?assertError(
+        _, roadrunner_conn:close({ssl, not_a_socket}, roadrunner_conn:close_opts(ProtoOpts), normal)
+    ),
+    ?assertEqual(0, counters:get(Counter, 1)),
+    ?assertEqual([], ets:tab2list(Table)).
+
 consume_state_next_chunk_for_content_length_drains_fully_test() ->
     %% Non-chunked framing: `next_chunk` drains the full body in one
     %% shot — there are no chunk boundaries to honor.

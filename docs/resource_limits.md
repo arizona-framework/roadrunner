@@ -229,6 +229,7 @@ are advertised to the peer in the initial `SETTINGS` frame.
 
 | Limit | Default | Configurable |
 |---|---|---|
+| Opening: the client's preface and first SETTINGS frame | 10 s in all; on a plain-TCP port shared with HTTP/1.1, also within `request_timeout` of the start | no (fixed) |
 | `SETTINGS_MAX_FRAME_SIZE` | 16 KB | no (fixed) |
 | `SETTINGS_MAX_CONCURRENT_STREAMS` | 100 | yes |
 | HPACK decoder table | 4 KB | no (fixed) |
@@ -521,6 +522,21 @@ acceptors hit `emfile` at the descriptor ceiling — each emits
 back-off rather than going silent — so raise `ulimit -n` (and the systemd
 `LimitNOFILE`) for high concurrency.
 
+A connection counts toward `max_clients` from its accept until its socket
+is closed. A close first waits for the client to take what is still
+queued for it, for as long as it keeps reading and for `send_timeout` once
+it stops, so a client cannot leave a large response unread and open
+another connection in its place; a drain waits for such a client too, up
+to its deadline. On TLS a close then waits up to 5 s for the client to
+close its side, and as long again when the close alert finds no room, and
+so does a failed handshake; a connection closed by a drain does not wait
+for that. Two things are not
+counted: what the kernel's own send buffer still holds once the socket is
+closed, and, on TLS, a socket whose close alert is still queued after
+those waits. Both go when the client reads them, or when `send_timeout`
+ends in the kernel (on Linux; elsewhere when the operating system gives
+up on the client).
+
 `max_keep_alive_requests` is off by default. Closing a connection after a
 fixed number of requests frees the memory it gathered in servers that keep
 it until the connection ends; a roadrunner connection is a process whose
@@ -542,13 +558,16 @@ connections that never receive one stay small. An idle TLS connection holds no r
 buffer: its cost is the TLS connection process.
 
 `max_clients` bounds connections and the HTTP/2 / HTTP/3
-`max_concurrent_streams` bounds streams per connection, but their product
-(the worst-case number of concurrent handler processes) is otherwise
-unbounded. At the defaults that product (`16384 × 100` ≈ 1.6M) exceeds the
+`max_concurrent_streams` bounds streams per connection, but nothing in
+them bounds the handler processes running at once. At the defaults their
+product (`16384 × 100` ≈ 1.6M) already exceeds the
 BEAM process limit (`+P`, default 262144), so under heavy multiplexing it
-can exhaust the VM-global process table — failing spawns everywhere, not
-just this listener — on top of unbounded handler memory.
-`max_concurrent_requests` caps that product directly: a listener-wide
+can exhaust the VM-global process table, failing spawns everywhere, not
+just this listener, on top of unbounded handler memory. And the product
+is not the most that can run: a handler can outlive its connection, so a
+client that opens streams, closes the connection and opens another leaves
+more handlers running each time, with one connection counted.
+`max_concurrent_requests` is the bound: a listener-wide
 ceiling on live handler processes for the multiplexed protocols. Like
 the per-connection stream limits, it counts a handler still running
 after its client reset the stream. It also counts one still running
@@ -870,11 +889,32 @@ What one connection can hold, layer by layer, at the defaults:
 | Kernel receive buffer | what the operating system gives a socket; Linux grows it on its own up to `net.ipv4.tcp_rmem`'s maximum (several MB) for a client that sends faster than the server reads | `kernel_recv_buffer` |
 | Kernel send buffer | the response bytes the client has not yet acknowledged, up to `net.ipv4.tcp_wmem`'s maximum | the operating system |
 | Read buffer (inet `buffer`) | `idle_recv_buffer` (4 KB) while waiting; 16 KB after a large request head; `recv_buffer` (64 KB) once a large body comes in, and from the start on TLS | `idle_recv_buffer`, `recv_buffer` |
+| TLS read-ahead | 2.4 to 4.8 MB measured, held by the TLS connection process for a client that keeps sending while the connection process is busy, in a handler or in a write the client does not read | `ssl`'s `internal_active_n`, for the whole node; see below |
 | Request head | the header caps: up to `max_header_block` (10 KB) plus the request line | `{http1, #{...}}`, `{http2, #{...}}`, `{http3, #{...}}` |
 | Request body | up to `max_content_length` (10 MB) when the listener reads it whole (`body_buffering => auto`) | `max_content_length`, per-route `max_content_length` |
 | WebSocket message | an unfinished fragmented message, up to `ws.max_message_size` (1 MB), and a frame still arriving, up to `ws.max_frame_size` (1 MB); `max_concurrent_requests` does not bound them, since an upgrade holds its slot only until the `101` | `ws.max_message_size`, `ws.max_frame_size`, a session's own options; `ws.max_unfinished_bytes` caps the unfinished messages of all connections together |
 | Lingering close | the kernel receive buffer, which a client that keeps sending keeps full, plus the read buffer and what the client pushed since the last collection, and for a WebSocket session its process heap, for up to `linger_timeout` (1 s) | `max_lingering`, `linger_timeout` |
 | Handler | whatever the handler builds from the request: a decoded JSON document, a parsed form, a response | your code, bounded by the caps on its input |
+
+On TLS a process of the `ssl` application reads the socket, and it keeps
+reading while the connection process does not ask for more, up to
+`internal_active_n` socket reads (100 by default). So a client that
+uploads to a handler that is not reading, or that never reads its
+responses, makes the server hold a few megabytes for it, which on plain
+TCP would stay in the kernel receive buffer. The `internal_active_n`
+parameter of `ssl` lowers that: the same clients held 0.3 to 0.7 MB at
+`10`, and 0.1 to 0.4 MB at `1`. It also makes the TLS process ask its
+socket for data more often, so measure large uploads before lowering it on
+a busy server. It applies to every TLS connection of the node, client ones
+included, and is set in `sys.config`, or with `application:set_env/3`
+before the connections it is meant for:
+
+```erlang
+[{ssl, [{internal_active_n, 10}]}].
+```
+
+`max_content_length` does not bound these bytes, as no one has read them
+as a request yet; `max_clients` does.
 
 The body is the largest term by far: `max_clients × max_content_length`,
 16384 bodies of 10 MB at the defaults. Nothing makes every connection

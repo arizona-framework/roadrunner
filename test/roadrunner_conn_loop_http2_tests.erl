@@ -91,9 +91,13 @@ all_test_() ->
         fun idle_timeout_is_the_keep_alive_timeout/0,
         fun zero_keep_alive_timeout_still_serves_h2/0,
         fun settings_ack_first_frame_triggers_goaway/0,
+        fun socket_closes_before_the_slot_is_released/0,
         fun handshake_closed_during_partial_preface/0,
         fun handshake_error_during_partial_preface/0,
         fun handshake_timeout_during_partial_preface/0,
+        {timeout, 30, fun opening_sent_byte_by_byte_ends_at_its_limit/0},
+        {timeout, 30, fun opening_on_a_shared_port_keeps_the_sniff_deadline/0},
+        fun drain_during_the_opening_ends_the_conn/0,
         fun handshake_succeeds_with_fragmented_preface/0,
         fun frame_loop_parse_error_triggers_goaway/0,
         fun frame_loop_parse_error_goaway_codes/0,
@@ -2105,6 +2109,28 @@ settings_ack_first_frame_triggers_goaway() ->
     after 500 -> error(process_did_not_exit)
     end.
 
+socket_closes_before_the_slot_is_released() ->
+    %% The connection counts until its socket is closed.
+    {ok, _} = roadrunner_test_event_handler:start(),
+    drain_mailbox(),
+    {Pid, Ref, ConnPid} = start_http2_conn(),
+    ok = roadrunner_test_calls:trace(ConnPid, [
+        {roadrunner_transport, close, 1}, {roadrunner_conn, release_slot, 1}
+    ]),
+    ConnPid ! {roadrunner_fake_closed, {fake, self()}},
+    receive
+        {'DOWN', Ref, process, Pid, normal} -> ok
+    end,
+    ?assertEqual(
+        [
+            {call, roadrunner_transport, close},
+            {return, roadrunner_transport, close},
+            {call, roadrunner_conn, release_slot},
+            {return, roadrunner_conn, release_slot}
+        ],
+        roadrunner_test_calls:taken(ConnPid)
+    ).
+
 handshake_closed_during_partial_preface() ->
     %% Peer half-closes mid-preface (only 12 bytes delivered).
     {ok, _} = roadrunner_test_event_handler:start(),
@@ -2154,6 +2180,86 @@ handshake_timeout_during_partial_preface() ->
     after
         persistent_term:erase({roadrunner_conn_loop_http2, handshake_timeout})
     end.
+
+opening_sent_byte_by_byte_ends_at_its_limit() ->
+    %% The limit covers the whole opening: the bytes that keep coming do not
+    %% start it over.
+    {ok, _} = roadrunner_test_event_handler:start(),
+    drain_mailbox(),
+    persistent_term:put({roadrunner_conn_loop_http2, handshake_timeout}, 1000),
+    try
+        {_Pid, Ref, ConnPid} = start_http2_conn(),
+        serve_recv(ConnPid, ?PREFACE),
+        ?assertEqual(normal, down_while_dripping(ConnPid, Ref, long_settings()))
+    after
+        persistent_term:erase({roadrunner_conn_loop_http2, handshake_timeout})
+    end.
+
+opening_on_a_shared_port_keeps_the_sniff_deadline() ->
+    %% The preface told HTTP/2 apart, and the SETTINGS frame still has to be
+    %% in by the `request_timeout` the connection started with.
+    {ok, _} = roadrunner_test_event_handler:start(),
+    drain_mailbox(),
+    persistent_term:put({roadrunner_conn_loop_http2, handshake_timeout}, 60000),
+    try
+        {ok, ConnPid} = roadrunner_conn:start(
+            {fake, self()},
+            roadrunner_test_proto_opts:new(#{
+                listener_name => http2_test,
+                client_counter => counters:new(1, []),
+                protocols => [http1, http2],
+                request_timeout => 1000,
+                keep_alive_timeout => 60000,
+                hibernate_after => infinity,
+                max_keep_alive_requests => infinity,
+                http2_conn_window => 65535,
+                http2_stream_window => 65535,
+                max_concurrent_requests => infinity
+            })
+        ),
+        Ref = monitor(process, ConnPid),
+        ConnPid ! shoot,
+        serve_recv(ConnPid, ?PREFACE),
+        ?assertEqual(normal, down_while_dripping(ConnPid, Ref, long_settings()))
+    after
+        persistent_term:erase({roadrunner_conn_loop_http2, handshake_timeout})
+    end.
+
+%% A SETTINGS frame of a setting no one knows, 1200 bytes long.
+long_settings() ->
+    <<1200:24, 4, 0, 0:32, (binary:copy(<<16#F0F0:16, 0:32>>, 200))/binary>>.
+
+%% Why the conn went down while it was sent `Bytes` one at a time, at least
+%% 10 ms apart, or `opened` when it took them all.
+down_while_dripping(_ConnPid, _Ref, <<>>) ->
+    opened;
+down_while_dripping(ConnPid, Ref, <<Byte, Rest/binary>>) ->
+    receive
+        {'DOWN', Ref, process, _Pid, Reason} -> Reason
+    after 10 ->
+        serve_recv(ConnPid, <<Byte>>),
+        down_while_dripping(ConnPid, Ref, Rest)
+    end.
+
+drain_during_the_opening_ends_the_conn() ->
+    %% With part of the preface in, and with part of the SETTINGS frame: the
+    %% client is told to go elsewhere, and nothing waits for the rest.
+    {ok, _} = roadrunner_test_event_handler:start(),
+    lists:foreach(
+        fun(Sent) ->
+            drain_mailbox(),
+            {Pid, Ref, ConnPid} = start_http2_conn(),
+            _ = expect_send(),
+            serve_recv(ConnPid, Sent),
+            ConnPid ! {roadrunner_drain, erlang:monotonic_time(millisecond) + 60000},
+            ?assertMatch(<<8:24, 7, 0, 0:32, 0:32, 0:32>>, expect_send()),
+            expect_close(),
+            receive
+                {'DOWN', Ref, process, Pid, normal} -> ok
+            end
+        end,
+        [binary:part(?PREFACE, 0, 12), <<(?PREFACE)/binary, 0, 0>>]
+    ).
 
 handshake_succeeds_with_fragmented_preface() ->
     %% The 24-byte preface split across two TCP segments must NOT close

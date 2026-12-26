@@ -258,100 +258,109 @@ notify_drain_on_unknown_listener_exits_test() ->
 %% info/1
 %% =============================================================================
 
-slot_reconciliation_releases_sustained_orphan_slots_test() ->
-    %% With reconciliation enabled, an orphaned slot (counter > live
-    %% registered conns for two consecutive ticks) is reaped — simulates
-    %% `kill`-bypasses-`terminate` recovery. Also asserts the
-    %% `[roadrunner, listener, slots_reconciled]` telemetry event fires
-    %% with the released count.
+slot_reconciliation_releases_a_killed_conn_once_test() ->
+    %% A conn killed without its exit path leaves its slot counted: one tick
+    %% gives it back and says so, and the next finds nothing more to give.
+    Name = listener_test_reap,
     {ok, _} = roadrunner_test_event_handler:start(),
-    Self = self(),
-    HandlerId = make_ref(),
-    ok = telemetry:attach(
-        HandlerId,
-        [roadrunner, listener, slots_reconciled],
-        fun(Event, M, Md, _) -> Self ! {ev, Event, M, Md} end,
-        undefined
-    ),
-    try
-        Name = listener_test_reap,
-        {ok, ListenerPid} = roadrunner_listener:start_link(Name, #{
-            port => 0,
-            max_clients => 100,
-            slot_reconciliation => #{interval => 30},
-            routes => roadrunner_hello_handler
-        }),
-        %% Reach into state to grab the counter ref. {state, LSocket, Port,
-        %% ProtoOpts, Phase, Reconciliation} — relies on field order.
-        State = sys:get_state(ListenerPid),
-        ProtoOpts = roadrunner_test_proto_opts:to_map(element(4, State)),
-        Counter = maps:get(client_counter, ProtoOpts),
-        ?assertEqual(0, counters:get(Counter, 1)),
-        %% Plant 3 orphan slots — bumped without a corresponding registration.
-        ok = counters:add(Counter, 1, 3),
-        ?assertEqual(3, counters:get(Counter, 1)),
-        %% First tick at 30ms records prev_diff=3; second tick at 60ms
-        %% reaps. Wait long enough to be safe across CI jitter.
-        timer:sleep(200),
-        ?assertEqual(0, counters:get(Counter, 1)),
-        receive
-            {ev, [roadrunner, listener, slots_reconciled], _, Md} ->
-                ?assertEqual(Name, maps:get(listener_name, Md)),
-                ?assertEqual(3, maps:get(released, Md))
-        after 500 -> error(no_slots_reconciled_event)
-        end,
-        ok = roadrunner_listener:stop(Name)
-    after
-        telemetry:detach(HandlerId)
-    end.
+    Ref = telemetry_test:attach_event_handlers(self(), [[roadrunner, listener, slots_reconciled]]),
+    {Listener, Table} = start_reaped(Name),
+    {ok, Alive} = gen_tcp:connect({127, 0, 0, 1}, roadrunner_listener:port(Name), [binary]),
+    Kept = await_row(Table, []),
+    {ok, Client} = gen_tcp:connect({127, 0, 0, 1}, roadrunner_listener:port(Name), [binary]),
+    ok = kill_and_wait(await_row(Table, [Kept])),
+    ?assertMatch(#{active_clients := 2}, roadrunner_listener:info(Name)),
+    Listener ! reconcile_slots,
+    ?assertMatch(#{active_clients := 1}, roadrunner_listener:info(Name)),
+    ?assertEqual([{Kept, undefined}], ets:tab2list(Table)),
+    receive
+        {[roadrunner, listener, slots_reconciled], Ref, _, Metadata} ->
+            ?assertMatch(
+                #{listener_name := Name, released := 1, counter_was := 2, live_conns_bounded := 1},
+                Metadata
+            )
+    end,
+    Listener ! reconcile_slots,
+    ?assertMatch(#{active_clients := 1}, roadrunner_listener:info(Name)),
+    ok = telemetry:detach(Ref),
+    ok = gen_tcp:close(Client),
+    ok = gen_tcp:close(Alive),
+    ok = roadrunner_listener:stop(Name).
 
-slot_reconciliation_only_reaps_excess_over_live_members_test() ->
-    %% Counter > live members → only the diff is orphan; registered live
-    %% conns must NOT be touched, and a registered pid that has since
-    %% died counts for nothing (its slot is exactly what the reaper is
-    %% for).
-    Name = listener_test_reap_partial,
-    {ok, ListenerPid} = roadrunner_listener:start_link(Name, #{
+slot_reconciliation_leaves_a_conn_ending_normally_alone_test() ->
+    %% A conn on its exit path has left the registry and is about to give
+    %% its slot back, tick after tick: the reaper must not do it as well.
+    Name = listener_test_reap_leaving,
+    {Listener, _Table} = start_reaped(Name),
+    ProtoOpts = element(4, sys:get_state(Listener)),
+    Close = roadrunner_conn:close_opts(ProtoOpts),
+    true = roadrunner_conn:try_acquire_slot(ProtoOpts),
+    ok = roadrunner_conn:register_for_drain(self(), ProtoOpts),
+    ok = roadrunner_conn:unregister_for_drain(Close),
+    lists:foreach(
+        fun(_) ->
+            Listener ! reconcile_slots,
+            ?assertMatch(#{active_clients := 1}, roadrunner_listener:info(Name))
+        end,
+        lists:seq(1, 3)
+    ),
+    ok = roadrunner_conn:release_slot(Close),
+    ?assertMatch(#{active_clients := 0}, roadrunner_listener:info(Name)),
+    ok = roadrunner_listener:stop(Name).
+
+slot_reconciliation_leaves_out_registered_processes_test() ->
+    %% A process added with `register_for_drain/2` holds no slot: alive it
+    %% does not hide a killed conn's, and dead it gives none back, though its
+    %% row goes. A conn that adds itself is a conn still.
+    Name = listener_test_reap_registered,
+    {Listener, Table} = start_reaped(Name),
+    {ok, Client} = gen_tcp:connect({127, 0, 0, 1}, roadrunner_listener:port(Name), [binary]),
+    Conn = await_row(Table, []),
+    ok = roadrunner_listener:register_for_drain(Name, self()),
+    ok = roadrunner_listener:register_for_drain(Name, Conn),
+    Dead = spawn(fun() -> ok end),
+    ok = kill_and_wait(Dead),
+    ok = roadrunner_listener:register_for_drain(Name, Dead),
+    Listener ! reconcile_slots,
+    ?assertMatch(#{active_clients := 1}, roadrunner_listener:info(Name)),
+    ?assertEqual(lists:sort([self(), Conn]), registered(Table)),
+    ok = kill_and_wait(Conn),
+    Listener ! reconcile_slots,
+    ?assertMatch(#{active_clients := 0}, roadrunner_listener:info(Name)),
+    ?assertEqual([self()], registered(Table)),
+    ok = gen_tcp:close(Client),
+    ok = roadrunner_listener:stop(Name).
+
+%% A listener whose reaper ticks only when a test sends it one, and its
+%% drain registry.
+start_reaped(Name) ->
+    {ok, Listener} = roadrunner_listener:start_link(Name, #{
         port => 0,
-        max_clients => 100,
-        slot_reconciliation => #{interval => 30},
+        slot_reconciliation => #{interval => 3600000},
         routes => roadrunner_hello_handler
     }),
-    State = sys:get_state(ListenerPid),
-    ProtoOpts = roadrunner_test_proto_opts:to_map(element(4, State)),
-    Counter = maps:get(client_counter, ProtoOpts),
-    %% Plant 2 fake "live conn" pids in the registry, plus one that is
-    %% registered but already dead, and bump the counter to 5. Live diff
-    %% = 5 - 2 = 3 orphans. After two ticks the reaper should release 3,
-    %% leaving counter at 2 (the live ones), and drop the dead row.
-    Stub1 = spawn(fun() ->
-        receive
-            stop -> ok
-        end
-    end),
-    Stub2 = spawn(fun() ->
-        receive
-            stop -> ok
-        end
-    end),
-    ok = roadrunner_listener:register_for_drain(Name, Stub1),
-    ok = roadrunner_listener:register_for_drain(Name, Stub2),
-    Dead = spawn(fun() -> ok end),
-    DeadRef = monitor(process, Dead),
+    ProtoOpts = element(4, sys:get_state(Listener)),
+    {Listener, roadrunner_test_proto_opts:get(drain_table, ProtoOpts)}.
+
+registered(Table) ->
+    lists:sort([Pid || {Pid, _} <- ets:tab2list(Table)]).
+
+%% The one registered process not in `Known`, once it is there.
+await_row(Table, Known) ->
+    case registered(Table) -- Known of
+        [Pid] ->
+            Pid;
+        [] ->
+            erlang:yield(),
+            await_row(Table, Known)
+    end.
+
+kill_and_wait(Pid) ->
+    Mon = monitor(process, Pid),
+    exit(Pid, kill),
     receive
-        {'DOWN', DeadRef, process, Dead, _} -> ok
-    end,
-    ok = roadrunner_listener:register_for_drain(Name, Dead),
-    ok = counters:add(Counter, 1, 5),
-    timer:sleep(200),
-    ?assertEqual(2, counters:get(Counter, 1)),
-    Table = maps:get(drain_table, ProtoOpts),
-    ?assertEqual(
-        lists:sort([{Stub1, undefined}, {Stub2, undefined}]), lists:sort(ets:tab2list(Table))
-    ),
-    Stub1 ! stop,
-    Stub2 ! stop,
-    ok = roadrunner_listener:stop(Name).
+        {'DOWN', Mon, process, Pid, _Reason} -> ok
+    end.
 
 listener_threads_hibernate_after_into_proto_opts_test() ->
     %% `hibernate_after` listener opt must thread into proto_opts so
@@ -1670,7 +1679,7 @@ slot_reconciliation_on_by_default_test() ->
         port => 0, routes => roadrunner_hello_handler
     }),
     %% {state, LSocket, Port, ProtoOpts, Phase, Reconciliation, Quic}
-    ?assertEqual(#{interval => 60000, prev_diff => 0}, element(6, sys:get_state(ListenerPid))),
+    ?assertEqual(#{interval => 60000}, element(6, sys:get_state(ListenerPid))),
     ok = roadrunner_listener:stop(Name).
 
 slot_reconciliation_disabled_keeps_orphans_test() ->

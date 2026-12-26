@@ -2642,6 +2642,4 @@ hand_off_slots(#h3{
 terminate(#h3{cfg = #h3_cfg{proto_opts = ProtoOpts, conn_span = ConnSpan}} = State, Reason) ->
     ok = hand_off_slots(State),
     ok = roadrunner_event:listener_conn_close(ConnSpan, 0, Reason),
-    Close = roadrunner_conn:close_opts(ProtoOpts),
-    ok = roadrunner_conn:unregister_for_drain(Close),
-    ok = roadrunner_conn:release_slot(Close).
+    roadrunner_conn:leave(roadrunner_conn:close_opts(ProtoOpts)).

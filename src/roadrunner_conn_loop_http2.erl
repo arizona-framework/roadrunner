@@ -98,7 +98,7 @@
 %% | `{send, _, Fun}` | yes (each `roadrunner_send` call as its shape) |
 %% | `{websocket, ...}`, `roadrunner_send:websocket/4` | 501 (RFC 8441, roadmap) |
 
--export([enter/6, preface/1]).
+-export([enter/6, enter/7, preface/1]).
 
 %% Hibernate continuation — invoked via `erlang:hibernate/3` when an
 %% idle conn parks past `hibernate_after`. Must stay exported so the
@@ -388,11 +388,10 @@
     %% When > 0 and no streams are in flight, the idle-wait path parks
     %% for this window and hibernates. Read from proto_opts at `enter/6`.
     hibernate_after = 0 :: non_neg_integer(),
-    %% Read-deadline caps, cached once at `enter/6` so the per-iteration
-    %% handshake/idle waits read a record field instead of re-reading
-    %% persistent_term every loop. The persistent_term override (a test
-    %% hook) is captured at `enter/6`, so it must be set before connect.
-    handshake_timeout = ?HANDSHAKE_TIMEOUT_DEFAULT :: non_neg_integer(),
+    %% Read-deadline cap, cached once at `enter/6` so the per-iteration
+    %% idle wait reads a record field instead of re-reading persistent_term
+    %% every loop. The persistent_term override (a test hook) is captured
+    %% at `enter/6`, so it must be set before connect.
     idle_timeout :: non_neg_integer(),
     %% The client PING policy (`http2_ping_*` proto_opts, `ping_policy/1`):
     %% `off`, or the least time between two PINGs with a stream open and
@@ -600,9 +599,8 @@ slot and firing the `listener_conn_close` event for `ConnSpan`.
 
 `Buffered` seeds the connection's initial read buffer: the bytes a
 coalesced TCP segment carried after a stripped PROXY-protocol header
-(which may be the start of the client preface), or, on a plain-TCP port
-shared with HTTP/1.1, the bytes that matched the preface. Empty for the
-normal path.
+(which may be the start of the client preface). Empty for the normal
+path.
 """.
 -spec enter(
     roadrunner_transport:socket(),
@@ -613,6 +611,25 @@ normal path.
     binary()
 ) -> no_return().
 enter(Socket, ProtoOpts, ListenerName, Peer, ConnSpan, Buffered) ->
+    enter(Socket, ProtoOpts, ListenerName, Peer, ConnSpan, Buffered, infinity).
+
+-doc """
+`enter/6` for a connection whose client already spent some of its time to
+open HTTP/2: on a plain-TCP port shared with HTTP/1.1, `Buffered` holds the
+bytes that matched the preface, and `SniffDeadline` (monotonic ms) is when
+the wait for them would have ended. The rest of the opening ends by then
+too, so a client gets no more time for being told apart first.
+""".
+-spec enter(
+    roadrunner_transport:socket(),
+    roadrunner_conn:proto_opts(),
+    atom(),
+    roadrunner_event_handler:peer(),
+    roadrunner_event_handler:span(),
+    binary(),
+    integer() | infinity
+) -> no_return().
+enter(Socket, ProtoOpts, ListenerName, Peer, ConnSpan, Buffered, SniffDeadline) ->
     proc_lib:set_label({roadrunner_conn_loop_http2, ListenerName, Peer}),
     Scheme = roadrunner_conn:scheme(Socket),
     {Data, Closed, Error} = roadrunner_transport:messages(Socket),
@@ -639,7 +656,7 @@ enter(Socket, ProtoOpts, ListenerName, Peer, ConnSpan, Buffered) ->
         overload = Overload
     } = ProtoOpts,
     {ConnThreshold, StreamThreshold} = refill_thresholds(RefillThreshold, ConnPeak, StreamPeak),
-    HandshakeTimeout = handshake_timeout(),
+    Now = erlang:monotonic_time(millisecond),
     IdleTimeout = idle_timeout(ProtoOpts),
     Cfg = #h2_cfg{
         socket = Socket,
@@ -674,7 +691,6 @@ enter(Socket, ProtoOpts, ListenerName, Peer, ConnSpan, Buffered) ->
         overload = Overload,
         rate_limit = roadrunner_conn:resolve_rate_limit(ProtoOpts, Peer),
         real_ip = roadrunner_conn:resolve_real_ip(ProtoOpts, Peer),
-        handshake_timeout = HandshakeTimeout,
         idle_timeout = IdleTimeout,
         ping_policy = ping_policy(ProtoOpts),
         send_stall_timeout = SendStallTimeout
@@ -686,10 +702,10 @@ enter(Socket, ProtoOpts, ListenerName, Peer, ConnSpan, Buffered) ->
         hpack_enc = roadrunner_http2_hpack:new_encoder(?HPACK_TABLE_SIZE),
         buffer = Buffered,
         stream_limit = max(MaxStreams, ?PRE_SETTINGS_STREAMS),
-        idle_deadline = erlang:monotonic_time(millisecond) + IdleTimeout
+        idle_deadline = Now + IdleTimeout
     },
     ok = start_connection_age(ProtoOpts),
-    handshake(State).
+    handshake(State, min(Now + handshake_timeout(), SniffDeadline)).
 
 %% The listener's `connection_age`: one timer for the conn's whole life,
 %% at its age, carrying the grace that follows (`handle_timer/3`).
@@ -742,7 +758,10 @@ refill_thresholds(Threshold, _ConnPeak, _StreamPeak) ->
 %% Handshake — RFC 9113 §3.4
 %% =============================================================================
 
--spec handshake(#loop{}) -> no_return().
+%% The client's preface and first SETTINGS frame must both be in by
+%% `Deadline`, however many reads they take: a client that sends a byte now
+%% and then would otherwise hold its connection for hours.
+-spec handshake(#loop{}, integer()) -> no_return().
 handshake(
     #loop{
         cfg = #h2_cfg{
@@ -750,7 +769,8 @@ handshake(
             max_concurrent_streams = MaxStreams,
             max_header_list_size = MaxHeaderListSize
         }
-    } = State
+    } = State,
+    Deadline
 ) ->
     _ = send_frame(State, server_settings_frame(MaxStreams, MaxHeaderListSize)),
     %% RFC 9113 §6.9.2: SETTINGS_INITIAL_WINDOW_SIZE only affects
@@ -766,7 +786,7 @@ handshake(
             false ->
                 State
         end,
-    handshake_phase_preface(State1).
+    handshake_phase_preface(State1, Deadline).
 
 -spec server_settings_frame(pos_integer(), pos_integer()) -> iodata().
 server_settings_frame(MaxStreams, MaxHeaderListSize) ->
@@ -813,16 +833,16 @@ preface(Buf) when byte_size(Buf) < ?PREFACE_LEN ->
 preface(_Buf) ->
     http1.
 
--spec handshake_phase_preface(#loop{}) -> no_return().
-handshake_phase_preface(#loop{buffer = <<?PREFACE, Rest/binary>>} = State) ->
-    handshake_phase_settings(State#loop{buffer = Rest});
-handshake_phase_preface(#loop{buffer = <<_:?PREFACE_LEN/binary, _/binary>>} = State) ->
+-spec handshake_phase_preface(#loop{}, integer()) -> no_return().
+handshake_phase_preface(#loop{buffer = <<?PREFACE, Rest/binary>>} = State, Deadline) ->
+    handshake_phase_settings(State#loop{buffer = Rest}, Deadline);
+handshake_phase_preface(#loop{buffer = <<_:?PREFACE_LEN/binary, _/binary>>} = State, _Deadline) ->
     exit_clean(State, {protocol_error, protocol_error});
-handshake_phase_preface(State) ->
-    handshake_recv(State, fun handshake_phase_preface/1).
+handshake_phase_preface(State, Deadline) ->
+    handshake_recv(State, Deadline, fun handshake_phase_preface/2).
 
--spec handshake_phase_settings(#loop{}) -> no_return().
-handshake_phase_settings(#loop{buffer = Buf} = State) ->
+-spec handshake_phase_settings(#loop{}, integer()) -> no_return().
+handshake_phase_settings(#loop{buffer = Buf} = State, Deadline) ->
     case roadrunner_http2_frame:parse(Buf, ?MAX_FRAME_SIZE) of
         {ok, {settings, Flags, Params}, Rest} when (Flags band 1) =:= 0 ->
             %% RFC 9113 §3.4: the connection-preface SETTINGS is a normal
@@ -836,28 +856,36 @@ handshake_phase_settings(#loop{buffer = Buf} = State) ->
         {ok, _, _} ->
             goaway_exit(State, protocol_error);
         {more, _Need} ->
-            handshake_recv(State, fun handshake_phase_settings/1);
+            handshake_recv(State, Deadline, fun handshake_phase_settings/2);
         {error, Reason} ->
             goaway_exit(State, parse_error_code(Reason))
     end.
 
--spec handshake_recv(#loop{}, fun((#loop{}) -> no_return())) -> no_return().
+%% One read toward `Cont`. A drain ends the connection: its client has sent
+%% no request yet, and the GOAWAY, which says that none was taken, sends it
+%% to another connection.
+-spec handshake_recv(#loop{}, integer(), fun((#loop{}, integer()) -> no_return())) ->
+    no_return().
 handshake_recv(
     #loop{
         cfg = #h2_cfg{socket = Sock, msg_data = MData, msg_closed = MClosed, msg_error = MError},
         buffer = Buf
     } = State,
+    Deadline,
     Cont
 ) ->
     _ = roadrunner_transport:setopts(Sock, [{active, once}]),
     receive
         {MData, _, Bytes} ->
-            Cont(State#loop{buffer = roadrunner_bin:append(Buf, Bytes)});
+            Cont(State#loop{buffer = roadrunner_bin:append(Buf, Bytes)}, Deadline);
         {MClosed, _} ->
             exit_clean(State, peer_closed);
         {MError, _, Reason} ->
-            exit_clean(State, {transport, Reason})
-    after State#loop.cfg#h2_cfg.handshake_timeout ->
+            exit_clean(State, {transport, Reason});
+        {roadrunner_drain, _DrainDeadline} ->
+            _ = send_goaway(State, no_error),
+            exit_lingering(State, drained)
+    after max(0, Deadline - erlang:monotonic_time(millisecond)) ->
         exit_clean(State, request_timeout)
     end.
 
@@ -4052,10 +4080,7 @@ exit_clean(
     ok = tell_reset(State, Reason, Linger),
     ok = linger(State, Linger),
     ok = roadrunner_event:listener_conn_close(ConnSpan, 0, Reason),
-    Close = roadrunner_conn:close_opts(ProtoOpts),
-    ok = roadrunner_conn:unregister_for_drain(Close),
-    ok = roadrunner_conn:release_slot(Close),
-    ok = roadrunner_transport:close(Socket),
+    ok = roadrunner_conn:close(Socket, roadrunner_conn:close_opts(ProtoOpts), Reason),
     exit(normal).
 
 %% Tell each worker still running that its stream is reset, before the

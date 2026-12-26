@@ -44,6 +44,10 @@
 %% Set once a listener puts the emulator's own `send_timeout` on its
 %% sockets (`slice_sends/1`).
 -define(SLICE_KEY, {?MODULE, slice_sends}).
+%% The longest `close_sent/1` waits before it looks again at what the
+%% client has left to take. The first looks come sooner, so the wait past
+%% the client's last read is never longer than the time it took.
+-define(MAX_UNSENT_CHECK_MS, 250).
 
 -export([
     listen/2,
@@ -58,6 +62,8 @@
     slice_sends/1,
     close/1,
     refuse/1,
+    close_sent/2,
+    await_closed/2,
     shutdown/2,
     peername/1,
     sockname/1,
@@ -74,7 +80,7 @@
     build_tls_opts/2,
     negotiated_alpn/1
 ]).
--export([sendfile_result/2]).
+-export([sendfile_result/2, emulator_send_timeout/1]).
 
 -export_type([socket/0]).
 
@@ -156,10 +162,10 @@ ClientHello, a TLS alert, the peer disconnecting mid-handshake (which
 as `{error, {handshake, Reason}}`. On `timeout` the connection process
 is still parked waiting on the client, so it is closed here (measured
 instant on this path) rather than left holding the descriptor until
-the client deigns to disconnect. On any other failure `ssl` already
-tore the connection down, and closing again would block for ssl's
-internal close timeout (measured 5 s) on the dead connection process,
-so the socket is left alone.
+the client deigns to disconnect. On any other failure `ssl` is already
+closing the connection, for up to its internal close timeout (5 s) while
+the client keeps its side open: the socket is left to it, and
+`await_closed/2` waits for the end.
 """.
 -spec handshake(socket(), timeout()) -> {ok, socket()} | {error, {handshake, term()}}.
 handshake({ssl, Pre}, HandshakeTimeout) ->
@@ -385,6 +391,126 @@ refuse({ssl, S}) ->
     ok;
 refuse(Socket) ->
     close(Socket).
+
+-doc """
+Close the socket once its client has taken what was sent, so the socket
+is gone, its unsent bytes included, when this returns.
+
+A send returns with its bytes still queued in the emulator, and `close/1`
+alone gives up on a client that takes none of them for 5 s: it returns
+while the emulator goes on holding the bytes and the descriptor. This
+waits for as long as the client keeps taking them, and for one that takes
+nothing until `send_timeout` closes the connection. Where the emulator
+enforces that timeout (`slice_sends/1`), which it does on a send only,
+the wait ends here instead, and what is left is dropped.
+
+The kernel's own send buffer is not waited for. On TLS, `ssl` then waits
+for the client to close its side, for at most 5 s, and as long again when
+its close alert finds no room. `Answer` is whether to give the client that
+time: `no_wait` sends the alert and closes, as plain TCP does, for a drain,
+which must not wait for clients that have nothing left to take.
+""".
+-spec close_sent(socket(), Answer :: wait | no_wait) -> ok.
+close_sent({fake, _Pid} = Socket, _Answer) ->
+    close(Socket);
+close_sent(Socket, Answer) ->
+    case unsent(Socket) of
+        0 ->
+            close_answered(Socket, Answer);
+        Unsent ->
+            ok = finish_writing(Socket),
+            ok = await_sent(Socket, Unsent, 1, 0, emulator_send_timeout(Socket)),
+            close_answered(Socket, Answer)
+    end.
+
+%% `ssl:close/1,2` waits its 5 s whatever timeout it is given, but not on a
+%% connection that is shut both ways, which `ssl:shutdown/2` does at once,
+%% after the alert.
+-spec close_answered(net_socket(), wait | no_wait) -> ok.
+close_answered({ssl, S} = Socket, no_wait) ->
+    _ = ssl:shutdown(S, read_write),
+    close(Socket);
+close_answered(Socket, _Answer) ->
+    close(Socket).
+
+%% Plain TCP tells the client the response is over as soon as the last
+%% byte leaves the queue, not at the next look at it. TLS must send its
+%% close alert first, which only closing it does.
+-spec finish_writing(net_socket()) -> ok.
+finish_writing({gen_tcp, S}) ->
+    _ = gen_tcp:shutdown(S, write),
+    ok;
+finish_writing({ssl, _S}) ->
+    ok.
+
+%% `Quiet` is how long the client has taken nothing, `Limit` how long it
+%% may. A closed socket has nothing unsent, which ends the wait too.
+-spec await_sent(
+    net_socket(), non_neg_integer(), pos_integer(), non_neg_integer(), timeout()
+) -> ok.
+await_sent(_Socket, 0, _Wait, _Quiet, _Limit) ->
+    ok;
+await_sent(Socket, _Unsent, _Wait, Quiet, Limit) when Quiet >= Limit ->
+    %% Without this the emulator would keep the bytes past the close.
+    _ = setopts(Socket, [{linger, {true, 0}}]),
+    ok;
+await_sent(Socket, Unsent, Wait, Quiet, Limit) ->
+    receive
+    after Wait -> ok
+    end,
+    Next = min(2 * Wait, ?MAX_UNSENT_CHECK_MS),
+    case unsent(Socket) of
+        Unsent -> await_sent(Socket, Unsent, Next, Quiet + Wait, Limit);
+        Left -> await_sent(Socket, Left, Next, 0, Limit)
+    end.
+
+%% The bytes the emulator still queues for the client. The `socket`
+%% backend queues none: its sends return once the kernel took everything.
+-spec unsent(net_socket()) -> non_neg_integer().
+unsent(Socket) ->
+    case send_pend(Socket) of
+        {ok, [{send_pend, Unsent}]} -> Unsent;
+        _NoneOrClosed -> 0
+    end.
+
+-spec send_pend(net_socket()) -> {ok, [{inet:stat_option(), integer()}]} | {error, term()}.
+send_pend({gen_tcp, S}) -> inet:getstat(S, [send_pend]);
+send_pend({ssl, S}) -> ssl:getstat(S, [send_pend]).
+
+%% The socket's own `send_timeout`, `infinity` where the kernel enforces
+%% the listener's, and for a socket closed meanwhile. Exported for unit
+%% coverage of the closed one; not part of any public API.
+-doc false.
+-spec emulator_send_timeout(net_socket()) -> timeout().
+emulator_send_timeout(Socket) ->
+    case getopts(Socket, [send_timeout]) of
+        {ok, [{send_timeout, Timeout}]} -> Timeout;
+        _Closed -> infinity
+    end.
+
+-spec getopts(net_socket(), [gen_tcp:option_name()]) ->
+    {ok, [gen_tcp:option()]} | {error, term()}.
+getopts({gen_tcp, S}, Opts) -> inet:getopts(S, Opts);
+getopts({ssl, S}, Opts) -> ssl:getopts(S, Opts).
+
+-doc """
+Wait until `ssl` has closed a socket whose handshake failed
+(`handshake/2`, `handshake/3`): it sends its alert, then holds the socket
+until the client closes its side, for at most 5 s. A socket upgraded from
+plain TCP that is still open after `Timeout` ms is closed here.
+""".
+-spec await_closed(net_socket(), timeout()) -> ok.
+await_closed({ssl, _S} = Socket, _Timeout) ->
+    %% The call is answered as the closing connection process ends.
+    close(Socket);
+await_closed({gen_tcp, S}, Timeout) ->
+    Mon = inet:monitor(S),
+    receive
+        {'DOWN', Mon, _Type, _S, _Reason} -> ok
+    after Timeout -> ok
+    end,
+    _ = inet:cancel_monitor(Mon),
+    close({gen_tcp, S}).
 
 -doc """
 Shut the socket down for writing, reading, or both, as `gen_tcp:shutdown/2`

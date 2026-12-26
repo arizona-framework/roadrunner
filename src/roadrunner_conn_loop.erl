@@ -78,6 +78,10 @@
 %% re-enter them after wake-from-hibernate.
 -export([init_loop/2, recv_request_bytes_hib/3, sniff_recv_hib/3]).
 
+%% How long a failed TLS upgrade may take to close its socket. `ssl` takes
+%% at most 5 s for its alert and 5 s more for the client to close.
+-define(TLS_CLOSE_TIMEOUT, 15000).
+
 %% What the connection decides once, when it is shot, and never changes:
 %% the socket, the listener options it reads per request, and what it
 %% resolved for its peer. Kept apart from `#loop_state{}` so each update
@@ -298,8 +302,11 @@ awaiting_shoot(Socket0, ProtoOpts, ListenerName) ->
         {roadrunner_drain, _Deadline} ->
             %% Drain before `shoot` — no telemetry was fired yet (accept
             %% pairs with `shoot`), so no listener_conn_close either. Just
-            %% release the slot and close the socket.
-            exit_unaccepted(Socket0, roadrunner_conn:close_opts(ProtoOpts));
+            %% close the socket and release the slot. A TLS handshake has not
+            %% begun, so `ssl` would close nothing: `refuse/1` does.
+            ok = roadrunner_transport:refuse(Socket0),
+            ok = roadrunner_conn:leave(roadrunner_conn:close_opts(ProtoOpts)),
+            exit(normal);
         _Stray ->
             %% Stray-msg tolerance — gen_statem drops unmatched info events
             %% silently; we do the same so a buggy library can't crash the
@@ -328,7 +335,7 @@ shot(Socket0, ProtoOpts, ListenerName, FirstRead) ->
                 {ok, Socket} ->
                     serve(Socket, ProtoOpts, ListenerName, Peer, Buffered, FirstRead);
                 {error, {handshake, _} = Reason} ->
-                    handshake_failed(ProtoOpts, ListenerName, Reason)
+                    handshake_failed(Socket0, ProtoOpts, ListenerName, Reason)
             end;
         {close, drained} ->
             %% A drain while the header was still on its way: closed as a
@@ -358,21 +365,26 @@ tls_handshake(Socket, #proto_opts{tls_upgrade = undefined, tls_handshake_timeout
 tls_handshake(Socket, #proto_opts{tls_upgrade = TlsOpts, tls_handshake_timeout = HsTimeout}) ->
     roadrunner_transport:handshake(Socket, TlsOpts, HsTimeout).
 
--spec handshake_failed(roadrunner_conn:proto_opts(), atom(), {handshake, term()}) -> no_return().
-handshake_failed(ProtoOpts, ListenerName, Reason) ->
+-spec handshake_failed(
+    roadrunner_transport:socket(), roadrunner_conn:proto_opts(), atom(), {handshake, term()}
+) -> no_return().
+handshake_failed(Socket, ProtoOpts, ListenerName, Reason) ->
     %% A garbage ClientHello, a TLS alert, a peer gone mid-handshake, or the
     %% `tls_handshake_timeout` bound — routine noise on an internet-facing
     %% TLS port. Surface it as the same accept_error event the acceptor pool
     %% emits for its own failures, then release the slot. No accept
     %% telemetry has fired (it pairs with the peer in serve/6), so no
-    %% conn_close either. The socket is not closed here: `handshake/2`
-    %% already closed a timed-out one, and on any other failure (every
-    %% failure, for the `handshake/3` upgrade) `ssl` tore the connection
-    %% down itself.
+    %% conn_close either. `handshake/2` already closed a timed-out socket,
+    %% and on any other failure (every failure, for the `handshake/3`
+    %% upgrade) `ssl` closes it itself, but only once the client closed its
+    %% side or 5 s went by, and the slot is held until then: a client could
+    %% otherwise hold sockets past `max_clients` with bytes that are no TLS.
     ok = roadrunner_event:listener_accept_error(ListenerName, Reason),
-    Close = roadrunner_conn:close_opts(ProtoOpts),
-    ok = roadrunner_conn:unregister_for_drain(Close),
-    ok = roadrunner_conn:release_slot(Close),
+    try
+        roadrunner_transport:await_closed(Socket, ?TLS_CLOSE_TIMEOUT)
+    after
+        ok = roadrunner_conn:leave(roadrunner_conn:close_opts(ProtoOpts))
+    end,
     exit(normal).
 
 %% The handshake is the one pre-serve phase that can block for a while (up
@@ -501,7 +513,8 @@ shares_port_with_h2c(_Scheme, _ProtoOpts) -> false.
 %% `hibernate_after` act as they do in `recv_active/3`. A client still
 %% short of the whole preface is not held to `min_bytes_per_second`,
 %% just as a prior-knowledge HTTP/2 client is not: it can hold the
-%% connection for `request_timeout` at most. An HTTP/1.1 request leaves
+%% connection for `request_timeout` at most, its first SETTINGS frame
+%% included, as the HTTP/2 loop takes the deadline over. An HTTP/1.1 request leaves
 %% the preface within its first bytes and is measured from its first byte
 %% on.
 %%
@@ -525,7 +538,7 @@ sniff_preface(#loop_state{buffered = Buf} = S, Deadline) ->
                 }
             } = S,
             roadrunner_conn_loop_http2:enter(
-                Socket, ProtoOpts, ListenerName, Peer, ConnSpan, Buf
+                Socket, ProtoOpts, ListenerName, Peer, ConnSpan, Buf, Deadline
             );
         more ->
             sniff_recv(S, Deadline)
@@ -2212,7 +2225,7 @@ send_emit(#loop_state{cfg = #h1_cfg{socket = Socket, alt_svc = AltSvc}} = S, Han
                     %% made passive first: a read of the rest of the request
                     %% body then ends at once.
                     #loop_state{} = disarm(S),
-                    _ = roadrunner_transport:close(Socket),
+                    ok = roadrunner_transport:close_sent(Socket, wait),
                     {ok, Status, with_close(Req, Headers)}
             end;
         ({websocket, Mod, State, Opts} = Upgrade, Req) ->
@@ -2997,13 +3010,13 @@ exit_normal(S, Reason) ->
     exit_clean(Socket, roadrunner_conn:close_opts(ProtoOpts), ConnSpan, Served, Reason).
 
 %% Funnel for every clean exit path once the connection was accepted.
-%% Fires the paired `listener_conn_close` event, then releases the
-%% listener slot, closes the socket, and exits normally.
+%% Fires the paired `listener_conn_close` event, then closes the socket,
+%% releases the listener slot, and exits normally.
 %%
 %% **Limitation**: under `exit(Pid, kill)` this funnel is skipped — the
 %% runtime tears the process down without giving it a chance to run
-%% any cleanup. Same OTP semantics as `terminate/3` callbacks. Bounded
-%% by `max_clients` and reset on listener restart.
+%% any cleanup. Same OTP semantics as `terminate/3` callbacks. The slot
+%% then comes back through the listener's slot reconciliation.
 -spec exit_clean(
     roadrunner_transport:socket(),
     roadrunner_conn:close_opts(),
@@ -3013,17 +3026,17 @@ exit_normal(S, Reason) ->
 ) -> no_return().
 exit_clean(Socket, Close, ConnSpan, Served, Reason) ->
     ok = roadrunner_event:listener_conn_close(ConnSpan, Served, Reason),
-    exit_unaccepted(Socket, Close).
+    ok = roadrunner_conn:close(Socket, Close, Reason),
+    exit(normal).
 
-%% Exit before `listener_accept` fired (a drain or a bad PROXY header
-%% ahead of `serve/6`), so no `listener_conn_close` pairs with it:
-%% release the listener slot, close the socket, and exit normally.
+%% Exit over a PROXY header (a drain while it was on its way, or a bad
+%% one), before `listener_accept` fired, so no `listener_conn_close` pairs
+%% with it. The socket is still plain TCP:
+%% close the socket, release the listener slot, and exit normally.
 -spec exit_unaccepted(roadrunner_transport:socket(), roadrunner_conn:close_opts()) ->
     no_return().
 exit_unaccepted(Socket, Close) ->
-    ok = roadrunner_conn:unregister_for_drain(Close),
-    ok = roadrunner_conn:release_slot(Close),
-    ok = roadrunner_transport:close(Socket),
+    ok = roadrunner_conn:close(Socket, Close, normal),
     exit(normal).
 
 %% A connection whose socket its acceptor found holding more than an

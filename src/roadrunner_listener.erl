@@ -446,7 +446,9 @@ Optional middleware and timing knobs (durations in milliseconds):
 - `max_clients`: concurrent connection cap. Default 16384 (the modern
   Erlang/Elixir HTTP-server norm). A connection counts from the moment
   it is accepted, so on a TLS listener one still in its handshake holds
-  a slot too. Connections accepted while already at the cap are closed
+  a slot too, until its socket is closed: a client still reading the
+  last response, or not reading it, counts until it has it or
+  `send_timeout` ends the wait. Connections accepted while already at the cap are closed
   immediately without a response. The effective cap is
   `min(max_clients, the OS file-descriptor limit)`. Raise `ulimit -n`
   (and the systemd `LimitNOFILE`) for high concurrency, otherwise the
@@ -456,8 +458,9 @@ Optional middleware and timing knobs (durations in milliseconds):
   cap or `recv_buffer`. Rejections are observable:
   each one emits `listener_conn_rejected` and increments
   the `rejected` count from `info/1`, so a rising `rejected` is the
-  signal that the cap is the binding limit. For HTTP/2 and HTTP/3 the
-  worst-case live-handler count is `max_clients × max_concurrent_streams`;
+  signal that the cap is the binding limit. For HTTP/2 and HTTP/3 it does
+  not bound the handlers running at once, which can outlive their
+  connection;
   bound it with `max_concurrent_requests` (default `infinity`) if heavy
   multiplexing memory is a concern. This cap and `max_concurrent_requests`
   count for one run of the listener: after `stop/1`, or a crash its
@@ -470,12 +473,13 @@ Optional middleware and timing knobs (durations in milliseconds):
   (live handler processes) across the whole listener, for the
   multiplexed protocols (HTTP/2 and HTTP/3). Default `infinity` (off).
   `max_clients` bounds connections and `max_concurrent_streams` bounds
-  streams per connection, but their product (the worst-case live-handler
-  count) is otherwise unbounded; at the defaults that product
+  streams per connection, but a handler can outlive its connection, so
+  neither they nor their product bounds the handlers running at once; at
+  the defaults that product alone
   (`16384 × 100` ≈ 1.6M) exceeds the BEAM process limit (`+P`, default
   262144), so under heavy multiplexing it can exhaust the VM-global
   process table (failing spawns everywhere, not just this listener) on
-  top of unbounded handler memory. This caps the product directly; set it
+  top of unbounded handler memory. This caps the handlers directly; set it
   to a finite value when enabling HTTP/2 or HTTP/3 under a high
   `max_clients`. A handler still running when its connection closes
   keeps counting until it ends. A connection that dies without closing
@@ -711,14 +715,14 @@ Optional middleware and timing knobs (durations in milliseconds):
   without reading the body ends the client's upload
   (`RST_STREAM(NO_ERROR)` on HTTP/2, `STOP_SENDING` on HTTP/3).
 - `slot_reconciliation`: `#{interval := Ms}` (default 60000) for the
-  periodic reaper that releases slots orphaned by brutal-kill exits,
-  and with them the killed conns' rows in the drain registry, or
-  `disabled` to turn it off. It also releases, on the tick that finds a
-  killed conn gone, the `max_concurrent_requests` slots that conn still
+  periodic reaper that finds the conns killed without their exit path
+  in the drain registry, removes them from it and releases the slot of
+  each, or `disabled` to turn it off. It also releases, on the same
+  tick, the `max_concurrent_requests` slots that conn still
   held, and gives back what a WebSocket session killed while it held
   part of a message held of `ws.max_unfinished_bytes`. A
   `graceful_drain => false` listener keeps no registry to
-  compare against, so the reaper is off there, and a killed conn's
+  look in, so the reaper is off there, and a killed conn's
   request slots and unfinished bytes stay counted until the listener
   restarts; asking for both is a configuration conflict.
 - `graceful_drain`: opt out of the per-conn drain registry
@@ -1536,18 +1540,10 @@ the listener's sessions share, for its own session
     proto_opts :: roadrunner_conn:proto_opts(),
     phase = accepting :: accepting | draining | stopped,
     %% Slot reconciliation (on by default, every 60 s). A periodic
-    %% timer compares `client_counter` against the live registered conns
-    %% and releases slots that have been orphaned by `kill`-style exits
-    %% (which bypass `terminate/3`). `prev_diff` tracks the previous
-    %% tick's diff to filter out spawn-time races (a freshly-started
-    %% conn has bumped the counter but not yet registered) — only
-    %% sustained diffs are reaped.
-    reconciliation = disabled ::
-        disabled
-        | #{
-            interval := pos_integer(),
-            prev_diff := non_neg_integer()
-        },
+    %% timer looks in the drain registry for conns that died of a
+    %% `kill`-style exit, which bypasses their exit path, and releases
+    %% the slot of each (`reap_dead/2`).
+    reconciliation = disabled :: disabled | #{interval := pos_integer()},
     %% QUIC listener pool supervisor pid when `http3` is in `protocols`,
     %% else `undefined`. roadrunner owns its lifecycle (started in
     %% `init/1`, stopped in `terminate/1` / `finish_drain/2`); the pooled
@@ -2484,12 +2480,10 @@ first_pem_entry(File) ->
     [{Type, Der, not_encrypted} | _] = public_key:pem_decode(Pem),
     {Type, Der}.
 
-%% `graceful_drain => false` leaves no registry to compare the counter
-%% against: every live conn would look like an orphan and lose its slot. So
+%% `graceful_drain => false` leaves no registry to find a killed conn in. So
 %% the reaper is off on such a listener, and asking for it explicitly there
 %% is a conflict rather than a silent no-op.
--spec setup_reconciliation(opts()) ->
-    disabled | #{interval := pos_integer(), prev_diff := non_neg_integer()}.
+-spec setup_reconciliation(opts()) -> disabled | #{interval := pos_integer()}.
 setup_reconciliation(#{graceful_drain := false, slot_reconciliation := Explicit}) when
     Explicit =/= disabled
 ->
@@ -2507,11 +2501,10 @@ setup_reconciliation(#{slot_reconciliation := Other}) ->
 setup_reconciliation(_Opts) ->
     arm_reconciliation(?DEFAULT_SLOT_RECONCILIATION_INTERVAL).
 
--spec arm_reconciliation(pos_integer()) ->
-    #{interval := pos_integer(), prev_diff := non_neg_integer()}.
+-spec arm_reconciliation(pos_integer()) -> #{interval := pos_integer()}.
 arm_reconciliation(IntervalMs) ->
     _ = erlang:send_after(IntervalMs, self(), reconcile_slots),
-    #{interval => IntervalMs, prev_diff => 0}.
+    #{interval => IntervalMs}.
 
 %% Arm the periodic per-peer rate-limit bucket sweep when the guard is on. Like
 %% `setup_reconciliation`, the `erlang:send_after` timer auto-cancels when the
@@ -4448,7 +4441,9 @@ handle_call(
 handle_call(
     {register_for_drain, Pid}, _From, #state{proto_opts = #proto_opts{drain_table = Table}} = State
 ) ->
-    true = ets:insert(Table, {Pid, undefined}),
+    %% Its row says it holds no `max_clients` slot, unless `Pid` is a conn,
+    %% which is registered already and keeps the row that says it does.
+    _ = ets:insert_new(Table, {Pid, no_slot}),
     {reply, ok, State};
 handle_call(info, _From, #state{proto_opts = ProtoOpts} = State) ->
     #proto_opts{
@@ -4745,7 +4740,7 @@ handle_info(
             linger_budget = LingerBudget,
             ws_unfinished = Unfinished
         },
-        reconciliation = #{interval := Interval, prev_diff := PrevDiff}
+        reconciliation = #{interval := Interval}
     } = State
 ) ->
     %% A conn killed while it lingers left its row in the linger budget,
@@ -4753,35 +4748,24 @@ handle_info(
     %% its bytes counted in the budget for unfinished messages.
     ok = roadrunner_conn:prune_lingering(LingerBudget),
     ok = roadrunner_ws_session:prune_unfinished(Unfinished),
-    %% We only need to know whether `live members >= counter` (no
-    %% orphans) or `live members < counter` (orphans = counter - live);
-    %% a bounded count short-circuits at the counter so the alive checks
-    %% per tick are capped at `min(members, counter)`.
-    Counter0 = counters:get(Counter, 1),
-    LiveBounded = count_live_up_to(Table, Counter0, State#state.proto_opts),
-    NewDiff = Counter0 - LiveBounded,
-    %% Only release slots that have been orphaned for two consecutive
-    %% ticks — filters out the spawn-time race where a fresh conn has
-    %% incremented the counter but hasn't yet registered.
-    Release = min(PrevDiff, NewDiff),
-    case Release of
-        0 ->
+    CounterWas = counters:get(Counter, 1),
+    case reap_dead(Table, State#state.proto_opts) of
+        {_Live, 0} ->
             ok;
-        N when N > 0 ->
-            ok = counters:sub(Counter, 1, N),
+        {Live, Dead} ->
+            ok = counters:sub(Counter, 1, Dead),
+            LiveBounded = min(Live, CounterWas),
             logger:notice(#{
                 msg => "roadrunner_listener reconciled orphan slots",
                 listener_name => Name,
-                released => N,
-                counter_was => Counter0,
+                released => Dead,
+                counter_was => CounterWas,
                 live_conns_bounded => LiveBounded
             }),
-            ok = roadrunner_event:slots_reconciled(Name, N, Counter0, LiveBounded)
+            ok = roadrunner_event:slots_reconciled(Name, Dead, CounterWas, LiveBounded)
     end,
-    erlang:send_after(Interval, self(), reconcile_slots),
-    {noreply, State#state{
-        reconciliation = #{interval => Interval, prev_diff => NewDiff - Release}
-    }};
+    _ = erlang:send_after(Interval, self(), reconcile_slots),
+    {noreply, State};
 handle_info(
     rate_limit_sweep,
     #state{
@@ -4838,44 +4822,39 @@ handle_info({'EXIT', Pid, Reason}, #state{route_keepers = Keepers} = State) ->
 handle_info(_Msg, State) ->
     {noreply, State}.
 
-%% Count registered conns that are still alive, short-circuiting at
-%% `Cap` (the `client_counter`, i.e. `max_clients`) so the per-tick
-%% alive checks are bounded by the counter rather than by the registry
-%% size. A conn that was `kill`ed never ran its exit path, so its pid is
-%% still registered: it is dropped here, the same reaping this tick does
-%% for its slot, and the in-flight request slots in its cell are released
-%% at once. A listener with a request ceiling checks every row, so no dead
-%% conn's request slots wait behind the short-circuit.
--spec count_live_up_to(ets:table(), non_neg_integer(), roadrunner_conn:proto_opts()) ->
-    non_neg_integer().
-count_live_up_to(Table, Cap, #proto_opts{slot_keeper = undefined} = ProtoOpts) ->
-    count_live_up_to(ets:tab2list(Table), Table, Cap, 0, ProtoOpts);
-count_live_up_to(Table, Cap, ProtoOpts) ->
-    %% With a request ceiling every row is checked: a dead conn's row is
-    %% the only record of the in-flight slots it still holds.
-    min(Cap, count_live_up_to(ets:tab2list(Table), Table, infinity, 0, ProtoOpts)).
-
--spec count_live_up_to(
-    [{pid(), roadrunner_conn:slot_cell()}],
-    ets:table(),
-    non_neg_integer() | infinity,
-    non_neg_integer(),
-    roadrunner_conn:proto_opts()
-) ->
-    non_neg_integer().
-count_live_up_to(_, _Table, Cap, N, _ProtoOpts) when N >= Cap ->
-    Cap;
-count_live_up_to([], _Table, _Cap, N, _ProtoOpts) ->
-    N;
-count_live_up_to([{Pid, Cell} | T], Table, Cap, N, ProtoOpts) ->
-    case is_process_alive(Pid) of
-        true ->
-            count_live_up_to(T, Table, Cap, N + 1, ProtoOpts);
-        false ->
-            true = ets:delete(Table, Pid),
-            ok = reclaim_request_slots(Cell, ProtoOpts),
-            count_live_up_to(T, Table, Cap, N, ProtoOpts)
-    end.
+%% Remove the rows of the processes that died registered, and count the
+%% conns: those alive, and those whose row went, each of which left its
+%% `max_clients` slot behind. A conn leaves the registry on its exit path
+%% before it gives its slot back, so a dead one still there died without
+%% it, and one that ended normally while this runs has no row to take. The
+%% registry is never compared with the counter: conns come and go between
+%% the two reads. The in-flight request slots in a dead conn's cell, which
+%% only its row records, are released at once.
+-spec reap_dead(ets:table(), roadrunner_conn:proto_opts()) ->
+    {Live :: non_neg_integer(), Dead :: non_neg_integer()}.
+reap_dead(Table, ProtoOpts) ->
+    lists:foldl(
+        fun({Pid, Holds}, {Live, Dead} = Counts) ->
+            case is_process_alive(Pid) of
+                true when Holds =:= no_slot ->
+                    Counts;
+                true ->
+                    {Live + 1, Dead};
+                false ->
+                    case ets:take(Table, Pid) of
+                        [{Pid, Cell}] when Cell =/= no_slot ->
+                            ok = reclaim_request_slots(Cell, ProtoOpts),
+                            {Live, Dead + 1};
+                        _ ->
+                            %% No conn (`register_for_drain/2`), or one that
+                            %% left on its exit path meanwhile.
+                            Counts
+                    end
+            end
+        end,
+        {0, 0},
+        ets:tab2list(Table)
+    ).
 
 %% The in-flight slots a conn that died without its exit path still held
 %% (its running workers', and grants it never read). Its cell is emptied,
@@ -4980,7 +4959,7 @@ await_http3_loops(Monitors) ->
 reclaim_dead_conns(#proto_opts{slot_keeper = undefined}) ->
     ok;
 reclaim_dead_conns(#proto_opts{drain_table = Table} = ProtoOpts) ->
-    _ = count_live_up_to(Table, 0, ProtoOpts),
+    _ = reap_dead(Table, ProtoOpts),
     ok.
 
 -spec stop_quic(pid() | undefined) -> ok.

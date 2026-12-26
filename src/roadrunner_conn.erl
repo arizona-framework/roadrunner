@@ -47,7 +47,9 @@
     with_slot_cell/1,
     consume_body_reader/2,
     register_for_drain/2,
-    unregister_for_drain/1
+    unregister_for_drain/1,
+    close/3,
+    leave/1
 ]).
 %% Internal helpers shared with `roadrunner_conn_loop`. Marked `-doc false`
 %% individually so they stay invisible to the public API surface but
@@ -336,17 +338,14 @@ acceptors in flight at the moment of the storm: bounded and harmless.
 
 ## Slot leak under abnormal exits
 
-The slot is released by `roadrunner_conn_loop:exit_clean/2` on every
-normal exit path (handler crash, parse error, drain stop, peer
-close). Under `exit(Pid, kill)` — sent by a supervisor or by an
-operator using `recon:proc_count/2`-style cleanup — the runtime
-skips the cleanup funnel, so the slot is **leaked** for the lifetime
-of the listener process. This is bounded:
-`max_clients` accepted connections each leak at most one slot
-under killing, and the listener restart resets the counter. If
-leaks become a real concern under chaos-test conditions, the
-`slot_reconciliation` reaper (on by default) compares the registered
-conns still alive against the live counter and reconciles the difference.
+The slot is released by `close/2` on every normal exit path (handler
+crash, parse error, drain stop, peer close), once the connection's socket
+is closed. Under `exit(Pid, kill)`, sent by a supervisor or by an operator
+using `recon:proc_count/2`-style cleanup, the runtime skips the cleanup
+funnel, so the slot stays taken until the `slot_reconciliation` reaper (on
+by default) finds the conn dead with its row still in the drain registry
+and gives it back. A listener without that registry (`graceful_drain =>
+false`) gets it back when it restarts.
 """.
 -spec try_acquire_slot(proto_opts()) -> boolean().
 try_acquire_slot(#proto_opts{client_counter = Ref, max_clients = Max}) ->
@@ -358,6 +357,45 @@ try_acquire_slot(#proto_opts{client_counter = Ref, max_clients = Max}) ->
             ok = counters:sub(Ref, 1, 1),
             false
     end.
+
+-doc """
+Close the calling connection's socket, then take the connection out of
+the drain registry and give its slot back (`leave/1`).
+
+In that order: a client that does not read what it was sent keeps the
+socket, the unsent bytes and this process alive
+(`roadrunner_transport:close_sent/1`), so it has to count toward
+`max_clients`, and a drain has to wait for it and be able to kill it. The
+slot comes back even when the close raises. A drain does not wait for a
+TLS client to answer the close, as other closes do.
+""".
+-spec close(roadrunner_transport:socket(), close_opts(), roadrunner_event_handler:close_reason()) ->
+    ok.
+close(Socket, Close, Reason) ->
+    Answer =
+        case Reason of
+            drained -> no_wait;
+            _ -> wait
+        end,
+    try
+        roadrunner_transport:close_sent(Socket, Answer)
+    after
+        ok = leave(Close)
+    end.
+
+-doc """
+Take the calling connection, its socket closed, out of the drain registry
+and give its slot back. A connection killed before this keeps both, and
+the listener's reaper gives the slot back with the row it removes.
+""".
+-spec leave(close_opts()) -> ok.
+leave(Close) ->
+    %% A kill takes effect where a process is scheduled out. Yielding first
+    %% leaves a full turn for the two steps below, so none falls between
+    %% them, where the slot would be lost with no row left to tell.
+    true = erlang:yield(),
+    ok = unregister_for_drain(Close),
+    release_slot(Close).
 
 -doc "Decrement the live-connection counter, paired with `try_acquire_slot/1`.".
 -spec release_slot(close_opts()) -> ok.
