@@ -49,7 +49,7 @@ reason (a bad route or middleware entry has an error of its own).
 %% Exported for a direct test of the socket options on each OS.
 -export([send_opts/3]).
 %% Exported for a direct test of the listen socket count on each system.
--export([port_sharing/2, checked_sharing/3, num_listen_sockets/3, auto_listen_sockets/2]).
+-export([port_sharing/2, checked_sharing/3, listen_sockets/4, auto_listen_sockets/2]).
 %% Exported for a direct test of an acceptor that does not end in time.
 -export([await_acceptors/2]).
 %% Exported for a direct test of the backlog on each socket backend, and of
@@ -203,7 +203,9 @@ least one must have needed to raise it (`min`).
 -define(ACCEPTORS_END_MS, 1000).
 -define(DEFAULT_MIN_BYTES_PER_SECOND, 100).
 %% TCP listen backlog (kernel SYN/accept queue depth). OTP defaults to 5,
-%% which a burst of concurrent connects overflows; 1024 matches cowboy.
+%% which a burst of concurrent connects overflows; 1024 matches cowboy. A
+%% listener that leaves its listen sockets to us has this for every acceptor
+%% (listen_sockets/4).
 %% Linux clamps the effective value at `net.core.somaxconn`.
 -define(DEFAULT_SOCKET_BACKLOG, 1024).
 %% How long a send may wait for a client that reads nothing before the
@@ -628,7 +630,10 @@ Optional middleware and timing knobs (durations in milliseconds):
 - `socket_backlog`: TCP listen backlog (kernel SYN/accept queue
   depth) of each listen socket, so the kernel holds up to
   `num_listen_sockets` times this many connections waiting. Default
-  1024. Raise it for connection bursts (load tests, health-check
+  1024. Where `num_listen_sockets` is `auto` and the listener is plain
+  TCP (or TLS behind the PROXY protocol), the default is 1024 for each
+  acceptor, spread over the sockets, so a burst finds as much room on one
+  socket as on ten. Raise it for connection bursts (load tests, health-check
   storms); Linux clamps the effective value at `net.core.somaxconn`.
   A value above 65535 counts as 65535 on Erlang's default `inet` socket
   backend, which cannot pass on more.
@@ -2083,8 +2088,7 @@ start_tcp(Port, Opts, Protocols, ProtoOpts) ->
                     #{} -> default_num_acceptors()
                 end,
             Sharing0 = port_sharing(),
-            Auto = auto_listen_sockets(Acceptors, schedulers()),
-            Wanted = num_listen_sockets(Opts, Sharing0, Auto),
+            {Wanted, Backlog} = listen_sockets(Opts, Sharing0, Acceptors, schedulers()),
             {Sharing, NumSockets} =
                 case Opts of
                     #{reuseport := true} ->
@@ -2099,7 +2103,8 @@ start_tcp(Port, Opts, Protocols, ProtoOpts) ->
                             Wanted > 1 andalso socket:is_supported(options, {socket, reuseaddr})
                         )
                 end,
-            case open_listen_sockets(Port, Opts, TcpProtocols, Sharing, NumSockets) of
+            WithBacklog = maps:merge(#{socket_backlog => Backlog}, Opts),
+            case open_listen_sockets(Port, WithBacklog, TcpProtocols, Sharing, NumSockets) of
                 {ok, LSockets} ->
                     %% Every socket needs an acceptor, or the connections the
                     %% kernel gives it would never be taken.
@@ -2148,32 +2153,41 @@ checked_sharing(_Sharing, 1, _SocketModule) -> {none, 1};
 checked_sharing(Sharing, Wanted, true) -> {Sharing, Wanted};
 checked_sharing(_Sharing, _Wanted, false) -> {none, 1}.
 
-%% How many listen sockets the TCP side binds, `Auto` being what `auto`
-%% stands for (`auto_listen_sockets/2`). One where the port cannot be shared
+%% How many listen sockets the TCP side binds, and the `socket_backlog` of
+%% each unless the caller set one. One socket where the port cannot be shared
 %% (`port_sharing/2`) and for a Unix domain socket. Acceptors on one socket
 %% take its connections one at a time, and under connection churn on a
 %% many-core server that single queue limits how many connections a second
 %% the listener takes in, while the ones not taken yet wait with their first
-%% request sent. A TLS listener (no PROXY header first) binds one under
+%% request sent, so `auto` binds more on a larger machine
+%% (`auto_listen_sockets/2`). A TLS listener (no PROXY header first) binds one under
 %% `auto`: OTP keeps the TLS session cache and the TLS 1.3 ticket keys per
 %% listen socket, so a client could not resume its session on another one.
+%%
+%% Where `auto` decides, the queues have room for the default backlog of
+%% every acceptor, however few sockets share them: a burst of clients that
+%% finds its queue full waits a second for the next try.
 %% Exported for a direct test of each case.
 -doc false.
--spec num_listen_sockets(unchecked_opts(), port_sharing(), pos_integer()) ->
-    pos_integer().
-num_listen_sockets(_Opts, none, _Auto) ->
-    1;
-num_listen_sockets(#{ip := {local, _}}, _Sharing, _Auto) ->
-    1;
-num_listen_sockets(#{num_listen_sockets := N}, _Sharing, _Auto) when is_integer(N) ->
-    N;
-num_listen_sockets(#{tls := _} = Opts, _Sharing, Auto) ->
+-spec listen_sockets(
+    unchecked_opts(), port_sharing(), Acceptors :: pos_integer(), Schedulers :: pos_integer()
+) -> {Sockets :: pos_integer(), Backlog :: pos_integer()}.
+listen_sockets(_Opts, none, _Acceptors, _Schedulers) ->
+    {1, ?DEFAULT_SOCKET_BACKLOG};
+listen_sockets(#{ip := {local, _}}, _Sharing, _Acceptors, _Schedulers) ->
+    {1, ?DEFAULT_SOCKET_BACKLOG};
+listen_sockets(#{num_listen_sockets := N}, _Sharing, _Acceptors, _Schedulers) when is_integer(N) ->
+    {N, ?DEFAULT_SOCKET_BACKLOG};
+listen_sockets(#{tls := _} = Opts, Sharing, Acceptors, Schedulers) ->
     case Opts of
-        #{proxy_protocol := true} -> Auto;
-        #{} -> 1
+        #{proxy_protocol := true} ->
+            listen_sockets(maps:remove(tls, Opts), Sharing, Acceptors, Schedulers);
+        #{} ->
+            {1, ?DEFAULT_SOCKET_BACKLOG}
     end;
-num_listen_sockets(#{}, _Sharing, Auto) ->
-    Auto.
+listen_sockets(#{}, _Sharing, Acceptors, Schedulers) ->
+    Sockets = auto_listen_sockets(Acceptors, Schedulers),
+    {Sockets, ?DEFAULT_SOCKET_BACKLOG * Acceptors div Sockets}.
 
 %% The listen sockets of a listener that leaves the number to us. Each one's
 %% acceptors take connections in at `high` priority, so in a flood they can
@@ -2998,11 +3012,10 @@ base_listen_opts(Opts, Buffer) ->
     %% storms) overflows the kernel listen queue and the new SYNs
     %% get dropped — `gen_tcp:connect` succeeds (kernel SYN-cookie
     %% path), then the first `send` returns `{error, closed}`
-    %% because the conn was never queued for `accept`. Defaults to
-    %% 1024 (matching cowboy), overridable via the `socket_backlog`
+    %% because the conn was never queued for `accept`. The default is
+    %% in `listen_sockets/4`, overridable via the `socket_backlog`
     %% listener opt. Linux clamps the effective value at
-    %% `net.core.somaxconn` (typically 4096), so the default is
-    %% safely non-truncated everywhere.
+    %% `net.core.somaxconn` (typically 4096).
     %%
     %% `buffer` is the emulator's user-space buffer: how many bytes one
     %% read without a length (`recv(S, 0)`, every `{active, ...}`

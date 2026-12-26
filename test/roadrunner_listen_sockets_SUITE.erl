@@ -201,7 +201,10 @@ a_drain_closes_every_socket(_Config) ->
     ok = gen_tcp:close(Held).
 
 auto_follows_the_number_of_schedulers(_Config) ->
-    %% The acceptors stay as many as they were, spread over the sockets.
+    %% The acceptors are ten on each, spread over the sockets, and so is the
+    %% room for waiting clients, up to what the kernel allows one socket.
+    {ok, Limit} = file:read_file("/proc/sys/net/core/somaxconn"),
+    Somaxconn = binary_to_integer(string:trim(Limit)),
     [
         begin
             ok = persistent_term:put(?SCHEDULERS, Schedulers),
@@ -209,6 +212,8 @@ auto_follows_the_number_of_schedulers(_Config) ->
                 rr_sockets_a, opts(Opts#{num_acceptors => 10})
             ),
             ?assertEqual({Sockets, 10}, {length(listen_sockets(Pid)), length(acceptors(Pid))}),
+            Room = Sockets * min(10240 div Sockets, Somaxconn),
+            ?assertMatch(#{max_waiting_clients := Room}, roadrunner_listener:info(rr_sockets_a)),
             ok = roadrunner_listener:stop(rr_sockets_a)
         end
      || {Schedulers, Sockets} <- [{4, 1}, {12, 2}, {24, 4}, {64, 10}],

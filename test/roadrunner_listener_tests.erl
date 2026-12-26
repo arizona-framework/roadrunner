@@ -131,30 +131,38 @@ listener_checked_sharing_test() ->
     ?assertEqual({none, 1}, roadrunner_listener:checked_sharing(Shared, 1, false)),
     ?assertEqual({none, 1}, roadrunner_listener:checked_sharing(none, 1, true)).
 
-listener_num_listen_sockets_test() ->
-    %% `auto`, 4 here, where the port can be shared, except on a TLS listener
-    %% without a PROXY header first; a count is taken as given there. One
-    %% where the port cannot be shared, and for a Unix domain socket, whatever
-    %% the setting.
+listener_listen_sockets_test() ->
+    %% Ten acceptors on 24 schedulers. `auto` binds 4 where the port can be
+    %% shared, except on a TLS listener without a PROXY header first, and
+    %% their queues have room for 1024 clients per acceptor. A count is taken
+    %% as given, with 1024 for each. One where the port cannot be shared, and
+    %% for a Unix domain socket, whatever the setting.
     Shared = {reuseport, true},
-    Tls = roadrunner_test_certs:server_opts(),
-    Count = fun(Opts, Sharing) -> roadrunner_listener:num_listen_sockets(Opts, Sharing, 4) end,
-    ?assertEqual(4, Count(#{}, Shared)),
-    ?assertEqual(4, Count(#{num_listen_sockets => auto}, Shared)),
-    ?assertEqual(2, Count(#{num_listen_sockets => 2}, Shared)),
-    ?assertEqual(1, Count(#{tls => Tls}, Shared)),
-    ?assertEqual(3, Count(#{tls => Tls, num_listen_sockets => 3}, Shared)),
-    ?assertEqual(4, Count(#{tls => Tls, proxy_protocol => true}, Shared)),
-    ?assertEqual(1, Count(#{num_listen_sockets => 8}, none)),
-    ?assertEqual(1, Count(#{ip => {local, ~"/tmp/rr.sock"}, num_listen_sockets => 8}, Shared)).
+    Tls = #{tls => roadrunner_test_certs:server_opts()},
+    Sockets = fun(Opts, Sharing) -> roadrunner_listener:listen_sockets(Opts, Sharing, 10, 24) end,
+    ?assertEqual({4, 2560}, Sockets(#{}, Shared)),
+    ?assertEqual({4, 2560}, Sockets(#{num_listen_sockets => auto}, Shared)),
+    ?assertEqual({2, 1024}, Sockets(#{num_listen_sockets => 2}, Shared)),
+    ?assertEqual({1, 1024}, Sockets(Tls, Shared)),
+    ?assertEqual({3, 1024}, Sockets(Tls#{num_listen_sockets => 3}, Shared)),
+    ?assertEqual({4, 2560}, Sockets(Tls#{proxy_protocol => true}, Shared)),
+    ?assertEqual({1, 1024}, Sockets(Tls#{proxy_protocol => false}, Shared)),
+    ?assertEqual({1, 1024}, Sockets(#{num_listen_sockets => 8}, none)),
+    ?assertEqual({1, 1024}, Sockets(#{}, none)),
+    ?assertEqual(
+        {1, 1024}, Sockets(#{ip => {local, ~"/tmp/rr.sock"}, num_listen_sockets => 8}, Shared)
+    ).
 
 listener_auto_listen_sockets_test() ->
     %% One for every six schedulers, and never more than there are acceptors
-    %% (10 by default, or one per scheduler on a small machine).
+    %% (10 by default, or one per scheduler on a small machine). The room for
+    %% waiting clients is 1024 per acceptor in all, on every machine.
     ?assertEqual(
-        [1, 1, 1, 2, 4, 10, 10],
+        [{1, 1024}, {1, 4096}, {1, 10240}, {2, 5120}, {4, 2560}, {10, 1024}, {10, 1024}],
         [
-            roadrunner_listener:auto_listen_sockets(min(10, Schedulers), Schedulers)
+            roadrunner_listener:listen_sockets(
+                #{}, {reuseport, true}, min(10, Schedulers), Schedulers
+            )
          || Schedulers <- [1, 4, 11, 12, 24, 64, 128]
         ]
     ),

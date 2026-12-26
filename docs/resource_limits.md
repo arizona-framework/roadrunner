@@ -543,7 +543,7 @@ the table.
 
 | Limit | Default | Configurable | Purpose |
 |---|---|---|---|
-| `socket_backlog` | 1024 | yes | TCP listen backlog (kernel SYN/accept queue depth) of each listen socket |
+| `socket_backlog` | 1024; with `num_listen_sockets => auto` on plain TCP 1024 for each acceptor, spread over the sockets | yes | TCP listen backlog (kernel SYN/accept queue depth) of each listen socket |
 | `num_listen_sockets` | `auto`: one for every six schedulers on Linux (on FreeBSD with `reuseport`), at most one per acceptor; one on a TLS listener without `proxy_protocol` and elsewhere | yes | how many listen sockets share the TCP port, so new connections do not queue on one; see [Listen sockets](#listen-sockets) |
 | `accept_priority` | `high` | yes | how quickly new connections leave the kernel queue under load (TCP only); see [Accepting connections](#accepting-connections) |
 | `recv_buffer` | 64 KB | yes | the most one read takes: every read on TLS, a plain-TCP connection once a large request body comes in, a large WebSocket frame |
@@ -945,9 +945,15 @@ socket has only one acceptor, one whose scheduler is stuck (in a long
 NIF, say) can delay the new connections that land on its socket.
 
 `socket_backlog` applies to each socket, so the kernel holds up to
-`num_listen_sockets` times `socket_backlog` connections waiting. Lower
-`socket_backlog` if that total matters more than how well each queue
-absorbs a burst. When the listener stops, connections still waiting in
+`num_listen_sockets` times `socket_backlog` connections waiting. Under
+`auto` its default follows the acceptors instead, 1024 places for each: in
+all 10,240 with the default 10 acceptors, whether they share one socket or
+ten (Linux allows each at most `net.core.somaxconn`, 4096 by default). A
+TLS listener without `proxy_protocol`, and one with a count of its own,
+has 1024 for each socket. A waiting client can make the kernel hold
+about 128 KB, so 4096 places are about 500 MB of the machine's memory at
+worst. Lower `socket_backlog`, or set `kernel_recv_buffer`, where memory is
+tight and matters more than how well each queue absorbs a burst. When the listener stops, connections still waiting in
 those queues are dropped, as with one socket.
 
 Sockets that share a port do without the kernel's guard: a second
