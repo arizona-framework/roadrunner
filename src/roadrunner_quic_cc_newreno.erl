@@ -19,7 +19,7 @@
 -export([
     new/0,
     new_path/1,
-    on_packets_acked/4,
+    on_packets_acked/3,
     on_congestion_event/3,
     on_persistent_congestion/1,
     can_send/2,
@@ -28,7 +28,7 @@
     in_slow_start/1
 ]).
 
--export_type([t/0]).
+-export_type([t/0, acked/0]).
 
 %% RFC 9000 §14: the QUIC v1 fixed datagram size this server uses.
 -define(MAX_DATAGRAM_SIZE, 1200).
@@ -47,6 +47,10 @@
 
 -opaque t() :: #cc{}.
 
+%% A newly acknowledged packet that was in flight: when it was sent, and its
+%% bytes.
+-type acked() :: {SentAt :: non_neg_integer(), Bytes :: non_neg_integer()}.
+
 -doc "A fresh congestion-control state: the RFC 9002 §7.2 initial window, no threshold yet.".
 -spec new() -> t().
 new() ->
@@ -63,37 +67,34 @@ new_path(Now) ->
     #cc{recovery_start = Now}.
 
 -doc """
-Grow the window for acknowledged bytes (RFC 9002 §7.3.1).
-`LargestAckedSentTime` is the send time of the largest acknowledged
-packet: while it falls within the current recovery period the window is
-held, otherwise it grows by the acknowledged bytes in slow start or by
-about one datagram per window in congestion avoidance.
+Grow the window for the packets that an ACK newly acknowledged, newest first
+(RFC 9002 §7.3.1): by their bytes in slow start, or by about one datagram per
+window in congestion avoidance. A packet sent before the current recovery
+period began, or on the path before this one (`new_path/1`), does not count,
+whatever else the ACK acknowledged (Appendix B.5).
 
 `InFlight` is how many bytes were in flight as the acknowledgment came. A
 window less than half used is held too (RFC 9002 §7.8): it says nothing
 about how much the path can take, and would grow without end on a
 connection that sends little.
 """.
--spec on_packets_acked(non_neg_integer(), non_neg_integer(), non_neg_integer(), t()) -> t().
-on_packets_acked(
-    _AckedBytes, LargestAckedSentTime, _InFlight, #cc{recovery_start = Start} = Cc
-) when
-    Start =/= undefined, LargestAckedSentTime =< Start
-->
+-spec on_packets_acked([acked()], non_neg_integer(), t()) -> t().
+on_packets_acked(_Acked, InFlight, #cc{cwnd = Cwnd} = Cc) when 2 * InFlight < Cwnd ->
     Cc;
-on_packets_acked(_AckedBytes, _LargestAckedSentTime, InFlight, #cc{cwnd = Cwnd} = Cc) when
-    2 * InFlight < Cwnd
-->
-    Cc;
-on_packets_acked(
-    AckedBytes, _LargestAckedSentTime, _InFlight, #cc{cwnd = Cwnd, ssthresh = SsThresh} = Cc
-) ->
+on_packets_acked(Acked, _InFlight, #cc{cwnd = Cwnd, recovery_start = Start} = Cc) ->
+    AckedBytes = bytes_sent_after(Start, Acked),
     NewCwnd =
-        case Cwnd < SsThresh of
+        case Cwnd < Cc#cc.ssthresh of
             true -> Cwnd + AckedBytes;
             false -> Cwnd + ?MAX_DATAGRAM_SIZE * AckedBytes div Cwnd
         end,
     Cc#cc{cwnd = NewCwnd}.
+
+-spec bytes_sent_after(non_neg_integer() | undefined, [acked()]) -> non_neg_integer().
+bytes_sent_after(Start, [{SentAt, Bytes} | Older]) when Start =:= undefined; SentAt > Start ->
+    Bytes + bytes_sent_after(Start, Older);
+bytes_sent_after(_Start, _Older) ->
+    0.
 
 -doc """
 Enter congestion recovery for a lost packet sent at `SentTime` (RFC 9002

@@ -151,8 +151,7 @@ on_ack_received_ecn_variant_test() ->
 cc_signal_test() ->
     ?assertEqual(
         #quic_cc_signal{
-            acked_bytes = 0,
-            largest_acked_time = undefined,
+            acked = [],
             largest_lost_time = undefined,
             persistent_congestion = false
         },
@@ -164,8 +163,7 @@ cc_signal_test() ->
     {Loss1, _, _} = ?M:on_ack_received({ack, 9, 0, 0, []}, 20, Loss),
     ?assertEqual(
         #quic_cc_signal{
-            acked_bytes = 100,
-            largest_acked_time = 9,
+            acked = [{9, 100}],
             largest_lost_time = 7,
             persistent_congestion = false
         },
@@ -177,16 +175,61 @@ cc_signal_test() ->
     {Loss2, _, _} = ?M:on_ack_received({ack, 3, 0, 0, []}, 30, NonElic),
     ?assertEqual(
         #quic_cc_signal{
-            acked_bytes = 0,
-            largest_acked_time = undefined,
+            acked = [],
             largest_lost_time = undefined,
             persistent_congestion = false
         },
         ?M:cc_signal(Loss2)
     ).
 
-%% A non-ack-eliciting largest acked, and a largest we never sent, both
-%% leave the RTT untouched (no sample taken).
+%% RFC 9002 §5.1: any newly acknowledged ack-eliciting packet makes the ACK
+%% good for a sample, which is taken from the largest one, here a packet that
+%% held no more than an ACK. The acknowledged bytes count for the congestion
+%% window (Appendix B.5), as of when that ack-eliciting packet was sent.
+on_ack_received_samples_past_an_ack_only_packet_test() ->
+    L0 = ?M:on_packet_sent(0, 100, true, d0, 0, ?M:new(false)),
+    L1 = ?M:on_packet_sent(1, 40, false, d1, 10, L0),
+    {L2, [d1, d0], []} = ?M:on_ack_received({ack, 1, 0, 1, []}, 50, L1),
+    ?assert(?M:has_rtt_sample(L2)),
+    ?assertEqual(40, ?M:latest_rtt(L2)),
+    ?assertMatch(#quic_cc_signal{acked = [{0, 100}]}, ?M:cc_signal(L2)).
+
+%% RFC 9002 Appendix A.7: an ACK of nothing new leaves the backoff of the probe
+%% timeout as it is.
+repeated_ack_keeps_the_probe_timeout_backoff_test() ->
+    L0 = ?M:on_packet_sent(0, 100, true, d0, 0, ?M:new(false)),
+    {L1, [d0], []} = ?M:on_ack_received({ack, 0, 0, 0, []}, 10, L0),
+    L2 = ?M:on_pto_expired(?M:on_packet_sent(1, 100, true, d1, 10, L1)),
+    {L3, [], []} = ?M:on_ack_received({ack, 0, 0, 0, []}, 11, L2),
+    ?assertEqual(1, ?M:pto_count(L3)),
+    {L4, [d1], []} = ?M:on_ack_received({ack, 1, 0, 0, []}, 12, L3),
+    ?assertEqual(0, ?M:pto_count(L4)).
+
+%% The signal has each acknowledged packet that was in flight, newest first.
+on_ack_received_signals_each_packet_in_flight_test() ->
+    Loss = lists:foldl(
+        fun({PN, Size, AckEliciting, At}, L) ->
+            ?M:on_packet_sent(PN, Size, AckEliciting, PN, At, L)
+        end,
+        ?M:new(false),
+        [{0, 100, true, 1}, {1, 40, false, 2}, {2, 200, true, 3}, {3, 300, true, 4}]
+    ),
+    {Acked, [2, 1, 0], []} = ?M:on_ack_received({ack, 2, 0, 2, []}, 20, Loss),
+    ?assertMatch(#quic_cc_signal{acked = [{3, 200}, {1, 100}]}, ?M:cc_signal(Acked)),
+    ?assertEqual(300, ?M:bytes_in_flight(Acked)).
+
+%% A packet acknowledged late, by an ACK whose largest was acknowledged before:
+%% no sample (§5.1), and its bytes count for the congestion window.
+on_ack_received_late_packet_counts_without_a_sample_test() ->
+    L0 = ?M:on_packet_sent(0, 100, true, d0, 0, ?M:new(false)),
+    L1 = ?M:on_packet_sent(1, 100, true, d1, 1, L0),
+    {L2, [d1], []} = ?M:on_ack_received({ack, 1, 0, 0, []}, 41, L1),
+    {L3, [d0], []} = ?M:on_ack_received({ack, 1, 0, 1, []}, 43, L2),
+    ?assertEqual({40, 40}, {?M:latest_rtt(L3), ?M:smoothed_rtt(L3)}),
+    ?assertMatch(#quic_cc_signal{acked = [{0, 100}]}, ?M:cc_signal(L3)).
+
+%% A non-ack-eliciting packet alone, and a largest we never sent, both leave
+%% the RTT untouched (no sample taken).
 on_ack_received_no_rtt_sample_test() ->
     NonElic = ?M:on_packet_sent(0, 40, false, d0, 5, ?M:new(false)),
     {Loss1, [d0], []} = ?M:on_ack_received({ack, 0, 0, 0, []}, 20, NonElic),
@@ -272,8 +315,7 @@ detect_lost_test() ->
     %% with the latest lost send time and nothing acknowledged.
     ?assertEqual(
         #quic_cc_signal{
-            acked_bytes = 0,
-            largest_acked_time = undefined,
+            acked = [],
             largest_lost_time = 3,
             persistent_congestion = false
         },
@@ -291,8 +333,7 @@ detect_lost_stops_at_in_flight_packet_test() ->
     ?assertEqual(?M:bytes_in_flight(Loss1), ?M:bytes_in_flight(Loss2)),
     ?assertEqual(
         #quic_cc_signal{
-            acked_bytes = 0,
-            largest_acked_time = undefined,
+            acked = [],
             largest_lost_time = undefined,
             persistent_congestion = false
         },

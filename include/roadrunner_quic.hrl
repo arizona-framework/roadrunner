@@ -67,12 +67,11 @@
 }).
 
 %% The congestion-control signal of the loss detector's most recent ACK or
-%% loss pass, owned by `roadrunner_quic_loss`: the acknowledged bytes, the
-%% send times of the largest acknowledged and the latest lost ack-eliciting
-%% packets, and whether the loss shows persistent congestion (RFC 9002 §7).
+%% loss pass, owned by `roadrunner_quic_loss`: the acknowledged packets that
+%% were in flight, the send time of the latest lost one, and whether the loss
+%% shows persistent congestion (RFC 9002 §7).
 -record(quic_cc_signal, {
-    acked_bytes = 0 :: non_neg_integer(),
-    largest_acked_time = undefined :: non_neg_integer() | undefined,
+    acked = [] :: [roadrunner_quic_cc_newreno:acked()],
     largest_lost_time = undefined :: non_neg_integer() | undefined,
     persistent_congestion = false :: boolean()
 }).

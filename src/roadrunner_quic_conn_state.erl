@@ -3080,18 +3080,15 @@ apply_ack(Now, Level, Ack, Space, #state{cc = Cc} = State) ->
 %% grow the window for the acknowledged bytes. Loss first means an ACK that both
 %% acknowledges and reveals loss holds the window for the packets sent before
 %% the new recovery period, while persistent congestion ends recovery so the
-%% same ACK grows the collapsed window in slow start. A defined largest-acked
-%% send time means the largest acked was ack-eliciting, so the acked bytes are
-%% positive; `undefined` (nothing newly acked, a non-ack-eliciting largest, or
-%% a timer pass) skips the growth. `InFlight` counts the acknowledged packets.
+%% same ACK grows the collapsed window in slow start. `InFlight` counts the
+%% acknowledged packets.
 -spec apply_cc_signal(
     roadrunner_quic_loss:cc_signal(), integer(), non_neg_integer(), roadrunner_quic_cc_newreno:t()
 ) ->
     roadrunner_quic_cc_newreno:t().
 apply_cc_signal(
     #quic_cc_signal{
-        acked_bytes = AckedBytes,
-        largest_acked_time = AckedTime,
+        acked = Acked,
         largest_lost_time = LostTime,
         persistent_congestion = Persistent
     },
@@ -3109,10 +3106,7 @@ apply_cc_signal(
             true -> roadrunner_quic_cc_newreno:on_persistent_congestion(Reduced);
             false -> Reduced
         end,
-    case AckedTime of
-        undefined -> Collapsed;
-        _ -> roadrunner_quic_cc_newreno:on_packets_acked(AckedBytes, AckedTime, InFlight, Collapsed)
-    end.
+    roadrunner_quic_cc_newreno:on_packets_acked(Acked, InFlight, Collapsed).
 
 %% =============================================================================
 %% Application streams (peer-initiated, receive side)
