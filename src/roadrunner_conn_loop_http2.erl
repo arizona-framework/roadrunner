@@ -270,7 +270,7 @@
     counted = true :: boolean(),
     %% Field block fragments (the HEADERS frame plus any CONTINUATIONs):
     %% a bare binary for a single frame, an iolist once CONTINUATIONs
-    %% append, flattened once at finalize (like `body` accumulates DATA).
+    %% append, flattened once at finalize.
     header_fragment :: iodata(),
     %% Running byte count of `header_fragment`, so the CONTINUATION-flood
     %% cap can compare against a counter instead of re-measuring the
@@ -279,6 +279,8 @@
     end_headers :: boolean(),
     end_stream_seen :: boolean(),
     headers :: undefined | roadrunner_http:headers(),
+    %% The DATA payloads received, small ones gathered
+    %% (`roadrunner_http:append_body/2`).
     body = [] :: iolist(),
     %% Cumulative byte count of received DATA payload, used to
     %% validate against the request's `content-length` header at
@@ -2153,7 +2155,7 @@ on_data(StreamId, Flags, Payload, FlowLen, #loop{streams = Streams} = State) ->
                             body_over_cap(StreamId, Stream, NewLen, EndStream, FlowLen, State);
                         BodyCap ->
                             Stream1 = Stream#stream{
-                                body = [Body, Payload],
+                                body = roadrunner_http:append_body(Body, Payload),
                                 body_len = NewLen,
                                 body_cap = BodyCap,
                                 end_stream_seen = EndStream,
