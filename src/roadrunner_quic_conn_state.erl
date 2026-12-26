@@ -253,6 +253,10 @@
     crypto :: roadrunner_quic_stream:t(),
     %% Contiguous CRYPTO bytes received but not yet deframed.
     crypto_in = <<>> :: binary(),
+    %% How many more of them the next look needs: the rest of a message's
+    %% header, then of its body. Until then they are only added, as a match
+    %% on them would make the next append copy them all.
+    crypto_need = 0 :: non_neg_integer(),
     %% Frames to (re)send: losses to retransmit, plus queued control frames.
     pending = [] :: [roadrunner_quic_frame:frame()]
 }).
@@ -2731,10 +2735,22 @@ reassemble_crypto(Level, Offset, Data, Space, State) ->
     end.
 
 -spec read_crypto(level(), binary(), #space{}, t()) -> t().
+read_crypto(Level, NewBytes, #space{crypto_need = Need} = Space, State) when
+    byte_size(NewBytes) < Need
+->
+    #space{crypto_in = CryptoIn} = Space,
+    put_space(
+        Level,
+        Space#space{
+            crypto_in = <<CryptoIn/binary, NewBytes/binary>>,
+            crypto_need = Need - byte_size(NewBytes)
+        },
+        State
+    );
 read_crypto(Level, NewBytes, Space, State) ->
     Buffer = <<(Space#space.crypto_in)/binary, NewBytes/binary>>,
-    {Messages, Rest} = deframe(Buffer),
-    State1 = put_space(Level, Space#space{crypto_in = Rest}, State),
+    {Messages, Rest, Need} = deframe(Buffer),
+    State1 = put_space(Level, Space#space{crypto_in = Rest, crypto_need = Need}, State),
     lists:foldl(
         fun(Message, S) -> process_handshake_message(Level, Message, S) end, State1, Messages
     ).
@@ -2750,15 +2766,16 @@ process_handshake_message(_Level, _Message, #state{phase = Phase} = State) when
 process_handshake_message(Level, Message, State) ->
     process_handshake(Level, Message, State).
 
-%% Decode every complete handshake message, leaving trailing partial bytes.
--spec deframe(binary()) -> {[{byte(), binary()}], binary()}.
+%% Decode every complete handshake message, leaving trailing partial bytes
+%% and how many more the next step of them needs.
+-spec deframe(binary()) -> {[{byte(), binary()}], binary(), pos_integer()}.
 deframe(Buffer) ->
     case roadrunner_quic_tls_handshake:decode(Buffer) of
         {ok, {Type, Body}, Rest} ->
-            {More, Tail} = deframe(Rest),
-            {[{Type, Body} | More], Tail};
-        {more, _} ->
-            {[], Buffer}
+            {More, Tail, Need} = deframe(Rest),
+            {[{Type, Body} | More], Tail, Need};
+        {more, Need} ->
+            {[], Buffer, Need}
     end.
 
 -spec process_handshake(level(), {byte(), binary()}, t()) -> t().
