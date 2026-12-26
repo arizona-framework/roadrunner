@@ -160,7 +160,7 @@ Omission](https://www.scylladb.com/2021/04/22/on-coordinated-omission/).
 ```
 host                                 docker container
 ─────                                ────────────────
-peer BEAM (one server)               cylab/wrk2:latest
+peer BEAM (one server)               cylab/wrk2
     ↑      ↑      ↑   ...            wrk2 process
     │      │      │                       │
     │      │      │            ┌──────────┴──────────┐
@@ -175,7 +175,7 @@ The driver script (`scripts/wrk2_bench.sh`):
 1. Starts ONE server in a peer BEAM via `bench.escript --standalone`,
    which writes the bound port + URL path + HTTP method to a port
    file and blocks until SIGTERM.
-2. Spawns `cylab/wrk2:latest` with `--network=host` so the
+2. Spawns `cylab/wrk2` with `--network=host` so the
    container hits the BEAM listener on loopback. wrk2 runs its
    own event loop inside the container.
 3. wrk2 issues requests at the target rate. With `-c 50`, it

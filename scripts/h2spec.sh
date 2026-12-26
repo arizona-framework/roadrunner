@@ -7,7 +7,7 @@
 # at it via Docker, and prints the conformance report.
 #
 # Requirements:
-#   - docker (for `summerwind/h2spec:latest`)
+#   - docker (for the `summerwind/h2spec` image)
 #   - mise (or rebar3 + erl on PATH)
 #   - openssl (for the throwaway test cert)
 #
@@ -118,7 +118,7 @@ for attempt in $(seq 1 "$RETRIES"); do
     # h2spec's real return code (== failed-test count) for the retry decision.
     RC=0
     docker run --rm --network=host \
-        summerwind/h2spec:latest \
+        summerwind/h2spec@sha256:5f4a65c30cae8569558ced048b4bfe0dcf01a221e36767ae504ccd8348a7aeb0 \
         -h 127.0.0.1 -p "$ACTUAL_PORT" -t -k "$@" || RC=$?
     [ "$RC" -eq 0 ] && break
     if [ "$attempt" -lt "$RETRIES" ]; then

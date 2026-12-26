@@ -18,7 +18,7 @@
 
 -define(DEFAULT_PORT, 9001).
 -define(LISTENER, autobahn_listener).
--define(DOCKER_IMAGE, "crossbario/autobahn-testsuite:latest").
+-define(DOCKER_IMAGE, "crossbario/autobahn-testsuite@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074").
 
 %% The default WebSocket limits cap a frame and a message at 1 MB; the
 %% Autobahn 9.* category drives messages up to 16 MB. Raise them for the

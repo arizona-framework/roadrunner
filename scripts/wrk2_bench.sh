@@ -61,7 +61,7 @@ DURATION_S=60
 THREADS=8
 CONNS=50
 OUT="/tmp/wrk2_results.md"
-WRK2_IMAGE="${WRK2_IMAGE:-cylab/wrk2:latest}"
+WRK2_IMAGE="${WRK2_IMAGE:-cylab/wrk2@sha256:9c3fe08c62b8890de2be07014a96d2128f88fee210f02cc9411bef60e125662f}"
 
 # Parse args.
 while [ $# -gt 0 ]; do

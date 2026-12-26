@@ -20,7 +20,7 @@
 
 -define(DEFAULT_PORT, 9090).
 -define(LISTENER, redbot_listener).
--define(DOCKER_IMAGE, "ghcr.io/mnot/redbot:latest").
+-define(DOCKER_IMAGE, "ghcr.io/mnot/redbot@sha256:8f947a05add2a61b6761e28596d7884e88650bbb5547dacd0bf270144c0cb520").
 
 %% Probe paths covering caching, validators, content-negotiation,
 %% conditional requests, and the gzip middleware path.
