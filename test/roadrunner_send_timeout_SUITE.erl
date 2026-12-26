@@ -25,6 +25,7 @@ a large write more slowly than `send_timeout` allows for all of it.
     sliced_writes_arrive_whole_on_tls/1,
     kernel_timeout_writes_are_not_sliced/1,
     emulator_timeout_closes_non_reader/1,
+    emulator_timeout_reaches_a_socket_in_active_mode/1,
     pre_fix_linux_closes_non_reader/1,
     tls_send_timeout_slices_sends/1
 ]).
@@ -50,6 +51,7 @@ all() ->
         sliced_writes_arrive_whole_on_tls,
         kernel_timeout_writes_are_not_sliced,
         emulator_timeout_closes_non_reader,
+        emulator_timeout_reaches_a_socket_in_active_mode,
         pre_fix_linux_closes_non_reader,
         tls_send_timeout_slices_sends
     ].
@@ -351,6 +353,71 @@ sliced_data() ->
 %% The client asks for a large body with a small receive buffer and reads
 %% none of it; the process serving it ends once a send has waited the
 %% timeout.
+emulator_timeout_reaches_a_socket_in_active_mode(Config) ->
+    %% A loop response, an HTTP/2 connection and a TLS one do not look at what
+    %% a send returns: they wait for a message to tell them of the close.
+    ok = persistent_term:put({roadrunner_listener, listen_os}, {{win32, nt}, {10, 0, 19045}}),
+    {ok, _} = application:ensure_all_started(ssl),
+    non_reader_closes(Config, ~"/loop"),
+    ok = roadrunner_listener:stop(send_timeout_test),
+    ok = http2_non_reader(Config),
+    ok = roadrunner_listener:stop(send_timeout_test),
+    ok = tls_non_reader(Config).
+
+http2_non_reader(Config) ->
+    %% Windows as large as they go, so only the socket holds the body back.
+    Port = start(Config, #{send_timeout => 200, protocols => [http2]}),
+    {ok, Sock} = gen_tcp:connect(
+        {127, 0, 0, 1}, Port, [binary, {active, false}, {recbuf, 4096}], 1000
+    ),
+    {Block, _} = roadrunner_http2_hpack:encode(
+        [
+            {~":method", ~"GET"},
+            {~":scheme", ~"http"},
+            {~":authority", ~"x"},
+            {~":path", ~"/buffered"}
+        ],
+        roadrunner_http2_hpack:new_encoder(4096)
+    ),
+    ok = gen_tcp:send(Sock, [
+        ~"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+        roadrunner_http2_frame:encode({settings, 0, [{4, 16#7FFFFFFF}]}),
+        roadrunner_http2_frame:encode({window_update, 0, 16#7FFFFFFF - 65535}),
+        roadrunner_http2_frame:encode({headers, 1, 16#05, undefined, Block})
+    ]),
+    ok = await_slot_back(),
+    ok = gen_tcp:close(Sock).
+
+tls_non_reader(Config) ->
+    Port = start(Config, #{
+        send_timeout => 200, tls => roadrunner_test_certs:server_opts(), protocols => [http1]
+    }),
+    {ok, Sock} = ssl:connect(
+        {127, 0, 0, 1},
+        Port,
+        [{verify, verify_none}, binary, {active, false}, {recbuf, 4096}],
+        5000
+    ),
+    ok = ssl:send(Sock, ~"GET /buffered HTTP/1.1\r\nHost: x\r\n\r\n"),
+    ok = await_slot_back(),
+    ok = ssl:close(Sock).
+
+%% The handler ran, and the connection is gone.
+await_slot_back() ->
+    receive
+        {roadrunner_slow_reader_handler, _Pid} -> await_active(0)
+    end.
+
+await_active(Count) ->
+    case roadrunner_listener:info(send_timeout_test) of
+        #{active_clients := Count} ->
+            ok;
+        #{} ->
+            receive
+            after 10 -> await_active(Count)
+            end
+    end.
+
 non_reader_closes(Config, Path) ->
     non_reader_closes(Config, Path, fun(_Conn) -> ok end).
 
