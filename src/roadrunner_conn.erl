@@ -1087,9 +1087,10 @@ reads_from({_Conn, _Mode}) -> nowhere.
 %% arrives in microseconds, so the cap only fires for a client that
 %% stopped sending.
 %%
-%% `gen_tcp:recv` with a negative timeout is undefined, hence the cap at
-%% 0 — which makes gen_tcp return `{error, timeout}` immediately once
-%% the deadline has passed. A timeout with time still left on the
+%% Once the deadline has passed nothing more is read, on the socket or
+%% from the mailbox, though more bytes may wait there: a read with no time
+%% left still returns those, so a client that sends faster than its body is
+%% read would never be cut off. A timeout with time still left on the
 %% deadline is a drain-check tick and loops; one without is the
 %% request_timeout itself. The clock is read in microseconds, so short
 %% waits add up to what they took rather than to whole milliseconds.
@@ -1103,9 +1104,16 @@ reads_from({_Conn, _Mode}) -> nowhere.
 recv_body_chunk(Socket, Deadline, MinRate, Seed) ->
     Now = erlang:monotonic_time(microsecond),
     case get(?ACTIVE_PDKEY) of
-        undefined -> recv_body_passive(Socket, Deadline, MinRate, Seed, Now);
-        queued -> recv_body_queued(Socket, Deadline, MinRate, Seed, Now);
-        N -> recv_body_active(Socket, Deadline, MinRate, Seed, N, Now)
+        undefined ->
+            recv_body_passive(Socket, Deadline, MinRate, Seed, Now);
+        queued ->
+            recv_body_queued(Socket, Deadline, MinRate, Seed, Now);
+        N ->
+            case remaining(Deadline, Now div 1000) of
+                %% It reads nothing either once the time is up.
+                0 -> recv_body_passive(Socket, Deadline, MinRate, Seed, Now);
+                _ -> recv_body_active(Socket, Deadline, MinRate, Seed, N, Now)
+            end
     end.
 
 %% A body read on a socket disarmed with reads still in the mailbox:
@@ -1137,11 +1145,13 @@ recv_body_queued(Socket, Deadline, MinRate, Seed, Now) ->
 ) ->
     {ok, binary()} | {error, request_timeout | slow_client | drained | term()}.
 recv_body_passive(Socket, Deadline, MinRate, Seed, Now) ->
+    Remaining = remaining(Deadline, Now div 1000),
     case drain_pending() of
         drain ->
             {error, drained};
+        ok when Remaining =:= 0 ->
+            {error, request_timeout};
         ok ->
-            Remaining = remaining(Deadline, Now div 1000),
             ChunkTimeout = min(Remaining, ?DRAIN_CHECK_INTERVAL_MS),
             Result = roadrunner_transport:recv(Socket, 0, ChunkTimeout),
             Then = erlang:monotonic_time(microsecond),
