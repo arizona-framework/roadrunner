@@ -245,3 +245,14 @@ recv_all_ssl(Sock, Acc) ->
         {ok, Data} -> recv_all_ssl(Sock, <<Acc/binary, Data/binary>>);
         {error, _} -> Acc
     end.
+
+init_refuses_a_key_it_does_not_know_test_() ->
+    [
+        ?_assertError(
+            {unknown_security_header_opt, Key}, roadrunner_security_headers:init(Config)
+        )
+     || {Key, Config} <- [
+            {frame_option, #{frame_option => ~"DENY"}},
+            {max_ages, #{hsts => #{max_ages => 1}}}
+        ]
+    ].

@@ -392,3 +392,19 @@ serialize_accepts_alnum_in_name_test() ->
         ~"Foo42=v",
         iolist_to_binary(roadrunner_cookie:serialize(~"Foo42", ~"v", #{}))
     ).
+
+serialize_refuses_an_option_it_does_not_know_test_() ->
+    [
+        ?_assertError(
+            {invalid_cookie_opt, Key, Value},
+            roadrunner_cookie:serialize(~"a", ~"b", #{Key => Value})
+        )
+     || {Key, Value} <- [
+            {httponly, true},
+            {~"secure", true},
+            {http_only, yes},
+            {same_site, ~"Lax"},
+            {max_age, -1},
+            {path, "/"}
+        ]
+    ].

@@ -324,6 +324,18 @@ listener_conn_close_reports_a_peer_close_test_() ->
         end}
     end}.
 
+a_stacktrace_is_reported_without_arguments_test() ->
+    %% A call no clause matches leaves its arguments in the stacktrace, the
+    %% request with its credentials among them.
+    Req = #{headers => [{~"authorization", ~"secret"}]},
+    Stack = [{my_handler, handle, [Req], []}, {proc_lib, init_p, 3, []}],
+    ?assertEqual(
+        [{my_handler, handle, 1, []}, {proc_lib, init_p, 3, []}],
+        roadrunner_event:without_args(Stack)
+    ),
+    ?assertEqual(tl(Stack), roadrunner_event:without_args(tl(Stack))),
+    ?assertEqual([], roadrunner_event:without_args([])).
+
 request_exception_fires_on_handler_crash_test_() ->
     {setup, fun setup_crashing_listener/0, fun cleanup_listener/1, fun({_Name, Port}) ->
         {"crashing handler emits exception with kind + reason", fun() ->

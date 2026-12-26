@@ -88,7 +88,9 @@ tell listeners apart, match on the listener name the events carry.
   fun that stopped on purpose (`{shutdown, _}`), with what it sent.
 - `request_exception`, `{Span, Class, Reason, Stacktrace}`: the
   pipeline raised. `Class` is `error | exit | throw`, and `Stacktrace`
-  is where it raised, as caught by `catch Class:Reason:Stacktrace`.
+  is where it raised, as caught by `catch Class:Reason:Stacktrace`,
+  with the arguments of the first call left out, as they may hold the
+  request and its credentials.
   The connection then answers `500`, unless a `{send, ...}` fun had
   already sent its final response; then the connection only closes (or,
   on HTTP/2 and HTTP/3, the stream ends or is reset).

@@ -127,6 +127,59 @@ match_root_wildcard_test() ->
 %% Percent-decoded captures
 %% =============================================================================
 
+every_spelling_of_a_path_matches_the_same_route_test_() ->
+    %% The guarded route comes first; the wildcard below it would answer any
+    %% spelling the guarded one missed. Each path is tried short and past
+    %% the length the byte walk takes.
+    Routes = fun(Prefix) ->
+        roadrunner_router:compile(
+            [
+                {<<Prefix/binary, "/a+b/my%20docs/*rest">>, guarded, undefined},
+                {<<Prefix/binary, "/*rest">>, open, undefined}
+            ],
+            []
+        )
+    end,
+    Long = <<"/", (binary:copy(~"x", 40))/binary>>,
+    [
+        ?_assertMatch(
+            {ok, guarded, #{~"rest" := [~"f.txt"]}, _},
+            match_no_pipeline(<<Prefix/binary, Path/binary>>, Routes(Prefix))
+        )
+     || Prefix <- [~"", Long],
+        Path <- [
+            ~"/a+b/my%20docs/f.txt",
+            ~"/a%2Bb/my%20docs/f.txt",
+            ~"/a%2bb/m%79%20docs/f.txt",
+            ~"//a+b/./my%20docs/f.txt",
+            ~"/./a+b//my%20docs/%2e/f.txt/.",
+            ~"/a+b/my%20docs/f%2Etxt/%2E"
+        ]
+    ].
+
+a_route_may_spell_its_literals_either_way_test_() ->
+    [
+        ?_assertMatch(
+            {ok, h, #{}, _},
+            match_no_pipeline(~"/my%20docs", roadrunner_router:compile([{Path, h, undefined}], []))
+        )
+     || Path <- [~"/my docs", ~"/my%20docs", ~"/./m%79%20docs", ~"/%2E/my docs"]
+    ].
+
+dots_in_a_segment_are_kept_test() ->
+    Compiled = roadrunner_router:compile([{~"/*rest", h, undefined}], []),
+    ?assertMatch(
+        {ok, h, #{~"rest" := [~".well-known", ~"a.", ~"..", ~"...", ~"b.c"]}, _},
+        match_no_pipeline(~"/.well-known/a./../.../b.c", Compiled)
+    ),
+    ?assertMatch({ok, h, #{~"rest" := []}, _}, match_no_pipeline(~"/.", Compiled)).
+
+an_escaped_marker_is_a_literal_test() ->
+    %% `%3A` is a `:` in the path, not the start of a parameter.
+    Compiled = roadrunner_router:compile([{~"/%3Aid", h, undefined}], []),
+    ?assertMatch({ok, h, #{}, _}, match_no_pipeline(~"/:id", Compiled)),
+    ?assertEqual(not_found, match_no_pipeline(~"/42", Compiled)).
+
 match_param_is_percent_decoded_test() ->
     Compiled = roadrunner_router:compile([{~"/users/:name", users_handler}], []),
     ?assertEqual(

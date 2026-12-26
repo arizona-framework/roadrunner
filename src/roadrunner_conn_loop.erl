@@ -2022,7 +2022,7 @@ report_crash(Handler, Span, Class, Reason, Stack) ->
         handler => Handler,
         class => Class,
         reason => Reason,
-        stacktrace => Stack
+        stacktrace => roadrunner_event:without_args(Stack)
     }).
 
 %% What every request map holds. A handler gives back the request it was

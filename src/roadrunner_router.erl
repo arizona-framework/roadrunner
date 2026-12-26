@@ -2,6 +2,7 @@
 -on_load(init_patterns/0).
 
 -define(SLASH_CP_KEY, {?MODULE, slash_cp}).
+-define(SPELLED_CP_KEY, {?MODULE, spelled_cp}).
 -moduledoc """
 Path → handler dispatch with parameterized segments.
 
@@ -44,8 +45,16 @@ a pattern; a segment after it could never match, so `compile/2`
 raises `{invalid_route_path, Path, wildcard_not_last}` rather than
 registering a route that can never answer.
 
-Literal segments must match byte-exactly; comparison is
-case-sensitive per RFC 3986.
+Literal segments match on their percent-decoded bytes, the route's
+and the request's: `/my%20docs` and `/%6Dy%20docs` are the same path
+(RFC 3986 §6.2.2), and `/my docs` in a route names it too. The
+comparison is case-sensitive. Empty and `.` segments are skipped, so
+`//admin` and `/./admin` match `/admin`. A `%2F` is not a separator: it
+is part of its segment.
+
+A middleware that reads `roadrunner_req:path/1` sees the path as the
+client spelled it, so do not decide access there by comparing it with a
+prefix: attach the middleware to the routes it protects.
 
 Routes are tried in declaration order, earlier entries win, and
 nothing is reordered by specificity. To keep that rule from failing
@@ -658,12 +667,15 @@ add_end(Index, Methods, {none, ByMethod, Allow}) ->
 
 -spec compile_path(binary()) -> [segment()].
 compile_path(Path) ->
-    [compile_segment(S) || S <- path_segments(Path)].
+    [
+        Segment
+     || Raw <- raw_segments(Path), Segment <- [compile_segment(Raw)], Segment =/= {literal, ~"."}
+    ].
 
 -spec compile_segment(binary()) -> segment().
 compile_segment(<<":", Name/binary>>) -> {param, Name};
 compile_segment(<<"*", Name/binary>>) -> {wildcard, Name};
-compile_segment(Lit) -> {literal, Lit}.
+compile_segment(Lit) -> {literal, decode_segment(Lit)}.
 
 %% Compile a route's `methods` allowlist into a set-map for O(1) match-time
 %% membership; `undefined` (no allowlist) passes through to answer every method.
@@ -1216,7 +1228,7 @@ select(Matches, Entries) ->
     {ok, module(), bindings(), roadrunner_middleware:next(), term(), limits()}.
 answer(Index, Bindings, Entries) ->
     {Handler, Pipeline, State, _Methods, Limits} = element(Index, Entries),
-    {ok, Handler, decode_bindings(Bindings), Pipeline, State, Limits}.
+    {ok, Handler, Bindings, Pipeline, State, Limits}.
 
 -spec lowest([path_match()], none | {pos_integer(), bindings()}) ->
     none | {pos_integer(), bindings()}.
@@ -1244,29 +1256,55 @@ method_allowed(_Method, undefined) ->
 method_allowed(Method, MethodsMap) ->
     is_map_key(Method, MethodsMap).
 
-%% Percent-decode the captured bindings of the matched route. `match/3` splits
-%% the path on raw `/`, so a `:param`/`*wildcard` segment arrives still
-%% percent-encoded (`/users/caf%C3%A9` captures `<<"caf%C3%A9">>`); decode each
-%% captured segment so handlers see the real characters, consistent with query
-%% params (`roadrunner_qs`). Decoding runs once, on the winning route only, and
-%% short-circuits the common capture-free route. Done here rather than in
-%% `match_pattern/3` so a partially-matching route that later fails does not pay
-%% to decode captures it then discards.
--spec decode_bindings(bindings()) -> bindings().
-decode_bindings(Bindings) when map_size(Bindings) =:= 0 ->
-    Bindings;
-decode_bindings(Bindings) ->
-    #{Name => decode_value(Value) || Name := Value <- Bindings}.
+%% The segments of a request path, past its leading `/`: split on raw `/`,
+%% then percent-decoded, so every spelling of a path (`/%61dmin`, `/admin`)
+%% meets the same routes, and what a route captures is what it was matched
+%% on. Empty segments are dropped, `//a/` being `[a]`, and so are `.` ones,
+%% which name the directory they are in (RFC 3986 §5.2.4). A `..` is kept as
+%% it is, for the handler to refuse.
+%%
+%% A path of up to 32 bytes is split by a byte walk: request paths are
+%% usually that short, and there the walk is 1.3-5x faster than
+%% `binary:split/3` (no BIF call, no pattern lookup). Past that, the walk's
+%% per-segment cost overtakes the BIF's fixed one, so a longer path takes
+%% `binary:split/3`. Only a path with a `%` or a `.` segment in it, which few
+%% have, takes the slower way of `decoded_segments/1`.
+-spec path_segments(binary()) -> [binary()].
+path_segments(Path) when byte_size(Path) =< 32 ->
+    short_segments(Path, Path, 0);
+path_segments(Path) ->
+    case binary:match(Path, persistent_term:get(?SPELLED_CP_KEY)) of
+        nomatch -> raw_segments(Path);
+        _ -> decoded_segments(Path)
+    end.
 
-%% A `:param` value is a single segment; a `*wildcard` value is the list of
-%% remaining segments -- decode each element.
--spec decode_value(binary() | [binary()]) -> binary() | [binary()].
-decode_value(Value) when is_binary(Value) ->
-    decode_segment(Value);
-decode_value(Segments) when is_list(Segments) ->
-    [decode_segment(Segment) || Segment <- Segments].
+%% `Start` is where the current segment began, `Len` its length so far.
+-spec short_segments(binary(), binary(), non_neg_integer()) -> [binary()].
+short_segments(<<$/, Rest/binary>>, _Start, 0) ->
+    short_segments(Rest, Rest, 0);
+short_segments(<<$/, Rest/binary>>, Start, Len) ->
+    <<Segment:Len/binary, _/binary>> = Start,
+    [Segment | short_segments(Rest, Rest, 0)];
+short_segments(<<$%, _/binary>>, Start, _Len) ->
+    decoded_segments(Start);
+short_segments(<<$., _/binary>>, Start, 0) ->
+    decoded_segments(Start);
+short_segments(<<_, Rest/binary>>, Start, Len) ->
+    short_segments(Rest, Start, Len + 1);
+short_segments(<<>>, _Start, 0) ->
+    [];
+short_segments(<<>>, Start, _Len) ->
+    [Start].
 
-%% Percent-decode one captured segment, keeping it raw on a malformed escape (a
+-spec decoded_segments(binary()) -> [binary()].
+decoded_segments(Path) ->
+    [Segment || Raw <- raw_segments(Path), Segment <- [decode_segment(Raw)], Segment =/= ~"."].
+
+-spec raw_segments(binary()) -> [binary()].
+raw_segments(Path) ->
+    binary:split(Path, persistent_term:get(?SLASH_CP_KEY), [global, trim_all]).
+
+%% Percent-decode one segment, keeping it raw on a malformed escape (a
 %% `%` not followed by two hex digits) rather than failing the match on
 %% attacker-controllable input. Decoding does not validate UTF-8, so non-UTF-8
 %% escapes pass through as their raw bytes. No `+` -> space: that is a
@@ -1279,34 +1317,11 @@ decode_segment(Segment) ->
         {error, badarg} -> Segment
     end.
 
-%% A path (past its leading `/`) of up to 32 bytes is split by a byte walk: request paths are
-%% usually that short, and there the walk is 1.3-5x faster than
-%% `binary:split/3` (no BIF call, no pattern lookup). Past that, the walk's
-%% per-segment cost overtakes the BIF's fixed one, so a longer path takes
-%% `binary:split/3`. Both drop empty segments (`trim_all`): `//a/` is `[a]`.
--spec path_segments(binary()) -> [binary()].
-path_segments(Path) when byte_size(Path) =< 32 ->
-    short_segments(Path, Path, 0);
-path_segments(Path) ->
-    binary:split(Path, persistent_term:get(?SLASH_CP_KEY), [global, trim_all]).
-
-%% `Start` is where the current segment began, `Len` its length so far.
--spec short_segments(binary(), binary(), non_neg_integer()) -> [binary()].
-short_segments(<<$/, Rest/binary>>, _Start, 0) ->
-    short_segments(Rest, Rest, 0);
-short_segments(<<$/, Rest/binary>>, Start, Len) ->
-    <<Segment:Len/binary, _/binary>> = Start,
-    [Segment | short_segments(Rest, Rest, 0)];
-short_segments(<<_, Rest/binary>>, Start, Len) ->
-    short_segments(Rest, Start, Len + 1);
-short_segments(<<>>, _Start, 0) ->
-    [];
-short_segments(<<>>, Start, _Len) ->
-    [Start].
-
-%% `-on_load` callback. Compiles the path-segment separator once at
+%% `-on_load` callback. Compiles the path-segment separator, and what a
+%% path that needs decoding holds (`path_segments/1`), once at
 %% module load into `persistent_term` so the hot path reads a constant.
 -spec init_patterns() -> ok.
 init_patterns() ->
     persistent_term:put(?SLASH_CP_KEY, binary:compile_pattern(~"/")),
+    persistent_term:put(?SPELLED_CP_KEY, binary:compile_pattern([~"%", ~"./", ~"/."])),
     ok.
