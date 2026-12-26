@@ -272,7 +272,7 @@ handle_accepted(Socket, ProtoOpts, Priority, Pace) ->
                 ProtoOpts,
             ok = atomics:add(RejectedCounter, 1, 1),
             ok = roadrunner_event:listener_conn_rejected(ListenerName, max_clients),
-            _ = roadrunner_transport:close(Socket),
+            ok = roadrunner_transport:refuse(Socket),
             {Next, Pace}
     end.
 
