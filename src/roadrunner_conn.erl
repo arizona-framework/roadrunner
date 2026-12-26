@@ -39,6 +39,7 @@
     cancel_slot_wait/2,
     release_request_slot/3,
     release_request_slots/4,
+    hold_request_slots/4,
     consume_body_reader/2,
     register_for_drain/2,
     unregister_for_drain/1
@@ -716,7 +717,8 @@ notify_release(_NeverParks) ->
 Release `N` in-flight slots at once. Used by the conn clean-exit path to
 account for stream workers still live at teardown (each held one slot), so
 their slots are not leaked until the listener restarts. `N = 0` and
-`infinity` are no-ops.
+`infinity` are no-ops. An HTTP/2 connection leaves its running workers'
+slots to `hold_request_slots/4` instead.
 """.
 -spec release_request_slots(
     infinity | pos_integer(), counters:counters_ref() | undefined, non_neg_integer(), overload()
@@ -728,6 +730,42 @@ release_request_slots(infinity, _Counter, _N, _Overload) ->
 release_request_slots(_Max, Counter, N, Overload) ->
     ok = counters:sub(Counter, 1, N),
     notify_release(Overload).
+
+-doc """
+Keep the in-flight slots of `Workers`, the stream workers still running as
+their connection closes, until each of them ends. Workers are monitored, not
+linked, so they outlive the connection: releasing their slots with it would
+let a client that drops and reopens connections run handlers past
+`max_concurrent_requests`. A process of its own waits for them, for as long
+as the last one runs. Nothing to do without workers or a ceiling.
+""".
+-spec hold_request_slots(
+    infinity | pos_integer(), counters:counters_ref() | undefined, overload(), [pid()]
+) -> ok.
+hold_request_slots(infinity, _Counter, _Overload, _Workers) ->
+    ok;
+hold_request_slots(_Max, _Counter, _Overload, []) ->
+    ok;
+hold_request_slots(Max, Counter, Overload, Workers) ->
+    _ = proc_lib:spawn(fun() ->
+        proc_lib:set_label(roadrunner_slot_holder),
+        lists:foreach(fun(Worker) -> monitor(process, Worker) end, Workers),
+        release_as_they_end(length(Workers), Max, Counter, Overload)
+    end),
+    ok.
+
+%% One slot back per worker that ends, until none of `Left` is left.
+-spec release_as_they_end(
+    non_neg_integer(), pos_integer(), counters:counters_ref(), overload()
+) -> ok.
+release_as_they_end(0, _Max, _Counter, _Overload) ->
+    ok;
+release_as_they_end(Left, Max, Counter, Overload) ->
+    receive
+        {'DOWN', _Ref, process, _Worker, _Reason} ->
+            ok = release_request_slot(Max, Counter, Overload),
+            release_as_they_end(Left - 1, Max, Counter, Overload)
+    end.
 
 -doc false.
 -spec refine_conn_label(

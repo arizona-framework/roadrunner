@@ -315,6 +315,16 @@
     %% client that refills the moment it sees our END_STREAM would otherwise
     %% race that DOWN and eat a spurious REFUSED_STREAM).
     live_streams = 0 :: non_neg_integer(),
+    %% The monitors of workers still running for streams reset while they
+    %% counted toward `max_concurrent_streams` (`reset_stream/2`): the
+    %% stream is closed (RFC 9113 §5.1), but its handler is not done, so
+    %% admission counts it with `live_streams` until its `DOWN`. Without this
+    %% a client could open and reset streams in a loop and run any number of
+    %% handlers at once (the rapid reset attack, CVE-2023-44487).
+    reset_workers = #{} :: #{reference() => []},
+    %% Streams refused while `reset_workers` alone held the whole limit, since
+    %% the last one of those workers ended (`refuse_over_limit/5`).
+    reset_refusals = 0 :: non_neg_integer(),
     %% Cumulative HEADERS+CONTINUATION block cap (CONTINUATION-flood guard).
     %% Read from proto_opts at `enter/6`.
     max_header_block = ?MAX_HEADER_BLOCK :: pos_integer(),
@@ -382,7 +392,9 @@
     %% Stream table, keyed by stream id.
     streams = #{} :: #{stream_id() => stream_entry()},
     %% Worker monitor ref → stream id, for DOWN correlation.
-    worker_refs = #{} :: #{reference() => stream_id()},
+    %% With its pid: a worker still running as the conn exits keeps its
+    %% in-flight slot (`roadrunner_conn:hold_request_slots/4`).
+    worker_refs = #{} :: #{reference() => {stream_id(), pid()}},
     %% Set to a stream id while a HEADERS / PUSH_PROMISE block is
     %% still being assembled (no END_HEADERS yet). The next inbound
     %% frame MUST be a CONTINUATION on the same stream — anything
@@ -1048,12 +1060,11 @@ on_headers(
     Flags,
     _Priority,
     Fragment,
-    #loop{live_streams = Live, max_concurrent_streams = MaxStreams} = State
+    #loop{live_streams = Live, reset_workers = Reset, max_concurrent_streams = MaxStreams} = State
 ) when
-    Live >= MaxStreams
+    Live + map_size(Reset) >= MaxStreams
 ->
-    %% Over the advertised concurrency limit — refuse the stream.
-    refuse_new_stream(StreamId, Flags, Fragment, refused_stream, State);
+    refuse_over_limit(StreamId, Flags, Fragment, map_size(Reset) >= MaxStreams, State);
 on_headers(StreamId, Flags, _Priority, Fragment, State) ->
     EndHeaders = (Flags band 16#04) =/= 0,
     EndStream = (Flags band 16#01) =/= 0,
@@ -1080,6 +1091,27 @@ on_headers(StreamId, Flags, _Priority, Fragment, State) ->
         EndHeaders -> finalize_headers(StreamId, State1);
         true -> frame_loop(State1)
     end.
+
+%% A stream over the concurrency limit is refused with REFUSED_STREAM, which
+%% the client may retry (RFC 9113 §8.7). When the handlers of reset streams
+%% fill the whole limit on their own (the `true` clauses), nothing the client
+%% opens can be admitted until one of them ends. `max_concurrent_streams`
+%% refusals in that state, with none of them ending in between, mean it
+%% keeps opening streams far beyond the limit: the connection ends with
+%% GOAWAY(ENHANCE_YOUR_CALM), the code for a peer exhausting resources (§7).
+%% A client that still has streams of its own open is only refused.
+-spec refuse_over_limit(stream_id(), non_neg_integer(), binary(), boolean(), #loop{}) ->
+    no_return().
+refuse_over_limit(_StreamId, _Flags, _Fragment, true, #loop{reset_refusals = Refusals} = State) when
+    Refusals >= State#loop.max_concurrent_streams
+->
+    goaway_exit(State, enhance_your_calm);
+refuse_over_limit(StreamId, Flags, Fragment, true, #loop{reset_refusals = Refusals} = State) ->
+    refuse_new_stream(
+        StreamId, Flags, Fragment, refused_stream, State#loop{reset_refusals = Refusals + 1}
+    );
+refuse_over_limit(StreamId, Flags, Fragment, false, State) ->
+    refuse_new_stream(StreamId, Flags, Fragment, refused_stream, State).
 
 %% RFC 9113 §4.3, §6.8: a field block updates the connection's HPACK
 %% state even when we refuse its stream, so the block is decoded (once its
@@ -1814,7 +1846,9 @@ dispatch_request(
                             frame_loop(State#loop{
                                 req_id_buffer = NewBuf,
                                 streams = Streams#{StreamId := Stream1},
-                                worker_refs = (State#loop.worker_refs)#{MonRef => StreamId}
+                                worker_refs = (State#loop.worker_refs)#{
+                                    MonRef => {StreamId, WorkerPid}
+                                }
                             });
                         queued ->
                             %% Over the ceiling, but this listener
@@ -1964,7 +1998,7 @@ handle_send_trailers(State, From, Ref, StreamId, Trailers) ->
 
 handle_worker_down(#loop{worker_refs = Refs} = State, MonRef, Reason) ->
     case Refs of
-        #{MonRef := StreamId} ->
+        #{MonRef := {StreamId, _WorkerPid}} ->
             %% Release the in-flight slot exactly once, tied to removing the
             %% worker ref so a worker is accounted for by its `DOWN` here or
             %% by the conn's clean exit, never both.
@@ -1975,14 +2009,18 @@ handle_worker_down(#loop{worker_refs = Refs} = State, MonRef, Reason) ->
             ),
             Refs1 = maps:remove(MonRef, Refs),
             case Reason of
+                _ when not is_map_key(StreamId, State#loop.streams) ->
+                    %% Its stream was reset while it ran (`reset_stream/2`):
+                    %% nothing is left to answer, and the place it held
+                    %% toward `max_concurrent_streams` is free.
+                    reset_worker_ended(State#loop{worker_refs = Refs1}, MonRef);
                 normal ->
                     finish_stream(State, StreamId, Refs1);
                 stream_reset ->
                     %% The worker wrote to a stream whose response had
                     %% already ended (a stream fun sending after its `fin`):
                     %% `stream_open/2` told it the stream was reset, so it
-                    %% stopped. A reset of ours demonitors first, so it
-                    %% never gets here. The response on the wire is
+                    %% stopped. The response on the wire is
                     %% complete, so the stream ends as for a normal exit,
                     %% never with an RST_STREAM after its END_STREAM (RFC
                     %% 9113 §5.1: no frames on a closed stream).
@@ -1990,6 +2028,18 @@ handle_worker_down(#loop{worker_refs = Refs} = State, MonRef, Reason) ->
                 _ ->
                     abort_stream(State#loop{worker_refs = Refs1}, StreamId, internal_error)
             end;
+        #{} ->
+            State
+    end.
+
+%% A worker whose stream was reset ended. If the stream counted toward
+%% `max_concurrent_streams` when it was reset, the worker held its place
+%% until now (`reset_workers`): give it back.
+-spec reset_worker_ended(#loop{}, reference()) -> #loop{}.
+reset_worker_ended(#loop{reset_workers = Reset} = State, MonRef) ->
+    case Reset of
+        #{MonRef := _} ->
+            State#loop{reset_workers = maps:remove(MonRef, Reset), reset_refusals = 0};
         #{} ->
             State
     end.
@@ -2004,9 +2054,9 @@ handle_worker_down(#loop{worker_refs = Refs} = State, MonRef, Reason) ->
 %% without crashing (a stream fun or loop handler calling `exit(normal)`,
 %% a loop worker stopped by `sys:terminate/2`), so the stream is reset
 %% with INTERNAL_ERROR, as for a crash, instead of left open with the
-%% client waiting for an end that never comes. The stream is always still
-%% there: every path that drops a stream under a live worker demonitors
-%% that worker first (`reset_stream/2`). In manual body mode the response
+%% client waiting for an end that never comes. A stream reset while its
+%% worker ran is gone by then, and `handle_worker_down/3` only gives its
+%% places back. In manual body mode the response
 %% can end before the client's body does (a handler answering without
 %% reading it all); RFC 9113 §8.1 lets the server then ask the client to
 %% stop sending with RST_STREAM(NO_ERROR).
@@ -2014,7 +2064,7 @@ handle_worker_down(#loop{worker_refs = Refs} = State, MonRef, Reason) ->
 %% `Refs` is the worker-ref map without this worker's monitor; the common
 %% end (closed both ways, nothing queued) stores it in the same update
 %% that drops the stream.
--spec finish_stream(#loop{}, stream_id(), #{reference() => stream_id()}) -> #loop{}.
+-spec finish_stream(#loop{}, stream_id(), #{reference() => {stream_id(), pid()}}) -> #loop{}.
 finish_stream(#loop{streams = Streams} = State, StreamId, Refs) ->
     #{StreamId := #{pending_sends := Pending} = Stream} = Streams,
     case {queue:is_empty(Pending), Stream} of
@@ -2477,9 +2527,14 @@ uncount_stream(#loop{streams = Streams, live_streams = Live} = State, StreamId) 
 %% one for a stream-level flow-control error. Tell the worker (if any)
 %% to bail, then drop our stream entry. Pending sends get reset
 %% notifications so workers waiting on `h2_send_ack` unwind, as does a
-%% worker waiting on a manual-mode body read.
-reset_stream(State0, StreamId) ->
-    #loop{streams = Streams, worker_refs = Refs} = State = uncount_stream(State0, StreamId),
+%% worker waiting on a manual-mode body read. A worker still computing
+%% learns of it at its next write or read; until it exits
+%% (`handle_worker_down/3`) it keeps its in-flight slot and counts as a
+%% stream toward `max_concurrent_streams` (`reset_workers`), so work a
+%% client abandons still counts against both limits while it runs.
+reset_stream(#loop{streams = Streams0} = State0, StreamId) ->
+    #{StreamId := #{counted := Counted}} = Streams0,
+    #loop{streams = Streams} = State = uncount_stream(State0, StreamId),
     #{
         StreamId := #{
             pending_sends := Pending,
@@ -2493,32 +2548,26 @@ reset_stream(State0, StreamId) ->
             #{reader := Reader} -> roadrunner_conn:send_body_error(Reader, StreamId, closed);
             _ -> ok
         end,
-    Refs1 =
+    Reset =
         case WorkerRef of
             undefined ->
-                %% RST landed before END_STREAM dispatched a worker.
-                Refs;
+                %% No worker: the reset came before END_STREAM started one,
+                %% or after it handed its whole response over.
+                State#loop.reset_workers;
             MonRef ->
-                _ = (WorkerPid ! {h2_stream_reset, StreamId}),
-                true = demonitor(MonRef, [flush]),
-                %% The worker held an in-flight slot. We demonitor it (so no
-                %% `DOWN` fires) and drop its ref here, so this is the only
-                %% place that can release the slot — `handle_worker_down`
-                %% never runs and `exit_clean` no longer sees the ref.
-                ok = roadrunner_conn:release_request_slot(
-                    State#loop.max_concurrent_requests,
-                    State#loop.inflight_counter,
-                    State#loop.overload
-                ),
-                maps:remove(MonRef, Refs)
+                WorkerPid ! {h2_stream_reset, StreamId},
+                hold_reset_slot(State#loop.reset_workers, MonRef, Counted)
         end,
     withdraw_parked(
-        State#loop{
-            streams = maps:remove(StreamId, Streams),
-            worker_refs = Refs1
-        },
-        StreamId
+        State#loop{streams = maps:remove(StreamId, Streams), reset_workers = Reset}, StreamId
     ).
+
+%% A worker whose stream is reset while it counts toward
+%% `max_concurrent_streams` keeps counting until it ends. One whose stream
+%% had already ended both ways was not counted, and is not now.
+-spec hold_reset_slot(#{reference() => []}, reference(), boolean()) -> #{reference() => []}.
+hold_reset_slot(Reset, MonRef, true) -> Reset#{MonRef => []};
+hold_reset_slot(Reset, _MonRef, false) -> Reset.
 
 %% Called by `handle_worker_down/3` when a worker dies abnormally.
 %% Send RST_STREAM(error_code) to the peer and drop our state.
@@ -2536,7 +2585,7 @@ remove_stream(#loop{worker_refs = Refs} = State, StreamId) ->
     remove_stream(State, StreamId, Refs).
 
 %% Drop a stream and store `Refs` as the worker-ref map in the same update.
--spec remove_stream(#loop{}, stream_id(), #{reference() => stream_id()}) -> #loop{}.
+-spec remove_stream(#loop{}, stream_id(), #{reference() => {stream_id(), pid()}}) -> #loop{}.
 remove_stream(State0, StreamId, Refs) ->
     #loop{streams = Streams} = State = withdraw_parked(uncount_stream(State0, StreamId), StreamId),
     State#loop{streams = maps:remove(StreamId, Streams), worker_refs = Refs}.
@@ -2587,7 +2636,7 @@ spawn_parked(#loop{streams = Streams} = State, StreamId, Req) ->
     {WorkerPid, MonRef} = start_worker(State, StreamId, Req),
     State#loop{
         streams = Streams#{StreamId := Stream#{worker_pid := WorkerPid, worker_ref := MonRef}},
-        worker_refs = (State#loop.worker_refs)#{MonRef => StreamId}
+        worker_refs = (State#loop.worker_refs)#{MonRef => {StreamId, WorkerPid}}
     }.
 
 -spec give_back_slot(#loop{}) -> #loop{}.
@@ -2802,11 +2851,11 @@ exit_clean(
     Reason
 ) ->
     ok = roadrunner_event:listener_conn_close(ConnSpan, 0, Reason),
-    %% Account for any stream workers still live at teardown (each holds one
-    %% in-flight slot). Workers whose `DOWN` already fired were removed from
-    %% `worker_refs`, so this releases each remaining worker exactly once.
-    ok = roadrunner_conn:release_request_slots(
-        MaxConcReq, InflightCounter, map_size(Refs), Overload
+    %% The stream workers still running keep their in-flight slots until
+    %% they end. Workers whose `DOWN` already came were removed from
+    %% `worker_refs`, so each slot is released exactly once.
+    ok = roadrunner_conn:hold_request_slots(
+        MaxConcReq, InflightCounter, Overload, [Pid || {_StreamId, Pid} <- maps:values(Refs)]
     ),
     ok = roadrunner_conn:unregister_for_drain(ProtoOpts),
     ok = roadrunner_conn:release_slot(ProtoOpts),

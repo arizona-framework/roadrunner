@@ -2848,11 +2848,10 @@ over_inflight_ceiling_refused_and_throttled() ->
     end.
 
 reset_stream_releases_inflight_slot() ->
-    %% A peer RST_STREAM for a dispatched stream must release the in-flight
-    %% slot the worker held. `reset_stream/2` demonitors the worker (so no
-    %% `DOWN` fires) and drops the worker ref, so without an explicit release
-    %% on that path the slot leaks: the gauge would never return to 0 and a
-    %% later request would be wrongly refused.
+    %% A peer RST_STREAM for a dispatched stream releases the in-flight slot
+    %% its worker held once the worker ends: this one stops when it is told.
+    %% Without the release the gauge would never return to 0 and a later
+    %% request would be wrongly refused.
     {ok, _} = roadrunner_test_event_handler:start(),
     drain_mailbox(),
     Inflight = counters:new(1, [write_concurrency]),
@@ -2875,8 +2874,8 @@ reset_stream_releases_inflight_slot() ->
         _ = wait_for_register(roadrunner_h2_loop_test, 1000),
         _ = drain_send(50),
         ?assertEqual(1, counters:get(Inflight, 1)),
-        %% Peer cancels stream 1. `reset_stream/2` tears the worker down
-        %% and must free the slot.
+        %% Peer cancels stream 1: its worker is told, stops, and its `DOWN`
+        %% frees the slot.
         Rst = iolist_to_binary(roadrunner_http2_frame:encode({rst_stream, 1, cancel})),
         serve_recv(ConnPid, Rst),
         ok = wait_inflight(Inflight, 0, 50),
