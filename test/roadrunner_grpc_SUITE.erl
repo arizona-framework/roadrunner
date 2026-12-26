@@ -76,6 +76,7 @@ fixture, under both body buffering modes.
     active_chat_interleaves_broadcasts/1,
     active_deadline_ends_the_wait/1,
     recv_after_recv_async_deadline/1,
+    active_message_in_pieces_is_looked_at_once/1,
     active_client_reset_is_cancelled/1,
     active_drain_is_unavailable/1,
     active_body_over_the_cap/1,
@@ -179,6 +180,7 @@ groups() ->
                     active_chat_interleaves_broadcasts,
                     active_deadline_ends_the_wait,
                     recv_after_recv_async_deadline,
+                    active_message_in_pieces_is_looked_at_once,
                     active_client_reset_is_cancelled,
                     active_drain_is_unavailable,
                     active_body_over_the_cap,
@@ -1008,6 +1010,47 @@ recv_after_recv_async_deadline(Config) ->
     ]),
     {Headers, [], trailers_only, _} = roadrunner_grpc_test_client:response(C, 1),
     ?assertEqual(~"4", header(~"grpc-status", Headers)).
+
+%% A message that comes in pieces is looked at when its first piece says how
+%% long it is, and again once it is whole: each look in between would make
+%% the piece after it copy all that is there. Each piece goes out once the
+%% method asked for it, so it is a read of its own.
+active_message_in_pieces_is_looked_at_once(Config) ->
+    Asked = {roadrunner_req, demand_body, 1},
+    Looked = {roadrunner_grpc_frame, decode, 2},
+    _ = [{module, M} = code:ensure_loaded(M) || {M, _, _} <- [Asked, Looked]],
+    _ = [1 = erlang:trace_pattern(MFA, true, [global]) || MFA <- [Asked, Looked]],
+    _ = erlang:trace(new_processes, true, [call]),
+    C0 = roadrunner_grpc_test_client:start(open(Config), 1, <<?SVC/binary, "ActiveSum">>, []),
+    _ = looks_until_asked(),
+    <<First:7/binary, Pieces:20/binary, Last/binary>> = frame(~"0123456789abcdefghijklmnop"),
+    C1 = roadrunner_grpc_test_client:send(C0, 1, First),
+    ?assert(looks_until_asked() > 0),
+    C2 = lists:foldl(
+        fun(Piece, C) ->
+            Sent = roadrunner_grpc_test_client:send(C, 1, <<Piece>>),
+            ?assertEqual(0, looks_until_asked()),
+            Sent
+        end,
+        C1,
+        binary_to_list(Pieces)
+    ),
+    _ = erlang:trace(new_processes, false, [call]),
+    _ = [1 = erlang:trace_pattern(MFA, false, [global]) || MFA <- [Asked, Looked]],
+    C3 = roadrunner_grpc_test_client:send(C2, 1, Last),
+    {_, [Sum], Trailers, _} = roadrunner_grpc_test_client:response(
+        roadrunner_grpc_test_client:finish(C3, 1), 1
+    ),
+    ?assertEqual(~"0123456789abcdefghijklmnop", Sum),
+    ?assertEqual(~"0", header(~"grpc-status", Trailers)).
+
+%% How often the method looked for a message before it asked for more.
+looks_until_asked() ->
+    receive
+        {trace, _Method, call, {roadrunner_grpc_frame, decode, _}} -> 1 + looks_until_asked();
+        {trace, _Method, call, {roadrunner_req, demand_body, _}} -> 0
+    after 5000 -> error(not_asked)
+    end.
 
 %% A client that resets the call while the method waits is `cancelled`:
 %% the method returns, and the connection goes on serving.
