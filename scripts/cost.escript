@@ -26,17 +26,13 @@
 
 %% The large side may cost this many times the small one.
 -define(MAX_GROWTH, 2.0).
-%% More room for `h1_head_in_pieces`: how many of its pieces the server gets in
-%% one read depends on the machine, so its result varies more from run to run
-%% than the others'.
--define(MAX_HEAD_GROWTH, 4.0).
 -define(WARM_UP, 128).
 
 main(["growth" | Args]) ->
     #{runs := Runs, names := Names} = opts(Args, #{runs => 3, names => []}),
     ok = setup(),
     Results = [growth(Case, Runs) || Case <- pick(Names, growth_cases())],
-    case [Name || {Name, Growth} <- Results, Growth > max_growth(Name)] of
+    case [Name || {Name, Growth} <- Results, Growth > ?MAX_GROWTH] of
         [] ->
             io:format("~nno cost grows faster than its input~n");
         Failed ->
@@ -93,6 +89,8 @@ growth_cases() ->
             {"1000 requests of 80 fields", h1_fields(1000, 80)}},
         {h1_head_in_pieces, h1, #{}, {"400 heads of 20 pieces", h1_dripped(400, 20)},
             {"100 heads of 80 pieces", h1_dripped(100, 80)}},
+        {h1_large_head, h1, #{}, {"4 x 1000 single bytes after 30", h1_long_head(4, 1, 0)},
+            {"the same after 17 KB", h1_long_head(4, 8000, 98)}},
         {h1_pipelined, h1, #{}, {"2500 batches of 8", h1_pipelined(2500, 8)},
             {"40 batches of 500", h1_pipelined(40, 500)}},
         {h2_body, h2c, #{}, {"2048 bodies of 64 KB", h2_bodies(2048, 65536)},
@@ -112,9 +110,6 @@ growth_cases() ->
             {"8000 single bytes after 50 KB", quic_hellos(5, 50000)}}
     ].
 
-max_growth(h1_head_in_pieces) -> ?MAX_HEAD_GROWTH;
-max_growth(_Name) -> ?MAX_GROWTH.
-
 %% The lowest CPU time of the runs: other work on the machine only adds.
 growth({Name, Proto, Opts, {SmallLabel, Small}, {LargeLabel, Large}}, Runs) ->
     {Server, Port} = start(project_dir(), Proto, Opts),
@@ -131,7 +126,7 @@ growth({Name, Proto, Opts, {SmallLabel, Small}, {LargeLabel, Large}}, Runs) ->
         lists:min(Larges),
         LargeLabel,
         Growth,
-        [" GROWS" || Growth > max_growth(Name)]
+        [" GROWS" || Growth > ?MAX_GROWTH]
     ]),
     {Name, Growth}.
 
@@ -315,6 +310,28 @@ response_size(Socket, Read) ->
             byte_size(Head) + 4 + list_to_integer(Length);
         [_Partial] ->
             response_size(Socket, Buffer)
+    end.
+
+%% N requests with a target of Target bytes and Fields fields of 80, all of it
+%% in one go, then a last field that comes a byte at a time.
+h1_long_head(N, Target, Fields) ->
+    Start = iolist_to_binary([
+        [~"GET /", x(Target), ~" HTTP/1.1\r\nhost: localhost\r\n"],
+        [[~"x-", integer_to_binary(100 + I), ~": ", x(80), ~"\r\n"] || I <- lists:seq(1, Fields)],
+        ~"x-last: "
+    ]),
+    fun(Port) ->
+        Socket = tcp(Port),
+        repeat(N, fun() ->
+            ok = gen_tcp:send(Socket, Start),
+            repeat(1000, fun() ->
+                ok = pause(100),
+                ok = gen_tcp:send(Socket, ~"x")
+            end),
+            ok = gen_tcp:send(Socket, ~"\r\n\r\n"),
+            response_size(Socket, <<>>)
+        end),
+        gen_tcp:close(Socket)
     end.
 
 %% Request heads of Pieces fields, each field sent on its own.

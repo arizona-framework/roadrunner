@@ -14,6 +14,7 @@
     parse_headers/1,
     parse_request/1,
     parse_request/2,
+    parse_head_again/2,
     parse_chunk/1,
     parse_chunk/2,
     parse_chunk/3,
@@ -32,6 +33,9 @@
 -define(MAX_HEADER_LINE, 8192).
 -define(MAX_HEADER_BLOCK, 10240).
 -define(MAX_HEADER_COUNT, 100).
+%% How much of an incomplete head may come before it is parsed again
+%% (`parse_head_again/2`).
+-define(HEAD_STEP, 1024).
 %% The largest chunk `parse_chunk_part/4` waits to have whole; a larger one
 %% comes in parts as it arrives.
 -define(WHOLE_CHUNK, 65536).
@@ -50,6 +54,7 @@
 %% `persistent_term` so each call reads a constant — `persistent_term:get/1`
 %% measured at the same speed as a bound variable.
 -define(LF_KEY, {?MODULE, lf_cp}).
+-define(HEAD_END_KEY, {?MODULE, head_end}).
 
 %% RFC 9110 §5.6.2 tchar as a guard: ALPHA, DIGIT and the marks
 %% `!#$%&'*+-.^_`|~`.
@@ -1191,6 +1196,26 @@ parse_request(Bin, {MaxReqLine, MaxHdrLine, MaxHdrBlock, MaxHdrCount}) when is_b
         {ok, Req, Rest2}
     end.
 
+-doc """
+Whether to parse a request head again that was incomplete before the last
+`New` bytes of `Buf` came: when they end it (its empty line, `\\r\\n\\r\\n`,
+may have begun before them), or bring it past another KB. Between those a
+parse would say `{more, _}` once more, having read all of the head again, so
+a head that comes in small pieces would cost its size once per piece. The
+steps of a KB are for what a parse finds before the end: a size limit
+passed, or bytes no request has.
+""".
+-spec parse_head_again(binary(), pos_integer()) -> boolean().
+parse_head_again(Buf, New) ->
+    Size = byte_size(Buf),
+    Before = Size - New,
+    Before div ?HEAD_STEP =/= Size div ?HEAD_STEP orelse
+        begin
+            From = max(0, Before - 3),
+            binary:match(Buf, persistent_term:get(?HEAD_END_KEY), [{scope, {From, Size - From}}]) =/=
+                nomatch
+        end.
+
 %% The request as the router and the handler see it. An origin-form or
 %% asterisk-form target is kept as sent. An absolute-form one (already
 %% checked by `target_form/2`) is replaced by its origin-form, so the
@@ -1734,5 +1759,6 @@ encode_headers([{Name, Value} | Rest]) ->
 -spec init_patterns() -> ok.
 init_patterns() ->
     persistent_term:put(?LF_KEY, binary:compile_pattern(~"\n")),
+    persistent_term:put(?HEAD_END_KEY, binary:compile_pattern(~"\r\n\r\n")),
     persistent_term:put(?SPACE_KEY, binary:compile_pattern(~" ")),
     ok.
