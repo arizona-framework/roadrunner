@@ -1867,6 +1867,12 @@ request_line_cut_inside_short_query_asks_for_more_test() ->
     %% The buffer ends a few bytes into the query: no space or CRLF yet.
     ?assertEqual({more, undefined}, roadrunner_http1:parse_request(~"GET /a?b")).
 
+parse_chunk_size_over_budget_test() ->
+    %% Refused from its size line, before any of its data.
+    L = {8192, 10240, 100},
+    ?assertEqual({error, content_length_too_large}, roadrunner_http1:parse_chunk(~"4\r\n", L, 3)),
+    ?assertEqual({ok, ~"abc", <<>>}, roadrunner_http1:parse_chunk(~"3\r\nabc\r\n", L, 3)).
+
 %% `parse_chunk_part/4` hands a chunk over 64 KB back as it arrives; a
 %% smaller one, the last chunk, a partial size line and errors come as from
 %% `parse_chunk/3`.

@@ -1482,7 +1482,7 @@ allow_header_value(Allowed) ->
         | bad_transfer_encoding
         | term()}.
 read_body(chunked, Buffered, RecvFun, MaxCL, TrailerLimits) ->
-    read_chunked(Buffered, RecvFun, MaxCL, <<>>, TrailerLimits);
+    read_chunked(Buffered, RecvFun, MaxCL, <<>>, TrailerLimits, 0);
 read_body({content_length, N}, _Buffered, _RecvFun, MaxCL, _TrailerLimits) when N > MaxCL ->
     {error, content_length_too_large};
 read_body({content_length, N}, Buffered, RecvFun, _MaxCL, _TrailerLimits) ->
@@ -1886,21 +1886,24 @@ read_body_until_io(N, RecvFun) ->
 %% Read chunks until the size-0 last-chunk, concatenating decoded data
 %% into the result. Caps the accumulated body at MaxCL — a malicious
 %% client cannot stream unbounded chunked bytes past the configured
-%% limit. Body recursion: each call returns the body of the remaining
-%% chunks, the current call prepends its own data on the way out.
+%% limit. `Left` is what a large chunk still lacks: its data goes to the
+%% body as it arrives, so a chunk costs the same in whatever pieces it
+%% comes. Kept in the buffer until it is whole, it would be parsed, and so
+%% copied, once per read.
 -spec read_chunked(
     binary(),
     fun(() -> {ok, binary()} | {error, term()}),
     non_neg_integer(),
     binary(),
-    {pos_integer(), pos_integer(), pos_integer()}
+    {pos_integer(), pos_integer(), pos_integer()},
+    non_neg_integer()
 ) ->
     {ok, binary(), binary()} | {error, content_length_too_large | term()}.
-read_chunked(Buf, RecvFun, MaxCL, Body, TrailerLimits) ->
-    %% `parse_chunk/3` rejects a declared chunk size over the remaining
-    %% budget on its size line, so an oversized chunk can't buffer past
-    %% the cap before this loop sees it.
-    case roadrunner_http1:parse_chunk(Buf, TrailerLimits, MaxCL - byte_size(Body)) of
+read_chunked(Buf, RecvFun, MaxCL, Body, TrailerLimits, Left0) ->
+    %% `parse_chunk_part/4` rejects a declared chunk size over the
+    %% remaining budget on its size line, so an oversized chunk can't
+    %% buffer past the cap before this loop sees it.
+    case roadrunner_http1:parse_chunk_part(Buf, TrailerLimits, MaxCL - byte_size(Body), Left0) of
         {ok, last, _Trailers, Leftover} ->
             %% Bytes after the size-0 last-chunk + trailer block are
             %% pipelined-next-request leftover; thread them up so the
@@ -1911,12 +1914,21 @@ read_chunked(Buf, RecvFun, MaxCL, Body, TrailerLimits) ->
             %% `<<Data/binary, More/binary>>` on the way back up a body
             %% recursion copied the tail at every level, O(n^2) in the
             %% chunk count (64 x 1 KB chunks: 85 us against 14 us).
-            read_chunked(Rest, RecvFun, MaxCL, <<Body/binary, Data/binary>>, TrailerLimits);
+            read_chunked(Rest, RecvFun, MaxCL, <<Body/binary, Data/binary>>, TrailerLimits, 0);
+        {part, Data, Left} ->
+            case RecvFun() of
+                {ok, More} ->
+                    read_chunked(
+                        More, RecvFun, MaxCL, <<Body/binary, Data/binary>>, TrailerLimits, Left
+                    );
+                {error, _} = E ->
+                    E
+            end;
         {more, _} ->
             case RecvFun() of
                 {ok, More} ->
                     read_chunked(
-                        roadrunner_bin:append(Buf, More), RecvFun, MaxCL, Body, TrailerLimits
+                        roadrunner_bin:append(Buf, More), RecvFun, MaxCL, Body, TrailerLimits, Left0
                     );
                 {error, _} = E ->
                     E
