@@ -291,8 +291,8 @@ received_until_closed(Sock) ->
 
 a_send_that_timed_out_reads_as_closed_on_the_socket_backend_test() ->
     %% Both backends close the socket when a send waited `send_timeout`, but
-    %% only `inet` says so with a message of its own. Callers that ignore the
-    %% result of a send wait for that message.
+    %% only `inet` says so with a message of its own, and only from Erlang 29
+    %% on. Callers that ignore the result of a send wait for that message.
     {ok, LSock} = gen_tcp:listen(0, [
         {inet_backend, socket},
         binary,
@@ -305,13 +305,17 @@ a_send_that_timed_out_reads_as_closed_on_the_socket_backend_test() ->
     {ok, Sock} = gen_tcp:accept(LSock, 1000),
     %% Far more than both kernel buffers hold for a client that reads nothing.
     Data = binary:copy(~"x", 32 * 1024 * 1024),
+    %% One message, though the socket has sent one already.
+    self() ! {tcp_closed, Sock},
     ?assertEqual({error, timeout}, roadrunner_transport:send({gen_tcp, Sock}, Data)),
-    Told =
+    Told = fun() ->
         receive
             {tcp_closed, Sock} -> true
         after 0 -> false
-        end,
-    ?assert(Told),
+        end
+    end,
+    ?assert(Told()),
+    ?assertNot(Told()),
     ok = gen_tcp:close(Client),
     ok = gen_tcp:close(LSock).
 
