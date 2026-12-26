@@ -1734,8 +1734,8 @@ make_recv_armed_reads_socket_messages_test_() ->
         {spawn, fun() ->
             Recv = Armed(Far(), 0),
             self() ! {push, ~"for the handler"},
-            self() ! {roadrunner_fake_passive, x},
-            self() ! {roadrunner_fake_data, x, ~"body"},
+            self() ! {roadrunner_fake_passive, fake},
+            self() ! {roadrunner_fake_data, fake, ~"body"},
             ?assertEqual({ok, ~"body"}, Recv()),
             ?assertEqual(
                 [{active, 4}],
@@ -1754,12 +1754,12 @@ make_recv_armed_reads_socket_messages_test_() ->
         end},
         {spawn, fun() ->
             Recv = Armed(Far(), 0),
-            self() ! {roadrunner_fake_closed, x},
+            self() ! {roadrunner_fake_closed, fake},
             ?assertEqual({error, closed}, Recv())
         end},
         {spawn, fun() ->
             Recv = Armed(Far(), 0),
-            self() ! {roadrunner_fake_error, x, econnreset},
+            self() ! {roadrunner_fake_error, fake, econnreset},
             ?assertEqual({error, econnreset}, Recv())
         end},
         {spawn, fun() ->
@@ -1780,7 +1780,7 @@ make_recv_armed_reads_socket_messages_test_() ->
             end,
             ok = roadrunner_conn:armed(4),
             Recv = roadrunner_conn:make_recv({fake, Dead}, Far(), 0),
-            self() ! {roadrunner_fake_passive, x},
+            self() ! {roadrunner_fake_passive, fake},
             ?assertEqual({error, einval}, Recv())
         end}
     ].
@@ -1803,7 +1803,7 @@ make_recv_past_its_deadline_leaves_waiting_bytes_test_() ->
         {spawn, fun() ->
             ok = roadrunner_conn:armed(4),
             Recv = past_recv({fake, self()}),
-            self() ! {roadrunner_fake_data, x, ~"more of the body"},
+            self() ! {roadrunner_fake_data, fake, ~"more of the body"},
             ?assertEqual({error, request_timeout}, Recv()),
             self() ! {roadrunner_drain, infinity},
             ?assertEqual({error, drained}, Recv())
@@ -1849,8 +1849,8 @@ make_recv_disarmed_reads_queued_then_socket_test_() ->
         Recv = roadrunner_conn:make_recv(
             {fake, Sink}, erlang:monotonic_time(millisecond) + 5000, 0
         ),
-        self() ! {roadrunner_fake_data, x, ~"first"},
-        self() ! {roadrunner_fake_data, x, ~"second"},
+        self() ! {roadrunner_fake_data, fake, ~"first"},
+        self() ! {roadrunner_fake_data, fake, ~"second"},
         ?assertEqual({ok, ~"first"}, Recv()),
         ?assertEqual({ok, ~"second"}, Recv()),
         ?assertEqual({ok, ~"third"}, Recv()),

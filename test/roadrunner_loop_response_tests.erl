@@ -56,7 +56,7 @@ loop_skips_otp_internal_messages_test() ->
 loop_delivers_disconnect_on_close_test_() ->
     {spawn, fun() ->
         {Worker, Sink, Tag} = start_disconnect_worker(),
-        Worker ! {roadrunner_fake_closed, fake_sock},
+        Worker ! {roadrunner_fake_closed, fake},
         await_worker_done(Worker),
         Sink ! stop,
         ?assertEqual([{roadrunner_disconnect, closed}], collect_handler_msgs([], 100)),
@@ -68,7 +68,7 @@ loop_delivers_disconnect_on_close_test_() ->
 loop_delivers_disconnect_on_error_test_() ->
     {spawn, fun() ->
         {Worker, Sink, Tag} = start_disconnect_worker(),
-        Worker ! {roadrunner_fake_error, fake_sock, econnreset},
+        Worker ! {roadrunner_fake_error, fake, econnreset},
         await_worker_done(Worker),
         Sink ! stop,
         ?assertEqual([{roadrunner_disconnect, closed}], collect_handler_msgs([], 100)),
@@ -81,7 +81,7 @@ loop_delivers_disconnect_on_error_test_() ->
 loop_discards_inbound_data_and_continues_test_() ->
     {spawn, fun() ->
         {Worker, Sink, Tag} = start_disconnect_worker(),
-        Worker ! {roadrunner_fake_data, fake_sock, ~"junk"},
+        Worker ! {roadrunner_fake_data, fake, ~"junk"},
         Worker ! user_msg_1,
         Worker ! done,
         await_worker_done(Worker),

@@ -320,7 +320,7 @@ partial_then_loop(Logger, Tag, Partial, Then, Delivered) ->
         stop ->
             ok;
         {roadrunner_fake_setopts, ConnPid, _Opts} when not Delivered ->
-            ConnPid ! {roadrunner_fake_data, undefined, Partial},
+            ConnPid ! {roadrunner_fake_data, fake, Partial},
             partial_then_loop(Logger, Tag, Partial, Then, true);
         {roadrunner_fake_recv, ConnPid, _Len, _Timeout} ->
             case Then of
@@ -453,7 +453,7 @@ headers_then_drain_loop(Logger, Tag, Headers, Delivered) ->
         stop ->
             ok;
         {roadrunner_fake_setopts, ConnPid, _Opts} when not Delivered ->
-            ConnPid ! {roadrunner_fake_data, undefined, Headers},
+            ConnPid ! {roadrunner_fake_data, fake, Headers},
             headers_then_drain_loop(Logger, Tag, Headers, true);
         {roadrunner_fake_recv, ConnPid, _Len, _Timeout} ->
             ConnPid ! {roadrunner_drain, infinity},
@@ -589,7 +589,7 @@ slowloris_during_passive_recv_drops_client_test() ->
         %% first byte; the dribble that follows is read passively.
         receive
             {roadrunner_fake_setopts, C1, _} ->
-                C1 ! {roadrunner_fake_data, undefined, ~"G"}
+                C1 ! {roadrunner_fake_data, fake, ~"G"}
         after 5000 -> ok
         end,
         timer:sleep(1200),
@@ -630,13 +630,13 @@ slowloris_during_active_mode_recv_drops_client_test() ->
     Sink = spawn(fun() ->
         receive
             {roadrunner_fake_setopts, C1, _} ->
-                C1 ! {roadrunner_fake_data, undefined, ~"G"}
+                C1 ! {roadrunner_fake_data, fake, ~"G"}
         after 5000 -> ok
         end,
         timer:sleep(1200),
         receive
             {roadrunner_fake_setopts, C2, _} ->
-                C2 ! {roadrunner_fake_data, undefined, ~"E"}
+                C2 ! {roadrunner_fake_data, fake, ~"E"}
         after 5000 -> ok
         end,
         receive
@@ -1583,7 +1583,7 @@ hibernate_path_handles_close_test() ->
     Ref = monitor(process, Pid),
     Pid ! shoot,
     timer:sleep(20),
-    Pid ! {roadrunner_fake_closed, undefined},
+    Pid ! {roadrunner_fake_closed, fake},
     receive
         {'DOWN', Ref, process, Pid, normal} -> ok
     after 2000 -> error(no_normal_exit)
@@ -1606,7 +1606,7 @@ hibernate_path_handles_tcp_error_test() ->
     Ref = monitor(process, Pid),
     Pid ! shoot,
     timer:sleep(20),
-    Pid ! {roadrunner_fake_error, undefined, econnreset},
+    Pid ! {roadrunner_fake_error, fake, econnreset},
     receive
         {'DOWN', Ref, process, Pid, normal} -> ok
     after 2000 -> error(no_normal_exit)
@@ -1987,7 +1987,7 @@ websocket_session_runs_in_the_conn_process_test() ->
     %% observable).
     ConnPid ! {roadrunner_drain, erlang:monotonic_time(millisecond) + 30000},
     ?assert(is_process_alive(ConnPid)),
-    ConnPid ! {roadrunner_fake_data, undefined, masked_close_frame()},
+    ConnPid ! {roadrunner_fake_data, fake, masked_close_frame()},
     receive
         {'DOWN', ConnRef, process, ConnPid, normal} -> ok
     after 2000 -> error(no_normal_exit)
@@ -2021,7 +2021,7 @@ websocket_handler_crash_closes_conn_and_releases_slot_test() ->
         {Tag, ws_armed, ConnPid} -> ok
     after 2000 -> error(no_session_arm)
     end,
-    ConnPid ! {roadrunner_fake_data, undefined, masked_text_frame(~"boom")},
+    ConnPid ! {roadrunner_fake_data, fake, masked_text_frame(~"boom")},
     receive
         {'DOWN', ConnRef, process, ConnPid, normal} -> ok
     after 2000 -> error(no_normal_exit)
@@ -2063,7 +2063,7 @@ websocket_session_starts_after_a_body_the_handler_did_not_ask_for_test() ->
         {Tag, ws_armed, ConnPid} -> ok
     after 2000 -> error(no_session_arm)
     end,
-    ConnPid ! {roadrunner_fake_data, undefined, masked_close_frame()},
+    ConnPid ! {roadrunner_fake_data, fake, masked_close_frame()},
     receive
         {'DOWN', ConnRef, process, ConnPid, normal} -> ok
     after 2000 -> error(no_normal_exit)
@@ -2099,7 +2099,7 @@ ws_failure_releases_slot(Upgrade) ->
         {Tag, ws_armed, ConnPid} -> ok
     after 2000 -> error(no_session_arm)
     end,
-    ConnPid ! {roadrunner_fake_data, undefined, masked_text_frame(~"go")},
+    ConnPid ! {roadrunner_fake_data, fake, masked_text_frame(~"go")},
     receive
         {'DOWN', ConnRef, process, ConnPid, normal} -> ok
     after 2000 -> error(no_normal_exit)
@@ -2146,7 +2146,7 @@ websocket_upgrade_headers_reach_the_101_test() ->
             {Tag, ws_armed, P} -> P
         after 2000 -> error(no_session_arm)
         end,
-    SessPid ! {roadrunner_fake_data, undefined, masked_close_frame()},
+    SessPid ! {roadrunner_fake_data, fake, masked_close_frame()},
     receive
         {'DOWN', ConnRef, process, ConnPid, normal} -> ok
     after 2000 -> error(no_normal_exit)
@@ -2199,7 +2199,7 @@ pipelined_response_flushes_once_before_ws_upgrade_test() ->
             {Tag, ws_armed, P} -> P
         after 2000 -> error(no_session_arm)
         end,
-    SessPid ! {roadrunner_fake_data, undefined, masked_close_frame()},
+    SessPid ! {roadrunner_fake_data, fake, masked_close_frame()},
     receive
         {'DOWN', ConnRef, process, ConnPid, normal} -> ok
     after 2000 -> error(no_normal_exit)
@@ -2284,10 +2284,10 @@ active_n_arms_once_and_again_only_on_passive_test() ->
     Pid ! stray,
     ok = request_roundtrip(Tag, Pid),
     ?assertEqual(none, take_setopts(Tag)),
-    Pid ! {roadrunner_fake_passive, x},
+    Pid ! {roadrunner_fake_passive, fake},
     ?assertEqual([{active, 4}], expect_setopts(Tag)),
     ok = request_roundtrip(Tag, Pid),
-    Pid ! {roadrunner_fake_closed, x},
+    Pid ! {roadrunner_fake_closed, fake},
     ok = await_normal_exit(Ref, Pid).
 
 active_n_reads_a_head_and_body_split_across_reads_test() ->
@@ -2296,11 +2296,11 @@ active_n_reads_a_head_and_body_split_across_reads_test() ->
     Tag = make_ref(),
     {Pid, Ref} = start_active_n(Tag, size_opts(#{http1_active => 4})),
     [{active, 4}] = expect_setopts(Tag),
-    Pid ! {roadrunner_fake_data, x, ~"POST / HTTP/1.1\r\nHost: x\r\n"},
-    Pid ! {roadrunner_fake_data, x, ~"Content-Length: 5\r\n\r\nab"},
-    Pid ! {roadrunner_fake_data, x, ~"cde"},
+    Pid ! {roadrunner_fake_data, fake, ~"POST / HTTP/1.1\r\nHost: x\r\n"},
+    Pid ! {roadrunner_fake_data, fake, ~"Content-Length: 5\r\n\r\nab"},
+    Pid ! {roadrunner_fake_data, fake, ~"cde"},
     ?assertMatch(<<"HTTP/1.1 200 ", _/binary>>, expect_sent(Tag)),
-    Pid ! {roadrunner_fake_closed, x},
+    Pid ! {roadrunner_fake_closed, fake},
     ok = await_normal_exit(Ref, Pid).
 
 active_n_hibernating_conn_reads_from_the_mailbox_test() ->
@@ -2311,7 +2311,7 @@ active_n_hibernating_conn_reads_from_the_mailbox_test() ->
     ok = request_roundtrip(Tag, Pid),
     ok = request_roundtrip(Tag, Pid),
     ?assertEqual(none, take_setopts(Tag)),
-    Pid ! {roadrunner_fake_closed, x},
+    Pid ! {roadrunner_fake_closed, fake},
     ok = await_normal_exit(Ref, Pid).
 
 active_n_failed_first_arm_exits_test() ->
@@ -2333,7 +2333,7 @@ active_n_failed_rearm_exits_test() ->
     [{active, 4}] = expect_setopts(Tag),
     ok = request_roundtrip(Tag, Pid),
     ok = stop_sink(Tag),
-    Pid ! {roadrunner_fake_passive, x},
+    Pid ! {roadrunner_fake_passive, fake},
     ok = await_normal_exit(Ref, Pid).
 
 active_n_stream_response_gets_a_passive_socket_test() ->
@@ -2349,9 +2349,9 @@ active_n_stream_response_gets_a_passive_socket_test() ->
     [{active, 4}] = expect_setopts(Tag),
     %% Suspended, so all three are queued before it reads the first.
     true = erlang:suspend_process(Pid),
-    Pid ! {roadrunner_fake_data, x, ~"GET / HTTP/1.1\r\nHost: x\r\n\r\n"},
-    Pid ! {roadrunner_fake_data, x, ~"GET /next HTTP/1.1\r\n"},
-    Pid ! {roadrunner_fake_passive, x},
+    Pid ! {roadrunner_fake_data, fake, ~"GET / HTTP/1.1\r\nHost: x\r\n\r\n"},
+    Pid ! {roadrunner_fake_data, fake, ~"GET /next HTTP/1.1\r\n"},
+    Pid ! {roadrunner_fake_passive, fake},
     true = erlang:resume_process(Pid),
     ?assertEqual([{active, false}], expect_setopts(Tag)),
     ok = await_normal_exit(Ref, Pid),
@@ -2375,9 +2375,9 @@ active_n_streaming_handler_reads_a_body_queued_at_disarm_test() ->
     {Pid, Ref} = start_active_n(Tag, Opts),
     [{active, 4}] = expect_setopts(Tag),
     true = erlang:suspend_process(Pid),
-    Pid ! {roadrunner_fake_data, x, ~"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n"},
-    Pid ! {roadrunner_fake_data, x, ~"hello"},
-    Pid ! {roadrunner_fake_data, x, ~"world"},
+    Pid ! {roadrunner_fake_data, fake, ~"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n"},
+    Pid ! {roadrunner_fake_data, fake, ~"hello"},
+    Pid ! {roadrunner_fake_data, fake, ~"world"},
     true = erlang:resume_process(Pid),
     [{active, false}] = expect_setopts(Tag),
     ok = await_normal_exit(Ref, Pid),
@@ -2390,8 +2390,8 @@ active_once_hibernating_conn_treats_a_passive_message_as_stray_test() ->
     Tag = make_ref(),
     {Pid, Ref} = start_active_n(Tag, size_opts(#{hibernate_after => 60000})),
     [{active, once}] = expect_setopts(Tag),
-    Pid ! {roadrunner_fake_passive, x},
-    Pid ! {roadrunner_fake_closed, x},
+    Pid ! {roadrunner_fake_passive, fake},
+    Pid ! {roadrunner_fake_closed, fake},
     ok = await_normal_exit(Ref, Pid),
     ?assertEqual(none, take_setopts(Tag)).
 
@@ -2408,14 +2408,14 @@ large_body_grows_the_socket_buffer_once_test() ->
     [{active, 4}] = expect_setopts(Tag),
     ok = post_roundtrip(Tag, Pid, 5),
     ?assertEqual(none, take_setopts(Tag)),
-    Pid ! {roadrunner_fake_data, x, post_head(20, binary:copy(~"a", 20))},
+    Pid ! {roadrunner_fake_data, fake, post_head(20, binary:copy(~"a", 20))},
     ?assertMatch(<<"HTTP/1.1 200 ", _/binary>>, expect_sent(Tag)),
     ?assertEqual(none, take_setopts(Tag)),
     ok = post_roundtrip(Tag, Pid, 20),
     ?assertEqual([{buffer, 64}], expect_setopts(Tag)),
     ok = post_roundtrip(Tag, Pid, 20),
     ?assertEqual(none, take_setopts(Tag)),
-    Pid ! {roadrunner_fake_closed, x},
+    Pid ! {roadrunner_fake_closed, fake},
     ok = await_normal_exit(Ref, Pid).
 
 large_head_grows_the_socket_buffer_test() ->
@@ -2429,19 +2429,19 @@ large_head_grows_the_socket_buffer_test() ->
     [{active, 4}] = expect_setopts(Tag),
     Head = post_head(5, <<>>),
     <<Part:20/binary, Rest/binary>> = Head,
-    Pid ! {roadrunner_fake_data, x, Part},
+    Pid ! {roadrunner_fake_data, fake, Part},
     ?assertEqual([{buffer, 16384}], expect_setopts(Tag)),
-    Pid ! {roadrunner_fake_data, x, Rest},
-    Pid ! {roadrunner_fake_data, x, binary:copy(~"a", 5)},
+    Pid ! {roadrunner_fake_data, fake, Rest},
+    Pid ! {roadrunner_fake_data, fake, binary:copy(~"a", 5)},
     ?assertMatch(<<"HTTP/1.1 200 ", _/binary>>, expect_sent(Tag)),
-    Pid ! {roadrunner_fake_data, x, Part},
-    Pid ! {roadrunner_fake_data, x, Rest},
-    Pid ! {roadrunner_fake_data, x, binary:copy(~"a", 5)},
+    Pid ! {roadrunner_fake_data, fake, Part},
+    Pid ! {roadrunner_fake_data, fake, Rest},
+    Pid ! {roadrunner_fake_data, fake, binary:copy(~"a", 5)},
     ?assertMatch(<<"HTTP/1.1 200 ", _/binary>>, expect_sent(Tag)),
     ?assertEqual(none, take_setopts(Tag)),
     ok = post_roundtrip(Tag, Pid, 20000),
     ?assertEqual([{buffer, 65536}], expect_setopts(Tag)),
-    Pid ! {roadrunner_fake_closed, x},
+    Pid ! {roadrunner_fake_closed, fake},
     ok = await_normal_exit(Ref, Pid).
 
 large_head_grows_a_small_listener_buffer_to_its_cap_test() ->
@@ -2453,13 +2453,13 @@ large_head_grows_a_small_listener_buffer_to_its_cap_test() ->
     ),
     [{active, 4}] = expect_setopts(Tag),
     <<Part:20/binary, Rest/binary>> = post_head(20, <<>>),
-    Pid ! {roadrunner_fake_data, x, Part},
+    Pid ! {roadrunner_fake_data, fake, Part},
     ?assertEqual([{buffer, 64}], expect_setopts(Tag)),
-    Pid ! {roadrunner_fake_data, x, Rest},
-    Pid ! {roadrunner_fake_data, x, binary:copy(~"a", 20)},
+    Pid ! {roadrunner_fake_data, fake, Rest},
+    Pid ! {roadrunner_fake_data, fake, binary:copy(~"a", 20)},
     ?assertMatch(<<"HTTP/1.1 200 ", _/binary>>, expect_sent(Tag)),
     ?assertEqual(none, take_setopts(Tag)),
-    Pid ! {roadrunner_fake_closed, x},
+    Pid ! {roadrunner_fake_closed, fake},
     ok = await_normal_exit(Ref, Pid).
 
 split_small_head_keeps_the_socket_buffer_test() ->
@@ -2471,12 +2471,12 @@ split_small_head_keeps_the_socket_buffer_test() ->
     ),
     [{active, 4}] = expect_setopts(Tag),
     <<Part:10/binary, Rest/binary>> = post_head(5, <<>>),
-    Pid ! {roadrunner_fake_data, x, Part},
-    Pid ! {roadrunner_fake_data, x, Rest},
-    Pid ! {roadrunner_fake_data, x, binary:copy(~"a", 5)},
+    Pid ! {roadrunner_fake_data, fake, Part},
+    Pid ! {roadrunner_fake_data, fake, Rest},
+    Pid ! {roadrunner_fake_data, fake, binary:copy(~"a", 5)},
     ?assertMatch(<<"HTTP/1.1 200 ", _/binary>>, expect_sent(Tag)),
     ?assertEqual(none, take_setopts(Tag)),
-    Pid ! {roadrunner_fake_closed, x},
+    Pid ! {roadrunner_fake_closed, fake},
     ok = await_normal_exit(Ref, Pid).
 
 expect_continue_body_grows_before_the_100_test() ->
@@ -2488,7 +2488,7 @@ expect_continue_body_grows_before_the_100_test() ->
     ),
     [{active, 4}] = expect_setopts(Tag),
     Pid !
-        {roadrunner_fake_data, x,
+        {roadrunner_fake_data, fake,
             ~"POST / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 20\r\n\r\n"},
     First =
         receive
@@ -2498,9 +2498,9 @@ expect_continue_body_grows_before_the_100_test() ->
         end,
     ?assertEqual({setopts, [{buffer, 64}]}, First),
     ?assertMatch(<<"HTTP/1.1 100 Continue", _/binary>>, expect_sent(Tag)),
-    Pid ! {roadrunner_fake_data, x, binary:copy(~"a", 20)},
+    Pid ! {roadrunner_fake_data, fake, binary:copy(~"a", 20)},
     ?assertMatch(<<"HTTP/1.1 200 ", _/binary>>, expect_sent(Tag)),
-    Pid ! {roadrunner_fake_closed, x},
+    Pid ! {roadrunner_fake_closed, fake},
     ok = await_normal_exit(Ref, Pid).
 
 mostly_buffered_body_keeps_the_socket_buffer_test() ->
@@ -2511,11 +2511,11 @@ mostly_buffered_body_keeps_the_socket_buffer_test() ->
         Tag, size_opts(#{http1_active => 4, grow_recv_buffer => {8, 64}})
     ),
     [{active, 4}] = expect_setopts(Tag),
-    Pid ! {roadrunner_fake_data, x, post_head(20, binary:copy(~"a", 15))},
-    Pid ! {roadrunner_fake_data, x, binary:copy(~"a", 5)},
+    Pid ! {roadrunner_fake_data, fake, post_head(20, binary:copy(~"a", 15))},
+    Pid ! {roadrunner_fake_data, fake, binary:copy(~"a", 5)},
     ?assertMatch(<<"HTTP/1.1 200 ", _/binary>>, expect_sent(Tag)),
     ?assertEqual(none, take_setopts(Tag)),
-    Pid ! {roadrunner_fake_closed, x},
+    Pid ! {roadrunner_fake_closed, fake},
     ok = await_normal_exit(Ref, Pid).
 
 chunked_body_grows_the_socket_buffer_test() ->
@@ -2526,12 +2526,12 @@ chunked_body_grows_the_socket_buffer_test() ->
     ),
     [{active, 4}] = expect_setopts(Tag),
     Pid !
-        {roadrunner_fake_data, x,
+        {roadrunner_fake_data, fake,
             ~"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"},
-    Pid ! {roadrunner_fake_data, x, ~"3\r\nabc\r\n0\r\n\r\n"},
+    Pid ! {roadrunner_fake_data, fake, ~"3\r\nabc\r\n0\r\n\r\n"},
     ?assertMatch(<<"HTTP/1.1 200 ", _/binary>>, expect_sent(Tag)),
     ?assertEqual([{buffer, 64}], expect_setopts(Tag)),
-    Pid ! {roadrunner_fake_closed, x},
+    Pid ! {roadrunner_fake_closed, fake},
     ok = await_normal_exit(Ref, Pid).
 
 bad_framing_does_not_grow_the_socket_buffer_test() ->
@@ -2542,7 +2542,7 @@ bad_framing_does_not_grow_the_socket_buffer_test() ->
         Tag, size_opts(#{http1_active => 4, grow_recv_buffer => {8, 64}})
     ),
     [{active, 4}] = expect_setopts(Tag),
-    Pid ! {roadrunner_fake_data, x, ~"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: x\r\n\r\n"},
+    Pid ! {roadrunner_fake_data, fake, ~"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: x\r\n\r\n"},
     ?assertMatch(<<"HTTP/1.1 400 ", _/binary>>, expect_sent(Tag)),
     ok = await_normal_exit(Ref, Pid),
     ?assertEqual([], [Opts || Opts <- all_setopts(Tag), lists:keymember(buffer, 1, Opts)]).
@@ -2560,7 +2560,7 @@ manual_bodyless_request_keeps_the_socket_buffer_test() ->
     [{active, 4}] = expect_setopts(Tag),
     ok = request_roundtrip(Tag, Pid),
     ?assertEqual(none, take_setopts(Tag)),
-    Pid ! {roadrunner_fake_closed, x},
+    Pid ! {roadrunner_fake_closed, fake},
     ok = await_normal_exit(Ref, Pid).
 
 no_grow_key_keeps_the_socket_buffer_test() ->
@@ -2572,14 +2572,14 @@ no_grow_key_keeps_the_socket_buffer_test() ->
     [{active, 4}] = expect_setopts(Tag),
     ok = post_roundtrip(Tag, Pid, 100000),
     ?assertEqual(none, take_setopts(Tag)),
-    Pid ! {roadrunner_fake_closed, x},
+    Pid ! {roadrunner_fake_closed, fake},
     ok = await_normal_exit(Ref, Pid).
 
 %% Deliver a POST's head and then its `Len`-byte body as two socket
 %% messages, and wait for its response.
 post_roundtrip(Tag, Pid, Len) ->
-    Pid ! {roadrunner_fake_data, x, post_head(Len, <<>>)},
-    Pid ! {roadrunner_fake_data, x, binary:copy(~"a", Len)},
+    Pid ! {roadrunner_fake_data, fake, post_head(Len, <<>>)},
+    Pid ! {roadrunner_fake_data, fake, binary:copy(~"a", Len)},
     ?assertMatch(<<"HTTP/1.1 200 ", _/binary>>, expect_sent(Tag)),
     ok.
 
@@ -2606,7 +2606,7 @@ start_active_n(Tag, Opts) ->
 %% Deliver one bodyless request as a socket message and wait for its
 %% response.
 request_roundtrip(Tag, Pid) ->
-    Pid ! {roadrunner_fake_data, x, ~"GET / HTTP/1.1\r\nHost: x\r\n\r\n"},
+    Pid ! {roadrunner_fake_data, fake, ~"GET / HTTP/1.1\r\nHost: x\r\n\r\n"},
     ?assertMatch(<<"HTTP/1.1 200 ", _/binary>>, expect_sent(Tag)),
     ok.
 
@@ -2738,7 +2738,7 @@ ws_sink_loop(Logger, Tag, UpgradeBytes, Delivered) ->
         stop ->
             ok;
         {roadrunner_fake_setopts, ConnPid, _Opts} when not Delivered ->
-            ConnPid ! {roadrunner_fake_data, undefined, UpgradeBytes},
+            ConnPid ! {roadrunner_fake_data, fake, UpgradeBytes},
             ws_sink_loop(Logger, Tag, UpgradeBytes, true);
         {roadrunner_fake_recv, ConnPid, _Len, _Timeout} when not Delivered ->
             %% Passive-mode request read (the conn's default path).
@@ -2784,10 +2784,10 @@ active_sink_once_loop(Logger, Tag, Bytes, Delivered) ->
         stop ->
             ok;
         {roadrunner_fake_setopts, ConnPid, _Opts} when not Delivered ->
-            ConnPid ! {roadrunner_fake_data, undefined, Bytes},
+            ConnPid ! {roadrunner_fake_data, fake, Bytes},
             active_sink_once_loop(Logger, Tag, Bytes, true);
         {roadrunner_fake_setopts, ConnPid, _Opts} ->
-            ConnPid ! {roadrunner_fake_closed, undefined},
+            ConnPid ! {roadrunner_fake_closed, fake},
             active_sink_once_loop(Logger, Tag, Bytes, Delivered);
         {roadrunner_fake_recv, ConnPid, _Len, _Timeout} when not Delivered ->
             ConnPid ! {roadrunner_fake_recv_reply, {ok, Bytes}},
@@ -2808,7 +2808,7 @@ active_sink_loop(Logger, Tag, Bytes, Delivered) ->
             ok;
         {roadrunner_fake_setopts, ConnPid, _Opts} when not Delivered ->
             %% Active-mode delivery: simulate one inbound packet.
-            ConnPid ! {roadrunner_fake_data, undefined, Bytes},
+            ConnPid ! {roadrunner_fake_data, fake, Bytes},
             active_sink_loop(Logger, Tag, Bytes, true);
         {roadrunner_fake_setopts, _ConnPid, _Opts} ->
             active_sink_loop(Logger, Tag, Bytes, Delivered);
@@ -2873,7 +2873,7 @@ keepalive_idle_deliver(Logger, Tag, Req, IdleMs, Delivered, ConnPid, Mode) ->
     end.
 
 deliver_req(ConnPid, Req, passive) -> ConnPid ! {roadrunner_fake_recv_reply, {ok, Req}};
-deliver_req(ConnPid, Req, active) -> ConnPid ! {roadrunner_fake_data, undefined, Req}.
+deliver_req(ConnPid, Req, active) -> ConnPid ! {roadrunner_fake_data, fake, Req}.
 
 deliver_close(ConnPid, passive) -> ConnPid ! {roadrunner_fake_recv_reply, {error, closed}};
 deliver_close(_ConnPid, active) -> ok.
@@ -2895,7 +2895,7 @@ scripted_sink_loop(Logger, Tag, Script) ->
         {roadrunner_fake_setopts, ConnPid, _Opts} ->
             case take_active(Script) of
                 {ok, Bytes, Rest} ->
-                    ConnPid ! {roadrunner_fake_data, undefined, Bytes},
+                    ConnPid ! {roadrunner_fake_data, fake, Bytes},
                     scripted_sink_loop(Logger, Tag, Rest);
                 empty ->
                     %% The conn waits for the first byte of a request in
@@ -2939,9 +2939,9 @@ take_passive([]) -> empty.
 
 %% The active-mode message a `gen_tcp:recv` result corresponds to, so one
 %% script drives either recv path.
-as_active_message({ok, Bytes}) -> {roadrunner_fake_data, undefined, Bytes};
-as_active_message({error, closed}) -> {roadrunner_fake_closed, undefined};
-as_active_message({error, Reason}) -> {roadrunner_fake_error, undefined, Reason}.
+as_active_message({ok, Bytes}) -> {roadrunner_fake_data, fake, Bytes};
+as_active_message({error, closed}) -> {roadrunner_fake_closed, fake};
+as_active_message({error, Reason}) -> {roadrunner_fake_error, fake, Reason}.
 
 %% Two-chunk active sink — exercises the `{more, _}` parse branch.
 %% First setopts arms → deliver Chunk1. Second setopts arms → deliver
@@ -2956,7 +2956,7 @@ two_chunk_sink_loop(Logger, Tag, Remaining) ->
         {roadrunner_fake_setopts, ConnPid, _Opts} ->
             case Remaining of
                 [Bytes | Rest] ->
-                    ConnPid ! {roadrunner_fake_data, undefined, Bytes},
+                    ConnPid ! {roadrunner_fake_data, fake, Bytes},
                     two_chunk_sink_loop(Logger, Tag, Rest);
                 [] ->
                     two_chunk_sink_loop(Logger, Tag, [])

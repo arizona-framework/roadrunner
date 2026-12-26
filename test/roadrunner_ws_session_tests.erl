@@ -412,7 +412,7 @@ ws_hibernate_after_parks_idle_session_and_wakes_on_frame_test() ->
     Pid ! socket_ready,
     %% Idle past the window — parked without any handler cooperation.
     ?assert(is_hibernating(Pid, 1000)),
-    Pid ! {roadrunner_fake_data, undefined, frame(text, ~"hi")},
+    Pid ! {roadrunner_fake_data, fake, frame(text, ~"hi")},
     Sent = iolist_to_binary(collect_sends(Tag, 200)),
     ?assertNotEqual(nomatch, binary:match(Sent, ~"hi")),
     %% ...and it parks again after the next idle window.
@@ -2902,7 +2902,7 @@ scripted_events_sink_loop(Logger, Tag, Script) ->
             Logger ! {evt, Tag, {setopts, Opts}},
             case {lists:keymember(active, 1, Opts), Script} of
                 {true, [{recv, Bytes} | Rest]} ->
-                    ConnPid ! {roadrunner_fake_data, self(), Bytes},
+                    ConnPid ! {roadrunner_fake_data, fake, Bytes},
                     scripted_events_sink_loop(Logger, Tag, Rest);
                 _ ->
                     scripted_events_sink_loop(Logger, Tag, Script)
@@ -3184,13 +3184,13 @@ active_sink_loop(Logger, Tag, Script) ->
         {roadrunner_fake_setopts, ConnPid, _Opts} ->
             case Script of
                 [{recv, Bytes} | Rest] ->
-                    ConnPid ! {roadrunner_fake_data, self(), Bytes},
+                    ConnPid ! {roadrunner_fake_data, fake, Bytes},
                     active_sink_loop(Logger, Tag, Rest);
                 [{error, closed} | Rest] ->
-                    ConnPid ! {roadrunner_fake_closed, self()},
+                    ConnPid ! {roadrunner_fake_closed, fake},
                     active_sink_loop(Logger, Tag, Rest);
                 [{error, Reason} | Rest] ->
-                    ConnPid ! {roadrunner_fake_error, self(), Reason},
+                    ConnPid ! {roadrunner_fake_error, fake, Reason},
                     active_sink_loop(Logger, Tag, Rest);
                 [] ->
                     %% No more script — leave the session armed and
@@ -3680,7 +3680,7 @@ passive_rearm_on_a_closed_socket_ends_session_test() ->
     receive
         {'DOWN', SinkRef, process, Sink, _} -> ok
     end,
-    Pid ! {roadrunner_fake_passive, Sink},
+    Pid ! {roadrunner_fake_passive, fake},
     ok = await_normal_down(Ref, Pid).
 
 sys_terminate_ends_session_through_finish_test() ->

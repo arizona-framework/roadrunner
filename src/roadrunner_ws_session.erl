@@ -699,8 +699,8 @@ enter_frame_loop(Data, Hibernate) ->
 %% OTP sys protocol) BEFORE the `Other -> handle_info_msg` catch-all, so a
 %% system message never leaks to the handler's `handle_info/2`. Only a
 %% data message consumes the active-once; sys / cast / info do not, so
-%% those clauses loop without re-arming. `_Sock` is discarded — one socket
-%% per session, captured in `#data.socket` at init.
+%% those clauses loop without re-arming. A message of another socket, one
+%% the handler opened, goes to `handle_info/2` like any other.
 -spec recv_loop(#data{}) -> finished.
 recv_loop(
     #data{
@@ -708,6 +708,7 @@ recv_loop(
     } = Data
 ) ->
     {DataTag, ClosedTag, ErrorTag} = roadrunner_transport:messages(Socket),
+    Sock = roadrunner_transport:message_socket(Socket),
     PassiveTag = roadrunner_transport:passive_message(Socket),
     receive
         {system, From, Req} ->
@@ -717,13 +718,13 @@ recv_loop(
             recv_loop(Data);
         {'$gen_cast', _Request} ->
             recv_loop(Data);
-        {DataTag, _Sock, Bytes} ->
+        {DataTag, Sock, Bytes} ->
             process_input(Data, Bytes);
-        {ClosedTag, _Sock} ->
+        {ClosedTag, Sock} ->
             exit_clean({error, closed}, Data);
-        {ErrorTag, _Sock, Reason} ->
+        {ErrorTag, Sock, Reason} ->
             exit_clean({error, Reason}, Data);
-        {PassiveTag, _Sock} ->
+        {PassiveTag, Sock} ->
             %% The session used up its `{active, N}` reads (`arm_active/1`).
             case arm_active(Data) of
                 #data{} = Armed -> recv_loop(Armed);

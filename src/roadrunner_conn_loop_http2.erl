@@ -572,12 +572,13 @@ handshake_recv(
     Cont
 ) ->
     _ = roadrunner_transport:setopts(Sock, [{active, once}]),
+    MSock = roadrunner_transport:message_socket(Sock),
     receive
-        {MData, _, Bytes} ->
+        {MData, MSock, Bytes} ->
             Cont(State#loop{buffer = roadrunner_bin:append(Buf, Bytes)});
-        {MClosed, _} ->
+        {MClosed, MSock} ->
             exit_clean(State, peer_closed);
-        {MError, _, Reason} ->
+        {MError, MSock, Reason} ->
             exit_clean(State, {transport, Reason})
     after State#loop.handshake_timeout ->
         exit_clean(State, request_timeout)
@@ -623,6 +624,7 @@ arm_and_recv(#loop{socket = Sock, active = N} = State) ->
 -spec recv_more(#loop{}) -> no_return().
 recv_more(
     #loop{
+        socket = Socket,
         msg_data = MData,
         msg_closed = MClosed,
         msg_error = MError,
@@ -630,14 +632,15 @@ recv_more(
         buffer = Buf
     } = State
 ) ->
+    MSock = roadrunner_transport:message_socket(Socket),
     receive
-        {MData, _, Bytes} ->
+        {MData, MSock, Bytes} ->
             frame_loop(State#loop{buffer = roadrunner_bin:append(Buf, Bytes)});
-        {MPassive, _} ->
+        {MPassive, MSock} ->
             arm_and_recv(State#loop{armed = false});
-        {MClosed, _} ->
+        {MClosed, MSock} ->
             exit_clean(State, peer_closed);
-        {MError, _, Reason} ->
+        {MError, MSock, Reason} ->
             _ = send_goaway(State, protocol_error),
             exit_clean(State, {transport, Reason});
         {h2_send_headers, From, Ref, StreamId, Status, Headers, EndStream} ->

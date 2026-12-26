@@ -2037,7 +2037,7 @@ handshake_closed_during_partial_preface() ->
     _ = expect_send(),
     Half = binary:part(?PREFACE, 0, 12),
     serve_recv(ConnPid, Half),
-    ConnPid ! {roadrunner_fake_closed, {fake, self()}},
+    ConnPid ! {roadrunner_fake_closed, fake},
     expect_close(),
     receive
         {'DOWN', Ref, process, Pid, normal} -> ok
@@ -2051,7 +2051,7 @@ handshake_error_during_partial_preface() ->
     _ = expect_send(),
     Half = binary:part(?PREFACE, 0, 12),
     serve_recv(ConnPid, Half),
-    ConnPid ! {roadrunner_fake_error, {fake, self()}, eaddrnotavail},
+    ConnPid ! {roadrunner_fake_error, fake, eaddrnotavail},
     expect_close(),
     receive
         {'DOWN', Ref, process, Pid, normal} -> ok
@@ -2206,7 +2206,7 @@ post_request(ConnPid, StreamId, Chunks) ->
         )
      || {I, Chunk} <- lists:enumerate(Chunks)
     ],
-    ConnPid ! {roadrunner_fake_data, {fake, self()}, iolist_to_binary([Headers | Data])},
+    ConnPid ! {roadrunner_fake_data, fake, iolist_to_binary([Headers | Data])},
     _ = expect_send(),
     _ = drain_send(50),
     ok.
@@ -2230,7 +2230,7 @@ active_n_rearms_only_on_passive() ->
     %% The second ack went out after the loop had passed the first
     %% read's re-arm point, so a re-arm would already be here.
     ?assertEqual(none, take_setopts(ConnPid)),
-    ConnPid ! {roadrunner_fake_passive, {fake, self()}},
+    ConnPid ! {roadrunner_fake_passive, fake},
     ?assertEqual([{active, 16}], expect_setopts(ConnPid)),
     cleanup(Pid, Ref).
 
@@ -5033,7 +5033,7 @@ runtime_transport_error_triggers_goaway() ->
     %% Drain the setopts (active-once arm) before delivering the
     %% error so the conn is parked in `recv_more/1`.
     timer:sleep(20),
-    ConnPid ! {roadrunner_fake_error, {fake, self()}, etimedout},
+    ConnPid ! {roadrunner_fake_error, fake, etimedout},
     Goaway = expect_send(),
     ?assertMatch(<<0, 0, 8, 7, _/binary>>, Goaway),
     expect_close(),
@@ -5054,7 +5054,7 @@ idle_timeout_emits_goaway() ->
     serve_recv(ConnPid, ?PREFACE),
     serve_recv(ConnPid, ?EMPTY_SETTINGS_FRAME),
     _ = expect_send(),
-    ConnPid ! {roadrunner_fake_closed, {fake, self()}},
+    ConnPid ! {roadrunner_fake_closed, fake},
     expect_close(),
     receive
         {'DOWN', Ref, process, Pid, normal} -> ok
@@ -5156,7 +5156,7 @@ serve_recv(ConnPid, Data) ->
     %% we don't care about it here but draining keeps the mailbox
     %% from filling up across long tests.
     drain_setopts(),
-    ConnPid ! {roadrunner_fake_data, {fake, self()}, iolist_to_binary([Data])},
+    ConnPid ! {roadrunner_fake_data, fake, iolist_to_binary([Data])},
     ok.
 
 expect_setopts(ConnPid) ->
@@ -5182,7 +5182,7 @@ take_setopts(ConnPid) ->
 %% wait for its ACK, so a test can watch the arms around a read.
 ping_roundtrip(ConnPid, N) ->
     Ping = iolist_to_binary(roadrunner_http2_frame:encode({ping, 0, <<N:64>>})),
-    ConnPid ! {roadrunner_fake_data, {fake, self()}, Ping},
+    ConnPid ! {roadrunner_fake_data, fake, Ping},
     ?assertMatch(<<_:24, 6, 1, 0:32, N:64>>, expect_send()),
     ok.
 
