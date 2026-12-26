@@ -39,6 +39,11 @@
 %% stapling is intentionally absent — `ssl` does not support
 %% server-side stapling at the time of writing.
 
+%% The most one send carries when sends are sliced (`send_slices/2`), and
+%% where it is kept that they are (`slice_sends/1`).
+-define(SEND_SLICE, 262144).
+-define(SLICE_KEY, {?MODULE, slice_sends}).
+
 -export([
     listen/2,
     listen_tls/2,
@@ -48,6 +53,7 @@
     controlling_process/2,
     recv/3,
     send/2,
+    slice_sends/1,
     close/1,
     refuse/1,
     shutdown/2,
@@ -220,15 +226,97 @@ Send bytes on the socket.
 For `{fake, Pid}`: forwards `{roadrunner_fake_send, ConnPid, IoData}` to
 `Pid` and returns `ok`. `IoData` is left unflattened so tests can see
 what the caller actually constructed.
+
+Where the emulator enforces the listener's `send_timeout`, data larger than
+256 KB goes out in slices of that size (`slice_sends/1`).
 """.
 -spec send(socket(), iodata()) -> ok | {error, term()}.
-send({gen_tcp, S}, Data) ->
-    gen_tcp:send(S, Data);
-send({ssl, S}, Data) ->
-    ssl:send(S, Data);
 send({fake, Pid}, Data) ->
     Pid ! {roadrunner_fake_send, self(), Data},
-    ok.
+    ok;
+send(Socket, Data) ->
+    case persistent_term:get(?SLICE_KEY, false) andalso iolist_size(Data) > ?SEND_SLICE of
+        true -> send_slices(Socket, Data);
+        false -> send_whole(Socket, Data)
+    end.
+
+-doc """
+Turn on sliced sends (`send/2`) when `ListenOpts`, the options a
+listener opens its listen socket with (the user's `tls` ones among them),
+carry the emulator's own `send_timeout`. The listener sets it off Linux,
+on a Linux kernel whose `TCP_USER_TIMEOUT` does not close a client that
+stops reading, and for a Unix domain socket, which has no such option
+(`roadrunner_listener:send_opts/2`). Only that timeout
+needs slices: the kernel's `TCP_USER_TIMEOUT` starts its wait over
+whenever the client takes more, however large the write. Once on, it
+stays on for every connection of the node. A `persistent_term` update is
+a global GC, so it is written once.
+""".
+-spec slice_sends([term()]) -> ok.
+slice_sends(ListenOpts) ->
+    case {lists:keymember(send_timeout, 1, ListenOpts), persistent_term:get(?SLICE_KEY, false)} of
+        {true, false} -> persistent_term:put(?SLICE_KEY, true);
+        {_Emulator, _Slice} -> ok
+    end.
+
+-spec send_whole(socket(), iodata()) -> ok | {error, term()}.
+send_whole({gen_tcp, S}, Data) ->
+    tcp_send(S, Data);
+send_whole({ssl, S}, Data) ->
+    ssl:send(S, Data).
+
+%% A send that waited `send_timeout` for its client has closed the socket.
+%% Erlang's `inet` backend tells the owner of a socket in active mode so with
+%% a `tcp_closed` message, its `socket` one tells nobody. Callers that ignore
+%% the result of a send wait for that message, so the process that sends gets
+%% it from here: the connection itself, unless a handler gave its send
+%% function to another process.
+-spec tcp_send(gen_tcp:socket(), iodata()) -> ok | {error, term()}.
+tcp_send(S, Data) ->
+    case gen_tcp:send(S, Data) of
+        {error, timeout} = Timeout when not is_port(S) ->
+            self() ! {tcp_closed, S},
+            Timeout;
+        Result ->
+            Result
+    end.
+
+%% Send `Data` a slice at a time. The emulator queues a whole write and
+%% arms `send_timeout` when a later send finds that queue full, disarming
+%% it only once the queue has nearly drained, whatever the client read
+%% meanwhile. A slow client still reading one large write would be closed
+%% as if it read nothing; with slices, each wait lasts until one slice is
+%% read. The slices are sub-binaries and list cells, so nothing is copied.
+-spec send_slices(socket(), iodata()) -> ok | {error, term()}.
+send_slices(Socket, Data) ->
+    {Slice, Rest, Left} = take(Data, ?SEND_SLICE),
+    case {send_whole(Socket, Slice), Left} of
+        {ok, 0} -> send_slices(Socket, Rest);
+        {Result, _Left} -> Result
+    end.
+
+%% Split `Data` after `N` bytes: the bytes taken, the rest, and how many
+%% of the `N` were left over (0 when `Data` had `N` or more).
+-spec take(iodata() | byte(), pos_integer()) -> {iodata() | byte(), iodata(), non_neg_integer()}.
+take(Bin, N) when is_binary(Bin) ->
+    case Bin of
+        <<Taken:N/binary, Rest/binary>> -> {Taken, Rest, 0};
+        _ -> {Bin, [], N - byte_size(Bin)}
+    end;
+take(Byte, N) when is_integer(Byte) ->
+    {Byte, [], N - 1};
+take([], N) ->
+    {[], [], N};
+take([Head | Tail], N) ->
+    case take(Head, N) of
+        {Taken, Rest, 0} ->
+            %% Wrapped, so a byte taken here never ends up as the tail of
+            %% the list cell above.
+            {[Taken], [Rest | Tail], 0};
+        {Taken, _Rest, Left} ->
+            {TakenTail, RestTail, LeftTail} = take(Tail, Left),
+            {[Taken | TakenTail], RestTail, LeftTail}
+    end.
 
 -doc """
 Close the socket.

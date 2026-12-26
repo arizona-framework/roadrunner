@@ -25,6 +25,8 @@ All duration and interval values in `opts()` are in milliseconds —
 
 -behaviour(gen_server).
 
+%% Exported for its tests.
+-export([send_opts/2]).
 -export([
     start_link/2,
     stop/1,
@@ -53,6 +55,15 @@ All duration and interval values in `opts()` are in milliseconds —
 %% covers slow real clients.
 -define(DEFAULT_TLS_HANDSHAKE_TIMEOUT, 5000).
 -define(DEFAULT_KEEP_ALIVE_TIMEOUT, 60000).
+%% How long a send may wait for a client that takes nothing: the default
+%% `keep_alive_timeout`, what a quiet client gets between requests.
+-define(DEFAULT_SEND_TIMEOUT, 60000).
+%% The longest `send_timeout`: the kernel's option is a 32-bit number.
+-define(MAX_SEND_TIMEOUT, 16#7FFFFFFF).
+-ifdef(COMMON_TEST).
+%% A test's stand-in for the system a listener runs on (listen_os/0).
+-define(LISTEN_OS_KEY, {?MODULE, listen_os}).
+-endif.
 %% A conn killed outright (`exit(Pid, kill)`, a `max_heap_size` kill) skips
 %% its exit path and leaks a slot and a drain-registry row for the life of
 %% the listener; only the reaper gives them back, so it runs by default.
@@ -339,6 +350,19 @@ Optional middleware and timing knobs (durations in milliseconds):
 - `graceful_drain` — opt out of the per-conn drain registry
   (`true` default; `false` trades drain notification for a little
   less per-conn work on short-lived workloads).
+- `send_timeout` — how long, in milliseconds, a write may wait for a
+  client that takes none of it before the connection closes, or
+  `infinity` for no limit. Default `60000` (60 s). It covers every TCP
+  connection, plain or TLS, and every protocol on it: a response, a file,
+  a streamed chunk, a WebSocket frame. On Linux the kernel enforces it
+  (`TCP_USER_TIMEOUT`): the wait starts over whenever the client takes
+  more, so a client that reads a large response slowly but steadily is
+  not closed. On other systems, on Linux before 5.11 (5.10.11 and 5.4.93
+  in those series) and on a Unix domain socket the emulator enforces it
+  on each write, which goes out in slices of at most 256 KB, so there a
+  client is closed when it takes less than about 256 KB in that time;
+  the emulator does not cover a file sent with `sendfile` (a static file
+  on plain TCP).
 - `proxy_protocol` — `true` reads and strips the PROXY protocol header
   (HAProxy v1 / v2) an L4 balancer prepends, so `roadrunner_req:peer/1`
   is the real client. On TLS listeners the header is read before the
@@ -463,6 +487,7 @@ ops-tuning rationale.
     request_timeout => non_neg_integer(),
     tls_handshake_timeout => pos_integer(),
     keep_alive_timeout => non_neg_integer(),
+    send_timeout => pos_integer() | infinity,
     num_acceptors => pos_integer(),
     max_keep_alive_requests => pos_integer(),
     max_clients => pos_integer(),
@@ -475,7 +500,7 @@ ops-tuning rationale.
     %% Local interface to bind. Unset means all interfaces
     %% (`0.0.0.0` / `::`). Set to `{127,0,0,1}` to restrict the
     %% listener to loopback.
-    ip => inet:ip_address(),
+    ip => inet:ip_address() | inet:local_address(),
     recv_buffer => pos_integer(),
     idle_recv_buffer => pos_integer(),
     min_bytes_per_second => non_neg_integer(),
@@ -1554,7 +1579,9 @@ open_listen_socket(Port, #{tls := _, proxy_protocol := true} = Opts, _Protocols)
     %% before the ClientHello, so the listen socket is plain TCP and the conn
     %% reads the header off the raw stream, then upgrades the socket with the
     %% `tls_upgrade` options carried in proto_opts (`maybe_tls_upgrade/3`).
-    roadrunner_transport:listen(Port, base_listen_opts(Opts, validate_recv_buffer(Opts)));
+    roadrunner_transport:listen(
+        Port, slice_sends(base_listen_opts(Opts, validate_recv_buffer(Opts)))
+    );
 open_listen_socket(Port, #{tls := UserTlsOpts} = Opts, Protocols) ->
     %% TLS path — caller supplies cert/key. ALPN is derived from the
     %% normalized `protocols` list (`http2` → `~"h2"`, `http1` →
@@ -1565,7 +1592,7 @@ open_listen_socket(Port, #{tls := UserTlsOpts} = Opts, Protocols) ->
     %% top so accepted sockets behave like the plain-TCP variant.
     TlsOpts = roadrunner_transport:build_tls_opts(Protocols, UserTlsOpts),
     roadrunner_transport:listen_tls(
-        Port, TlsOpts ++ base_listen_opts(Opts, validate_recv_buffer(Opts))
+        Port, slice_sends(TlsOpts ++ base_listen_opts(Opts, validate_recv_buffer(Opts)))
     );
 open_listen_socket(Port, Opts, _Protocols) ->
     %% Plain TCP. The legacy `inet_drv` backend (gen_tcp default) has
@@ -1579,7 +1606,11 @@ open_listen_socket(Port, Opts, _Protocols) ->
     %%
     %% A plain-TCP socket starts at `idle_recv_buffer` and its connection
     %% grows it to `recv_buffer` for a large request body (`maybe_grow/1`).
-    roadrunner_transport:listen(Port, base_listen_opts(Opts, idle_recv_buffer(Opts))).
+    roadrunner_transport:listen(
+        Port, slice_sends(base_listen_opts(Opts, idle_recv_buffer(Opts)))
+    ).
+
+-type listen_os() :: {{atom(), atom()}, tuple() | string()}.
 
 -spec base_listen_opts(opts(), pos_integer()) -> [gen_tcp:listen_option()].
 base_listen_opts(Opts, Buffer) ->
@@ -1639,6 +1670,7 @@ base_listen_opts(Opts, Buffer) ->
         {nodelay, true},
         {backlog, maps:get(socket_backlog, Opts, ?DEFAULT_SOCKET_BACKLOG)},
         {buffer, Buffer}
+        | send_opts(Opts, listen_os())
     ],
     %% Prepend `{ip, IP}` only when the caller set it, so the default
     %% list (and the default all-interfaces bind) is unchanged. Both
@@ -1649,6 +1681,60 @@ base_listen_opts(Opts, Buffer) ->
         #{ip := IP} -> [{ip, IP} | Base];
         #{} -> Base
     end.
+
+%% The socket options that enforce `send_timeout`, which accepted sockets
+%% inherit. Linux's `TCP_USER_TIMEOUT` (option 18 at the TCP level, 6) where
+%% it does: before 5.11, 5.10.11 and 5.4.93 it does not close a client that
+%% acknowledges data while it reads none (kernel commit 9d9b1ee0b2d1), so a
+%% Linux not known to have the fix gets the emulator's timeout as well. The
+%% emulator's alone elsewhere, and on a Unix domain socket, which has no TCP
+%% options.
+-doc false.
+-spec send_opts(opts(), listen_os()) -> [gen_tcp:option()].
+send_opts(Opts, Os) ->
+    case send_timeout(Opts) of
+        infinity ->
+            [];
+        Timeout ->
+            Kernel = {raw, 6, 18, <<Timeout:32/native>>},
+            Emulator = [{send_timeout, Timeout}, {send_timeout_close, true}],
+            case send_timeout_by(Opts, Os) of
+                kernel -> [Kernel];
+                both -> [Kernel | Emulator];
+                emulator -> Emulator
+            end
+    end.
+
+-spec send_timeout_by(opts(), listen_os()) -> kernel | both | emulator.
+send_timeout_by(#{ip := {local, _}}, _Os) -> emulator;
+send_timeout_by(_Opts, {{unix, linux}, V}) when is_tuple(V), V >= {5, 11, 0} -> kernel;
+send_timeout_by(_Opts, {{unix, linux}, {5, 10, Release}}) when Release >= 11 -> kernel;
+send_timeout_by(_Opts, {{unix, linux}, {5, 4, Release}}) when Release >= 93 -> kernel;
+send_timeout_by(_Opts, {{unix, linux}, _V}) -> both;
+send_timeout_by(_Opts, _Os) -> emulator.
+
+-spec send_timeout(opts()) -> pos_integer() | infinity.
+send_timeout(Opts) ->
+    case maps:get(send_timeout, Opts, ?DEFAULT_SEND_TIMEOUT) of
+        infinity -> infinity;
+        Ms when is_integer(Ms), Ms >= 1, Ms =< ?MAX_SEND_TIMEOUT -> Ms;
+        Other -> error({invalid_listener_opt, send_timeout, Other})
+    end.
+
+%% The system the listener runs on.
+-spec listen_os() -> listen_os().
+-ifdef(COMMON_TEST).
+listen_os() -> persistent_term:get(?LISTEN_OS_KEY, {os:type(), os:version()}).
+-else.
+listen_os() -> {os:type(), os:version()}.
+-endif.
+
+%% Turn on sliced sends when a listener's sockets use the emulator's
+%% `send_timeout` (`roadrunner_transport:slice_sends/1`).
+-spec slice_sends([Opt]) -> [Opt].
+slice_sends(ListenOpts) ->
+    ok = roadrunner_transport:slice_sends(ListenOpts),
+    ListenOpts.
 
 %% One acceptor per online scheduler, at most ?MAX_DEFAULT_NUM_ACCEPTORS.
 %% Every acceptor waits on the one listen socket, so acceptors beyond the
