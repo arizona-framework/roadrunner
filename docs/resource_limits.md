@@ -544,7 +544,7 @@ the table.
 | Limit | Default | Configurable | Purpose |
 |---|---|---|---|
 | `socket_backlog` | 1024 | yes | TCP listen backlog (kernel SYN/accept queue depth) of each listen socket |
-| `num_listen_sockets` | `auto`: one per acceptor on Linux (on FreeBSD with `reuseport`), one on a TLS listener without `proxy_protocol` and elsewhere | yes | how many listen sockets share the TCP port, so new connections do not queue on one; see [Listen sockets](#listen-sockets) |
+| `num_listen_sockets` | `auto`: one for every six schedulers on Linux (on FreeBSD with `reuseport`), at most one per acceptor; one on a TLS listener without `proxy_protocol` and elsewhere | yes | how many listen sockets share the TCP port, so new connections do not queue on one; see [Listen sockets](#listen-sockets) |
 | `accept_priority` | `high` | yes | how quickly new connections leave the kernel queue under load (TCP only); see [Accepting connections](#accepting-connections) |
 | `recv_buffer` | 64 KB | yes | the most one read takes: every read on TLS, a plain-TCP connection once a large request body comes in, a large WebSocket frame |
 | `idle_recv_buffer` | 4 KB | yes | the read buffer a plain-TCP connection starts with, and what it holds while it waits for the next request or message |
@@ -907,13 +907,28 @@ Elsewhere, and for a Unix domain socket, a listener binds one socket
 whatever the setting. On FreeBSD it also needs `reuseport => true` (see
 below).
 
-The default, `auto`, binds one socket per acceptor (`num_acceptors`),
-except on a TLS listener without `proxy_protocol`, which binds one. OTP
+The default, `auto`, binds one socket for every six schedulers online, at
+least one and at most one per acceptor (`num_acceptors`, 10 by default):
+1 on 4 cores, 2 on 12, 4 on 24, 10 on 64. In a flood of new connections
+the acceptors of each socket can keep a scheduler busy, and clients that
+are already connected need the others.
+
+- Set a higher number when clients wait to be accepted (`waiting_clients`
+  in `roadrunner_listener:info/1`) while the server has CPU to spare. It
+  takes in more connections a second, but in a flood the clients already
+  connected wait longer
+- Set `1` when those clients matter most, or to save CPU on a quiet
+  server. With several sockets a nearly idle server uses more CPU for each
+  request, because more schedulers wake up and each looks for more work
+  before it sleeps. The emulator flags `+sbwt none +sbwtdcpu none +sbwtdio
+  none` turn that search off
+
+A TLS listener without `proxy_protocol` binds one socket under `auto`. OTP
 keeps the TLS session cache and the TLS 1.3 ticket keys of a TLS
 listener per listen socket, so with several sockets a returning client
 mostly reaches another socket and makes a full handshake instead of
 resuming its session. A TLS listener behind the PROXY protocol
-(`proxy_protocol => true`) keeps one socket per acceptor: its sockets
+(`proxy_protocol => true`) follows the general rule: its sockets
 are plain TCP until each connection starts TLS, so they do not split
 the session cache. Set a count on a TLS listener only when session
 resumption does not matter, or with TLS 1.3 stateless tickets that
@@ -925,10 +940,9 @@ Every socket gets at least one acceptor, so a `num_listen_sockets`
 above `num_acceptors` raises the acceptor count to it. A connection the
 kernel puts in one socket's queue waits for that socket's acceptors,
 even when another socket's are free. They run at high priority
-(`accept_priority`), so each queue is taken from promptly. With `auto`
-each socket has one acceptor, so an acceptor whose scheduler is stuck
-(in a long NIF, say) can delay the new connections that land on its
-socket.
+(`accept_priority`), so each queue is taken from promptly. Where each
+socket has only one acceptor, one whose scheduler is stuck (in a long
+NIF, say) can delay the new connections that land on its socket.
 
 `socket_backlog` applies to each socket, so the kernel holds up to
 `num_listen_sockets` times `socket_backlog` connections waiting. Lower

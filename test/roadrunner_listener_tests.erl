@@ -132,10 +132,10 @@ listener_checked_sharing_test() ->
     ?assertEqual({none, 1}, roadrunner_listener:checked_sharing(none, 1, true)).
 
 listener_num_listen_sockets_test() ->
-    %% `auto` gives every acceptor a socket where the port can be shared,
-    %% except a TLS listener without a PROXY header first; a count is taken
-    %% as given there. One where the port cannot be shared, and for a Unix
-    %% domain socket, whatever the setting.
+    %% `auto`, 4 here, where the port can be shared, except on a TLS listener
+    %% without a PROXY header first; a count is taken as given there. One
+    %% where the port cannot be shared, and for a Unix domain socket, whatever
+    %% the setting.
     Shared = {reuseport, true},
     Tls = roadrunner_test_certs:server_opts(),
     Count = fun(Opts, Sharing) -> roadrunner_listener:num_listen_sockets(Opts, Sharing, 4) end,
@@ -147,6 +147,19 @@ listener_num_listen_sockets_test() ->
     ?assertEqual(4, Count(#{tls => Tls, proxy_protocol => true}, Shared)),
     ?assertEqual(1, Count(#{num_listen_sockets => 8}, none)),
     ?assertEqual(1, Count(#{ip => {local, ~"/tmp/rr.sock"}, num_listen_sockets => 8}, Shared)).
+
+listener_auto_listen_sockets_test() ->
+    %% One for every six schedulers, and never more than there are acceptors
+    %% (10 by default, or one per scheduler on a small machine).
+    ?assertEqual(
+        [1, 1, 1, 2, 4, 10, 10],
+        [
+            roadrunner_listener:auto_listen_sockets(min(10, Schedulers), Schedulers)
+         || Schedulers <- [1, 4, 11, 12, 24, 64, 128]
+        ]
+    ),
+    ?assertEqual(1, roadrunner_listener:auto_listen_sockets(1, 64)),
+    ?assertEqual(21, roadrunner_listener:auto_listen_sockets(100, 128)).
 
 listener_honors_socket_backlog_opt_test() ->
     %% A custom `socket_backlog` must flow into `gen_tcp:listen` (the
