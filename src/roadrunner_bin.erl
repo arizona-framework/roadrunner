@@ -9,10 +9,28 @@
 %% on bytes, with no protocol semantics. Don't put non-binary helpers
 %% here — give them their own module.
 
--export([append/2, ascii_lowercase/1, digits_to_integer/1, trim_ows/1, trim_trailing_ows/1]).
+-export([
+    append/2,
+    ascii_lowercase/1,
+    digits_to_integer/1,
+    own/2,
+    trim_ows/1,
+    trim_trailing_ows/1
+]).
 
 -include("roadrunner_swar.hrl").
 -include("roadrunner_length.hrl").
+
+-doc """
+`Bin`, copied when the binary it is a view of is more than `Times` its size:
+a view that is held keeps all of that binary alive.
+""".
+-spec own(binary(), pos_integer()) -> binary().
+own(Bin, Times) ->
+    case binary:referenced_byte_size(Bin) > Times * byte_size(Bin) of
+        true -> binary:copy(Bin);
+        false -> Bin
+    end.
 
 -doc """
 Fast ASCII-only lowercase. Bytes in `[A-Z]` are mapped to `[a-z]`;

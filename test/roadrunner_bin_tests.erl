@@ -117,6 +117,20 @@ digits_to_integer_test() ->
         ]
     ].
 
+own_copies_a_small_view_test() ->
+    %% A view keeps the binary it is a part of; one smaller than the most it
+    %% may be of it is copied, and then keeps its own bytes alone.
+    Whole = binary:copy(~"x", 1000),
+    [
+        begin
+            View = binary:part(Whole, 0, Size),
+            Owned = roadrunner_bin:own(View, 4),
+            ?assertEqual(View, Owned),
+            ?assertEqual(Kept, binary:referenced_byte_size(Owned))
+        end
+     || {Size, Kept} <- [{100, 100}, {249, 249}, {250, 1000}, {1000, 1000}, {0, 0}]
+    ].
+
 append_to_empty_buffer_returns_bytes_test() ->
     Bytes = ~"GET / HTTP/1.1\r\n",
     ?assert(erts_debug:same(Bytes, roadrunner_bin:append(<<>>, Bytes))).

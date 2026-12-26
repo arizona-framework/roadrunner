@@ -506,46 +506,56 @@ static_name(Index) ->
 
 -doc """
 Apply the instructions in a chunk of the peer's encoder stream (RFC 9204
-§4.3) to the dynamic table. Returns the table and the bytes of a last
-instruction not fully received yet, for the caller to put in front of the
-stream's next chunk. A capacity over the advertised maximum (§4.3.1), an
-entry larger than the capacity (§3.2.2), a reference to a static or dynamic
-entry that does not exist (§3.1, §2.2.3), an integer past 62 bits, or a
-partial instruction already longer than any valid one could be is an
-error, which the caller maps to QPACK_ENCODER_STREAM_ERROR.
+§4.3) to the dynamic table. Returns the table, the bytes of a last
+instruction not fully received yet (`<<>>` for none), and how many more have
+to come, at least, before there is more to apply: the caller puts the pending
+ones in front of the stream's next bytes, and calls again only once that many
+are in. A capacity over the advertised maximum (§4.3.1), an entry larger than
+the capacity (§3.2.2), a reference to a static or dynamic entry that does not
+exist (§3.1, §2.2.3), an integer past 62 bits, or a partial instruction longer
+than any valid one could be is an error, which the caller maps to
+QPACK_ENCODER_STREAM_ERROR.
 """.
 -spec encoder_instructions(binary(), roadrunner_qpack_table:t()) ->
-    {ok, roadrunner_qpack_table:t(), binary()} | {error, instruction_error()}.
+    {ok, roadrunner_qpack_table:t(), Pending :: binary(), Missing :: pos_integer()}
+    | {error, instruction_error()}.
 encoder_instructions(Data, Table) ->
     case encoder_instruction(Data, Table) of
         {ok, Table1, Rest} -> encoder_instructions(Rest, Table1);
-        more -> pending_instruction(Data, Table);
+        {more, Missing} -> pending_instruction(Data, Missing, Table);
         {error, _} = Error -> Error
     end.
 
 %% A partial instruction waits for the rest of its bytes, but only up to the
 %% size a valid one can reach: its entry fits the capacity, a Huffman-coded
 %% string is at most 30/8 of its decoded length (RFC 7541 Appendix B codes
-%% are 5 to 30 bits), and its integers take a few bytes more. So a peer
-%% cannot make the connection buffer an instruction without bound.
--spec pending_instruction(binary(), roadrunner_qpack_table:t()) ->
-    {ok, roadrunner_qpack_table:t(), binary()} | {error, instruction_error()}.
-pending_instruction(Data, Table) ->
-    case byte_size(Data) > 4 * roadrunner_qpack_table:capacity(Table) + 64 of
+%% are 5 to 30 bits), and its integers take a few bytes more. A longer one is
+%% refused from the lengths in it, so a peer cannot make the connection
+%% buffer an instruction without bound.
+-spec pending_instruction(binary(), pos_integer(), roadrunner_qpack_table:t()) ->
+    {ok, roadrunner_qpack_table:t(), binary(), pos_integer()} | {error, instruction_error()}.
+pending_instruction(Data, Missing, Table) ->
+    case byte_size(Data) + Missing > 4 * roadrunner_qpack_table:capacity(Table) + 64 of
         true -> {error, {qpack, instruction_too_large}};
-        false -> {ok, Table, Data}
+        false -> {ok, Table, Data, Missing}
     end.
 
-%% One encoder instruction, `more` when its bytes have not all arrived.
+%% One encoder instruction, or how many bytes it still misses, at least. Its
+%% strings are decoded once all of it is in: a Huffman-coded one takes far
+%% longer to decode than to skip, so decoding a name again with each piece of
+%% its value would cost much more than the pieces.
 -spec encoder_instruction(binary(), roadrunner_qpack_table:t()) ->
-    {ok, roadrunner_qpack_table:t(), binary()} | more | {error, instruction_error()}.
+    {ok, roadrunner_qpack_table:t(), binary()}
+    | {more, pos_integer()}
+    | {error, instruction_error()}.
 encoder_instruction(<<1:1, T:1, Index:6, Rest/binary>>, Table) ->
     %% 1Txxxxxx: Insert with Name Reference (§4.3.2), the name from the
     %% static table (T = 1) or the dynamic one by relative index (T = 0).
     maybe
         {ok, NameIndex, AfterIndex} ?= stream_integer(Index, 16#3F, Rest),
         {ok, Name} ?= insert_name(T, NameIndex, Table),
-        {ok, Value, AfterValue} ?= stream_string(AfterIndex),
+        {ok, ValueH, CodedValue, AfterValue} ?= stream_string(AfterIndex),
+        {ok, Value} ?= string_value(ValueH, CodedValue),
         insert_entry(Name, Value, Table, AfterValue)
     end;
 encoder_instruction(<<2#01:2, H:1, Len:5, Rest/binary>>, Table) ->
@@ -553,8 +563,10 @@ encoder_instruction(<<2#01:2, H:1, Len:5, Rest/binary>>, Table) ->
     %% string then the value string.
     maybe
         {ok, NameLen, AfterLen} ?= stream_integer(Len, 16#1F, Rest),
-        {ok, Name, AfterName} ?= stream_take(H, NameLen, AfterLen),
-        {ok, Value, AfterValue} ?= stream_string(AfterName),
+        {ok, CodedName, AfterName} ?= stream_take(NameLen, AfterLen),
+        {ok, ValueH, CodedValue, AfterValue} ?= stream_string(AfterName),
+        {ok, Name} ?= string_value(H, CodedName),
+        {ok, Value} ?= string_value(ValueH, CodedValue),
         insert_entry(Name, Value, Table, AfterValue)
     end;
 encoder_instruction(<<2#001:3, Prefix:5, Rest/binary>>, Table) ->
@@ -572,7 +584,7 @@ encoder_instruction(<<2#000:3, Index:5, Rest/binary>>, Table) ->
         {ok, Table1, After}
     end;
 encoder_instruction(<<>>, _Table) ->
-    more.
+    {more, 1}.
 
 %% The name an Insert with Name Reference takes: a static entry's (T = 1)
 %% or, by relative index, a dynamic entry's (T = 0), where 0 is the newest
@@ -617,47 +629,45 @@ table_result({ok, _} = Ok) -> Ok;
 table_result({error, Reason}) -> {error, {qpack, Reason}}.
 
 %% A prefixed integer (§4.1.1) on the encoder stream, which may end in the
-%% middle of one: `more` while its continuation bytes are still coming.
-%% Past 62 bits (nine continuation bytes) it is an error.
+%% middle of one: one more byte then, at least, as each says whether another
+%% follows. Past 62 bits (nine continuation bytes) it is an error.
 -spec stream_integer(non_neg_integer(), pos_integer(), binary()) ->
-    {ok, non_neg_integer(), binary()} | more | {error, instruction_error()}.
+    {ok, non_neg_integer(), binary()} | {more, 1} | {error, instruction_error()}.
 stream_integer(Max, Max, Rest) ->
     stream_continuation(Rest, Max, 0);
 stream_integer(Prefix, _Max, Rest) ->
     {ok, Prefix, Rest}.
 
 -spec stream_continuation(binary(), non_neg_integer(), non_neg_integer()) ->
-    {ok, non_neg_integer(), binary()} | more | {error, instruction_error()}.
+    {ok, non_neg_integer(), binary()} | {more, 1} | {error, instruction_error()}.
 stream_continuation(<<0:1, Bits:7, Rest/binary>>, I, Shift) ->
     {ok, I + (Bits bsl Shift), Rest};
 stream_continuation(<<1:1, Bits:7, Rest/binary>>, I, Shift) when Shift < 56 ->
     stream_continuation(Rest, I + (Bits bsl Shift), Shift + 7);
 stream_continuation(<<>>, _I, _Shift) ->
-    more;
+    {more, 1};
 stream_continuation(_Rest, _I, _Shift) ->
     {error, {qpack, bad_integer}}.
 
-%% An 8-bit prefix string literal (§4.1.2) on the encoder stream.
--spec stream_string(binary()) -> {ok, binary(), binary()} | more | {error, instruction_error()}.
+%% An 8-bit prefix string literal (§4.1.2) on the encoder stream: its Huffman
+%% bit and its octets, for `string_value/2` to decode.
+-spec stream_string(binary()) ->
+    {ok, 0..1, binary(), binary()} | {more, pos_integer()} | {error, instruction_error()}.
 stream_string(<<H:1, Len:7, Rest/binary>>) ->
     maybe
-        {ok, Length, After} ?= stream_integer(Len, 16#7F, Rest),
-        stream_take(H, Length, After)
+        {ok, Length, AfterLen} ?= stream_integer(Len, 16#7F, Rest),
+        {ok, Str, After} ?= stream_take(Length, AfterLen),
+        {ok, H, Str, After}
     end;
 stream_string(<<>>) ->
-    more.
+    {more, 1}.
 
--spec stream_take(0..1, non_neg_integer(), binary()) ->
-    {ok, binary(), binary()} | more | {error, instruction_error()}.
-stream_take(H, Len, Bin) ->
+-spec stream_take(non_neg_integer(), binary()) ->
+    {ok, binary(), binary()} | {more, pos_integer()}.
+stream_take(Len, Bin) ->
     case Bin of
-        <<Str:Len/binary, Rest/binary>> ->
-            maybe
-                {ok, Value} ?= string_value(H, Str),
-                {ok, Value, Rest}
-            end;
-        _ ->
-            more
+        <<Str:Len/binary, Rest/binary>> -> {ok, Str, Rest};
+        _ -> {more, Len - byte_size(Bin)}
     end.
 
 %% =============================================================================

@@ -197,7 +197,7 @@ appendix_b_test() ->
     %% B.2: capacity 220, two inserts with static name references, then a
     %% section of two post-base references (Required Insert Count 2, Base 0)
     %% and its acknowledgment.
-    {ok, Table1, <<>>} = ?M:encoder_instructions(
+    {ok, Table1, <<>>, 1} = ?M:encoder_instructions(
         hex(
             "3fbd01 c00f 7777 772e 6578 616d 706c 652e 636f 6d"
             " c10c 2f73 616d 706c 652f 7061 7468"
@@ -212,7 +212,7 @@ appendix_b_test() ->
     ?assertEqual(hex("84"), iolist_to_binary(?M:section_acknowledgment(4))),
     %% B.3: a speculative insert with a literal name, and the Insert Count
     %% Increment for it.
-    {ok, Table2, <<>>} = ?M:encoder_instructions(
+    {ok, Table2, <<>>, 1} = ?M:encoder_instructions(
         hex("4a63 7573 746f 6d2d 6b65 790c 6375 7374 6f6d 2d76 616c 7565"), Table1
     ),
     ?assertEqual(
@@ -222,7 +222,7 @@ appendix_b_test() ->
     %% B.4: a Duplicate of relative index 2 (absolute 0), then a section
     %% (Required Insert Count 4, Base 4) mixing dynamic and static lines,
     %% and the Stream Cancellation the example sends instead of decoding it.
-    {ok, Table3, <<>>} = ?M:encoder_instructions(hex("02"), Table2),
+    {ok, Table3, <<>>, 1} = ?M:encoder_instructions(hex("02"), Table2),
     ?assertEqual(
         {ok,
             [
@@ -236,7 +236,7 @@ appendix_b_test() ->
     ?assertEqual(hex("48"), iolist_to_binary(?M:stream_cancellation(8))),
     %% B.5: an insert with a dynamic name reference (relative 1, absolute 2)
     %% evicts the oldest entry, absolute 0.
-    {ok, Table4, <<>>} = ?M:encoder_instructions(
+    {ok, Table4, <<>>, 1} = ?M:encoder_instructions(
         hex("810d 6375 7374 6f6d 2d76 616c 7565 32"), Table3
     ),
     ?assertEqual(
@@ -250,25 +250,51 @@ appendix_b_test() ->
     ).
 
 %% Every split of the B.2 encoder-stream bytes into two chunks applies the
-%% same: an instruction cut short waits for the next chunk.
+%% same: an instruction cut short waits for the next chunk, for no more bytes
+%% than it has to come.
 encoder_instructions_split_test() ->
     Bytes = hex(
         "3fbd01 c00f 7777 772e 6578 616d 706c 652e 636f 6d"
         " c10c 2f73 616d 706c 652f 7061 7468"
     ),
-    {ok, Whole, <<>>} = ?M:encoder_instructions(Bytes, roadrunner_qpack_table:new(4096)),
+    {ok, Whole, <<>>, 1} = ?M:encoder_instructions(Bytes, roadrunner_qpack_table:new(4096)),
     [
         begin
             <<First:N/binary, Second/binary>> = Bytes,
-            {ok, Table1, Pending} = ?M:encoder_instructions(
+            {ok, Table1, Pending, Missing} = ?M:encoder_instructions(
                 First, roadrunner_qpack_table:new(4096)
             ),
+            ?assert(Missing =< byte_size(Second)),
             ?assertEqual(
-                {ok, Whole, <<>>},
+                {ok, Whole, <<>>, 1},
                 ?M:encoder_instructions(<<Pending/binary, Second/binary>>, Table1)
             )
         end
-     || N <- lists:seq(0, byte_size(Bytes))
+     || N <- lists:seq(0, byte_size(Bytes) - 1)
+    ].
+
+%% What a cut instruction says it misses: a byte where an integer goes on or a
+%% string's length is next, else the rest of the string.
+encoder_missing_bytes_test() ->
+    {ok, Table, <<>>, 1} = ?M:encoder_instructions(<<16#3F, 16#E1, 16#1F>>, new()),
+    [
+        ?assertEqual({ok, Table, Cut, Missing}, ?M:encoder_instructions(Cut, Table))
+     || {Cut, Missing} <- [
+            %% Set Dynamic Table Capacity, and the length of a long name.
+            {<<16#3F>>, 1},
+            {<<16#3F, 16#E1>>, 1},
+            {<<16#5F, 16#80>>, 1},
+            %% Insert with Literal Name, a name of 3 bytes and a value of 5.
+            {<<16#43>>, 3},
+            {<<16#43, "ab">>, 1},
+            {<<16#43, "abc">>, 1},
+            {<<16#43, "abc", 5>>, 5},
+            {<<16#43, "abc", 5, "vwxy">>, 1},
+            %% Insert with Name Reference, a value of 200 bytes.
+            {<<16#C1>>, 1},
+            {<<16#C1, 16#7F>>, 1},
+            {<<16#C1, 16#7F, 73, "v">>, 199}
+        ]
     ].
 
 encoder_huffman_strings_test() ->
@@ -280,7 +306,9 @@ encoder_huffman_strings_test() ->
         Name/binary,
         (str_huffman(Value))/binary
     >>,
-    {ok, Table, <<>>} = ?M:encoder_instructions(<<16#3F, 16#E1, 16#1F, Instruction/binary>>, new()),
+    {ok, Table, <<>>, 1} = ?M:encoder_instructions(
+        <<16#3F, 16#E1, 16#1F, Instruction/binary>>, new()
+    ),
     ?assertEqual({ok, {~"x-custom", ~"some value"}}, roadrunner_qpack_table:relative(0, Table)).
 
 encoder_instruction_errors_test() ->
@@ -292,8 +320,10 @@ encoder_instruction_errors_test() ->
         {entry_too_large, <<16#C0, 16#01, $x>>},
         %% A capacity integer past 62 bits.
         {bad_integer, <<16#3F, 16#FF, 16#FF, 16#FF, 16#FF, 16#FF, 16#FF, 16#FF, 16#FF, 16#FF>>},
-        %% A value string that is not valid Huffman (EOS padding of 0s).
-        {huffman, <<Cap/binary, 16#C0, 16#81, 16#00>>}
+        %% A value string that is not valid Huffman (EOS padding of 0s), and
+        %% a name that is not.
+        {huffman, <<Cap/binary, 16#C0, 16#81, 16#00>>},
+        {huffman, <<Cap/binary, 16#61, 16#00, 16#01, $x>>}
     ],
     [
         ?assertMatch({error, {qpack, Reason}}, ?M:encoder_instructions(Bytes, new()))
@@ -318,24 +348,27 @@ encoder_instruction_bad_references_test() ->
     ).
 
 encoder_pending_bound_test() ->
-    %% A partial instruction may grow to what a valid one could take, 4
-    %% times the capacity plus 64 bytes, and no further.
+    %% A partial instruction may take what a valid one could, 4 times the
+    %% capacity plus 64 bytes. A longer one is refused from its lengths,
+    %% before the bytes come.
     Cap = <<16#3F, 16#01>>,
-    {ok, Table, _} = ?M:encoder_instructions(Cap, new()),
+    {ok, Table, <<>>, 1} = ?M:encoder_instructions(Cap, new()),
     ?assertEqual(32, roadrunner_qpack_table:capacity(Table)),
-    Partial = <<16#40, 16#7F, 16#FF, 16#01>>,
-    Fits = <<Partial/binary, (binary:copy(~"a", 4 * 32 + 64 - byte_size(Partial)))/binary>>,
-    ?assertEqual({ok, Table, Fits}, ?M:encoder_instructions(Fits, Table)),
+    Named = fun(Len) ->
+        iolist_to_binary(roadrunner_http2_hpack:encode_integer(5, 2#01000000, Len))
+    end,
+    Fits = 4 * 32 + 64 - byte_size(Named(189)),
+    ?assertEqual({ok, Table, Named(Fits), Fits}, ?M:encoder_instructions(Named(Fits), Table)),
     ?assertEqual(
         {error, {qpack, instruction_too_large}},
-        ?M:encoder_instructions(<<Fits/binary, $a>>, Table)
+        ?M:encoder_instructions(Named(Fits + 1), Table)
     ).
 
 encoder_capacity_zero_test() ->
     %% With the dynamic table off (maximum 0) the one valid instruction is
     %% a capacity of 0.
     Off = roadrunner_qpack_table:new(0),
-    ?assertMatch({ok, _, <<>>}, ?M:encoder_instructions(<<16#20, 16#20>>, Off)),
+    ?assertMatch({ok, _, <<>>, 1}, ?M:encoder_instructions(<<16#20, 16#20>>, Off)),
     ?assertEqual(
         {error, {qpack, capacity_exceeded}}, ?M:encoder_instructions(<<16#21>>, Off)
     ).

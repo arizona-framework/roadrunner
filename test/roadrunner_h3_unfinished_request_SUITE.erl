@@ -29,6 +29,8 @@ events and answers its calls, so every order is the test's own.
     request_refused_for_its_headers/1,
     abandoned_body_gives_its_slot_back/1,
     connection_close_gives_the_slots_back/1,
+    connection_error_keeps_a_running_handlers_slot/1,
+    connection_error_keeps_a_reading_handlers_slot/1,
     queued_request_takes_its_slot_once_read/1,
     malformed_trailers_reset_the_stream/1,
     malformed_trailers_fail_a_read/1,
@@ -39,6 +41,8 @@ events and answers its calls, so every order is the test's own.
 -define(REQUEST_REJECTED, 16#010B).
 -define(MESSAGE_ERROR, 16#010E).
 -define(NO_ERROR, 16#0100).
+-define(FRAME_UNEXPECTED, 16#0105).
+-define(QPACK_DECOMPRESSION_FAILED, 16#0200).
 
 suite() ->
     [{timetrap, {seconds, 30}}].
@@ -59,6 +63,8 @@ all() ->
         request_refused_for_its_headers,
         abandoned_body_gives_its_slot_back,
         connection_close_gives_the_slots_back,
+        connection_error_keeps_a_running_handlers_slot,
+        connection_error_keeps_a_reading_handlers_slot,
         queued_request_takes_its_slot_once_read,
         malformed_trailers_reset_the_stream,
         malformed_trailers_fail_a_read,
@@ -307,6 +313,48 @@ connection_close_gives_the_slots_back(_Config) ->
     ok = wait_inflight(Inflight, 2),
     stop(Loop),
     ?assertEqual(0, counters:get(Inflight, 1)).
+
+connection_error_keeps_a_running_handlers_slot(_Config) ->
+    %% One QPACK insert lets two requests go on: the first one's handler
+    %% starts, and the second one, with a frame type of HTTP/2, ends the
+    %% connection.
+    Inflight = counters:new(1, []),
+    Loop = start_loop(#{max_concurrent_requests => 1, inflight_counter => Inflight}),
+    Request = trailers(<<2, 0, 16#80, 16#D1, 16#D7, 16#50, 1, $a>>),
+    stream(Loop, 2, <<2, 16#3F, 16#E1, 16#1F>>, false),
+    stream(Loop, 0, Request, true),
+    stream(Loop, 4, <<Request/binary, 2, 0>>, true),
+    stream(Loop, 2, <<16#45, ":path", 5, "/hold">>, false),
+    ended_with_a_handler(
+        Loop, Inflight, [open_uni, {data, 7}, {data, 7}, {close, ?FRAME_UNEXPECTED}]
+    ).
+
+connection_error_keeps_a_reading_handlers_slot(_Config) ->
+    %% In manual mode a handler starts once the headers are in. Trailers in
+    %% the same chunk wait on an insert, on one stream more than may.
+    Inflight = counters:new(1, []),
+    Loop = start_loop(#{
+        body_buffering => manual,
+        http3_qpack_blocked_streams => 0,
+        max_concurrent_requests => 1,
+        inflight_counter => Inflight
+    }),
+    stream(Loop, 0, <<(head(~"/hold", []))/binary, (trailers(<<2, 0, 16#80>>))/binary>>, false),
+    ended_with_a_handler(Loop, Inflight, [{close, ?QPACK_DECOMPRESSION_FAILED}]).
+
+%% The loop ends over `Steps`, the last one a connection error, while the one
+%% handler it started runs on, which holds its slot until it ends.
+ended_with_a_handler(Loop, Inflight, Steps) ->
+    Ref = monitor(process, Loop),
+    ?assertEqual(Steps, steps(length(Steps))),
+    receive
+        {'DOWN', Ref, process, Loop, _Reason} -> ok
+    after 5000 -> ct:fail(loop_never_ended)
+    end,
+    Worker = holding(),
+    ?assertEqual(1, counters:get(Inflight, 1)),
+    Worker ! release,
+    ok = wait_inflight(Inflight, 0).
 
 queued_request_takes_its_slot_once_read(_Config) ->
     %% In queue mode a request waits for its slot with its body in hand, so
@@ -559,6 +607,8 @@ step() ->
             replied(From, Ref, ok, {reset, StreamId, Code});
         {quic_call, From, Ref, {stop_sending, StreamId, Code}} ->
             replied(From, Ref, ok, {stop, StreamId, Code});
+        {quic_call, From, Ref, {close, Code, _Reason}} ->
+            replied(From, Ref, ok, {close, Code});
         {quic_call, From, Ref, {release_stream, StreamId}} ->
             From ! {quic, self(), {stream_released, StreamId}},
             replied(From, Ref, ok, {release, StreamId});

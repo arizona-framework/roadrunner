@@ -454,6 +454,36 @@ append_body_test_() ->
 
 flip_append(Payload, Body) -> roadrunner_http:append_body(Body, Payload).
 
+own_body_copies_the_last_bytes_test() ->
+    %% Two reads of 80,000 bytes each brought two payloads of a body, 600
+    %% bytes held as they came and 100 gathered behind them. Those of the last
+    %% read are copied out of it, those of the first stay views of theirs.
+    First = binary:copy(~"x", 80000),
+    Last = binary:copy(~"y", 80000),
+    Body = lists:foldl(fun flip_append/2, [], [
+        binary:part(Read, 0, Size)
+     || Read <- [First, Last], Size <- [600, 100]
+    ]),
+    Owned = roadrunner_http:own_body(Body, 700, 8),
+    ?assertEqual(iolist_to_binary(Body), iolist_to_binary(Owned)),
+    [[[[[], Large1] | Small1], Large2] | Small2] = Owned,
+    ?assertEqual(
+        [80000, 80000, 600, 100],
+        [binary:referenced_byte_size(P) || P <- [Large1, Small1, Large2, Small2]]
+    ).
+
+own_body_leaves_gathered_payloads_test() ->
+    %% A run of small payloads is a binary of its own, never copied again for
+    %% the one a wasteful read added to it.
+    Read = binary:copy(~"x", 80000),
+    [[] | Gathered] =
+        Body = lists:foldl(
+            fun flip_append/2, [], lists:duplicate(100, binary:part(Read, 0, 100))
+        ),
+    ?assertEqual(10000, byte_size(Gathered)),
+    [[] | Same] = roadrunner_http:own_body(Body, 100, 8),
+    ?assertEqual(binary:referenced_byte_size(Gathered), binary:referenced_byte_size(Same)).
+
 valid_method_test_() ->
     %% HTTP/2 and HTTP/3 take any RFC 9110 token, extension methods and
     %% lowercase included, and nothing that could end a request line.

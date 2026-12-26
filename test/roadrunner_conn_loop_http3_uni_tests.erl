@@ -78,7 +78,7 @@ duplicate_control_stream_test() ->
 
 qpack_encoder_claimed_test() ->
     ?assertEqual(
-        {{qpack_encoder, <<>>}, #{qpack_encoder => true}},
+        {{qpack_encoder, <<>>, 0}, #{qpack_encoder => true}},
         ev({pending, <<>>}, #{}, t(qpack_encoder), false)
     ).
 
@@ -365,22 +365,27 @@ drain_closed_test() ->
 
 encoder_bytes_after_type_test() ->
     ?assertEqual(
-        {{qpack_encoder, <<16#20, 16#20>>}, #{qpack_encoder => true}},
+        {{qpack_encoder, <<16#20, 16#20>>, 0}, #{qpack_encoder => true}},
         ev({pending, <<>>}, #{}, <<(t(qpack_encoder))/binary, 16#20, 16#20>>, false)
     ).
 
 encoder_bytes_after_pending_test() ->
-    %% A partial instruction kept from the last chunk comes first.
+    %% A partial instruction kept from the last chunk comes first, and misses
+    %% as many bytes less as came.
     ?assertEqual(
-        {{qpack_encoder, <<16#3F, 16#E1, 16#1F>>}, #{}},
-        ev({qpack_encoder, <<16#3F>>}, #{}, <<16#E1, 16#1F>>, false)
+        {{qpack_encoder, <<16#3F, 16#E1, 16#1F>>, -1}, #{}},
+        ev({qpack_encoder, <<16#3F>>, 1}, #{}, <<16#E1, 16#1F>>, false)
+    ),
+    ?assertEqual(
+        {{qpack_encoder, <<16#43, "ab">>, 1}, #{}},
+        ev({qpack_encoder, <<16#43>>, 3}, #{}, ~"ab", false)
     ).
 
 encoder_closed_test() ->
     %% RFC 9204 §4.2: closing the encoder stream is a closed critical
     %% stream, mid-instruction or not.
-    ?assertMatch({conn_error, 16#0104, _}, ev({qpack_encoder, <<>>}, #{}, <<16#20>>, true)),
-    ?assertMatch({conn_error, 16#0104, _}, ev({qpack_encoder, <<16#3F>>}, #{}, <<>>, true)),
+    ?assertMatch({conn_error, 16#0104, _}, ev({qpack_encoder, <<>>, 1}, #{}, <<16#20>>, true)),
+    ?assertMatch({conn_error, 16#0104, _}, ev({qpack_encoder, <<16#3F>>, 1}, #{}, <<>>, true)),
     ?assertMatch(
         {conn_error, 16#0104, _}, ev({pending, <<>>}, #{}, t(qpack_encoder), true)
     ).
@@ -426,7 +431,7 @@ reset_control_is_critical_test() ->
     ).
 
 reset_qpack_is_critical_test() ->
-    ?assertEqual(critical, roadrunner_conn_loop_http3:uni_reset({qpack_encoder, <<>>})),
+    ?assertEqual(critical, roadrunner_conn_loop_http3:uni_reset({qpack_encoder, <<>>, 1})),
     ?assertEqual(critical, roadrunner_conn_loop_http3:uni_reset({qpack_decoder, none})).
 
 reset_pending_is_noncritical_test() ->

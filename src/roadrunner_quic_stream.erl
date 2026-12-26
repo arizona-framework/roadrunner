@@ -474,12 +474,12 @@ place(Start, End, Data, [{RunStart, RunEnd, _} = Run | Runs], Gaps) when Start =
             {[Extended | Runs], Gaps}
     end;
 place(Start, End, Data, Runs, Gaps) ->
-    {[{Start, End, own(Data)} | Runs], Gaps + 1}.
+    {[{Start, End, held(Data)} | Runs], Gaps + 1}.
 
 %% Add to a run the bytes a piece has past its end, if any.
 -spec extend(run(), non_neg_integer(), non_neg_integer(), binary()) -> run().
 extend({_RunStart, RunEnd, _RunData} = Run, Start, End, Data) when End > RunEnd ->
-    join(Run, {RunEnd, End, own(binary:part(Data, RunEnd - Start, End - RunEnd))});
+    join(Run, {RunEnd, End, held(binary:part(Data, RunEnd - Start, End - RunEnd))});
 extend(Run, _Start, _End, _Data) ->
     Run.
 
@@ -487,12 +487,9 @@ extend(Run, _Start, _End, _Data) ->
 %% 64 KB, while it is held. One that is less than half of what it keeps is
 %% copied out, so a stream holds at most about twice the bytes flow control
 %% counts.
--spec own(binary()) -> binary().
-own(Data) ->
-    case binary:referenced_byte_size(Data) > 2 * byte_size(Data) of
-        true -> binary:copy(Data);
-        false -> Data
-    end.
+-spec held(binary()) -> binary().
+held(Data) ->
+    roadrunner_bin:own(Data, 2).
 
 %% Join two runs, the second starting where the first ends.
 -spec join(run(), run()) -> run().

@@ -182,8 +182,9 @@
 %% varint is still arriving, `control` once it is known to be the peer
 %% control stream (with the frame it is in + its SETTINGS once seen,
 %% `false` before), `qpack_encoder` for the peer's encoder stream (holding
-%% the bytes of an instruction not fully received yet; `uni_event/4` hands the
-%% stream's bytes back this way and `encoder_stream_in/3` applies them),
+%% the bytes of an instruction not fully received yet and how many more it
+%% takes, at least; `uni_event/4` hands the stream's bytes back this way and,
+%% once it misses none, `encoder_stream_in/3` applies them),
 %% `qpack_decoder` for its decoder stream (tracking how many continuation
 %% bytes of an instruction's integer it is inside, `none` between
 %% instructions), and `drain` for an unknown stream type whose bytes we
@@ -191,7 +192,7 @@
 -type uni_state() ::
     {pending, binary()}
     | {control, roadrunner_quic_h3_frame:partial(), #h3_control{}}
-    | {qpack_encoder, binary()}
+    | {qpack_encoder, binary(), Missing :: integer()}
     | {qpack_decoder, qpack_continuation()}
     | drain.
 
@@ -486,27 +487,15 @@ run(Conn, Peer, ProtoOpts) ->
 loop(#h3{cfg = #h3_cfg{conn = Conn}} = State) ->
     receive
         {quic, Conn, {connected, _Info}} ->
-            case send_control_stream(State) of
-                {conn_error, Code, Reason} -> conn_error(State, Code, Reason);
-                State1 -> loop(State1)
-            end;
+            next(send_control_stream(State));
         {quic, Conn, {stream_opened, _StreamId}} ->
             loop(State);
         {quic, Conn, {stream_data, StreamId, Data, Fin}} ->
-            case handle_stream_data(State, StreamId, Data, Fin) of
-                {conn_error, Code, Reason} -> conn_error(State, Code, Reason);
-                State1 -> loop(State1)
-            end;
+            next(handle_stream_data(State, StreamId, Data, Fin));
         {quic, Conn, {stream_reset, StreamId, _ErrorCode}} ->
-            case handle_stream_reset(State, StreamId) of
-                {conn_error, Code, Reason} -> conn_error(State, Code, Reason);
-                State1 -> loop(State1)
-            end;
+            next(handle_stream_reset(State, StreamId));
         {quic, Conn, {stop_sending, StreamId, _ErrorCode}} ->
-            case handle_stop_sending(State, StreamId) of
-                {conn_error, Code, Reason} -> conn_error(State, Code, Reason);
-                State1 -> loop(State1)
-            end;
+            next(handle_stop_sending(State, StreamId));
         {quic, Conn, {stream_released, StreamId}} ->
             loop(State#h3{released = maps:remove(StreamId, State#h3.released)});
         {quic, Conn, {peer_changed, Peer}} ->
@@ -553,6 +542,11 @@ loop(#h3{cfg = #h3_cfg{conn = Conn}} = State) ->
         %% `{quic, Conn, Event}` notifications matched above, so an unmatched
         %% message stays queued rather than being silently dropped.
     end.
+
+%% Go on with what an event left, or end on the error it found.
+-spec next(handle_result()) -> ok.
+next({close, State, Code, Reason}) -> conn_error(State, Code, Reason);
+next(State) -> loop(State).
 
 %% The QUIC connection followed the client to another address (RFC 9000
 %% §9), or back to the old one after a failed validation. Requests
@@ -643,7 +637,7 @@ send_control_stream(#h3{cfg = #h3_cfg{conn = Conn}} = State) ->
         {ok, CtrlStreamId} ->
             send_settings(State, CtrlStreamId);
         {error, stream_limit} ->
-            {conn_error, ?H3_GENERAL_PROTOCOL_ERROR, ~"peer allows no unidirectional stream"};
+            {close, State, ?H3_GENERAL_PROTOCOL_ERROR, ~"peer allows no unidirectional stream"};
         {error, closed} ->
             State
     end.
@@ -804,7 +798,11 @@ note_request_id(#h3{last_request_id = Last} = State, StreamId) when StreamId > L
 note_request_id(State, _StreamId) ->
     State.
 
--type handle_result() :: #h3{} | {conn_error, non_neg_integer(), binary()}.
+%% What an event leaves of the loop: its state, or an error that closes the
+%% connection (RFC 9114 §8) with the state as it stood by then. The event may
+%% have started a handler before it, which the loop then ends knowing of
+%% (`hand_off_slots/1`).
+-type handle_result() :: #h3{} | {close, #h3{}, non_neg_integer(), binary()}.
 
 -spec handle_stream_data(#h3{}, non_neg_integer(), binary(), boolean()) -> handle_result().
 handle_stream_data(State, StreamId, Data, Fin) ->
@@ -927,8 +925,8 @@ request_frames(
             malformed_trailers(State, StreamId, Stream0, Fin);
         headers_too_large ->
             refuse_request(State, StreamId, Fin, 431, ~"Request Header Fields Too Large");
-        {conn_error, _, _} = ConnError ->
-            ConnError
+        {conn_error, Code, Reason} ->
+            {close, State, Code, Reason}
     end.
 
 %% A request whose trailers carry a pseudo-header is malformed (RFC 9114
@@ -961,8 +959,8 @@ blocked_after(#h3{streams = Streams} = State, StreamId, Ric, Fin) ->
         _ ->
             State
     end;
-blocked_after({conn_error, _, _} = ConnError, _StreamId, _Ric, _Fin) ->
-    ConnError.
+blocked_after({close, _, _, _} = Close, _StreamId, _Ric, _Fin) ->
+    Close.
 
 %% The stream is blocked (RFC 9204 §2.2.1) until the inserts arrive, `buf`
 %% holding its frames from the section it waits on. One more blocked
@@ -988,8 +986,8 @@ block_stream(
         },
         StreamId
     );
-block_stream(_State, _StreamId, _Stream, _Ric, _Fin) ->
-    {conn_error, ?H3_QPACK_DECOMPRESSION_FAILED, ~"too many QPACK blocked streams"}.
+block_stream(State, _StreamId, _Stream, _Ric, _Fin) ->
+    {close, State, ?H3_QPACK_DECOMPRESSION_FAILED, ~"too many QPACK blocked streams"}.
 
 %% More of a blocked stream, held unread behind the section it waits on.
 -spec blocked_in(#h3{}, non_neg_integer(), #h3_stream{}, binary(), boolean()) -> #h3{}.
@@ -1062,12 +1060,12 @@ unblock(#h3{blocked = Blocked} = State) when map_size(Blocked) =:= 0 ->
 unblock(#h3{blocked = Blocked, qpack = Table} = State) ->
     Inserted = roadrunner_qpack_table:insert_count(Table),
     resume(State, lists:sort([StreamId || StreamId := Ric <- Blocked, Ric =< Inserted]));
-unblock({conn_error, _, _} = ConnError) ->
-    ConnError.
+unblock({close, _, _, _} = Close) ->
+    Close.
 
 -spec resume(handle_result(), [non_neg_integer()]) -> handle_result().
-resume({conn_error, _, _} = ConnError, _StreamIds) ->
-    ConnError;
+resume({close, _, _, _} = Close, _StreamIds) ->
+    Close;
 resume(State, []) ->
     State;
 resume(#h3{streams = Streams} = State, [StreamId | Rest]) ->
@@ -1084,10 +1082,10 @@ resume(#h3{streams = Streams} = State, [StreamId | Rest]) ->
     #h3{}, non_neg_integer(), #h3_stream{}, #h3_stream{}, non_neg_integer(), boolean()
 ) ->
     handle_result().
-frames_in(_State, _StreamId, _Stream0, #h3_stream{partial = Partial}, _Received, true) when
+frames_in(State, _StreamId, _Stream0, #h3_stream{partial = Partial}, _Received, true) when
     Partial =/= <<>>
 ->
-    {conn_error, ?H3_FRAME_ERROR, ~"stream ended inside a frame"};
+    {close, State, ?H3_FRAME_ERROR, ~"stream ended inside a frame"};
 frames_in(#h3{streams = Streams} = State, StreamId, Stream0, Stream1, Received, Fin) ->
     %% The stream with this chunk counted, which `await_body/4` stores
     %% again once it decodes the headers.
@@ -1259,8 +1257,8 @@ await_body(
             },
             State2 = State1#h3{streams = Streams#{StreamId := Decoded}},
             answer_expectation(State2, StreamId, Headers);
-        {conn_error, _, _} = ConnError ->
-            ConnError
+        {conn_error, Code, Reason} ->
+            {close, State, Code, Reason}
     end;
 await_body(
     State, StreamId, #h3_stream{header_block = undefined}, #h3_stream{headers = Headers}
@@ -1651,11 +1649,11 @@ reading_reset(#h3{streams = Streams} = State, StreamId) ->
 handle_uni_stream(#h3{uni = Uni, critical = Critical} = State, StreamId, Data, Fin) ->
     UniState = maps:get(StreamId, Uni, {pending, <<>>}),
     case uni_event(UniState, Critical, Data, Fin) of
-        {conn_error, _, _} = ConnError ->
-            ConnError;
+        {conn_error, Code, Reason} ->
+            {close, State, Code, Reason};
         {drop, Critical1} ->
             State#h3{uni = maps:remove(StreamId, Uni), critical = Critical1};
-        {{qpack_encoder, Instructions}, Critical1} ->
+        {{qpack_encoder, Instructions, Missing}, Critical1} when Missing =< 0 ->
             encoder_stream_in(State#h3{critical = Critical1}, StreamId, Instructions);
         {{control, _, #h3_control{settings = PeerSettings}} = UniState1, Critical1} ->
             State#h3{
@@ -1680,14 +1678,14 @@ peer_max_field_section_size(_PeerSettings) -> infinity.
 -spec encoder_stream_in(#h3{}, non_neg_integer(), binary()) -> handle_result().
 encoder_stream_in(#h3{qpack = Table, uni = Uni} = State, StreamId, Instructions) ->
     case roadrunner_qpack:encoder_instructions(Instructions, Table) of
-        {ok, Table1, Pending} ->
+        {ok, Table1, Pending, Missing} ->
             unblock(
                 insert_count_increment(State#h3{
-                    qpack = Table1, uni = Uni#{StreamId => {qpack_encoder, Pending}}
+                    qpack = Table1, uni = Uni#{StreamId => {qpack_encoder, Pending, Missing}}
                 })
             );
         {error, _} ->
-            {conn_error, ?H3_QPACK_ENCODER_STREAM_ERROR, ~"invalid QPACK encoder instruction"}
+            {close, State, ?H3_QPACK_ENCODER_STREAM_ERROR, ~"invalid QPACK encoder instruction"}
     end.
 
 %% An Insert Count Increment (RFC 9204 §4.4.3) bringing the encoder's Known
@@ -1724,7 +1722,7 @@ open_decoder_stream(
             ok = send_data(Conn, StreamId, [Prefix, Instruction]),
             State#h3{decoder_stream_id = StreamId};
         {error, stream_limit} ->
-            {conn_error, ?H3_GENERAL_PROTOCOL_ERROR, ~"peer allows no QPACK decoder stream"};
+            {close, State, ?H3_GENERAL_PROTOCOL_ERROR, ~"peer allows no QPACK decoder stream"};
         {error, closed} ->
             State
     end;
@@ -1808,7 +1806,7 @@ handle_stream_reset(#h3{uni = Uni} = State0, StreamId) ->
         #{StreamId := UniState} ->
             case uni_reset(UniState) of
                 critical ->
-                    {conn_error, ?H3_CLOSED_CRITICAL_STREAM, ~"peer reset a critical stream"};
+                    {close, State0, ?H3_CLOSED_CRITICAL_STREAM, ~"peer reset a critical stream"};
                 noncritical ->
                     State0#h3{uni = maps:remove(StreamId, Uni)}
             end;
@@ -1865,8 +1863,8 @@ withdraw_parked(#h3{awaiting_slot = Awaiting} = State, StreamId) ->
 %% fail. Our own unidirectional streams (control, QPACK encoder and
 %% decoder) are all critical: the peer may not stop one (RFC 9114 §6.2.1).
 -spec handle_stop_sending(#h3{}, non_neg_integer()) -> handle_result().
-handle_stop_sending(_State, StreamId) when StreamId rem 4 =:= 3 ->
-    {conn_error, ?H3_CLOSED_CRITICAL_STREAM, ~"peer stopped a critical stream"};
+handle_stop_sending(State, StreamId) when StreamId rem 4 =:= 3 ->
+    {close, State, ?H3_CLOSED_CRITICAL_STREAM, ~"peer stopped a critical stream"};
 handle_stop_sending(#h3{released = Released} = State, StreamId) when
     is_map_key(StreamId, Released)
 ->
@@ -2087,7 +2085,28 @@ decode_request_frames(Bytes, Stream, ProtoOpts, MaxHdrBlock) ->
 decode_request_frames(
     Bytes, #h3_stream{partial = Partial} = Stream, ProtoOpts, MaxHdrBlock, Qpack
 ) ->
-    read_request_frames(Bytes, Partial, Stream, ProtoOpts, MaxHdrBlock, Qpack).
+    Len = Stream#h3_stream.body_len,
+    case read_request_frames(Bytes, Partial, Stream, ProtoOpts, MaxHdrBlock, Qpack) of
+        {ok, Stream1} -> {ok, own_pieces(Bytes, Len, Stream1)};
+        {ok, Stream1, SectionAck} -> {ok, own_pieces(Bytes, Len, Stream1), SectionAck};
+        {blocked, Ric, Stream1} -> {blocked, Ric, own_pieces(Bytes, Len, Stream1)};
+        Refused -> Refused
+    end.
+
+%% The pieces of a body are views, and keep all of the packet or packets their
+%% chunk `Bytes` is a part of alive. Where what it brought of the body, past
+%% the `Len` bytes there were, is less than an eighth of that, the rest being
+%% frames of an unknown type or not for this stream, they are copied out: a
+%% body so holds at most about 8 times its bytes. Decided for the chunk, not
+%% for each piece: small ones that fill it together waste nothing.
+-spec own_pieces(binary(), non_neg_integer(), #h3_stream{}) -> #h3_stream{}.
+own_pieces(Bytes, Len, #h3_stream{body = Body, body_len = NewLen} = Stream) when NewLen > Len ->
+    case binary:referenced_byte_size(Bytes) > 8 * (NewLen - Len) of
+        true -> Stream#h3_stream{body = roadrunner_http:own_body(Body, NewLen - Len, 8)};
+        false -> Stream
+    end;
+own_pieces(_Bytes, _Len, Stream) ->
+    Stream.
 
 -spec read_request_frames(
     binary(),
@@ -2171,13 +2190,13 @@ apply_frame(
     Qpack
 ) when Eric =/= 0 ->
     case roadrunner_qpack:blocked(Block, Qpack) of
-        ok -> {ok, Stream#h3_stream{header_block = Block, frame_state = expecting_data}};
+        ok -> {ok, headers_in(Block, Stream)};
         {blocked, _Ric} = Blocked -> Blocked
     end;
 apply_frame(
     {headers, Block}, #h3_stream{frame_state = expecting_headers} = Stream, _ProtoOpts, _Qpack
 ) ->
-    {ok, Stream#h3_stream{header_block = Block, frame_state = expecting_data}};
+    {ok, headers_in(Block, Stream)};
 apply_frame(
     {headers, Block}, #h3_stream{frame_state = expecting_data} = Stream, _ProtoOpts, Qpack
 ) ->
@@ -2218,6 +2237,15 @@ apply_frame(_Frame, _Stream, _ProtoOpts, _Qpack) ->
     %% frame (SETTINGS / GOAWAY / MAX_PUSH_ID / CANCEL_PUSH / PUSH_PROMISE)
     %% on a request stream — RFC 9114 §4.1 / §7.2: H3_FRAME_UNEXPECTED.
     {conn_error, ?H3_FRAME_UNEXPECTED, ~"unexpected frame on request stream"}.
+
+%% A request's field section, for its HEADERS frame. It stays, and the fields
+%% decoded from it are views of it, for as long as the body takes to come: a
+%% small one is copied out of the chunk it came in (`roadrunner_bin:own/2`).
+-spec headers_in(binary(), #h3_stream{}) -> #h3_stream{}.
+headers_in(Block, Stream) ->
+    Stream#h3_stream{
+        header_block = roadrunner_bin:own(Block, 8), frame_state = expecting_data
+    }.
 
 %% A DATA payload that takes the body to `NewLen` bytes, past the stream's
 %% cap (the listener's `max_content_length`, at first): the request's route
@@ -2299,8 +2327,11 @@ uni_event({pending, Buf}, Critical, Data, Fin) ->
     uni_classify(<<Buf/binary, Data/binary>>, Critical, Fin);
 uni_event({control, Partial, Control}, Critical, Data, Fin) ->
     uni_control(Data, Partial, Control, Critical, Fin);
-uni_event({qpack_encoder, Pending}, Critical, Data, Fin) ->
-    qpack_stream_open({qpack_encoder, <<Pending/binary, Data/binary>>}, Critical, Fin);
+uni_event({qpack_encoder, Pending, Missing}, Critical, Data, Fin) ->
+    %% Not looked at until it misses nothing: the emulator adds to a binary
+    %% in place only while nothing has matched on it.
+    Pending1 = <<Pending/binary, Data/binary>>,
+    qpack_stream_open({qpack_encoder, Pending1, Missing - byte_size(Data)}, Critical, Fin);
 uni_event({qpack_decoder, Continuation}, Critical, Data, Fin) ->
     uni_qpack_decoder(Data, Continuation, Critical, Fin);
 uni_event(drain, Critical, _Data, Fin) ->
@@ -2357,7 +2388,7 @@ uni_qpack(Critical, Role, Rest, Fin) ->
 -spec uni_qpack_instructions(qpack_encoder | qpack_decoder, binary(), critical_set(), boolean()) ->
     uni_result().
 uni_qpack_instructions(qpack_encoder, Data, Critical, Fin) ->
-    qpack_stream_open({qpack_encoder, Data}, Critical, Fin);
+    qpack_stream_open({qpack_encoder, Data, 0}, Critical, Fin);
 uni_qpack_instructions(qpack_decoder, Data, Critical, Fin) ->
     uni_qpack_decoder(Data, none, Critical, Fin).
 
@@ -2525,7 +2556,7 @@ is_control_allowed(_Frame) -> true.
 %% stream (so it must close the connection).
 -spec uni_reset(uni_state()) -> critical | noncritical.
 uni_reset({control, _, _}) -> critical;
-uni_reset({qpack_encoder, _}) -> critical;
+uni_reset({qpack_encoder, _, _}) -> critical;
 uni_reset({qpack_decoder, _}) -> critical;
 uni_reset(_UniState) -> noncritical.
 
@@ -2556,7 +2587,7 @@ dispatch_request(#h3{streams = Streams} = State, StreamId) ->
             %% it now, as its HEADERS frame completes.
             case decode_section(State, StreamId, Block) of
                 {ok, Headers, State1} -> dispatch_headers(State1, StreamId, Stream, Headers);
-                {conn_error, _, _} = ConnError -> ConnError
+                {conn_error, Code, Reason} -> {close, State, Code, Reason}
             end;
         #h3_stream{headers = Headers} = Stream ->
             dispatch_headers(State, StreamId, Stream, Headers)
