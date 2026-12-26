@@ -39,6 +39,10 @@
 %% stapling is intentionally absent — `ssl` does not support
 %% server-side stapling at the time of writing.
 
+%% The largest part of a file that is read and sent with the response's head
+%% (`send_file/5`). It is held in memory until the client has taken it.
+-define(SMALL_FILE, 16384).
+
 %% The most one send hands the socket when sends are sliced (`send/2`).
 -define(SEND_SLICE, 262144).
 %% Linux's `TCP_INFO` (11) at the TCP level (6), as far as `listen_queue/2`
@@ -76,6 +80,7 @@
     port/1,
     listen_queue/2,
     sendfile/4,
+    send_file/5,
     setopts/2,
     messages/1,
     passive_message/1,
@@ -677,6 +682,53 @@ do_sendfile({fake, Pid}, File, Offset, Length) ->
     {ok, Bytes} = file:pread(File, Offset, Length),
     Pid ! {roadrunner_fake_send, self(), Bytes},
     ok.
+
+-doc """
+Send a response's `Head` and, behind it, `Length` bytes of a file from
+`Offset` on.
+
+A small part is read and goes out with the head in one write, so the client
+has both at once and the server makes fewer calls. A larger one follows the
+head through `sendfile/4`.
+
+A file that cannot be read or ends too early is an error, as it is there:
+the client has the head and whatever the file held.
+""".
+-spec send_file(
+    socket(), Head :: iodata(), file:filename_all(), non_neg_integer(), non_neg_integer()
+) -> ok | {error, term()}.
+send_file(Sock, Head, _Filename, _Offset, 0) ->
+    send(Sock, Head, 0);
+send_file(Sock, Head, Filename, Offset, Length) when Length =< ?SMALL_FILE ->
+    case read_part(Filename, Offset, Length) of
+        {ok, Part} when byte_size(Part) =:= Length ->
+            send(Sock, [Head, Part], Length);
+        {ok, Part} ->
+            _ = send(Sock, [Head, Part], Length),
+            {error, short_write};
+        {error, _} = Error ->
+            _ = send(Sock, Head, 0),
+            Error
+    end;
+send_file(Sock, Head, Filename, Offset, Length) ->
+    maybe
+        ok ?= send(Sock, Head, 0),
+        sendfile(Sock, Filename, Offset, Length)
+    end.
+
+%% `Length` bytes of a file from `Offset` on, or as many as it has.
+-spec read_part(file:filename_all(), non_neg_integer(), pos_integer()) ->
+    {ok, binary()} | {error, term()}.
+read_part(Filename, Offset, Length) ->
+    maybe
+        {ok, File} ?= file:open(Filename, [read, raw, binary]),
+        Read = file:pread(File, Offset, Length),
+        ok = file:close(File),
+        case Read of
+            eof -> {ok, ~""};
+            _ -> Read
+        end
+    end.
 
 %% Classify a `file:sendfile/5` result against the requested `Length`.
 %% A short write (`{ok, N}` with `N < Length`) means the wire is mid-framing:

@@ -2492,21 +2492,21 @@ dispatch_response(
 ) when
     is_integer(Status)
 ->
-    %% The body goes out via kernel sendfile, which can't join an
-    %% iodata batch — flush queued responses ahead of the head.
+    %% The file goes out on its own (via kernel sendfile when it is large),
+    %% so queued responses are flushed ahead of it.
     try roadrunner_http1:response(Status, Headers0, ~"", AltSvc) of
         Head ->
             S = flush_out(S0),
-            _ = roadrunner_event:response_send(
-                roadrunner_transport:send(Socket, Head, 0), sendfile_response_head
-            ),
             case roadrunner_req:method(Req) of
-                ~"HEAD" ->
-                    S;
-                _ when Status =:= 204; Status =:= 304 ->
+                Method when Method =:= ~"HEAD"; Status =:= 204; Status =:= 304 ->
+                    _ = roadrunner_event:response_send(
+                        roadrunner_transport:send(Socket, Head, 0), sendfile_response_head
+                    ),
                     S;
                 _ ->
-                    SendResult = roadrunner_transport:sendfile(Socket, Filename, Offset, Length),
+                    SendResult = roadrunner_transport:send_file(
+                        Socket, Head, Filename, Offset, Length
+                    ),
                     _ = roadrunner_event:response_send(SendResult, sendfile_body),
                     case SendResult of
                         ok -> S;
