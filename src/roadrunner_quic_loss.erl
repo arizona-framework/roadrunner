@@ -35,6 +35,7 @@
     get_pto/1,
     pto_period/1,
     pto_deadline/1,
+    last_asked_at/1,
     on_pto_expired/1,
     oldest_ack_eliciting/1,
     unacked_since/1,
@@ -495,6 +496,14 @@ pto_deadline(#loss{bytes_in_flight = 0}) ->
     undefined;
 pto_deadline(#loss{last_ack_eliciting_at = At} = Loss) ->
     At + get_pto(Loss).
+
+-doc """
+When the last packet that asks for an ACK was sent, or `undefined` when none
+of them is in flight.
+""".
+-spec last_asked_at(t()) -> non_neg_integer() | undefined.
+last_asked_at(#loss{bytes_in_flight = 0}) -> undefined;
+last_asked_at(#loss{last_ack_eliciting_at = At}) -> At.
 
 -doc """
 The caller data of the oldest unacknowledged ack-eliciting packet, which a
