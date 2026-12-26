@@ -2193,9 +2193,11 @@ send_emit(#loop_state{cfg = #h1_cfg{socket = Socket, alt_svc = AltSvc}} = S, Han
             ok = roadrunner_conn:skip_continue(Req),
             Headers = with_close_if_closing(S, Req, Headers0),
             {Framed, Size} = framed(Status, Headers, Body),
-            Resp = roadrunner_http1:response(Status, Framed, reply_body(Method, Body), AltSvc),
+            Resp = roadrunner_http1:response(
+                Status, Framed, reply_body(Method, Status, Body), AltSvc
+            ),
             Result = roadrunner_event:response_send(
-                roadrunner_transport:send(Socket, Resp, reply_size(Method, Size)),
+                roadrunner_transport:send(Socket, Resp, reply_size(Method, Status, Size)),
                 buffered_response
             ),
             {Result, Status, Headers};
@@ -2269,14 +2271,17 @@ send_interim(Socket, Status, Headers, AltSvc, _Req) ->
         interim_response
     ).
 
-%% RFC 9110 §9.3.2: a HEAD response carries no content.
--spec reply_body(binary(), iodata()) -> iodata().
-reply_body(~"HEAD", _Body) -> ~"";
-reply_body(_Method, Body) -> Body.
+%% A response to HEAD (RFC 9110 §9.3.2), a 204 and a 304 (§6.4.1) carry no
+%% content.
+-spec reply_body(binary(), roadrunner_http:status(), iodata()) -> iodata().
+reply_body(~"HEAD", _Status, _Body) -> ~"";
+reply_body(_Method, Status, _Body) when Status =:= 204; Status =:= 304 -> ~"";
+reply_body(_Method, _Status, Body) -> Body.
 
--spec reply_size(binary(), non_neg_integer()) -> non_neg_integer().
-reply_size(~"HEAD", _Size) -> 0;
-reply_size(_Method, Size) -> Size.
+-spec reply_size(binary(), roadrunner_http:status(), non_neg_integer()) -> non_neg_integer().
+reply_size(~"HEAD", _Status, _Size) -> 0;
+reply_size(_Method, Status, _Size) when Status =:= 204; Status =:= 304 -> 0;
+reply_size(_Method, _Status, Size) -> Size.
 
 %% RFC 9112 §9.6: a server that will not reuse the connection MUST signal it on
 %% the final response. The per-request keep-alive decision already reaches the
@@ -2498,6 +2503,8 @@ dispatch_response(
             case roadrunner_req:method(Req) of
                 ~"HEAD" ->
                     S;
+                _ when Status =:= 204; Status =:= 304 ->
+                    S;
                 _ ->
                     SendResult = roadrunner_transport:sendfile(Socket, Filename, Offset, Length),
                     _ = roadrunner_event:response_send(SendResult, sendfile_body),
@@ -2529,6 +2536,12 @@ dispatch_response(
     catch
         Class:Reason:Stack -> {response_crashed, Class, Reason, Stack, S}
     end;
+dispatch_response(S, Handler, Req, {Status, Headers, Body}) when
+    (Status =:= 204 orelse Status =:= 304), Body =/= ~""
+->
+    %% Neither carries content (RFC 9110 §6.4.1): the client would read the
+    %% body as the start of the next response.
+    dispatch_response(S, Handler, Req, {Status, Headers, ~""});
 dispatch_response(
     #loop_state{cfg = #h1_cfg{alt_svc = AltSvc}} = S,
     _Handler,
@@ -2564,12 +2577,13 @@ run_writer(S, Run) ->
 %% `transfer-encoding` has no end an HTTP/1.1 client can find on a
 %% kept-alive connection (RFC 9112 §6.3), so it gets a `content-length`
 %% from its body. For HEAD that is the length the GET would send (RFC
-%% 9110 §8.6). 1xx, 204, and 304 carry no body and are left as they are
-%% (RFC 9110 §8.6 forbids `content-length` on a 204).
+%% 9110 §8.6). A 204 and a 304 carry no body and get none, and a 204
+%% loses the handler's (RFC 9110 §8.6). A 1xx never comes here
+%% (`roadrunner_conn:final_response/3`).
 -spec framed(roadrunner_http:status(), roadrunner_http:headers(), iodata()) ->
     {roadrunner_http:headers(), non_neg_integer()}.
-framed(Status, Headers, Body) when Status < 200; Status =:= 204; Status =:= 304 ->
-    {Headers, body_size(Body)};
+framed(Status, Headers, Body) when Status =:= 204; Status =:= 304 ->
+    {roadrunner_conn:no_content_headers(Status, Headers), body_size(Body)};
 framed(_Status, Headers, Body) when is_binary(Body) ->
     Size = byte_size(Body),
     case has_framing(Headers) of

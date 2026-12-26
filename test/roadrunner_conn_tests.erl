@@ -3115,3 +3115,41 @@ websocket_header_list_is_a_500_test() ->
         {websocket, my_ws, state, #{}},
         roadrunner_conn:final_response(h1, my_handler, {websocket, my_ws, state, #{}})
     ).
+
+%% --- responses without content ---
+
+head_response_drops_the_content_of_a_204_and_a_304_test_() ->
+    Length = {~"content-length", ~"5"},
+    Other = {~"x-a", ~"b"},
+    [
+        ?_assertEqual(Expected, roadrunner_conn:head_response(Response, ~"GET"))
+     || {Expected, Response} <- [
+            {{204, [Other], ~""}, {204, [Length, Other], ~"stray"}},
+            {{204, [Other], ~""}, {sendfile, 204, [Other, Length], {~"f", 0, 5}}},
+            {{304, [Length], ~""}, {304, [Length], ~"stray"}},
+            {{304, [Length], ~""}, {sendfile, 304, [Length], {~"f", 0, 5}}},
+            {{200, [Length], ~"hello"}, {200, [Length], ~"hello"}}
+        ]
+    ].
+
+head_response_drops_the_content_of_a_head_response_test_() ->
+    Length = {~"content-length", ~"5"},
+    [
+        ?_assertEqual({200, [Length], ~""}, roadrunner_conn:head_response(Response, ~"HEAD"))
+     || Response <- [{200, [Length], ~"hello"}, {sendfile, 200, [Length], {~"f", 0, 5}}]
+    ].
+
+keep_alive_http10_close_wins_over_keep_alive_test_() ->
+    [
+        ?_assertEqual(
+            Expected,
+            roadrunner_conn:keep_alive_decision(
+                #{version => {1, 0}, headers => [{~"connection", Value}]}, []
+            )
+        )
+     || {Value, Expected} <- [
+            {~"keep-alive", keep_alive},
+            {~"keep-alive, close", close},
+            {~"close, keep-alive", close}
+        ]
+    ].

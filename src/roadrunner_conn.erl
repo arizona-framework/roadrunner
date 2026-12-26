@@ -122,6 +122,7 @@
     final_response/3,
     response_kind/1,
     head_response/2,
+    no_content_headers/2,
     take_request_slot/5
 ]).
 
@@ -2449,7 +2450,8 @@ response_kind({Status, _, _}) when is_integer(Status) -> buffered.
 
 %% RFC 9110 §9.3.2: a HEAD response carries the same headers the GET
 %% would but no content. Collapse the body-bearing shapes (buffered,
-%% sendfile) to a header-only response on a HEAD request; the streaming
+%% sendfile) to a header-only response on a HEAD request, and for a 204 or
+%% a 304, which never carry content (RFC 9110 §6.4.1); the streaming
 %% shapes (stream / loop) are left to the handler, matching h1 (which
 %% strips only buffered + sendfile). Used by the h2 / h3 workers, which
 %% otherwise have no method-aware response step — h1 handles HEAD
@@ -2460,8 +2462,21 @@ head_response({sendfile, Status, Headers, _Spec}, ~"HEAD") ->
     {Status, Headers, <<>>};
 head_response({Status, Headers, _Body}, ~"HEAD") when is_integer(Status) ->
     {Status, Headers, <<>>};
+head_response({sendfile, Status, Headers, _Spec}, _Method) when Status =:= 204; Status =:= 304 ->
+    {Status, no_content_headers(Status, Headers), <<>>};
+head_response({Status, Headers, _Body}, _Method) when Status =:= 204; Status =:= 304 ->
+    {Status, no_content_headers(Status, Headers), <<>>};
 head_response(Response, _Method) ->
     Response.
+
+%% A 204 names no `content-length` (RFC 9110 §8.6); a 304 may, for the
+%% content a 200 would have.
+-doc false.
+-spec no_content_headers(204 | 304, roadrunner_http:headers()) -> roadrunner_http:headers().
+no_content_headers(204, Headers) ->
+    [Header || {Name, _} = Header <- Headers, Name =/= ~"content-length"];
+no_content_headers(304, Headers) ->
+    Headers.
 
 %% HTTP/1.0 default close. HTTP/1.1 keep-alive unless either side
 %% set Connection: close.
@@ -2503,6 +2518,7 @@ keep_alive_decision_full(Req, RespHeaders) ->
             %% `has_token` only fires when the client opted in.
             case
                 has_token(ReqConn, ~"keep-alive") andalso
+                    not has_token(ReqConn, Close) andalso
                     not has_token(RespConn, Close)
             of
                 true -> keep_alive;

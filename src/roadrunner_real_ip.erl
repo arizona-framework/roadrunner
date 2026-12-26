@@ -26,7 +26,6 @@
 
 -export_type([config/0, trust/0]).
 
--define(SEMI_CP_KEY, {?MODULE, semi_cp}).
 -define(EQ_CP_KEY, {?MODULE, eq_cp}).
 %% Longest IPv6 text form (with an embedded IPv4 tail) is 45 bytes; anything
 %% longer is not an address and is rejected before any list conversion.
@@ -241,7 +240,11 @@ walk_lines([Line | Lines], Config, Fallback, Hop) ->
     binary(), non_neg_integer(), [binary()], config(), roadrunner_req:client_ip(), pos_integer()
 ) -> roadrunner_req:client_ip().
 walk_line(Line, End, Lines, {_Mode, Header, _Trust} = Config, Fallback, Hop) ->
-    Start = entry_start(Line, End - 1),
+    Start =
+        case Header of
+            x_forwarded_for -> entry_start(Line, End - 1);
+            forwarded -> element_start(Line, End - 1)
+        end,
     Len = End - Start,
     <<_:Start/binary, Entry:Len/binary, _/binary>> = Line,
     case hop_address(Header, Entry) of
@@ -266,6 +269,46 @@ entry_start(Line, I) ->
         _ -> entry_start(Line, I - 1)
     end.
 
+%% The same for a `Forwarded` element, whose values may be quoted strings
+%% with commas in them (RFC 7239 §4). Read from the end, as the walk is: the
+%% last element is the nearest proxy's own, so it is well formed, and no
+%% quote a client opened further left can reach into it.
+-spec element_start(binary(), integer()) -> non_neg_integer().
+element_start(_Line, -1) ->
+    0;
+element_start(Line, I) ->
+    case Line of
+        <<_:I/binary, $,, _/binary>> -> I + 1;
+        <<_:I/binary, $", _/binary>> -> element_start(Line, open_quote(Line, I - 1) - 1);
+        _ -> element_start(Line, I - 1)
+    end.
+
+%% Index of the quote that opens the quoted string whose bytes end at `I`:
+%% the nearest one that no backslash escapes, or 0 when there is none.
+-spec open_quote(binary(), integer()) -> non_neg_integer().
+open_quote(_Line, I) when I =< 0 ->
+    0;
+open_quote(Line, I) ->
+    case Line of
+        <<_:I/binary, $", _/binary>> ->
+            case backslashes(Line, I - 1) of
+                N when N band 1 =:= 0 -> I;
+                N -> open_quote(Line, I - 1 - N)
+            end;
+        _ ->
+            open_quote(Line, I - 1)
+    end.
+
+%% How many backslashes in a row end at `I`.
+-spec backslashes(binary(), integer()) -> non_neg_integer().
+backslashes(Line, I) when I >= 0 ->
+    case Line of
+        <<_:I/binary, $\\, _/binary>> -> 1 + backslashes(Line, I - 1);
+        _ -> 0
+    end;
+backslashes(_Line, _I) ->
+    0.
+
 -spec trusted(config(), inet:ip_address(), pos_integer()) -> boolean().
 trusted({cidrs, _Header, {V4, V6, _Unix}}, IP, _Hop) -> in_cidrs(IP, V4, V6);
 trusted({hops, _Header, Hops}, _IP, Hop) -> Hop < Hops.
@@ -275,7 +318,7 @@ trusted({hops, _Header, Hops}, _IP, Hop) -> Hop < Hops.
 hop_address(x_forwarded_for, Entry) ->
     node_address(roadrunner_bin:trim_ows(Entry));
 hop_address(forwarded, Element) ->
-    for_param(binary:split(Element, persistent_term:get(?SEMI_CP_KEY), [global])).
+    for_param(pairs(Element, Element, 0)).
 
 %% The `for=` parameter of one `Forwarded` element (RFC 7239 §4): parameter
 %% names are case-insensitive and a value may be a quoted string, as an IPv6
@@ -294,6 +337,27 @@ for_param([Pair | Rest]) ->
         [_] ->
             for_param(Rest)
     end.
+
+%% A `Forwarded` element's `name=value` pairs: split on every `;` outside a
+%% quoted string. `Start` is where the current pair begins, `Len` its length
+%% so far.
+-spec pairs(binary(), binary(), non_neg_integer()) -> [binary(), ...].
+pairs(<<$;, Rest/binary>>, Start, Len) ->
+    <<Pair:Len/binary, _/binary>> = Start,
+    [Pair | pairs(Rest, Rest, 0)];
+pairs(<<$", Rest/binary>>, Start, Len) ->
+    quoted(Rest, Start, Len + 1);
+pairs(<<_, Rest/binary>>, Start, Len) ->
+    pairs(Rest, Start, Len + 1);
+pairs(<<>>, Start, _Len) ->
+    [Start].
+
+%% Inside a quoted string, up to the quote that ends it.
+-spec quoted(binary(), binary(), non_neg_integer()) -> [binary(), ...].
+quoted(<<$\\, _, Rest/binary>>, Start, Len) -> quoted(Rest, Start, Len + 2);
+quoted(<<$", Rest/binary>>, Start, Len) -> pairs(Rest, Start, Len + 1);
+quoted(<<_, Rest/binary>>, Start, Len) -> quoted(Rest, Start, Len + 1);
+quoted(<<>>, Start, _Len) -> [Start].
 
 -spec unquote(binary()) -> binary().
 unquote(<<$", Rest/binary>> = Quoted) ->
@@ -433,9 +497,8 @@ words_match(IP, [{Index, Mask, Value} | Rest]) ->
 -spec ip4_int(inet:ip4_address()) -> non_neg_integer().
 ip4_int({A, B, C, D}) -> (A bsl 24) bor (B bsl 16) bor (C bsl 8) bor D.
 
-%% `-on_load` callback: compile the `Forwarded` element separators once.
+%% `-on_load` callback: compile the `Forwarded` pair separator once.
 -spec init_patterns() -> ok.
 init_patterns() ->
-    persistent_term:put(?SEMI_CP_KEY, binary:compile_pattern(~";")),
     persistent_term:put(?EQ_CP_KEY, binary:compile_pattern(~"=")),
     ok.

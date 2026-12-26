@@ -829,6 +829,20 @@ decisions(Headers) ->
         connection_lower => roadrunner_http1:connection_lower(D)
     }.
 
+cached_decisions_join_repeated_connection_lines_test_() ->
+    [
+        ?_assertMatch(
+            #{connection_lower := Expected},
+            decisions([{~"connection", First}, {~"connection", Second}])
+        )
+     || {First, Second, Expected} <- [
+            {~"close", ~"x", ~"close, x"},
+            {~"close", ~"keep-alive", ~"close, keep-alive"},
+            {~"keep-alive", ~"close", ~"keep-alive, close"},
+            {~"X", ~"Close", ~"x, close"}
+        ]
+    ].
+
 cached_decisions_empty_for_empty_headers_test() ->
     ?assertEqual(
         #{framing => none, expectation => none, connection_lower => ~""},
