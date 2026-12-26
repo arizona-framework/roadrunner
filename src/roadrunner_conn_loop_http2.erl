@@ -1184,8 +1184,8 @@ too_many_pings(#loop{last_stream_id = LastId} = State, Ack) ->
 %% its stream, a PING ACK the conn did not ask for, RST_STREAM or DATA on
 %% a stream already closed (DATA within
 %% the window a stream the conn reset had left excepted), RST_STREAM on a
-%% stream no handler runs for, HEADERS the conn refuses, and field blocks
-%% on a stream it reset; a
+%% stream no handler runs for, HEADERS the conn refuses, a malformed
+%% request, and field blocks on a stream it reset; a
 %% WINDOW_UPDATE that opens a window our DATA waited on is not counted.
 %% Each
 %% HEADERS or DATA frame the conn sends takes `?CONTROL_CREDIT` off the
@@ -2174,8 +2174,7 @@ expects_continue(
         too_large ->
             reject_too_large(State, StreamId);
         malformed ->
-            _ = send_rst_stream(State, StreamId, protocol_error),
-            frame_loop(remove_reset_stream(State, StreamId));
+            frame_loop(remove_reset_stream(reset_malformed(State, StreamId), StreamId));
         Answer ->
             Answer =:= continue
     end.
@@ -2732,8 +2731,7 @@ dispatch_stream(StreamId, #loop{streams = Streams} = State) ->
         false ->
             %% RFC 9113 §8.1.2.6: content-length / DATA-payload
             %% mismatch is a stream-error PROTOCOL_ERROR.
-            _ = send_rst_stream(State, StreamId, protocol_error),
-            frame_loop(remove_stream(State, StreamId))
+            frame_loop(remove_stream(reset_malformed(State, StreamId), StreamId))
     end.
 
 %% Dispatch a manual-mode request whose body is still to come: its worker
@@ -2747,8 +2745,7 @@ dispatch_reading(StreamId, ContinueOwed, #loop{streams = Streams} = State) ->
     #{StreamId := #stream{headers = Headers} = Stream} = Streams,
     case roadrunner_http:request_content_length(Headers) of
         error ->
-            _ = send_rst_stream(State, StreamId, protocol_error),
-            frame_loop(remove_reset_stream(State, StreamId));
+            frame_loop(remove_reset_stream(reset_malformed(State, StreamId), StreamId));
         Declared ->
             Reading = Stream#stream{
                 manual = true,
@@ -2978,9 +2975,18 @@ admission(
             _ = send_rst_stream(State1, StreamId, no_error),
             {refused, remove_reset_stream(State1#loop{req_id_buffer = NewBuf}, StreamId)};
         {error, _Reason} ->
-            _ = send_rst_stream(State, StreamId, protocol_error),
-            {refused, remove_reset_stream(State#loop{req_id_buffer = NewBuf}, StreamId)}
+            State1 = reset_malformed(State, StreamId),
+            {refused, remove_reset_stream(State1#loop{req_id_buffer = NewBuf}, StreamId)}
     end.
+
+%% Reset the stream of a malformed request (RFC 9113 §8.1.1), which serves
+%% nothing (`control_frame/1`): no handler runs for it, and its client's rate
+%% limit does not see it. The caller drops the stream.
+-spec reset_malformed(#loop{}, stream_id()) -> #loop{}.
+reset_malformed(State0, StreamId) ->
+    State = control_frame(State0),
+    _ = send_rst_stream(State, StreamId, protocol_error),
+    State.
 
 %% When the request's header block was decoded: noted on a stream whose
 %% body came after its headers, else now, as they were just decoded.
