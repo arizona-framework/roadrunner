@@ -122,7 +122,7 @@ http3_listener_binds_ipv6_only(_Config) ->
         ok = roadrunner_listener:stop(ipv6_h3),
         process_flag(trap_exit, true),
         ?assertMatch(
-            {error, {listen_failed, {shutdown, {failed_to_start_child, _, eaddrinuse}}}},
+            {error, {listen_failed, eaddrinuse}},
             roadrunner_listener:start_link(ipv6_h3_dual, h3_opts(Port, #{ipv6_v6only => false}))
         )
     after

@@ -46,9 +46,6 @@ reason (a bad route or middleware entry has an error of its own).
     reload_routes/2
 ]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
-%% Exported for a direct test of the port a pool gets with `port => 0`: a
-%% port shared with another socket is rare, so it takes many picks to see.
--export([resolve_quic_port/3]).
 %% Exported for a direct test of the socket options on each OS.
 -export([send_opts/3]).
 %% Exported for a direct test of the listen socket count on each system.
@@ -394,7 +391,9 @@ Optional middleware and timing knobs (durations in milliseconds):
   connections over its sockets: Linux (`SO_REUSEPORT`; with the `socket`
   backend only from OTP 29), and FreeBSD with the default `inet` backend
   (`SO_REUSEPORT_LB`). Elsewhere, and for a Unix domain socket, the
-  listener binds one socket whatever the value.
+  listener binds one socket whatever the value. It also needs to be the
+  only server on the port, which the listener checks at start: see
+  `reuseport`, which FreeBSD needs for more than one socket.
   `auto` binds one socket per acceptor, except on a TLS listener without
   `proxy_protocol`, which binds one: OTP keeps the TLS session cache and
   the TLS 1.3 ticket keys per listen socket, so with several sockets a
@@ -407,18 +406,31 @@ Optional middleware and timing knobs (durations in milliseconds):
   acceptor count to it, and `socket_backlog` applies to each socket.
   With `auto` each socket has one acceptor, so an acceptor whose
   scheduler is stuck (in a long NIF, say) can delay the new connections
-  that land on its socket. A listener started on a port that something
-  already holds fails with `eaddrinuse`, but that check runs only at
-  start. Any program of the same OS user that sets `SO_REUSEPORT` and
-  binds the port later (HAProxy, Envoy, or nginx with `reuseport`, for
-  example) joins it and takes a share of the connections, and two
-  listeners started at the same moment on one host can both start and
-  split the traffic. On a shared host or with host networking, use
-  `num_listen_sockets => 1` or run each program as its own user; a
-  container with its own network namespace is not affected. When the
-  listener stops, connections still waiting in the kernel queues are
-  dropped, as with one socket. See "Listen sockets" in
-  [Resource limits](resource_limits.md).
+  that land on its socket. When the listener stops, connections still
+  waiting in the kernel queues are dropped, as with one socket. See
+  "Listen sockets" in [Resource limits](resource_limits.md).
+- `reuseport`: whether other servers may listen on the same port, `false`
+  by default: a listener started on a port that another server has fails
+  with `{listen_failed, eaddrinuse}`. With several sockets on the port
+  (`num_listen_sockets`, or `listeners` of `http3`) the kernel would let a
+  server of the same OS user join them, so the listener makes sure at
+  start that it is alone, also when both start at the same moment. A port
+  in use is tried again for up to a second then, as the other server may
+  be stopping. The listener reads which sockets there are from the kernel
+  (`/proc/self/net`, on Linux). Where it cannot, it binds one socket per
+  transport, or fails to start with
+  `{listener_opt_conflict, _, _, needs_reuseport}` when a count was set.
+  The check runs at start: a program that sets `SO_REUSEPORT` and binds
+  the port later (HAProxy, Envoy, or nginx with `reuseport`, for example)
+  still joins. On a shared host, `num_listen_sockets => 1` or a user per
+  program keeps it out.
+  With `true` nothing is checked, and every server on the port that sets
+  it too gets a share of the new connections. That keeps the port served
+  through a restart on one host: start the new server, then drain the old
+  one. Not with `http3`, whose open connections would lose packets to the
+  other server: give the new one a port of its own there. It needs a
+  system that can share a port, as listed at `num_listen_sockets`;
+  elsewhere, and for a Unix domain socket, the start fails.
 - `accept_priority`: `high` (the default) or `normal`. At `high` the
   acceptors run at high process priority, so a new connection is taken
   from the kernel queue promptly even when the server is busy. While the
@@ -879,6 +891,7 @@ ops-tuning rationale.
     keep_alive_timeout => timeout_ms(),
     num_acceptors => pos_integer(),
     num_listen_sockets => auto | pos_integer(),
+    reuseport => boolean(),
     accept_priority => high | normal,
     max_keep_alive_requests => request_cap(),
     max_clients => pos_integer(),
@@ -1332,7 +1345,9 @@ HTTP/3 listener tunables (under `{http3, ThisMap}` in `protocols`).
   pool (`1..1024`). They bind the same UDP port and share one
   connection registry; the kernel spreads inbound datagrams across
   them, so inbound demux parallelizes across cores. Default 8.
-  `1` disables pooling (a single listener, no `SO_REUSEPORT`).
+  `1` disables pooling (a single listener, no `SO_REUSEPORT`). Where a
+  port cannot be shared the pool is one listener, whatever the value,
+  and FreeBSD needs the listener option `reuseport` for more than one.
 - `max_header_block` — cap on the encoded request field section (the
   HEADERS block); over-cap answers `431`. Default `16384`. The h3
   counterpart to the `{http1, ...}` / `{http2, ...}` `max_header_block`
@@ -2031,21 +2046,27 @@ start_tcp(Port, Opts, Protocols, ProtoOpts) ->
                     #{num_acceptors := N} -> N;
                     #{} -> default_num_acceptors()
                 end,
-            {OsType, _OsVersion} = listen_os(),
-            Sharing0 = port_sharing(OsType, inet_backend()),
+            Sharing0 = port_sharing(),
             Wanted = num_listen_sockets(Opts, Sharing0, Acceptors),
-            %% Only a listener that shares its port asks whether this OTP
-            %% has the `socket` module its port check binds through.
-            {Sharing, NumSockets} = checked_sharing(
-                Sharing0,
-                Wanted,
-                Wanted > 1 andalso socket:is_supported(options, {socket, reuseaddr})
-            ),
+            {Sharing, NumSockets} =
+                case Opts of
+                    #{reuseport := true} ->
+                        {Sharing0, Wanted};
+                    #{} ->
+                        %% Only a listener that binds several sockets asks
+                        %% whether this OTP has the `socket` module its port
+                        %% check binds through.
+                        checked_sharing(
+                            Sharing0,
+                            Wanted,
+                            Wanted > 1 andalso socket:is_supported(options, {socket, reuseaddr})
+                        )
+                end,
             case open_listen_sockets(Port, Opts, TcpProtocols, Sharing, NumSockets) of
                 {ok, LSockets} ->
                     %% Every socket needs an acceptor, or the connections the
                     %% kernel gives it would never be taken.
-                    Pids = spawn_acceptors(LSockets, ProtoOpts, max(Acceptors, NumSockets)),
+                    Pids = spawn_acceptors(LSockets, ProtoOpts, max(Acceptors, length(LSockets))),
                     {ok, LSockets, Pids};
                 {error, _} = Error ->
                     Error
@@ -2072,11 +2093,17 @@ port_sharing({unix, freebsd}, inet) -> {reuseport_lb, true};
 port_sharing(_OsType, _Backend) -> none.
 -endif.
 
+%% `port_sharing/2` for the system this listener runs on.
+-spec port_sharing() -> port_sharing().
+port_sharing() ->
+    {OsType, _OsVersion} = listen_os(),
+    port_sharing(OsType, inet_backend()).
+
 %% The sharing and socket count a listener ends up with: the port check
-%% before sharing (`port_free/2`) binds through the `socket` module, so an
-%% OTP built without it (`SocketModule` false) binds one socket. A listener
-%% that wants one socket does not ask. Exported for a direct test of each
-%% case.
+%% before sharing (`roadrunner_port_claim`) binds through the `socket`
+%% module, so an OTP built without it (`SocketModule` false) binds one
+%% socket. A listener that wants one socket does not ask. Exported for a
+%% direct test of each case.
 -doc false.
 -spec checked_sharing(port_sharing(), pos_integer(), boolean()) ->
     {port_sharing(), pos_integer()}.
@@ -2111,12 +2138,11 @@ num_listen_sockets(#{tls := _} = Opts, _Sharing, Acceptors) ->
 num_listen_sockets(#{}, _Sharing, Acceptors) ->
     Acceptors.
 
-%% Bind the listen sockets. More than one share the port (`Sharing`), the
-%% first one binding `Port` (port 0 picks a free one) and the rest the port
-%% it got. A second listener on a port must fail to start, as it does when a
-%% single socket holds the port, instead of joining these sockets and taking
-%% a share of their connections, so a fixed port is checked first
-%% (`port_free/2`).
+%% Bind the listen sockets. More than one share the port (`Sharing`), and
+%% then the kernel no longer keeps a second listener off it: that one would
+%% join these sockets and take a share of their connections. So the listener
+%% first makes sure that it is alone on the port (`roadrunner_port_claim`),
+%% unless the caller wants the port shared (`reuseport`).
 -spec open_listen_sockets(
     inet:port_number(),
     opts(),
@@ -2125,22 +2151,68 @@ num_listen_sockets(#{}, _Sharing, Acceptors) ->
     pos_integer()
 ) ->
     {ok, [roadrunner_transport:socket(), ...]} | {error, term()}.
+open_listen_sockets(Port, #{reuseport := true} = Opts, Protocols, Sharing, NumSockets) ->
+    open_more_listen_sockets(Port, Opts, Protocols, Sharing, NumSockets, []);
 open_listen_sockets(Port, Opts, Protocols, _Sharing, 1) ->
-    case open_listen_socket(Port, Opts, Protocols, none) of
-        {ok, LSocket} -> {ok, [LSocket]};
-        {error, _} = Error -> Error
-    end;
+    open_more_listen_sockets(Port, Opts, Protocols, none, 1, []);
 open_listen_sockets(Port, Opts, Protocols, Sharing, NumSockets) ->
-    maybe
-        ok ?= port_free(Port, Opts),
-        open_shared_listen_sockets(Port, Opts, Protocols, Sharing, NumSockets, [])
+    %% The first listen socket claims the port if it can be told apart from
+    %% the kernel's other ones. Where it cannot, a socket of its own holds the
+    %% port until the listen sockets are bound, and a client that reaches it
+    %% in that moment is reset.
+    ClaimsItself = is_listed_socket(Opts),
+    Open = fun(Free) -> open_claim(ClaimsItself, Free, Opts, Protocols, Sharing) end,
+    case roadrunner_port_claim:claim(tcp, Port, bind_opts(Opts, []), Open) of
+        {ok, Free, Claim} when ClaimsItself ->
+            open_more_listen_sockets(
+                Free, Opts, Protocols, Sharing, NumSockets - 1, [{gen_tcp, Claim}]
+            );
+        {ok, Free, Claim} ->
+            Opened = open_more_listen_sockets(Free, Opts, Protocols, Sharing, NumSockets, []),
+            ok = gen_tcp:close(Claim),
+            Opened;
+        {error, unproven} ->
+            case Opts of
+                #{num_listen_sockets := Set} when is_integer(Set) ->
+                    {error, {listener_opt_conflict, num_listen_sockets, Set, needs_reuseport}};
+                #{} ->
+                    ok = notice_one_socket(tcp),
+                    open_listen_sockets(Port, Opts, Protocols, none, 1)
+            end;
+        {error, _} = Error ->
+            Error
     end.
 
-%% Bind `N` more sockets that share the port, each on the port the one
-%% before it got (so the first one's port when `Port` is 0). A failure closes
-%% the ones already bound, so a listener that fails to start holds none of
-%% them and its start returns the reason as a single socket's would.
--spec open_shared_listen_sockets(
+%% Whether the listen sockets can be found in the kernel's list, which takes
+%% their file descriptor: `ssl` does not give it out, nor does `inet` on the
+%% `socket` backend. Behind the PROXY protocol the listen sockets of a TLS
+%% listener are plain ones.
+-spec is_listed_socket(opts()) -> boolean().
+is_listed_socket(Opts) ->
+    Plain = not is_map_key(tls, Opts) orelse maps:get(proxy_protocol, Opts, false),
+    Plain andalso inet_backend() =:= inet.
+
+%% The socket that claims the port: the first listen socket, or one that only
+%% holds the port.
+-spec open_claim(
+    IsListenSocket :: boolean(),
+    inet:port_number(),
+    opts(),
+    [http1 | http2, ...],
+    port_sharing()
+) -> {ok, gen_tcp:socket()} | {error, term()}.
+open_claim(true, Port, Opts, Protocols, Sharing) ->
+    maybe
+        {ok, {gen_tcp, Socket}} ?= open_listen_socket(Port, Opts, Protocols, Sharing),
+        {ok, Socket}
+    end;
+open_claim(false, Port, Opts, _Protocols, Sharing) ->
+    gen_tcp:listen(Port, [{inet_backend, inet}, Sharing | bind_opts(Opts, [{reuseaddr, true}])]).
+
+%% Bind `N` more sockets to `Port`. The first one gets a free port for 0, and
+%% the rest that one. A failure closes the ones already bound, so a listener
+%% that fails to start holds none of them.
+-spec open_more_listen_sockets(
     inet:port_number(),
     opts(),
     [http1 | http2, ...],
@@ -2148,59 +2220,30 @@ open_listen_sockets(Port, Opts, Protocols, Sharing, NumSockets) ->
     non_neg_integer(),
     [roadrunner_transport:socket()]
 ) -> {ok, [roadrunner_transport:socket()]} | {error, term()}.
-open_shared_listen_sockets(_Port, _Opts, _Protocols, _Sharing, 0, Bound) ->
+open_more_listen_sockets(_Port, _Opts, _Protocols, _Sharing, 0, Bound) ->
     {ok, Bound};
-open_shared_listen_sockets(Port, Opts, Protocols, Sharing, N, Bound) ->
+open_more_listen_sockets(Port, Opts, Protocols, Sharing, N, Bound) ->
     case open_listen_socket(Port, Opts, Protocols, Sharing) of
         {ok, LSocket} ->
             {ok, BoundPort} = roadrunner_transport:port(LSocket),
-            open_shared_listen_sockets(
-                BoundPort, Opts, Protocols, Sharing, N - 1, [LSocket | Bound]
-            );
+            open_more_listen_sockets(BoundPort, Opts, Protocols, Sharing, N - 1, [LSocket | Bound]);
         {error, _} = Error ->
             _ = [ok = roadrunner_transport:close(S) || S <- Bound],
             Error
     end.
 
-%% Whether a socket that does not share the port could bind `Port` at the
-%% listener's address: `{error, eaddrinuse}` when something listens there,
-%% another listener's shared sockets included, which a socket that shares
-%% the port would join instead. `SO_REUSEADDR`, as the listener's own
-%% sockets set it, so connections of an earlier run waiting out TIME_WAIT
-%% do not count. The probe binds and closes without listening, so a client
-%% connecting meanwhile is refused, as it is by a free port. Port 0 always
-%% gets a free port.
--spec port_free(inet:port_number(), opts()) -> ok | {error, term()}.
-port_free(0, _Opts) ->
-    ok;
-port_free(Port, Opts) ->
-    Ip = maps:get(ip, Opts, any),
-    Family =
-        case Ip of
-            {_, _, _, _, _, _, _, _} -> inet6;
-            _ -> inet
-        end,
-    maybe
-        {ok, Probe} ?= socket:open(Family, stream, tcp),
-        try
-            probe_bind(Probe, Family, Ip, Port, Opts)
-        after
-            socket:close(Probe)
-        end
-    end.
-
--spec probe_bind(socket:socket(), inet | inet6, inet:socket_address(), inet:port_number(), opts()) ->
-    ok | {error, term()}.
-probe_bind(Probe, Family, Ip, Port, Opts) ->
-    maybe
-        ok ?= socket:setopt(Probe, {socket, reuseaddr}, true),
-        ok ?=
-            case Opts of
-                #{ipv6_v6only := V6Only} -> socket:setopt(Probe, {ipv6, v6only}, V6Only);
-                #{} -> ok
-            end,
-        socket:bind(Probe, #{family => Family, addr => Ip, port => Port})
-    end.
+%% Several sockets were wanted and could share the port, but this system does
+%% not show who else shares it (`roadrunner_port_claim`), so the listener
+%% binds one, where the kernel guards the port.
+-spec notice_one_socket(tcp | http3) -> ok.
+notice_one_socket(Transport) ->
+    logger:notice(#{
+        msg =>
+            "roadrunner_listener binds one socket: this system does not show whether another "
+            "server shares the port, set reuseport to true to bind several",
+        listener_name => listener_name(),
+        transport => Transport
+    }).
 
 %% The HTTP/3 certificate, chain and key, when the listener serves HTTP/3.
 -spec quic_cert([protocol(), ...], opts()) -> quic_cert() | undefined.
@@ -2242,18 +2285,17 @@ start_quic(Port, {Cert, CertChain, Key}, Opts, ProtoOpts, AcceptGate) ->
     %% `init/1` can still close the already-opened TCP socket).
     %% A reuseport pool needs a CONCRETE port: binding port 0 on
     %% each listener would hand out a different ephemeral port. So
-    %% when asked for an ephemeral port, hold a reuseport probe
-    %% socket to pin a free port, start the pool on it, then drop
-    %% the probe (the pool listeners keep the port via reuseport).
+    %% one socket claims the port first, a free one for port 0
+    %% (`claim_quic_port/3`), and closes once the pool has bound it.
     #proto_opts{
-        http3_listeners = Listeners,
+        http3_listeners = Wanted,
         http3_max_streams_bidi = MaxStreamsBidi,
         keep_alive_timeout = KeepAliveTimeout,
         max_clients = MaxClients,
         tls_handshake_timeout = HandshakeTimeout
     } = ProtoOpts,
     maybe
-        {ok, QuicPort, Probe} ?= resolve_quic_port(Port, Listeners, Opts),
+        {ok, QuicPort, Listeners, Claim} ?= claim_quic_port(Port, Wanted, Opts),
         PoolOpts = #{
             cert => Cert,
             key => Key,
@@ -2280,11 +2322,12 @@ start_quic(Port, {Cert, CertChain, Key}, Opts, ProtoOpts, AcceptGate) ->
                 max(1, MaxClients div 4), HandshakeTimeout
             )
         },
-        %% Bind the QUIC pool like the TCP socket when `ip` and
-        %% `ipv6_v6only` are set, so an h3 listener honors them too.
-        PoolOptsIp = maps:merge(PoolOpts, maps:with([ip, ipv6_v6only], Opts)),
+        %% Bind the QUIC pool like the TCP socket when `ip`,
+        %% `ipv6_v6only` and `reuseport` are set, so an h3 listener
+        %% honors them too.
+        PoolOptsIp = maps:merge(PoolOpts, maps:with([ip, ipv6_v6only, reuseport], Opts)),
         Res = start_quic_pool(QuicPort, with_quic_secret(Opts, PoolOptsIp)),
-        ok = close_quic_probe(Probe),
+        ok = close_quic_claim(Claim),
         Res
     end.
 
@@ -2312,40 +2355,57 @@ stream_credit(_ProtoOpts) -> on_receipt.
 start_quic_pool(Port, PoolOpts) ->
     roadrunner_quic_listener_sup:start_link(Port, PoolOpts).
 
-%% Pin a free UDP port with a reuseport probe socket so all pool
-%% listeners bind the same concrete port; a fixed port is used as-is.
-%% The probe binds the same interface as the pool (via `ip`) so the
-%% pinned port is genuinely free on that address, not just on `0.0.0.0`.
-%% A single listener binds without reuseport, so the probe would hold the
-%% port against it: it binds port 0 itself instead, and the port is read
-%% back from it.
+%% The port the QUIC pool binds, how many listeners it gets, and the socket
+%% that holds the port until they are bound (`undefined` when there is none).
 %%
-%% The port is picked by a plain socket on port 0, then taken by the
-%% reuseport probe. On Linux, a reuseport socket bound to port 0 can be
-%% given a port another reuseport socket holds, so two pools could share
-%% one port; a plain socket is never given a port in use. Should another
-%% socket take the port between the two binds, the probe's bind fails and
-%% the listener does not start, rather than sharing it. A bind that fails
-%% (that race, or an `ip` the host does not have) comes back as an error,
-%% so the start takes down the routes it published.
--doc false.
--spec resolve_quic_port(inet:port_number(), pos_integer(), opts()) ->
-    {ok, inet:port_number(), gen_udp:socket() | undefined} | {error, inet:posix()}.
-resolve_quic_port(0, Listeners, Opts) when Listeners > 1 ->
-    IpOpts = bind_opts(Opts, []),
+%% Several listeners share the port, so the pool first makes sure that it is
+%% alone on it, as the TCP sockets do (`open_listen_sockets/5`). A second
+%% server that joined them would get packets of the first one's connections.
+%% A single listener binds the port itself, where the kernel guards it, and
+%% picks a free one for port 0. So does the pool on a system that does not
+%% spread a port's packets over its sockets.
+-spec claim_quic_port(inet:port_number(), pos_integer(), opts()) ->
+    {ok, inet:port_number(), pos_integer(), gen_udp:socket() | undefined} | {error, term()}.
+claim_quic_port(0, Wanted, #{reuseport := true} = Opts) ->
     maybe
-        {ok, Picker} ?= gen_udp:open(0, IpOpts),
-        {ok, Port} = inet:port(Picker),
-        ok = gen_udp:close(Picker),
-        {ok, Probe} ?= gen_udp:open(Port, [{reuseport, true} | IpOpts]),
-        {ok, Port, Probe}
+        {ok, Free} ?= roadrunner_port_claim:free_port(udp, 0, bind_opts(Opts, [])),
+        {ok, Free, Wanted, undefined}
     end;
-resolve_quic_port(Port, _Listeners, _Opts) ->
-    {ok, Port, undefined}.
+claim_quic_port(Port, Wanted, #{reuseport := true}) ->
+    {ok, Port, Wanted, undefined};
+claim_quic_port(Port, Wanted, Opts) ->
+    case port_sharing() of
+        Sharing when Sharing =:= none; Wanted =:= 1 ->
+            {ok, Port, 1, undefined};
+        Sharing ->
+            BindOpts = bind_opts(Opts, []),
+            Open = fun(Free) ->
+                gen_udp:open(Free, [{inet_backend, inet}, {active, false}, Sharing | BindOpts])
+            end,
+            case roadrunner_port_claim:claim(udp, Port, BindOpts, Open) of
+                {ok, Free, Claim} -> {ok, Free, Wanted, Claim};
+                {error, unproven} -> unproven_quic_port(Port, Opts);
+                {error, _} = Error -> Error
+            end
+    end.
 
--spec close_quic_probe(gen_udp:socket() | undefined) -> ok.
-close_quic_probe(undefined) -> ok;
-close_quic_probe(Probe) -> gen_udp:close(Probe).
+%% This system does not show who else shares the port: a listener count the
+%% caller set fails the start, the default becomes one listener.
+-spec unproven_quic_port(inet:port_number(), opts()) ->
+    {ok, inet:port_number(), 1, undefined} | {error, term()}.
+unproven_quic_port(Port, #{protocols := Protocols}) ->
+    case lists:keyfind(http3, 1, Protocols) of
+        {http3, #{listeners := Set}} ->
+            Entry = {http3, #{listeners => Set}},
+            {error, {listener_opt_conflict, protocols, Entry, needs_reuseport}};
+        _ ->
+            ok = notice_one_socket(http3),
+            {ok, Port, 1, undefined}
+    end.
+
+-spec close_quic_claim(gen_udp:socket() | undefined) -> ok.
+close_quic_claim(undefined) -> ok;
+close_quic_claim(Claim) -> gen_udp:close(Claim).
 
 %% The bound port comes from whichever transport owns it. TCP wins when
 %% present (co-listen reuses the same number for UDP); an HTTP/3-only
@@ -3305,7 +3365,7 @@ graceful_drain(Opts) ->
 %% The options the listen sockets and the acceptors are made from, checked
 %% before the listener publishes anything, since they are read only once
 %% the routes are up: `port`, `ip`, `tls`, `num_acceptors`,
-%% `num_listen_sockets`, `socket_backlog`, `send_timeout`,
+%% `num_listen_sockets`, `reuseport`, `socket_backlog`, `send_timeout`,
 %% `max_unsent_bytes` and `kernel_recv_buffer`. The last three are checked
 %% by the functions that read them as the sockets open, which raise on a
 %% bad value; on a listener without TCP this is their only check.
@@ -3318,6 +3378,7 @@ validate_socket_opts(Opts) ->
             ok ?= valid_socket_opt(tls, Opts, fun is_list/1),
             ok ?= valid_socket_opt(num_acceptors, Opts, fun is_pos_integer/1),
             ok ?= valid_socket_opt(num_listen_sockets, Opts, fun is_auto_or_pos_integer/1),
+            ok ?= valid_socket_opt(reuseport, Opts, fun is_boolean/1),
             ok ?= valid_socket_opt(socket_backlog, Opts, fun is_pos_integer/1),
             ok ?= unix_socket_port(Opts)
         else
@@ -3326,9 +3387,25 @@ validate_socket_opts(Opts) ->
             {Key, Bad} ->
                 error({invalid_listener_opt, Key, Bad})
         end,
+    ok = validate_reuseport(Opts),
     _ = send_timeout(Opts),
     _ = max_unsent_bytes(Opts),
     _ = kernel_recv_buffer(Opts, []),
+    ok.
+
+%% A caller that asks for a shared port must not believe it has one where
+%% the kernel does not spread clients over the sockets.
+-spec validate_reuseport(unchecked_opts()) -> ok.
+validate_reuseport(#{reuseport := true, ip := {local, _}}) ->
+    error({listener_opt_conflict, reuseport, true, unix_socket_has_no_port});
+validate_reuseport(#{reuseport := true}) ->
+    {OsType, _OsVersion} = listen_os(),
+    Backend = inet_backend(),
+    case port_sharing(OsType, Backend) of
+        none -> error({listener_opt_conflict, reuseport, true, {no_port_sharing, OsType, Backend}});
+        _ -> ok
+    end;
+validate_reuseport(#{}) ->
     ok.
 
 %% A Unix domain socket has no port: `gen_tcp` binds one only with port 0.

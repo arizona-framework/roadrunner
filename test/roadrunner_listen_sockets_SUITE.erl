@@ -5,7 +5,8 @@ Listeners that bind several listen sockets to one port
 second listener on the port still fails to start, a drain closes every
 one, a start that fails part way holds none of them, TLS listeners bind
 one by default, and the sockets share the port on the `socket` backend
-too.
+too. The same for the UDP sockets of HTTP/3, and for ports that are meant
+to be shared (`reuseport`).
 """.
 
 -behaviour(ct_suite).
@@ -19,6 +20,11 @@ too.
 -define(SOCKET_BACKEND_SOCKETS, 1).
 -endif.
 
+%% Where a test sets the directory the list of sockets is read from, and the
+%% system the listener takes itself to run on.
+-define(PROC, {roadrunner_port_claim, proc}).
+-define(LISTEN_OS, {roadrunner_listener, listen_os}).
+
 -export([suite/0, all/0, init_per_testcase/2, end_per_testcase/2]).
 -export([
     every_socket_is_served/1,
@@ -29,7 +35,15 @@ too.
     tls_binds_one_socket_by_default/1,
     the_socket_backend_shares_the_port/1,
     a_failed_first_bind_fails_the_start/1,
-    a_failed_bind_closes_the_bound_sockets/1
+    a_failed_bind_closes_the_bound_sockets/1,
+    several_tls_sockets_are_alone_on_their_port/1,
+    without_proof_the_listener_binds_one_socket/1,
+    reuseport_shares_the_port/1,
+    reuseport_needs_a_port_that_can_be_shared/1,
+    a_held_http3_port_is_refused/1,
+    http3_restarts_on_its_port/1,
+    http3_without_proof_binds_one_socket/1,
+    http3_reuseport_shares_the_port/1
 ]).
 %% Run inside the peer node of `a_failed_bind_closes_the_bound_sockets/1`.
 -export([start_with_a_full_port_table/0]).
@@ -53,6 +67,8 @@ end_per_testcase(the_socket_backend_shares_the_port, Config) ->
     ok = persistent_term:put({kernel, inet_backend}, proplists:get_value(inet_backend, Config)),
     restore_env(proplists:get_value(inet_backend_env, Config));
 end_per_testcase(_Case, _Config) ->
+    _ = persistent_term:erase(?PROC),
+    _ = persistent_term:erase(?LISTEN_OS),
     ok.
 
 all() ->
@@ -65,7 +81,15 @@ all() ->
         tls_binds_one_socket_by_default,
         the_socket_backend_shares_the_port,
         a_failed_first_bind_fails_the_start,
-        a_failed_bind_closes_the_bound_sockets
+        a_failed_bind_closes_the_bound_sockets,
+        several_tls_sockets_are_alone_on_their_port,
+        without_proof_the_listener_binds_one_socket,
+        reuseport_shares_the_port,
+        reuseport_needs_a_port_that_can_be_shared,
+        a_held_http3_port_is_refused,
+        http3_restarts_on_its_port,
+        http3_without_proof_binds_one_socket,
+        http3_reuseport_shares_the_port
     ].
 
 every_socket_is_served(_Config) ->
@@ -253,12 +277,181 @@ start_with_a_full_port_table() ->
         end,
     {Result, Ports, Routes}.
 
+several_tls_sockets_are_alone_on_their_port(_Config) ->
+    %% A plain socket holds the port until the TLS ones are bound, and is gone
+    %% then: each of these requests reaches a TLS socket.
+    Tls = #{tls => roadrunner_test_certs:server_opts(), num_listen_sockets => 2},
+    {ok, Pid} = roadrunner_listener:start_link(rr_sockets_a, opts(Tls)),
+    ?assertEqual(2, length(listen_sockets(Pid))),
+    Port = roadrunner_listener:port(rr_sockets_a),
+    process_flag(trap_exit, true),
+    ?assertEqual(
+        {error, {listen_failed, eaddrinuse}},
+        roadrunner_listener:start_link(rr_sockets_b, opts(Tls#{port => Port}))
+    ),
+    _ = [
+        begin
+            {ok, Sock} = ssl:connect({127, 0, 0, 1}, Port, [{verify, verify_none}], 5000),
+            ok = ssl:close(Sock)
+        end
+     || _ <- lists:seq(1, 10)
+    ],
+    ok = roadrunner_listener:stop(rr_sockets_a).
+
+without_proof_the_listener_binds_one_socket(_Config) ->
+    %% A system that does not list its sockets cannot show that no other
+    %% server shares the port. One socket needs no list: the kernel refuses a
+    %% second server.
+    ok = persistent_term:put(?PROC, "/no/such/directory"),
+    process_flag(trap_exit, true),
+    {ok, Pid} = roadrunner_listener:start_link(rr_sockets_a, opts(#{num_acceptors => 4})),
+    ?assertEqual({1, 4}, {length(listen_sockets(Pid)), length(acceptors(Pid))}),
+    Port = roadrunner_listener:port(rr_sockets_a),
+    ?assertMatch(<<"HTTP/1.1 200 ", _/binary>>, request(Port)),
+    ?assertEqual(
+        {error, {listen_failed, eaddrinuse}},
+        roadrunner_listener:start_link(rr_sockets_b, opts(#{port => Port, num_listen_sockets => 1}))
+    ),
+    ok = roadrunner_listener:stop(rr_sockets_a),
+    %% A count someone set is not dropped without a word.
+    ?assertEqual(
+        {error, {listen_failed, {listener_opt_conflict, num_listen_sockets, 2, needs_reuseport}}},
+        roadrunner_listener:start_link(rr_sockets_a, opts(#{num_listen_sockets => 2}))
+    ).
+
+reuseport_shares_the_port(_Config) ->
+    %% Every listener that sets it gets on the port, a single socket too and
+    %% without a list of sockets. One that does not is refused.
+    ok = persistent_term:put(?PROC, "/no/such/directory"),
+    Shared = #{reuseport => true},
+    {ok, One} = roadrunner_listener:start_link(
+        rr_sockets_a, opts(Shared#{num_listen_sockets => 1})
+    ),
+    Port = roadrunner_listener:port(rr_sockets_a),
+    {ok, Two} = roadrunner_listener:start_link(
+        rr_sockets_b, opts(Shared#{port => Port, num_listen_sockets => 2})
+    ),
+    ?assertEqual({1, 2}, {length(listen_sockets(One)), length(listen_sockets(Two))}),
+    process_flag(trap_exit, true),
+    ?assertEqual(
+        {error, {listen_failed, eaddrinuse}},
+        roadrunner_listener:start_link(rr_sockets_c, opts(#{port => Port, num_listen_sockets => 1}))
+    ),
+    _ = [?assertMatch(<<"HTTP/1.1 200 ", _/binary>>, request(Port)) || _ <- lists:seq(1, 10)],
+    %% One goes, and the other serves the port alone.
+    ok = roadrunner_listener:stop(rr_sockets_a),
+    _ = [?assertMatch(<<"HTTP/1.1 200 ", _/binary>>, request(Port)) || _ <- lists:seq(1, 10)],
+    ok = roadrunner_listener:stop(rr_sockets_b).
+
+reuseport_needs_a_port_that_can_be_shared(Config) ->
+    process_flag(trap_exit, true),
+    Start = fun(Extra) -> roadrunner_listener:start_link(rr_sockets_a, opts(Extra)) end,
+    Path = filename:join(proplists:get_value(priv_dir, Config), "rr.sock"),
+    ?assertMatch(
+        {error, {{listener_opt_conflict, reuseport, true, unix_socket_has_no_port}, _}},
+        Start(#{reuseport => true, ip => {local, Path}})
+    ),
+    ?assertMatch({error, {{invalid_listener_opt, reuseport, yes}, _}}, Start(#{reuseport => yes})),
+    %% macOS takes the option and hands every connection to one socket.
+    Mac = {unix, darwin},
+    ok = persistent_term:put(?LISTEN_OS, {Mac, {23, 0, 0}}),
+    ?assertMatch(
+        {error, {{listener_opt_conflict, reuseport, true, {no_port_sharing, Mac, inet}}, _}},
+        Start(#{reuseport => true})
+    ),
+    %% A count stands for as many as the system can use, and the pool of an
+    %% HTTP/3 listener is one there as well.
+    {ok, Tcp} = Start(#{num_listen_sockets => 4, reuseport => false}),
+    ?assertEqual(1, length(listen_sockets(Tcp))),
+    ok = roadrunner_listener:stop(rr_sockets_a),
+    {ok, _} = Start(http3(#{listeners => 4})),
+    ?assertEqual(1, quic_listeners(rr_sockets_a)),
+    ok = roadrunner_listener:stop(rr_sockets_a).
+
+a_held_http3_port_is_refused(_Config) ->
+    %% Its sockets share the port, so another pool could join them and would
+    %% get packets of this one's connections.
+    {ok, _} = roadrunner_listener:start_link(rr_sockets_a, opts(http3(#{}))),
+    ?assertEqual(8, quic_listeners(rr_sockets_a)),
+    Port = roadrunner_listener:quic_port(rr_sockets_a),
+    process_flag(trap_exit, true),
+    _ = [
+        ?assertMatch(
+            {error, {listen_failed, _}},
+            roadrunner_listener:start_link(rr_sockets_b, (opts(http3(Http3)))#{port => Port})
+        )
+     || Http3 <- [#{}, #{listeners => 1}]
+    ],
+    ok = http3_request(Port),
+    ok = roadrunner_listener:stop(rr_sockets_a).
+
+http3_restarts_on_its_port(_Config) ->
+    %% The port is free again when the listener has stopped.
+    {ok, _} = roadrunner_listener:start_link(rr_sockets_a, opts(http3(#{}))),
+    Port = roadrunner_listener:quic_port(rr_sockets_a),
+    _ = [
+        begin
+            ok = http3_request(Port),
+            ok = roadrunner_listener:stop(rr_sockets_a),
+            {ok, _} = roadrunner_listener:start_link(
+                rr_sockets_a, (opts(http3(#{})))#{port => Port}
+            )
+        end
+     || _ <- lists:seq(1, 3)
+    ],
+    ok = http3_request(Port),
+    ok = roadrunner_listener:stop(rr_sockets_a).
+
+http3_without_proof_binds_one_socket(_Config) ->
+    ok = persistent_term:put(?PROC, "/no/such/directory"),
+    process_flag(trap_exit, true),
+    {ok, _} = roadrunner_listener:start_link(rr_sockets_a, opts(http3(#{}))),
+    ?assertEqual(1, quic_listeners(rr_sockets_a)),
+    ok = http3_request(roadrunner_listener:quic_port(rr_sockets_a)),
+    ok = roadrunner_listener:stop(rr_sockets_a),
+    %% The error names the count alone, not the secret next to it.
+    Set = #{listeners => 2, secret => binary:copy(~"s", 32)},
+    ?assertEqual(
+        {error,
+            {listen_failed,
+                {listener_opt_conflict, protocols, {http3, #{listeners => 2}}, needs_reuseport}}},
+        roadrunner_listener:start_link(rr_sockets_a, opts(http3(Set)))
+    ).
+
+http3_reuseport_shares_the_port(_Config) ->
+    Shared = fun(Http3) -> (opts(http3(Http3)))#{reuseport => true} end,
+    {ok, _} = roadrunner_listener:start_link(rr_sockets_a, Shared(#{listeners => 1})),
+    Port = roadrunner_listener:quic_port(rr_sockets_a),
+    {ok, _} = roadrunner_listener:start_link(rr_sockets_b, (Shared(#{listeners => 2}))#{
+        port => Port
+    }),
+    ?assertEqual(Port, roadrunner_listener:quic_port(rr_sockets_b)),
+    ok = roadrunner_listener:stop(rr_sockets_a),
+    ok = http3_request(Port),
+    ok = roadrunner_listener:stop(rr_sockets_b).
+
 %% =============================================================================
 %% Helpers
 %% =============================================================================
 
 opts(Extra) ->
     maps:merge(#{port => 0, routes => roadrunner_hello_handler}, Extra).
+
+%% Options for a listener that serves HTTP/3 only.
+http3(Http3) ->
+    #{protocols => [{http3, Http3}], tls => roadrunner_test_certs:server_opts()}.
+
+%% How many sockets the listener's HTTP/3 pool has.
+quic_listeners(Name) ->
+    Label = {roadrunner_quic_listener, roadrunner_listener:quic_port(Name)},
+    length([Pid || Pid <- processes(), proc_lib:get_label(Pid) =:= Label]).
+
+http3_request(Port) ->
+    {ok, Conn} = roadrunner_quic_test_h3:connect({127, 0, 0, 1}, Port),
+    Reply = roadrunner_quic_test_h3:get(Conn, ~"/"),
+    ok = roadrunner_quic_test_h3:close(Conn),
+    ?assertMatch({200, _Headers, _Body}, Reply),
+    ok.
 
 listen_sockets(Pid) ->
     element(2, sys:get_state(Pid)).

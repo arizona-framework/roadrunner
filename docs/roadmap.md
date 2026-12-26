@@ -415,7 +415,7 @@ first in, first out stays the default.
 ### Cheaper accepts under load — medium
 
 **What:** acceptors run at high priority by default (`accept_priority`)
-and, on a plain-TCP listener on Linux or FreeBSD, each has a listen
+and, on a plain-TCP listener on Linux, each has a listen
 socket of its own (`num_listen_sockets`), so a busy server takes new
 connections in promptly and in parallel. Each accept still costs the acceptor a few
 round trips: `gen_tcp:accept` reads 11 options off the listen socket and
