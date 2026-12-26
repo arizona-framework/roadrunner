@@ -201,12 +201,15 @@ adaptive_buffer_stops_at_its_cap_test() ->
     %% A frame with a 64-bit length, larger than the cap (the listener's
     %% `recv_buffer`): the buffer grows to the cap and no further, and a
     %% second partial read of it does not ask again. A frame whose length
-    %% is not buffered yet (one byte) leaves the buffer as it is.
+    %% is not buffered yet (one byte) leaves the buffer as it is, at its base
+    %% or, behind the large frame, at its cap.
     Frame = frame64(binary, binary:copy(~"x", 70000)),
-    <<One:1/binary, Head:99/binary, Mid:30000/binary, Tail/binary>> = Frame,
+    <<One:1/binary, Head:99/binary, Mid:30000/binary, Last/binary>> = Frame,
+    <<Next:1/binary, Close/binary>> = iolist_to_binary(frame(close, <<1000:16>>)),
+    Tail = <<Last/binary, Next/binary>>,
     Arms = adaptive_arms(
         (ws_proto_opts())#{ws_buffer := {adaptive, 8192, 16384}},
-        [{recv, One}, {recv, Head}, {recv, Mid}, {recv, Tail}, {recv, frame(close, <<1000:16>>)}]
+        [{recv, One}, {recv, Head}, {recv, Mid}, {recv, Tail}, {recv, Close}]
     ),
     ?assertEqual(
         [

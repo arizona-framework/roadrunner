@@ -1948,14 +1948,13 @@ dispatch_response(
 %% `transfer-encoding` has no end an HTTP/1.1 client can find on a
 %% kept-alive connection (RFC 9112 §6.3), so it gets a `content-length`
 %% from its body. For HEAD that is the length the GET would send (RFC
-%% 9110 §8.6). 1xx, 204, and 304 carry no body and get none, and a 204
-%% loses the handler's (RFC 9110 §8.6).
+%% 9110 §8.6). A 204 and a 304 carry no body and get none, and a 204
+%% loses the handler's (RFC 9110 §8.6). A 1xx never comes here
+%% (`roadrunner_conn:final_response/3`).
 -spec framed(roadrunner_http:status(), roadrunner_http:headers(), iodata()) ->
     roadrunner_http:headers().
 framed(Status, Headers, _Body) when Status =:= 204; Status =:= 304 ->
     roadrunner_conn:no_content_headers(Status, Headers);
-framed(Status, Headers, _Body) when Status < 200 ->
-    Headers;
 framed(_Status, Headers, Body) ->
     case has_framing(Headers) of
         true -> Headers;

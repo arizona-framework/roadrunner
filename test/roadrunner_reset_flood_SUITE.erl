@@ -17,7 +17,8 @@ served on.
     resets_far_past_the_limit_end_the_connection/1,
     resets_run_no_more_handlers_than_the_request_limit/1,
     reconnecting_runs_no_more_handlers_than_the_request_limit/1,
-    a_client_that_cancels_a_few_is_served_on/1
+    a_client_that_cancels_a_few_is_served_on/1,
+    reset_after_the_answer_takes_no_place/1
 ]).
 
 -define(LISTENER, reset_flood_test).
@@ -32,7 +33,8 @@ all() ->
         resets_far_past_the_limit_end_the_connection,
         resets_run_no_more_handlers_than_the_request_limit,
         reconnecting_runs_no_more_handlers_than_the_request_limit,
-        a_client_that_cancels_a_few_is_served_on
+        a_client_that_cancels_a_few_is_served_on,
+        reset_after_the_answer_takes_no_place
     ].
 
 end_per_testcase(_Case, _Config) ->
@@ -106,13 +108,32 @@ a_client_that_cancels_a_few_is_served_on(_Config) ->
     [ok = finish(Worker) || Worker <- started(4)],
     ?assertEqual([9, 11, 13, 15], answered(Conn, 4)).
 
+reset_after_the_answer_takes_no_place(_Config) ->
+    %% The answer is out and the stream over, though its handler works on: a
+    %% late reset changes nothing, and the one place is free for the next.
+    Conn = connect(start(#{max_concurrent_streams => 1}, #{})),
+    ok = send(Conn, answers_first(1)),
+    [First] = started(1),
+    ?assertEqual([1], answered(Conn, 1)),
+    ok = send(Conn, reset(1)),
+    ok = none_started(Conn),
+    ok = send(Conn, request(3)),
+    [Second] = started(1),
+    ok = finish(First),
+    ok = none_started(Conn),
+    ok = finish(Second),
+    ?assertEqual([3], answered(Conn, 1)).
+
 %% --- helpers ---
 
 start(Http2, Extra) ->
     {ok, _} = roadrunner_listener:start_link(?LISTENER, Extra#{
         port => 0,
         protocols => [{http2, Http2}],
-        routes => [#{path => ~"/", handler => ?HANDLER, state => self()}]
+        routes => [
+            #{path => Path, handler => ?HANDLER, state => self()}
+         || Path <- [~"/", ~"/answers-first"]
+        ]
     }),
     roadrunner_listener:port(?LISTENER).
 
@@ -141,6 +162,12 @@ send(Conn, Data) ->
 %% Static table fields only, so every request is the same bytes.
 request(StreamId) ->
     frame({headers, StreamId, 16#05, undefined, <<16#82, 16#84, 16#86, 16#41, 1, "x">>}).
+
+%% The path as a literal without indexing: `:path` is entry 4.
+answers_first(StreamId) ->
+    Path = ~"/answers-first",
+    Block = <<16#82, 16#04, (byte_size(Path)), Path/binary, 16#86, 16#41, 1, "x">>,
+    frame({headers, StreamId, 16#05, undefined, Block}).
 
 reset(StreamId) ->
     frame({rst_stream, StreamId, cancel}).

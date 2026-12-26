@@ -1608,15 +1608,8 @@ read_chunked(Buf, RecvFun, MaxCL, Body, TrailerLimits, Left0) ->
 %% close path, which keeps the reader but not the request, drains it too.
 -doc false.
 -spec drain_reader(roadrunner_req:body_reader()) -> {ok, binary()} | {error, term()}.
-drain_reader(BS0) ->
-    BS =
-        case BS0 of
-            #{deadline := Deadline, recv := Recv} ->
-                BS0#{until => Deadline, recv := until(Deadline, Recv)};
-            _ ->
-                BS0
-        end,
-    case consume_reader(BS, all) of
+drain_reader(#{deadline := Deadline, recv := Recv} = BS) ->
+    case consume_reader(BS#{until => Deadline, recv := until(Deadline, Recv)}, all) of
         {ok, _Bytes, #{buffered := Leftover}} -> {ok, Leftover};
         {error, _} = E -> E
     end.
