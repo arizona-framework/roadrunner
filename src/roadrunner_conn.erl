@@ -902,18 +902,26 @@ reads_from({_Conn, _Mode}) -> nowhere.
 %% arrives in microseconds, so the cap only fires for a client that
 %% stopped sending.
 %%
-%% `gen_tcp:recv` with a negative timeout is undefined, hence the cap at
-%% 0 — which makes gen_tcp return `{error, timeout}` immediately once
-%% the deadline has passed. A timeout with time still left on the
+%% Once the deadline has passed nothing more is read, on the socket or
+%% from the mailbox, though more bytes may wait there: a read with no time
+%% left still returns those, so a client that sends faster than its body is
+%% read would never be cut off. A timeout with time still left on the
 %% deadline is a drain-check tick and loops; one without is the
 %% request_timeout itself.
 -spec recv_body_chunk(roadrunner_transport:socket(), integer(), non_neg_integer(), integer()) ->
     {ok, binary()} | {error, request_timeout | slow_client | drained | term()}.
 recv_body_chunk(Socket, Deadline, MinRate, Start) ->
     case get(?ACTIVE_PDKEY) of
-        undefined -> recv_body_passive(Socket, Deadline, MinRate, Start);
-        queued -> recv_body_queued(Socket, Deadline, MinRate, Start);
-        N -> recv_body_active(Socket, Deadline, MinRate, Start, N)
+        undefined ->
+            recv_body_passive(Socket, Deadline, MinRate, Start);
+        queued ->
+            recv_body_queued(Socket, Deadline, MinRate, Start);
+        N ->
+            case erlang:monotonic_time(millisecond) >= Deadline of
+                %% It reads nothing either once the time is up.
+                true -> recv_body_passive(Socket, Deadline, MinRate, Start);
+                false -> recv_body_active(Socket, Deadline, MinRate, Start, N)
+            end
     end.
 
 %% A body read on a socket disarmed with reads still in the mailbox:
@@ -932,12 +940,14 @@ recv_body_queued(Socket, Deadline, MinRate, Start) ->
 -spec recv_body_passive(roadrunner_transport:socket(), integer(), non_neg_integer(), integer()) ->
     {ok, binary()} | {error, request_timeout | slow_client | drained | term()}.
 recv_body_passive(Socket, Deadline, MinRate, Start) ->
+    Now = erlang:monotonic_time(millisecond),
     case drain_pending() of
         drain ->
             {error, drained};
+        ok when Now >= Deadline ->
+            {error, request_timeout};
         ok ->
-            Now = erlang:monotonic_time(millisecond),
-            Remaining = max(0, Deadline - Now),
+            Remaining = Deadline - Now,
             ChunkTimeout = min(Remaining, ?DRAIN_CHECK_INTERVAL_MS),
             case roadrunner_transport:recv(Socket, 0, ChunkTimeout) of
                 {ok, Data} ->
