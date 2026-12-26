@@ -206,6 +206,12 @@ and `done` flips true with the stream's end.
     %% which all its copies share (`roadrunner_conn:latest_reader/1`).
     ledger := atomics:atomics_ref() | none,
     reads := non_neg_integer(),
+    %% The request's deadline (`erlang:monotonic_time(millisecond)`), which
+    %% ends the connection's drain of what the handler left unread, and
+    %% `until`, the same, once that drain has begun
+    %% (`roadrunner_conn:drain_reader/1`).
+    deadline => integer(),
+    until => integer(),
     %% Present while a 100 Continue is owed to a client holding its body
     %% back: the transport socket the first read sends it on, the request
     %% deadline and minimum byte rate of the recv that read then starts, the

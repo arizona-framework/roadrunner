@@ -52,6 +52,7 @@
 -export([
     make_recv/3,
     body_source/0,
+    until/2,
     armed/1,
     disarmed/0,
     drain_check_interval_ms/0,
@@ -887,6 +888,27 @@ reads_from({Conn, _Mode}) when Conn =:= self() -> connection;
 reads_from({_Conn, undefined}) -> socket;
 reads_from({_Conn, _Mode}) -> nowhere.
 
+%% `Recv` for the connection's own reading of a body, which ends at
+%% `Deadline` though more bytes wait: a read with no time left still returns
+%% those, so a client that sends faster than its body is read would hold the
+%% connection past it. A handler that reads its body itself gets them: it may
+%% take its time over each piece of an upload whose client was fast.
+-doc false.
+-spec until(integer(), fun(() -> {ok, binary()} | {error, term()})) ->
+    fun(() -> {ok, binary()} | {error, term()}).
+until(Deadline, Recv) ->
+    fun() ->
+        case erlang:monotonic_time(millisecond) >= Deadline of
+            false ->
+                Recv();
+            true ->
+                case drain_pending() of
+                    drain -> {error, drained};
+                    ok -> {error, request_timeout}
+                end
+        end
+    end.
+
 %% One drain-aware body read, kept out of the closure so a
 %% chunk-timeout tick can recurse without rebuilding it.
 %%
@@ -903,26 +925,18 @@ reads_from({_Conn, _Mode}) -> nowhere.
 %% arrives in microseconds, so the cap only fires for a client that
 %% stopped sending.
 %%
-%% Once the deadline has passed nothing more is read, on the socket or
-%% from the mailbox, though more bytes may wait there: a read with no time
-%% left still returns those, so a client that sends faster than its body is
-%% read would never be cut off. A timeout with time still left on the
+%% `gen_tcp:recv` with a negative timeout is undefined, hence the cap at
+%% 0 — which makes gen_tcp return `{error, timeout}` immediately once
+%% the deadline has passed. A timeout with time still left on the
 %% deadline is a drain-check tick and loops; one without is the
 %% request_timeout itself.
 -spec recv_body_chunk(roadrunner_transport:socket(), integer(), non_neg_integer(), integer()) ->
     {ok, binary()} | {error, request_timeout | slow_client | drained | term()}.
 recv_body_chunk(Socket, Deadline, MinRate, Start) ->
     case get(?ACTIVE_PDKEY) of
-        undefined ->
-            recv_body_passive(Socket, Deadline, MinRate, Start);
-        queued ->
-            recv_body_queued(Socket, Deadline, MinRate, Start);
-        N ->
-            case erlang:monotonic_time(millisecond) >= Deadline of
-                %% It reads nothing either once the time is up.
-                true -> recv_body_passive(Socket, Deadline, MinRate, Start);
-                false -> recv_body_active(Socket, Deadline, MinRate, Start, N)
-            end
+        undefined -> recv_body_passive(Socket, Deadline, MinRate, Start);
+        queued -> recv_body_queued(Socket, Deadline, MinRate, Start);
+        N -> recv_body_active(Socket, Deadline, MinRate, Start, N)
     end.
 
 %% A body read on a socket disarmed with reads still in the mailbox:
@@ -942,14 +956,12 @@ recv_body_queued(Socket, Deadline, MinRate, Start) ->
 -spec recv_body_passive(roadrunner_transport:socket(), integer(), non_neg_integer(), integer()) ->
     {ok, binary()} | {error, request_timeout | slow_client | drained | term()}.
 recv_body_passive(Socket, Deadline, MinRate, Start) ->
-    Now = erlang:monotonic_time(millisecond),
     case drain_pending() of
         drain ->
             {error, drained};
-        ok when Now >= Deadline ->
-            {error, request_timeout};
         ok ->
-            Remaining = Deadline - Now,
+            Now = erlang:monotonic_time(millisecond),
+            Remaining = max(0, Deadline - Now),
             ChunkTimeout = min(Remaining, ?DRAIN_CHECK_INTERVAL_MS),
             case roadrunner_transport:recv(Socket, 0, ChunkTimeout) of
                 {ok, Data} ->
@@ -1558,7 +1570,14 @@ read_chunked(Buf, RecvFun, MaxCL, Body, TrailerLimits, Left0) ->
 %% close path, which keeps the reader but not the request, drains it too.
 -doc false.
 -spec drain_reader(roadrunner_req:body_reader()) -> {ok, binary()} | {error, term()}.
-drain_reader(BS) ->
+drain_reader(BS0) ->
+    BS =
+        case BS0 of
+            #{deadline := Deadline, recv := Recv} ->
+                BS0#{until => Deadline, recv := until(Deadline, Recv)};
+            _ ->
+                BS0
+        end,
     case consume_reader(BS, all) of
         {ok, _Bytes, #{buffered := Leftover}} -> {ok, Leftover};
         {error, _} = E -> E
@@ -1673,7 +1692,12 @@ consume_reader(#{continue := {Socket, Deadline, MinRate, Owed, Source}} = BS, Mo
             {error, not_owner};
         _ ->
             ok = send_continue_once(Owed, Socket),
-            Recv = make_recv(Source, Socket, Deadline, MinRate),
+            Recv0 = make_recv(Source, Socket, Deadline, MinRate),
+            Recv =
+                case BS of
+                    #{until := Until} -> until(Until, Recv0);
+                    _ -> Recv0
+                end,
             consume_reader(maps:remove(continue, BS#{recv := Recv}), Mode)
     end;
 consume_reader(#{framing := stream} = BS, all) ->

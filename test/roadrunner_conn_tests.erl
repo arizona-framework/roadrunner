@@ -1851,51 +1851,49 @@ make_recv_armed_reads_socket_messages_test_() ->
         end}
     ].
 
-%% Past its deadline a body read fails though more bytes wait, on the socket
-%% or in the mailbox: a client that sends faster than its body is read is cut
-%% off too. A drain that is pending still comes first. Each case runs in its
-%% own process: it drives its own mailbox.
-make_recv_past_its_deadline_leaves_waiting_bytes_test_() ->
-    [
-        {spawn, fun() ->
-            {Conn, _Client} = sent(~"more of the body"),
-            Recv = past_recv({gen_tcp, Conn}),
-            ?assertEqual({error, request_timeout}, Recv()),
-            self() ! {roadrunner_drain, infinity},
-            ?assertEqual({error, drained}, Recv()),
-            %% The bytes are still there.
-            ?assertEqual({ok, ~"more of the body"}, gen_tcp:recv(Conn, 0, 5000))
-        end},
-        {spawn, fun() ->
-            ok = roadrunner_conn:armed(4),
-            Recv = past_recv({fake, self()}),
-            self() ! {roadrunner_fake_data, fake, ~"more of the body"},
-            ?assertEqual({error, request_timeout}, Recv()),
-            self() ! {roadrunner_drain, infinity},
-            ?assertEqual({error, drained}, Recv())
-        end}
-    ].
-
-%% So is the drain of a body the handler left unread, while what came with
-%% the head needs no read and is there at any time.
-body_past_its_deadline_is_read_only_from_the_buffer_test_() ->
-    Reader = fun(Length, Socket) ->
-        roadrunner_conn:make_body_reader(
-            {content_length, Length}, ~"body", past_recv(Socket), 1000, {8192, 10240, 100}
-        )
-    end,
+%% Past its deadline the connection's own read of a body fails though more
+%% bytes wait: a client that sends faster than its body is read is cut off
+%% too. A drain that is pending still comes first. A handler's own read gets
+%% what waits.
+body_read_past_its_deadline_test_() ->
     {spawn, fun() ->
         {Conn, _Client} = sent(~"more of the body"),
-        ?assertMatch(
-            {ok, ~"body", _}, roadrunner_conn:consume_body_reader(Reader(4, {gen_tcp, Conn}), all)
-        ),
-        ?assertEqual(
-            {error, request_timeout}, roadrunner_conn:drain_reader(Reader(20, {gen_tcp, Conn}))
-        )
+        Past = erlang:monotonic_time(millisecond),
+        Own = roadrunner_conn:make_recv({gen_tcp, Conn}, Past, 0),
+        Recv = roadrunner_conn:until(Past, Own),
+        ?assertEqual({error, request_timeout}, Recv()),
+        self() ! {roadrunner_drain, infinity},
+        ?assertEqual({error, drained}, Recv()),
+        ?assertEqual({ok, ~"more of the body"}, Own()),
+        ?assertEqual({ok, x}, (roadrunner_conn:until(Past + 60_000, fun() -> {ok, x} end))())
     end}.
 
-past_recv(Socket) ->
-    roadrunner_conn:make_recv(Socket, erlang:monotonic_time(millisecond), 0).
+%% So is the drain of a body the handler left unread, asked for with a 100
+%% Continue or not, while what came with the head needs no read.
+drain_past_its_deadline_test_() ->
+    {spawn, fun() ->
+        {Conn, _Client} = sent(~"more of the body"),
+        Past = erlang:monotonic_time(millisecond),
+        Socket = {gen_tcp, Conn},
+        Reader = fun(Length) ->
+            (roadrunner_conn:make_body_reader(
+                {content_length, Length},
+                ~"body",
+                roadrunner_conn:make_recv(Socket, Past, 0),
+                1000,
+                {8192, 10240, 100}
+            ))#{
+                deadline => Past
+            }
+        end,
+        ?assertEqual({ok, ~""}, roadrunner_conn:drain_reader(Reader(4))),
+        ?assertEqual({error, request_timeout}, roadrunner_conn:drain_reader(Reader(20))),
+        Owed = {Socket, Past, 0, atomics:new(1, []), roadrunner_conn:body_source()},
+        ?assertEqual(
+            {error, request_timeout},
+            roadrunner_conn:drain_reader((Reader(20))#{continue => Owed})
+        )
+    end}.
 
 %% A server-side socket whose client has sent `Bytes`.
 sent(Bytes) ->

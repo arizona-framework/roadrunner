@@ -1309,9 +1309,10 @@ read_body(
 read_body(auto, none, S, Req, Framing, MaxCL, Resolved, Deadline) ->
     read_auto_body(S, Req, Framing, MaxCL, Resolved, Deadline);
 read_body(manual, Answer, S, Req, Framing, MaxCL, Resolved, Deadline) ->
-    BodyState = roadrunner_conn:make_body_reader(
+    BodyState0 = roadrunner_conn:make_body_reader(
         Framing, S#loop_state.buffered, body_recv(S, Deadline), MaxCL, trailer_limits(S)
     ),
+    BodyState = BodyState0#{deadline => Deadline},
     case Answer of
         continue ->
             #loop_state{socket = Socket, min_rate = MinRate} = S,
@@ -1339,7 +1340,7 @@ read_body(manual, Answer, S, Req, Framing, MaxCL, Resolved, Deadline) ->
 read_auto_body(
     #loop_state{socket = Socket, buffered = Buffered} = S, Req, Framing, MaxCL, Resolved, Deadline
 ) ->
-    Recv = body_recv(S, Deadline),
+    Recv = roadrunner_conn:until(Deadline, body_recv(S, Deadline)),
     case roadrunner_conn:read_body(Framing, Buffered, Recv, MaxCL, trailer_limits(S)) of
         {ok, Body, Leftover} ->
             %% Leftover is bytes past the body — feed it

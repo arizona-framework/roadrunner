@@ -29,7 +29,8 @@ response, and nothing of the body is taken for a request.
     body_waiting_in_the_mailbox_over_tls_is_not_the_next_request/1,
     request_kept_unread_reads_nothing_of_the_next/1,
     body_read_whole_keeps_the_connection/1,
-    body_that_keeps_coming_ends_at_the_deadline/1
+    body_that_keeps_coming_ends_at_the_deadline/1,
+    slow_handler_reads_what_its_client_sent/1
 ]).
 -export([handle/1]).
 
@@ -57,7 +58,8 @@ all() ->
         body_waiting_in_the_mailbox_over_tls_is_not_the_next_request,
         request_kept_unread_reads_nothing_of_the_next,
         body_read_whole_keeps_the_connection,
-        body_that_keeps_coming_ends_at_the_deadline
+        body_that_keeps_coming_ends_at_the_deadline,
+        slow_handler_reads_what_its_client_sent
     ].
 
 init_per_testcase(body_waiting_in_the_mailbox_over_tls_is_not_the_next_request, Config) ->
@@ -74,7 +76,12 @@ init_per_testcase(Case, Config) when
     Config;
 init_per_testcase(body_that_keeps_coming_ends_at_the_deadline, Config) ->
     %% Only the deadline can end the read.
-    start(#{request_timeout => 200, max_content_length => 1 bsl 40}),
+    start(#{
+        request_timeout => 200, max_content_length => 1 bsl 40, body_buffering => auto
+    }),
+    Config;
+init_per_testcase(slow_handler_reads_what_its_client_sent, Config) ->
+    start(#{request_timeout => 200}),
     Config;
 init_per_testcase(_Case, Config) ->
     start(#{}),
@@ -387,6 +394,13 @@ handle(#{target := ~"/queued" = Path} = Req) ->
             ?MODULE ! {failed, Path, Reason},
             {{200, [], ~"ok"}, Req}
     end;
+handle(#{target := ~"/slow"} = Req) ->
+    receive
+    after 400 -> ok
+    end,
+    {ok, Body, Req2} = roadrunner_req:read_body(Req),
+    ?MODULE ! {failed, ~"/slow", iolist_size(Body)},
+    {{200, [{~"connection", ~"close"}], ~"ok"}, Req2};
 handle(#{target := ~"/unread"} = Req) ->
     _ = put(?MODULE, Req),
     {{200, [], ~"ok"}, Req};
@@ -445,12 +459,18 @@ body_that_keeps_coming_ends_at_the_deadline(_Config) ->
     %% are read, so more of the body always waits.
     Sock = post(~"/all", ~"1\r\na\r\n"),
     Client = spawn_link(fun() -> send_until_closed(Sock, binary:copy(~"1\r\na\r\n", 10000)) end),
-    ok = failed(~"/all", request_timeout),
     Ref = monitor(process, Client),
     receive
         {'DOWN', Ref, process, Client, _} -> ok
     after 5000 -> error(still_connected)
     end.
+
+%% The request's time is up when the handler reads, but its client had sent
+%% the body long before.
+slow_handler_reads_what_its_client_sent(_Config) ->
+    Sock = post_length(~"/slow", 50000, binary:copy(~"b", 50000)),
+    ok = failed(~"/slow", 50000),
+    ?assertMatch(<<"HTTP/1.1 200", _/binary>>, recv_all(Sock)).
 
 send_until_closed(Sock, Bytes) ->
     case gen_tcp:send(Sock, Bytes) of
