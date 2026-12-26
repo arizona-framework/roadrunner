@@ -425,6 +425,22 @@ form of the rapid reset attack) runs no more handlers at once than the
 limit. A client that opens a stream past its credit breaks the QUIC
 limit and the connection is closed with `STREAM_LIMIT_ERROR`.
 
+A datagram starts a connection, and takes a `max_clients` slot, only when
+its first packet is a valid QUIC Initial: one that does not decrypt is
+dropped. The handshake it starts has `tls_handshake_timeout` to complete.
+
+UDP lets a sender name any source address, so a client's address is only
+known to be its own once it answers. A listener that starts many
+connections a second for clients not known yet asks further ones to prove
+their address first, with a QUIC Retry (RFC 9000 §8.1.2): it costs such a
+client one round trip, and the server neither a process nor a slot. The
+rate, shared by the QUIC listeners, is set so that handshakes from unproven
+addresses hold a quarter of `max_clients` at most (one slot below 4): with
+the defaults, about 680 connections a second. Below it no client is sent a
+Retry, nor is
+one that returns with a token from an earlier connection. A higher
+`max_clients` or a shorter `tls_handshake_timeout` raises it.
+
 Response headers are held to the client's own limit: a client that sends
 `SETTINGS_MAX_FIELD_SECTION_SIZE` (Chrome, quiche and ngtcp2 all do) gets
 no header section over it (RFC 9114 §4.2.2), counted the same way (name
@@ -492,6 +508,7 @@ table.
 | `overload_mode` | `refuse` | yes | what a request over `max_concurrent_requests` gets: refused, queued, or shed with `503` |
 | `max_lingering` | 256 | yes | connections lingering at once after a close the client may still be sending into: a response before the request was read to its end, on HTTP/1.1 the close at `max_keep_alive_requests` or after a handler's closing response with pipelined bytes in hand, on HTTP/2 every GOAWAY, and the end of a WebSocket session; over it the close follows at once (`lingers_skipped` in `roadrunner_listener:info/1`); a fixed count, since a lingering connection whose client keeps sending holds about 150 KB |
 | `request_timeout` | 30 s | yes | header-read timeout on a fresh connection; in `manual` body mode, also how long the body may take to read (on HTTP/2 and HTTP/3 from dispatch, on HTTP/1.1 within the request's read deadline, which is `keep_alive_timeout` for a connection's later requests), which `roadrunner_req:set_body_timeout/2` changes per request; at most `16#FFFFFFFF` ms, as `keep_alive_timeout` and `tls_handshake_timeout` |
+| `tls_handshake_timeout` | 5 s | yes | how long a TLS handshake may take, on HTTP/3 the QUIC handshake, before the connection closes and gives its `max_clients` slot back |
 | `keep_alive_timeout` | 60 s | yes | idle timeout between requests (on HTTP/2 and HTTP/3, of the whole connection, at least 1 s; on HTTP/2 counted from the end of the last request, whatever else the client sends; an HTTP/2 connection with a handler still at work, or a request waiting for its slot in `queue` overload mode, gets a PING instead, while on HTTP/3 the client waiting on a response keeps the connection open, as RFC 9114 §5.1 expects of it) |
 | `max_keep_alive_requests` | `infinity` | yes | requests an HTTP/1.1 connection serves before it closes |
 | `min_bytes_per_second` | 100 | yes (0 disables) | slow-loris guard on HTTP/1.1 request heads and bodies; silence counts; a body is measured over the time spent waiting for its bytes |

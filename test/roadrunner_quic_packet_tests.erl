@@ -351,3 +351,21 @@ initial_token_test() ->
     ?assertEqual(error, ?M:initial_token(<<16#C0, ?V1:32, 2, 1, 2, 1, 3, 9, "abc">>)),
     ?assertEqual(error, ?M:initial_token(<<16#C0, ?V1:32, 2, 1, 2, 1, 3, 16#40>>)),
     ?assertEqual(error, ?M:initial_token(Initial(binary:copy(<<1>>, 513)))).
+
+%% RFC 9001 Appendix A.4: the sample Retry packet and its integrity tag.
+retry_tag_matches_the_rfc_sample_test() ->
+    Retry = binary:decode_hex(~"FF000000010008F067A5502A4262B5746F6B656E"),
+    ?assertEqual(
+        binary:decode_hex(~"04A265BA2EFF4D829058FB3F0F2496BA"),
+        roadrunner_quic_packet:retry_tag(binary:decode_hex(~"8394C8F03E515708"), Retry)
+    ).
+
+%% RFC 9000 §17.2.5: the Retry's connection ids, its token, then its tag.
+encode_retry_test() ->
+    Retry = iolist_to_binary(
+        roadrunner_quic_packet:encode_retry(~"client", ~"retry-id", ~"original", ~"token")
+    ),
+    ?assertEqual({ok, 1, ~"client", ~"retry-id"}, roadrunner_quic_packet:long_header_info(Retry)),
+    Body = <<16#F0, 1:32, 6, "client", 8, "retry-id", "token">>,
+    Tag = roadrunner_quic_packet:retry_tag(~"original", Body),
+    ?assertEqual(<<Body/binary, Tag/binary>>, Retry).

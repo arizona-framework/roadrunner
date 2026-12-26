@@ -59,6 +59,7 @@
     | disable_active_migration
     | active_connection_id_limit
     | initial_source_connection_id
+    | retry_source_connection_id
     | stateless_reset_token.
 
 -type param_value() :: non_neg_integer() | binary() | true.
@@ -79,6 +80,9 @@
     disable_active_migration = undefined :: true | undefined,
     active_connection_id_limit = undefined :: non_neg_integer() | undefined,
     initial_source_connection_id = undefined :: binary() | undefined,
+    %% Server-only: the Source Connection ID of its Retry packet, when it
+    %% sent one.
+    retry_source_connection_id = undefined :: binary() | undefined,
     %% Server-only (RFC 9000 §18.2): the stateless reset token of the
     %% connection id the server chose in the handshake.
     stateless_reset_token = undefined :: <<_:128>> | undefined
@@ -113,6 +117,7 @@
     max_idle_timeout,
     max_udp_payload_size,
     original_destination_connection_id,
+    retry_source_connection_id,
     stateless_reset_token
 ]).
 
@@ -298,6 +303,7 @@ field(max_ack_delay) -> #params.max_ack_delay;
 field(disable_active_migration) -> #params.disable_active_migration;
 field(active_connection_id_limit) -> #params.active_connection_id_limit;
 field(initial_source_connection_id) -> #params.initial_source_connection_id;
+field(retry_source_connection_id) -> #params.retry_source_connection_id;
 field(stateless_reset_token) -> #params.stateless_reset_token.
 
 %% =============================================================================
@@ -314,6 +320,8 @@ encode_param(original_destination_connection_id, Cid) ->
     tlv(?TP_ORIGINAL_DESTINATION_CONNECTION_ID, Cid);
 encode_param(initial_source_connection_id, Cid) ->
     tlv(?TP_INITIAL_SOURCE_CONNECTION_ID, Cid);
+encode_param(retry_source_connection_id, Cid) ->
+    tlv(?TP_RETRY_SOURCE_CONNECTION_ID, Cid);
 encode_param(stateless_reset_token, <<_:128>> = Token) ->
     tlv(?TP_STATELESS_RESET_TOKEN, Token);
 encode_param(disable_active_migration, true) ->

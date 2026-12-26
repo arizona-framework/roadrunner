@@ -136,7 +136,11 @@
 
 -include("roadrunner_quic.hrl").
 
--export_type([t/0, settings/0, effect/0, event/0]).
+-export_type([t/0, settings/0, validated/0, effect/0, event/0]).
+
+%% Whether, and how, the client's address was validated before its
+%% connection began (`new/7`).
+-type validated() :: boolean() | {retry, ODCID :: binary()}.
 
 %% RFC 9000 §17.2: the server uses a fixed-length SCID so short headers demux.
 -define(SCID_LEN, 8).
@@ -611,9 +615,11 @@ settings(CertChain, PrivKey, Alpn, TransportParams, ResetKey, TokenKey, StreamCr
 Build the connection state from its listener's `Settings` and the birth time
 `Now` (ms). `DCID` is the client's original Destination Connection ID, `SCID`
 the server's own, `PeerSCID` the client's Source Connection ID, `Peer` the
-client's address, and `AddressValidated` whether the client's first Initial
-carried an address validation token that validated its address (RFC 9000
-§8.1.3). Bootstraps the Initial keys from `DCID`, records `PeerSCID` as the
+client's address, and `Validated` whether the client's first Initial carried
+an address validation token that validated its address (RFC 9000 §8.1.3):
+`true` for a NEW_TOKEN one, `{retry, ODCID}` for one from a Retry, in which
+case `DCID` is that Retry's Source Connection ID and `ODCID` the id the
+client's very first Initial was addressed to. Bootstraps the Initial keys from `DCID`, records `PeerSCID` as the
 destination every reply is addressed to (RFC 9000 §7.2), the TLS server
 sequencer (its transport parameters carrying `DCID` as
 original_destination_connection_id, `SCID` as initial_source_connection_id and
@@ -627,7 +633,7 @@ the idle-timeout deadline anchored at `Now`.
     binary(),
     binary(),
     {inet:ip_address(), inet:port_number()},
-    boolean(),
+    validated(),
     integer()
 ) -> t().
 new(
@@ -644,10 +650,10 @@ new(
     SCID,
     PeerSCID,
     Peer,
-    AddressValidated,
+    Validated,
     Now
 ) ->
-    TransportParams = connection_params(DCID, SCID, ResetKey, BaseParams),
+    TransportParams = connection_params(Validated, DCID, SCID, ResetKey, BaseParams),
     Tls = roadrunner_quic_tls_server:new(
         CertChain, PrivKey, Alpn, TransportParams, crypto:strong_rand_bytes(32), PeerSCID
     ),
@@ -690,7 +696,7 @@ new(
             )
         },
         spaces = #{initial => new_space(), handshake => new_space()},
-        amp = initial_amp(AddressValidated),
+        amp = initial_amp(Validated),
         owner = undefined,
         peer_params = PeerParams,
         max_streams_bidi = MaxStreamsBidi,
@@ -704,19 +710,30 @@ new(
 
 %% A client whose first Initial carried a token that validated its address
 %% (RFC 9000 §8.1.3) is spared the three-times limit from the start.
--spec initial_amp(boolean()) -> roadrunner_quic_amp:t().
-initial_amp(true) ->
-    roadrunner_quic_amp:validate(roadrunner_quic_amp:new());
+-spec initial_amp(validated()) -> roadrunner_quic_amp:t().
 initial_amp(false) ->
-    roadrunner_quic_amp:new().
+    roadrunner_quic_amp:new();
+initial_amp(_Validated) ->
+    roadrunner_quic_amp:validate(roadrunner_quic_amp:new()).
 
 %% The connection's transport parameters: the listener's, with the ids the
 %% client must find there (RFC 9000 §7.3) and the stateless reset token of the
 %% handshake id (§10.3, §18.2); the ids issued later carry theirs in
-%% NEW_CONNECTION_ID.
--spec connection_params(binary(), binary(), binary(), roadrunner_quic_transport_params:params()) ->
+%% NEW_CONNECTION_ID. After a Retry the client also checks for the id that
+%% packet came from, and the original destination id is the one before it.
+-spec connection_params(
+    validated(), binary(), binary(), binary(), roadrunner_quic_transport_params:params()
+) ->
     roadrunner_quic_transport_params:params().
-connection_params(DCID, SCID, ResetKey, BaseParams) ->
+connection_params({retry, ODCID}, DCID, SCID, ResetKey, BaseParams) ->
+    connection_params(
+        true,
+        ODCID,
+        SCID,
+        ResetKey,
+        roadrunner_quic_transport_params:set(retry_source_connection_id, DCID, BaseParams)
+    );
+connection_params(_Validated, DCID, SCID, ResetKey, BaseParams) ->
     roadrunner_quic_transport_params:set(
         stateless_reset_token,
         roadrunner_quic_cid_registry:reset_token(ResetKey, SCID),
@@ -1215,23 +1232,27 @@ handle_consumed(Sid, Bytes, Now, #state{streams = Streams} = State) ->
 %% CONNECTION_CLOSE (0x1d, carrying the h3 error code and reason phrase) at the
 %% 1-RTT level and linger in `draining` for 3x PTO so the peer's reordered
 %% packets are absorbed before the shell tears down. The owner triggered this, so
-%% no {closed, _} is emitted back; this runs only once the connection is
-%% established (1-RTT keys present), which is the only state the owner has a
-%% connection to close in. Distinct from connection_fatal/send_close (a
+%% no {closed, _} is emitted back. A connection still in its handshake (the
+%% owner refused it, or its time ran out) closes at once instead: it has no
+%% streams whose packets could still arrive, and a client that never answers
+%% must not keep the process. If the client was sent Handshake packets it is
+%% told in one, with APPLICATION_ERROR, as the owner's own code may not show
+%% there (§10.2.3), and within the §8.1 limit (`send_close/1`); a 1-RTT close
+%% could not be read yet. Before that there is nothing it could read, and it
+%% times out. Distinct from connection_fatal/send_close (a
 %% locally-detected transport error during datagram processing): this is the
 %% application-variant close and never coalesces with other frames.
 -spec owner_close(non_neg_integer(), binary(), integer(), t()) -> {t(), [effect()]}.
-owner_close(ErrorCode, Reason, Now, #state{send_keys = SendKeys} = State) ->
-    case SendKeys of
-        #{application := _} ->
-            send_owner_close(ErrorCode, Reason, Now, State);
-        #{} ->
-            %% The owner closed before the handshake completed (e.g. the
-            %% connection_handler refusing on max_clients): there are no 1-RTT
-            %% keys to carry an application CONNECTION_CLOSE, so close silently
-            %% and let the client time out. No 1-RTT packets exist to drain.
-            {State#state{phase = closed}, []}
-    end.
+owner_close(
+    _ErrorCode, _Reason, _Now, #state{phase = handshaking, send_keys = #{handshake := _}} = State
+) ->
+    Code = roadrunner_quic_error:code_int(application_error),
+    {State1, Effects} = send_close(State#state{pending_close = {handshake, Code}}),
+    {State1#state{phase = closed, pending_close = undefined}, Effects};
+owner_close(_ErrorCode, _Reason, _Now, #state{phase = handshaking} = State) ->
+    {State#state{phase = closed}, []};
+owner_close(ErrorCode, Reason, Now, State) ->
+    send_owner_close(ErrorCode, Reason, Now, State).
 
 -spec send_owner_close(non_neg_integer(), binary(), integer(), t()) -> {t(), [effect()]}.
 send_owner_close(
@@ -3186,8 +3207,7 @@ close_code(_TlsReason) ->
 %% Build and send exactly one CONNECTION_CLOSE at the recorded level (the
 %% triggering packet's level, which the peer can decrypt), advancing that
 %% space's packet number. Only the close travels (RFC 9000 §10.2.3); no other
-%% queued frame is drained. The close always fits the §8.1 budget: it answers a
-%% received packet, so 3x bytes-received covers a <=1200-byte close.
+%% queued frame is drained, and nothing goes out past the §8.1 budget.
 -spec send_close(t()) -> {t(), [effect()]}.
 send_close(
     #state{
@@ -3204,8 +3224,9 @@ send_close(
     {Datagram, _Sent} = roadrunner_quic_send:datagram(Entry, DCID, SCID),
     case roadrunner_quic_amp:can_send(byte_size(Datagram), Amp) of
         false ->
-            %% An Initial close is padded to 1200; for an undersized or spoofed
-            %% peer Initial that would exceed the §8.1 3x budget, so drop it
+            %% An Initial close is padded to 1200, and the first flight may
+            %% have spent the §8.1 3x budget on a client not validated yet: a
+            %% close that does not fit is dropped
             %% (no amplification reflector). The connection still closes and the
             %% owner still learns via the {closed, _} emit, same as a silent
             %% close.

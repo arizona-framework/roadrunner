@@ -341,3 +341,69 @@ raises_with_decoded_headers() ->
         too_large,
         roadrunner_conn_loop_http3:decode_request_frames(df(~"12345"), Raised, ?ROUTER)
     ).
+
+%% =============================================================================
+%% `tls_handshake_timeout`
+%% =============================================================================
+
+%% A connection still mid-handshake at the timeout is closed and its slot
+%% freed. The fake QUIC connection sends no `connected`.
+handshake_timeout_closes_the_connection_test() ->
+    ?assertEqual(
+        {0, normal},
+        loop_ended(1, fun() ->
+            _ = answer(peername, {ok, {{127, 0, 0, 1}, 4433}}),
+            _ = answer({close, 16#0100, ~"handshake timeout"}, ok)
+        end)
+    ).
+
+%% One whose handshake completed is left alone: it ends on its own close.
+handshake_timeout_spares_an_established_connection_test() ->
+    ?assertEqual(
+        {0, normal},
+        loop_ended(60000, fun() ->
+            Loop = answer(peername, {ok, {{127, 0, 0, 1}, 4433}}),
+            Loop ! {quic, self(), {connected, #{}}},
+            Loop = answer(open_uni, {ok, 3}),
+            Loop = answer_send(ok),
+            Loop ! {timeout, make_ref(), tls_handshake},
+            Loop ! {quic, self(), {closed, {peer, 0}}},
+            Mon = monitor(process, Loop),
+            receive
+                {'DOWN', Mon, process, Loop, _Reason} -> ok;
+                {quic_call, _From, _Ref, Request} -> exit({unexpected_call, Request})
+            end
+        end)
+    ).
+
+%% Run the loop over a fake QUIC connection running `Script`, holding one
+%% `max_clients` slot; the slots left and the loop's exit reason.
+loop_ended(HandshakeTimeout, Script) ->
+    Counter = counters:new(1, []),
+    ProtoOpts = roadrunner_test_proto_opts:new(#{
+        dispatch => {handler, some_mod, fun some_mod:handle/1, undefined},
+        listener_name => ?MODULE,
+        client_counter => Counter,
+        max_clients => 1,
+        tls_handshake_timeout => HandshakeTimeout
+    }),
+    Conn = spawn(Script),
+    {ok, Loop} = roadrunner_conn_loop_http3:start(Conn, ProtoOpts),
+    Mon = monitor(process, Loop),
+    receive
+        {'DOWN', Mon, process, Loop, Reason} -> {counters:get(Counter, 1), Reason}
+    end.
+
+answer(Request, Result) ->
+    receive
+        {quic_call, From, Ref, Request} -> reply(From, Ref, Result)
+    end.
+
+answer_send(Result) ->
+    receive
+        {quic_send, From, Ref, _StreamId, _IoData, _Fin} -> reply(From, Ref, Result)
+    end.
+
+reply(From, Ref, Result) ->
+    From ! {quic_reply, Ref, Result},
+    From.

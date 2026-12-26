@@ -22,22 +22,39 @@
 %% and lets a token be told apart once spent.
 %%
 %% Layout: a format byte (marks a NEW_TOKEN token apart from a Retry one,
-%% §8.1.1; this server sends no Retry), the nonce, then the sealed issue time
-%% and address with their tag; the format byte is the associated data.
+%% §8.1.1), the nonce, then the sealed issue time and address with their tag;
+%% the format byte is the associated data.
 %%
 %% A token is good for ?LIFETIME seconds (§8.1.3 SHOULD expire): long enough
 %% for a client coming back within the hour, short enough that the set of
 %% spent tokens the listener keeps to refuse a second use (§8.1.4) stays
 %% small, and that a token seen on the wire is of use to an attacker only
 %% briefly.
+%%
+%% A Retry token (§8.1.2) is made and read here too, under the same key. It
+%% seals the issue time and the Destination Connection ID of the Initial the
+%% Retry answered, which the server keeps nowhere else, and authenticates the
+%% client's IP address and port and the Retry's own Source Connection ID, so
+%% it opens only for the client it was sent to, on the id that Retry gave.
+%% The client answers a Retry at once, and an expired token closes its
+%% connection for good (it takes no second Retry), so one is good for
+%% ?RETRY_LIFETIME seconds: longer than a client whose packets are all lost
+%% keeps trying to connect. That bounds a second use (§8.1.4) without
+%% remembering the token: it takes the same address, port and id, all within
+%% those seconds, and gains no more than answering another Retry would. Its
+%% format is four bytes long, so that a NEW_TOKEN token from elsewhere is not
+%% taken for one: an invalid Retry token closes the connection (§8.1.3).
 
 -export([new/2, seal/4, open/4, oldest/1]).
+-export([new_retry/4, seal_retry/6, open_retry/5]).
 
 -define(FORMAT, 1).
+-define(RETRY_FORMAT, <<2, "rty">>).
 -define(NONCE_LEN, 12).
 -define(TAG_LEN, 16).
 %% How long a token is accepted, in seconds.
 -define(LIFETIME, 3600).
+-define(RETRY_LIFETIME, 30).
 %% How far in the future an issue time may be (another server's clock may be
 %% a little ahead), in seconds.
 -define(CLOCK_SKEW, 60).
@@ -88,6 +105,74 @@ open(_Key, _Token, _Ip, _Now) ->
 -spec oldest(integer()) -> integer().
 oldest(Now) ->
     Now - ?LIFETIME.
+
+-doc """
+A fresh Retry token for the client at `Peer`, whose Initial was addressed to
+`ODCID` and which is to answer to `RetrySCID`, issued now.
+""".
+-spec new_retry(<<_:256>>, {inet:ip_address(), inet:port_number()}, binary(), binary()) ->
+    binary().
+new_retry(Key, Peer, RetrySCID, ODCID) ->
+    seal_retry(
+        Key,
+        Peer,
+        RetrySCID,
+        ODCID,
+        erlang:system_time(second),
+        crypto:strong_rand_bytes(?NONCE_LEN)
+    ).
+
+-doc "The Retry token `new_retry/4` makes, issued at second `IssuedAt` with `Nonce`.".
+-spec seal_retry(
+    <<_:256>>,
+    {inet:ip_address(), inet:port_number()},
+    binary(),
+    binary(),
+    non_neg_integer(),
+    <<_:96>>
+) -> binary().
+seal_retry(Key, Peer, RetrySCID, ODCID, IssuedAt, Nonce) ->
+    {Sealed, Tag} = crypto:crypto_one_time_aead(
+        aes_256_gcm, Key, Nonce, <<IssuedAt:64, ODCID/binary>>, retry_aad(Peer, RetrySCID), true
+    ),
+    <<?RETRY_FORMAT/binary, Nonce/binary, Tag/binary, Sealed/binary>>.
+
+-doc """
+Open a Retry token presented from `Peer` at second `Now` in an Initial
+addressed to `DCID`: `{ok, ODCID}`, the client's original Destination
+Connection ID, when it was made for that client and id and is still good.
+`invalid` for any other token with a Retry token's format, `none` for a
+token that is no Retry token.
+""".
+-spec open_retry(
+    <<_:256>>, binary(), {inet:ip_address(), inet:port_number()}, binary(), integer()
+) -> {ok, binary()} | invalid | none.
+open_retry(Key, <<2, "rty", Rest/binary>>, Peer, DCID, Now) ->
+    case Rest of
+        <<Nonce:?NONCE_LEN/binary, Tag:?TAG_LEN/binary, Sealed/binary>> ->
+            open_retry(Key, Nonce, Sealed, Tag, retry_aad(Peer, DCID), Now);
+        _ ->
+            invalid
+    end;
+open_retry(_Key, _Token, _Peer, _DCID, _Now) ->
+    none.
+
+-spec open_retry(<<_:256>>, binary(), binary(), binary(), binary(), integer()) ->
+    {ok, binary()} | invalid.
+open_retry(Key, Nonce, Sealed, Tag, AAD, Now) ->
+    case crypto:crypto_one_time_aead(aes_256_gcm, Key, Nonce, Sealed, AAD, Tag, false) of
+        <<IssuedAt:64, ODCID/binary>> when
+            IssuedAt >= Now - ?RETRY_LIFETIME, IssuedAt =< Now + ?CLOCK_SKEW
+        ->
+            {ok, ODCID};
+        _ ->
+            invalid
+    end.
+
+-spec retry_aad({inet:ip_address(), inet:port_number()}, binary()) -> binary().
+retry_aad({Ip, Port}, RetrySCID) ->
+    IpBytes = ip_bytes(Ip),
+    <<?RETRY_FORMAT/binary, (byte_size(IpBytes)), IpBytes/binary, Port:16, RetrySCID/binary>>.
 
 %% An address as its network-order bytes: 4 for IPv4, 16 for IPv6.
 -spec ip_bytes(inet:ip_address()) -> binary().

@@ -88,6 +88,46 @@ reset_budget_test() ->
     ?assertEqual(exhausted, ?M:reset_budget(7, Full)),
     ?assertEqual({ok, {8, 1}}, ?M:reset_budget(8, Full)).
 
+%% The budget of connections for clients not validated yet, however many
+%% listeners share it: no handshake timeout sees more than its count start,
+%% one at least, and a listener left alone never runs out.
+unvalidated_budget_holds_its_count_test() ->
+    lists:foreach(
+        fun({MaxClients, Period}) ->
+            Count = max(1, MaxClients div 4),
+            Budget = ?M:new_unvalidated_budget(Count, Period),
+            Start = erlang:monotonic_time(microsecond) + 1000000,
+            Step = max(1, Period * 1000 div (3 * Count)),
+            Taken = [
+                Now
+             || Now <- lists:seq(Start, Start + 3 * Period * 1000, Step),
+                ?M:take_unvalidated(Budget, Now, seen(Budget))
+            ],
+            ?assertEqual(Start, hd(Taken)),
+            ?assert(most_within(Period * 1000, Taken) =< Count)
+        end,
+        [{1, 5000}, {16, 5000}, {40, 5000}, {160, 5000}, {1000, 100}, {2000, 5000}]
+    ).
+
+%% Another listener took from the budget since this one looked: it looks again.
+unvalidated_budget_race_test() ->
+    Budget = ?M:new_unvalidated_budget(4, 5000),
+    Seen = seen(Budget),
+    Now = Seen + 1000000,
+    ?assert(?M:take_unvalidated(Budget, Now, Seen)),
+    ?assertNot(?M:take_unvalidated(Budget, Now, Seen)),
+    ?assertNot(?M:take_unvalidated(Budget, Now, seen(Budget))).
+
+seen({Ref, _Interval, _Burst}) ->
+    atomics:get(Ref, 1).
+
+%% The most of these ascending times any window of `Width` holds.
+most_within(Width, Times) ->
+    lists:max([
+        length(lists:takewhile(fun(T) -> T < From + Width end, lists:nthtail(N, Times)))
+     || {N, From} <- lists:enumerate(0, Times)
+    ]).
+
 %% RFC 9000 §5.2.2: a server MUST drop an unsupported-version packet below the
 %% 1200-byte floor rather than answer it with Version Negotiation.
 classify_drops_small_unsupported_version_test() ->

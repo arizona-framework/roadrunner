@@ -80,9 +80,35 @@ decode_all_collapses_padding_run_test() ->
     %% A trailing run longer than a machine word exercises the word-wide skip
     %% and the single-byte tail; a short middle run uses the single-byte path.
     Trailing = iolist_to_binary([?M:encode(ping), binary:copy(<<0>>, 10)]),
-    ?assertEqual({ok, [ping, padding]}, ?M:decode_all(Trailing)),
-    Middle = iolist_to_binary([<<0, 0, 0>>, ?M:encode(ping), <<0, 0>>]),
-    ?assertEqual({ok, [padding, ping, padding]}, ?M:decode_all(Middle)).
+    ?assertEqual({ok, [ping]}, ?M:decode_all(Trailing)),
+    Middle = iolist_to_binary([
+        ?M:encode({max_data, 1}), <<0, 0, 0>>, ?M:encode({max_data, 2}), <<0, 0>>
+    ]),
+    ?assertEqual({ok, [{max_data, 1}, padding, {max_data, 2}, padding]}, ?M:decode_all(Middle)).
+
+%% A run of PING frames, PADDING among them or not, decodes to a single
+%% `ping`: all a PING does is ask for an ACK of its packet (RFC 9000 §19.2).
+%% The frames around the run keep their place.
+decode_all_collapses_ping_run_test() ->
+    Ping = ?M:encode(ping),
+    Max = ?M:encode({max_data, 1}),
+    lists:foreach(
+        fun(Run) ->
+            ?assertEqual({ok, [ping]}, ?M:decode_all(iolist_to_binary(Run))),
+            ?assertEqual(
+                {ok, [{max_data, 1}, ping, {max_data, 1}]},
+                ?M:decode_all(iolist_to_binary([Max, Run, Max]))
+            )
+        end,
+        [
+            Ping,
+            lists:duplicate(60000, Ping),
+            lists:duplicate(3000, [Ping, <<0>>]),
+            [<<0:80>>, Ping, <<0:80>>],
+            [lists:duplicate(11, Ping), <<0:72>>]
+        ]
+    ),
+    ?assertMatch({error, _}, ?M:decode_all(iolist_to_binary([Ping, Ping, <<16#21>>]))).
 
 %% An error after a leading PADDING run still propagates (covers the run
 %% fast-path's error branch).

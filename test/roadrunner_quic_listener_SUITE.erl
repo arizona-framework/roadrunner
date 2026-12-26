@@ -33,6 +33,14 @@ an outer guard. The pure routing decision (`classify/2`) is unit-tested in
     sends_stateless_reset_for_unknown_connection/1,
     restarted_listener_resets_forgotten_connection/1,
     returning_client_token_validates_its_address/1,
+    undecryptable_initial_starts_no_connection/1,
+    malformed_initial_starts_a_connection/1,
+    retry_validates_the_client_first/1,
+    client_with_a_token_gets_no_retry/1,
+    invalid_retry_token_is_refused/1,
+    token_too_long_to_be_ours_is_none/1,
+    second_half_of_a_retried_hello_starts_nothing/1,
+    first_initial_is_not_decoded_by_the_listener/1,
     uses_injected_registry/1,
     conn_death_before_set_owner_does_not_wedge/1,
     conn_down_is_cleaned_up/1
@@ -64,6 +72,14 @@ all() ->
         sends_stateless_reset_for_unknown_connection,
         restarted_listener_resets_forgotten_connection,
         returning_client_token_validates_its_address,
+        undecryptable_initial_starts_no_connection,
+        malformed_initial_starts_a_connection,
+        retry_validates_the_client_first,
+        client_with_a_token_gets_no_retry,
+        invalid_retry_token_is_refused,
+        token_too_long_to_be_ours_is_none,
+        second_half_of_a_retried_hello_starts_nothing,
+        first_initial_is_not_decoded_by_the_listener,
         uses_injected_registry,
         conn_death_before_set_owner_does_not_wedge,
         conn_down_is_cleaned_up
@@ -683,6 +699,240 @@ conn_death_before_set_owner_does_not_wedge(_Config) ->
     ok = roadrunner_quic_socket:close(Client),
     ok = roadrunner_quic_listener:stop(Listener).
 
+%% Only an Initial that opens with the keys of its destination id starts a
+%% connection (RFC 9000 §5.2): one that does not, or whose length runs past
+%% the datagram, is dropped before the handler runs. Datagrams reach the
+%% listener in the order sent, so the one connection is the last one's.
+undecryptable_initial_starts_no_connection(_Config) ->
+    Test = self(),
+    Handler = fun(ConnPid) ->
+        Test ! {server_conn, ConnPid},
+        {ok, spawn(fun drain/0)}
+    end,
+    Registry = roadrunner_quic_cid_registry:new(),
+    {ok, Listener} = roadrunner_quic_listener:start_link(
+        (listener_opts(0, Handler))#{registry => Registry}
+    ),
+    Port = roadrunner_quic_listener:get_port(Listener),
+    {ok, Client} = roadrunner_quic_socket:open(0),
+    Header = fun(DCID, Length) -> <<16#C0, ?QUIC_V1:32, 8, DCID/binary, 0, 0, 1:2, Length:14>> end,
+    Pad = fun(Bin) -> <<Bin/binary, 0:((1200 - byte_size(Bin)) * 8)>> end,
+    Undecryptable = Pad(Header(~"no-keys1", 1000)),
+    Overlong = Pad(Header(~"no-keys2", 16000)),
+    DCID = ~"has-keys",
+    ok = roadrunner_quic_socket:send(Client, ?LOOPBACK, Port, Undecryptable),
+    ok = roadrunner_quic_socket:send(Client, ?LOOPBACK, Port, Overlong),
+    ok = roadrunner_quic_socket:send(Client, ?LOOPBACK, Port, crafted_initial(DCID)),
+    Conn = receive_server_conn(),
+    ?assertEqual({ok, Conn}, roadrunner_quic_cid_registry:lookup(Registry, DCID)),
+    ok = roadrunner_quic_socket:close(Client),
+    ok = roadrunner_quic_listener:stop(Listener).
+
+%% An authentic Initial with a malformed frame does start a connection, which
+%% answers it with a CONNECTION_CLOSE. The datagram is 1200 bytes, the most
+%% the test socket sends in one piece.
+malformed_initial_starts_a_connection(_Config) ->
+    {Listener, Port} = start_listener(drain_handler()),
+    {ok, Client} = roadrunner_quic_socket:open(0),
+    DCID = crypto:strong_rand_bytes(8),
+    Initial = roadrunner_quic_test_client:seal_raw(
+        initial,
+        0,
+        roadrunner_quic_keys:initial_client(DCID),
+        <<16#21, 0:(1156 * 8)>>,
+        DCID,
+        <<"client01">>
+    ),
+    ok = roadrunner_quic_socket:send(Client, ?LOOPBACK, Port, Initial),
+    Code = roadrunner_quic_error:code_int(frame_encoding_error),
+    ?assertEqual(
+        [{connection_close, transport, Code, 0, <<>>}],
+        roadrunner_quic_test_client:frames(
+            [receive_datagram(Client)],
+            initial,
+            #{initial => roadrunner_quic_keys:initial_server(DCID)},
+            8
+        )
+    ),
+    ok = roadrunner_quic_socket:close(Client),
+    ok = roadrunner_quic_listener:stop(Listener).
+
+%% RFC 9000 §8.1.2: past the listener's rate for unvalidated clients (here
+%% none is allowed) an Initial is answered with a Retry and starts nothing.
+%% The client's second Initial, with the Retry's token, starts the one
+%% connection, whose handshake completes: the client checks the Retry's tag
+%% and the ids the server's transport parameters name (§7.3).
+retry_validates_the_client_first(_Config) ->
+    Test = self(),
+    Handler = fun(ConnPid) ->
+        Test ! {server_conn, ConnPid},
+        {ok, spawn(fun drain/0)}
+    end,
+    {ok, Listener} = roadrunner_quic_listener:start_link(
+        (listener_opts(0, Handler))#{unvalidated_budget => spent_budget()}
+    ),
+    Port = roadrunner_quic_listener:get_port(Listener),
+    {ok, Conn} = roadrunner_quic_test_conn:connect(?LOOPBACK, Port),
+    ?assert(roadrunner_quic_test_conn:retried(Conn)),
+    _ = receive_server_conn(),
+    ?assertEqual([], flushed_conns()),
+    ok = roadrunner_quic_test_conn:close(Conn),
+    ok = roadrunner_quic_listener:stop(Listener).
+
+%% A client back with a NEW_TOKEN token is validated already, whatever the
+%% rate; and below the rate no client is asked to retry.
+client_with_a_token_gets_no_retry(_Config) ->
+    {ok, Listener} = roadrunner_quic_listener:start_link(
+        (listener_opts(0, drain_handler()))#{unvalidated_budget => spent_budget()}
+    ),
+    Port = roadrunner_quic_listener:get_port(Listener),
+    {ok, First} = roadrunner_quic_test_conn:connect(?LOOPBACK, Port),
+    [Token] = roadrunner_quic_test_conn:new_tokens(First),
+    ok = roadrunner_quic_test_conn:close(First),
+    {ok, Back} = roadrunner_quic_test_conn:connect(?LOOPBACK, Port, #{token => Token}),
+    ?assertNot(roadrunner_quic_test_conn:retried(Back)),
+    ok = roadrunner_quic_test_conn:close(Back),
+    ok = roadrunner_quic_listener:stop(Listener),
+
+    {ok, Calm} = roadrunner_quic_listener:start_link(
+        (listener_opts(0, drain_handler()))#{
+            unvalidated_budget => roadrunner_quic_listener:new_unvalidated_budget(1000, 5000)
+        }
+    ),
+    {ok, Conn} = roadrunner_quic_test_conn:connect(
+        ?LOOPBACK, roadrunner_quic_listener:get_port(Calm)
+    ),
+    ?assertNot(roadrunner_quic_test_conn:retried(Conn)),
+    ok = roadrunner_quic_test_conn:close(Conn),
+    ok = roadrunner_quic_listener:stop(Calm).
+
+%% A ClientHello in two datagrams, the budget spent at the first and not at
+%% the second: both draw a Retry. The second half alone would start a
+%% connection the client left with the first Retry.
+second_half_of_a_retried_hello_starts_nothing(_Config) ->
+    Test = self(),
+    Handler = fun(ConnPid) ->
+        Test ! {server_conn, ConnPid},
+        {ok, spawn(fun drain/0)}
+    end,
+    {Ref, _Interval, _Burst} = Budget = spent_budget(),
+    {ok, Listener} = roadrunner_quic_listener:start_link(
+        (listener_opts(0, Handler))#{unvalidated_budget => Budget}
+    ),
+    Port = roadrunner_quic_listener:get_port(Listener),
+    {ok, Client} = roadrunner_quic_socket:open(0),
+    DCID = ~"splithel",
+    Half = fun(PN, Offset) ->
+        Initial = roadrunner_quic_test_client:seal(
+            initial,
+            PN,
+            roadrunner_quic_keys:initial_client(DCID),
+            [{crypto, Offset, binary:copy(~"h", 1000)}],
+            DCID,
+            ~"client01"
+        ),
+        ok = roadrunner_quic_socket:send(Client, ?LOOPBACK, Port, Initial),
+        receive_datagram(Client)
+    end,
+    ?assertMatch(<<2#1111:4, _:4, _/binary>>, Half(0, 0)),
+    ok = atomics:put(Ref, 1, erlang:monotonic_time(microsecond)),
+    ?assertMatch(<<2#1111:4, _:4, _/binary>>, Half(1, 1000)),
+    ?assertEqual([], flushed_conns()),
+    ok = roadrunner_quic_socket:close(Client),
+    ok = roadrunner_quic_listener:stop(Listener).
+
+%% The listener serves every client, so it only checks that a first Initial
+%% is authentic and leaves its frames, of which a large datagram holds tens
+%% of thousands, to the connection.
+first_initial_is_not_decoded_by_the_listener(_Config) ->
+    {Listener, Port} = start_listener(drain_handler()),
+    1 = erlang:trace(Listener, true, [call]),
+    1 = erlang:trace_pattern({roadrunner_quic_frame, decode_all, 1}, true, [global]),
+    {ok, Conn} = roadrunner_quic_test_conn:connect(?LOOPBACK, Port),
+    Delivered = erlang:trace_delivered(Listener),
+    receive
+        {trace_delivered, Listener, Delivered} -> ok
+    end,
+    1 = erlang:trace_pattern({roadrunner_quic_frame, decode_all, 1}, false, [global]),
+    ?assertEqual(
+        [],
+        receive
+            {trace, Listener, call, Call} -> [Call]
+        after 0 -> []
+        end
+    ),
+    ok = roadrunner_quic_test_conn:close(Conn),
+    ok = roadrunner_quic_listener:stop(Listener).
+
+%% RFC 9000 §8.1.3: an Initial with a Retry token that is not good (here one
+%% sent to another port) is closed with INVALID_TOKEN, and starts nothing.
+invalid_retry_token_is_refused(_Config) ->
+    Test = self(),
+    Handler = fun(ConnPid) ->
+        Test ! {server_conn, ConnPid},
+        {ok, spawn(fun drain/0)}
+    end,
+    Registry = roadrunner_quic_cid_registry:new(),
+    {ok, Listener} = roadrunner_quic_listener:start_link(
+        (listener_opts(0, Handler))#{registry => Registry}
+    ),
+    Port = roadrunner_quic_listener:get_port(Listener),
+    {ok, Client} = roadrunner_quic_socket:open(0),
+    {ok, {_Ip, ClientPort}} = roadrunner_quic_socket:sockname(Client),
+    DCID = ~"retryscd",
+    Token = roadrunner_quic_token:new_retry(
+        roadrunner_quic_cid_registry:token_key(Registry),
+        {?LOOPBACK, ClientPort bxor 1},
+        DCID,
+        ~"original"
+    ),
+    Initial = roadrunner_quic_test_client:seal_initial(
+        0, roadrunner_quic_keys:initial_client(DCID), [ping], DCID, ~"client01", Token
+    ),
+    ok = roadrunner_quic_socket:send(Client, ?LOOPBACK, Port, Initial),
+    Code = roadrunner_quic_error:code_int(invalid_token),
+    ?assertEqual(
+        [{connection_close, transport, Code, 0, <<>>}],
+        roadrunner_quic_test_client:frames(
+            [receive_datagram(Client)],
+            initial,
+            #{initial => roadrunner_quic_keys:initial_server(DCID)},
+            8
+        )
+    ),
+    ?assertEqual([], flushed_conns()),
+    ok = roadrunner_quic_socket:close(Client),
+    ok = roadrunner_quic_listener:stop(Listener).
+
+%% A valid Initial with a token over the 512 bytes a server token can take is
+%% a client without one: here, with no budget left, it is sent a Retry and
+%% starts nothing.
+token_too_long_to_be_ours_is_none(_Config) ->
+    Test = self(),
+    Handler = fun(ConnPid) ->
+        Test ! {server_conn, ConnPid},
+        {ok, spawn(fun drain/0)}
+    end,
+    {ok, Listener} = roadrunner_quic_listener:start_link(
+        (listener_opts(0, Handler))#{unvalidated_budget => spent_budget()}
+    ),
+    Port = roadrunner_quic_listener:get_port(Listener),
+    {ok, Client} = roadrunner_quic_socket:open(0),
+    DCID = ~"longtokn",
+    Initial = roadrunner_quic_test_client:seal_initial(
+        0,
+        roadrunner_quic_keys:initial_client(DCID),
+        [ping],
+        DCID,
+        ~"client01",
+        binary:copy(~"t", 513)
+    ),
+    ok = roadrunner_quic_socket:send(Client, ?LOOPBACK, Port, Initial),
+    ?assertMatch(<<2#1111:4, _:4, _/binary>>, receive_datagram(Client)),
+    ?assertEqual([], flushed_conns()),
+    ok = roadrunner_quic_socket:close(Client),
+    ok = roadrunner_quic_listener:stop(Listener).
+
 %% A listener routes through an INJECTED registry (the pool's shared table), not
 %% a private one: a datagram for a connection id registered in the injected
 %% table is forwarded to that connection. This is what lets a SO_REUSEPORT pool
@@ -711,6 +961,14 @@ uses_injected_registry(_Config) ->
 %% Helpers
 %% =============================================================================
 
+%% A budget with nothing left for an hour, so every client not validated is
+%% sent a Retry.
+spent_budget() ->
+    {Ref, _Interval, _Burst} = Budget = roadrunner_quic_listener:new_unvalidated_budget(1, 3600000),
+    Now = atomics:get(Ref, 1),
+    true = roadrunner_quic_listener:take_unvalidated(Budget, Now, Now),
+    Budget.
+
 start_listener(Handler) ->
     {ok, Listener} = roadrunner_quic_listener:start_link(listener_opts(0, Handler)),
     Port = roadrunner_quic_listener:get_port(Listener),
@@ -736,6 +994,13 @@ receive_server_conn() ->
         {server_conn, Pid} -> Pid
     after 2000 ->
         ct:fail(handler_not_invoked)
+    end.
+
+%% The connection pids reported so far.
+flushed_conns() ->
+    receive
+        {server_conn, Pid} -> [Pid | flushed_conns()]
+    after 0 -> []
     end.
 
 %% Resend an Initial until a *different* connection answers it. While the dead
@@ -790,16 +1055,16 @@ forward(Test) ->
             forward(Test)
     end.
 
-%% A long-header QUIC v1 Initial (first byte 0xC0 = long+fixed+type 00) with a
-%% fresh 8-byte DCID, padded to the RFC 9000 §14.1 1200-byte floor so the
-%% listener spawns for it; the body is junk (the spawned connection drops the
-%% undecryptable packet and idles).
+%% A valid client Initial with a fresh 8-byte DCID, at the RFC 9000 §14.1
+%% 1200-byte floor, so the listener spawns for it; it carries only a PING, so
+%% the spawned connection idles.
 crafted_initial() ->
     crafted_initial(crypto:strong_rand_bytes(8)).
 
 crafted_initial(DCID) ->
-    Header = <<16#C0, ?QUIC_V1:32, (byte_size(DCID)), DCID/binary>>,
-    <<Header/binary, 0:((1200 - byte_size(Header)) * 8)>>.
+    roadrunner_quic_test_client:seal(
+        initial, 0, roadrunner_quic_keys:initial_client(DCID), [ping], DCID, ~"client01"
+    ).
 
 cert_key() ->
     Opts = roadrunner_test_certs:server_opts(),

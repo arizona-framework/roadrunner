@@ -356,7 +356,10 @@ Optional middleware and timing knobs (durations in milliseconds):
   reported as a per-connection `{handshake, timeout}` accept error,
   releasing its `max_clients` slot. On a TLS listener that also reads
   the PROXY protocol, the same bound covers the header read that
-  precedes the handshake. Default 5 s, a `t:positive_timeout_ms/0`.
+  precedes the handshake. On HTTP/3 it bounds the QUIC handshake, whose
+  connection ends with the close reason
+  `{transport, {local, handshake_timeout}}`. Default 5 s, a
+  `t:positive_timeout_ms/0`.
 - `keep_alive_timeout`: idle timeout between requests on a
   keep-alive conn: on HTTP/1.1 between one request and the next, on
   HTTP/2 how long after its last request ended (or after it opened) a
@@ -2220,7 +2223,9 @@ start_quic(Port, {Cert, CertChain, Key}, Opts, ProtoOpts, AcceptGate) ->
     #proto_opts{
         http3_listeners = Listeners,
         http3_max_streams_bidi = MaxStreamsBidi,
-        keep_alive_timeout = KeepAliveTimeout
+        keep_alive_timeout = KeepAliveTimeout,
+        max_clients = MaxClients,
+        tls_handshake_timeout = HandshakeTimeout
     } = ProtoOpts,
     maybe
         {ok, QuicPort, Probe} ?= resolve_quic_port(Port, Listeners, Opts),
@@ -2238,7 +2243,17 @@ start_quic(Port, {Cert, CertChain, Key}, Opts, ProtoOpts, AcceptGate) ->
             %% In manual body mode a request stream's credit is granted
             %% as its handler reads the body, not as the body arrives.
             stream_credit => stream_credit(ProtoOpts),
-            accept_gate => AcceptGate
+            accept_gate => AcceptGate,
+            %% A client whose address is not validated may hold its slot for
+            %% the whole handshake timeout without being at the address it
+            %% names, so the pool starts no more of them in that time than a
+            %% quarter of `max_clients`, and asks further ones to validate
+            %% their address first (a Retry, RFC 9000 §8.1.2). At least one,
+            %% so a small listener serves a lone client without the extra
+            %% round trip.
+            unvalidated_budget => roadrunner_quic_listener:new_unvalidated_budget(
+                max(1, MaxClients div 4), HandshakeTimeout
+            )
         },
         %% Bind the QUIC pool like the TCP socket when `ip` and
         %% `ipv6_v6only` are set, so an h3 listener honors them too.

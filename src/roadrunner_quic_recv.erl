@@ -50,7 +50,7 @@
 %% loop's job. The header-protection key is the same for every generation
 %% (§6.1), so it is removed before the generation is chosen.
 
--export([datagram/4]).
+-export([datagram/4, authentic/3]).
 %% Exported for direct unit coverage of the RFC 9000 §A.3 windows; the
 %% `+/-window` branches aren't reachable through the minimal-width encode
 %% path used by the round-trip tests.
@@ -108,6 +108,18 @@ datagram(Datagram, DCIDLen, Keys, Largest) ->
             []
     end.
 
+-doc """
+Whether `Packet`, a datagram's first packet, opens with `Keys`, without
+decoding what it holds: its size, not the number of its frames, sets the
+cost. The first of its packet number space, so no largest is given.
+""".
+-spec authentic(binary(), non_neg_integer(), #{level() => keys()}) -> boolean().
+authentic(Packet, DCIDLen, Keys) ->
+    case unseal(Packet, DCIDLen, Keys, #{}) of
+        {ok, _Level, _Generation, _PN, _Header, _Plaintext} -> true;
+        _ -> false
+    end.
+
 %% =============================================================================
 %% Internal
 %% =============================================================================
@@ -115,6 +127,29 @@ datagram(Datagram, DCIDLen, Keys, Largest) ->
 -spec packet(binary(), non_neg_integer(), #{level() => keys()}, #{level() => non_neg_integer()}) ->
     outcome().
 packet(Packet, DCIDLen, Keys, Largest) ->
+    case unseal(Packet, DCIDLen, Keys, Largest) of
+        {ok, Level, Generation, PN, Header, Plaintext} ->
+            %% RFC 9000 §17.2 / §17.3.1: the header's reserved bits MUST be 0.
+            %% Checked only after the packet authenticates (`unseal/4`) so a
+            %% forged packet cannot spuriously close the connection; a non-zero
+            %% value is a PROTOCOL_VIOLATION the loop acts on, not a silent drop.
+            case reserved_bits_zero(Level, Header) of
+                true -> decode_frames(Level, Generation, PN, Header, Plaintext);
+                false -> {frame_error, Level, protocol_violation}
+            end;
+        Outcome ->
+            Outcome
+    end.
+
+%% Remove a packet's protection: its header's, then its payload's.
+-spec unseal(
+    binary(), non_neg_integer(), #{level() => keys()}, #{level() => non_neg_integer()}
+) ->
+    {ok, level(), generation(), non_neg_integer(), binary(), binary()}
+    | {drop, atom()}
+    | {held, binary()}
+    | {auth_failed, level()}.
+unseal(Packet, DCIDLen, Keys, Largest) ->
     maybe
         {ok, Level} ?= classify(Packet),
         {ok, LevelKeys} ?= level_keys(Level, Packet, Keys),
@@ -124,14 +159,7 @@ packet(Packet, DCIDLen, Keys, Largest) ->
         PN = reconstruct_pn(level_largest(Level, Largest), PNLen, TruncPN),
         {Generation, Key, IV} = generation_keys(Header, PN, LevelKeys),
         {ok, Plaintext} ?= open(Level, Key, IV, PN, Header, Ciphertext),
-        %% RFC 9000 §17.2 / §17.3.1: the header's reserved bits MUST be 0.
-        %% Checked only after the packet authenticates (open/6 above) so a
-        %% forged packet cannot spuriously close the connection; a non-zero
-        %% value is a PROTOCOL_VIOLATION the loop acts on, not a silent drop.
-        case reserved_bits_zero(Level, Header) of
-            true -> decode_frames(Level, Generation, PN, Header, Plaintext);
-            false -> {frame_error, Level, protocol_violation}
-        end
+        {ok, Level, Generation, PN, Header, Plaintext}
     else
         {drop, _} = Drop -> Drop;
         {held, _} = Held -> Held;
