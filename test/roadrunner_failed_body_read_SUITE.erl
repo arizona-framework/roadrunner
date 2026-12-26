@@ -24,6 +24,9 @@ response, and nothing of the body is taken for a request.
     request_without_its_reader_keeps_the_connection_in_step/1,
     late_read_takes_nothing_from_the_drain/1,
     late_read_takes_nothing_from_a_session/1,
+    body_waiting_in_the_mailbox_is_not_the_next_request/1,
+    held_back_body_waiting_in_the_mailbox_is_not_the_next_request/1,
+    body_waiting_in_the_mailbox_over_tls_is_not_the_next_request/1,
     request_kept_unread_reads_nothing_of_the_next/1,
     body_read_whole_keeps_the_connection/1
 ]).
@@ -48,22 +51,41 @@ all() ->
         request_without_its_reader_keeps_the_connection_in_step,
         late_read_takes_nothing_from_the_drain,
         late_read_takes_nothing_from_a_session,
+        body_waiting_in_the_mailbox_is_not_the_next_request,
+        held_back_body_waiting_in_the_mailbox_is_not_the_next_request,
+        body_waiting_in_the_mailbox_over_tls_is_not_the_next_request,
         request_kept_unread_reads_nothing_of_the_next,
         body_read_whole_keeps_the_connection
     ].
 
+init_per_testcase(body_waiting_in_the_mailbox_over_tls_is_not_the_next_request, Config) ->
+    {ok, _} = application:ensure_all_started(ssl),
+    start(#{tls => roadrunner_test_certs:server_opts()}),
+    Config;
+init_per_testcase(Case, Config) when
+    Case =:= body_waiting_in_the_mailbox_is_not_the_next_request;
+    Case =:= held_back_body_waiting_in_the_mailbox_is_not_the_next_request
+->
+    %% The head is the first message, the body's first bytes the second and
+    %% last: they wait in the connection's mailbox, its socket passive again.
+    start(#{protocols => [{http1, #{active => 2}}]}),
+    Config;
 init_per_testcase(_Case, Config) ->
+    start(#{}),
+    Config.
+
+start(Opts) ->
     true = register(?MODULE, self()),
     {ok, _} = roadrunner_listener:start_link(
         failed_body_read,
-        #{
+        Opts#{
             port => 0,
             routes => ?MODULE,
             body_buffering => manual,
             max_content_length => ?MAX
         }
     ),
-    Config.
+    ok.
 
 end_per_testcase(_Case, _Config) ->
     ok = roadrunner_listener:stop(failed_body_read).
@@ -201,6 +223,77 @@ request_kept_unread_reads_nothing_of_the_next(_Config) ->
     ?assertEqual(5, responses(recv_all(Sock))),
     ?assertEqual([~"/next", ~"/next", ~"/next", ~"/last"], all_served()).
 
+%% A socket read in `{active, N}` mode leaves the body in the connection's
+%% mailbox, where a read in another process does not see it: taking the
+%% bytes behind it from the socket would leave the first ones to be parsed
+%% as a request.
+body_waiting_in_the_mailbox_is_not_the_next_request(_Config) ->
+    queued_body(~"").
+
+%% The same for a body the client was to hold back for a 100 Continue. Nor
+%% is it asked for one that is not going to be read.
+held_back_body_waiting_in_the_mailbox_is_not_the_next_request(_Config) ->
+    queued_body(~"Expect: 100-continue\r\n").
+
+%% TLS connections read that way by default.
+body_waiting_in_the_mailbox_over_tls_is_not_the_next_request(_Config) ->
+    Hidden = ~"GET /hidden HTTP/1.1\r\nHost: x\r\n\r\n",
+    Length = 100000,
+    {ok, Sock} = ssl:connect(
+        {127, 0, 0, 1},
+        roadrunner_listener:port(failed_body_read),
+        [binary, {active, false}, {nodelay, true}, {verify, verify_none}],
+        5000
+    ),
+    ok = ssl:send(Sock, [
+        ~"POST /queued HTTP/1.1\r\nHost: x\r\nContent-Length: ",
+        integer_to_binary(Length),
+        ~"\r\n\r\n"
+    ]),
+    ok = read_began(~"/queued"),
+    ok = ssl:send(Sock, Hidden),
+    ok = send_until_passive(Sock),
+    %% Enough for a read off the socket to end, had it been let through.
+    _ = ssl:send(Sock, binary:copy(~"a", Length)),
+    ?assertEqual(1, responses(ssl_recv_all(Sock))),
+    ?assertEqual([], all_served()),
+    ok = failed(~"/queued", not_owner).
+
+%% A byte per record, each a message of its own, until they made the
+%% connection's socket passive.
+send_until_passive(Sock) ->
+    receive
+        {reading, ~"/queued passive"} -> ok
+    after 1 ->
+        ok = ssl:send(Sock, ~"a"),
+        send_until_passive(Sock)
+    end.
+
+ssl_recv_all(Sock) ->
+    case ssl:recv(Sock, 0, 10000) of
+        {ok, Data} -> <<Data/binary, (ssl_recv_all(Sock))/binary>>;
+        {error, _Closed} -> ~""
+    end.
+
+queued_body(Header) ->
+    Hidden = ~"GET /hidden HTTP/1.1\r\nHost: x\r\n\r\n",
+    Length = byte_size(Hidden),
+    Sock = connect([
+        [~"POST /queued HTTP/1.1\r\nHost: x\r\n", Header, ~"Content-Length: "],
+        [integer_to_binary(Length), ~"\r\n\r\n"]
+    ]),
+    ok = read_began(~"/queued"),
+    ok = gen_tcp:send(Sock, Hidden),
+    ok = read_began(~"/queued passive"),
+    ok = gen_tcp:send(Sock, [
+        binary:copy(~"a", Length), ~"GET /next HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+    ]),
+    Answer = recv_all(Sock),
+    ?assertEqual(1, responses(Answer)),
+    ?assertEqual(nomatch, binary:match(Answer, ~"100 Continue")),
+    ?assertEqual([], all_served()),
+    ok = failed(~"/queued", not_owner).
+
 late_reader() ->
     receive
         {late, Pid} -> Pid
@@ -272,6 +365,19 @@ handle(#{target := <<"/task", Back/binary>> = Path} = Req) ->
             ?MODULE ! {failed, Path, Reason},
             {{200, [], ~"ok"}, Req}
     end;
+handle(#{target := ~"/queued" = Path} = Req) ->
+    ?MODULE ! {reading, Path},
+    ok = until_passive(),
+    ?MODULE ! {reading, ~"/queued passive"},
+    {_, Ref} = spawn_monitor(fun() -> exit(roadrunner_req:read_body(Req)) end),
+    receive
+        {'DOWN', Ref, process, _, {ok, Body, Req2}} ->
+            ?MODULE ! {failed, Path, iolist_to_binary(Body)},
+            {{200, [], ~"ok"}, Req2};
+        {'DOWN', Ref, process, _, {error, Reason}} ->
+            ?MODULE ! {failed, Path, Reason},
+            {{200, [], ~"ok"}, Req}
+    end;
 handle(#{target := ~"/unread"} = Req) ->
     _ = put(?MODULE, Req),
     {{200, [], ~"ok"}, Req};
@@ -333,6 +439,22 @@ post(Path, Body) ->
         ~"POST ", Path, ~" HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n", Body
     ]),
     Sock.
+
+%% Wait for the socket's passive message, and leave it in the mailbox.
+until_passive() ->
+    {messages, Messages} = process_info(self(), messages),
+    case
+        lists:any(
+            fun(Message) -> lists:member(element(1, Message), [tcp_passive, ssl_passive]) end,
+            Messages
+        )
+    of
+        true ->
+            ok;
+        false ->
+            erlang:yield(),
+            until_passive()
+    end.
 
 post_length(Path, Length, Body) ->
     connect([

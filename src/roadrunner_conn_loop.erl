@@ -1279,7 +1279,8 @@ read_body(manual, Answer, S, Req, Framing, MaxCL, Resolved, Deadline) ->
         continue ->
             #loop_state{socket = Socket, min_rate = MinRate} = S,
             Owed = atomics:new(1, []),
-            Reader = BodyState#{continue => {Socket, Deadline, MinRate, Owed}},
+            Source = roadrunner_conn:body_source(),
+            Reader = BodyState#{continue => {Socket, Deadline, MinRate, Owed, Source}},
             ok = roadrunner_conn:own_reader(Reader),
             dispatch_phase(flush_out(S), Req#{body_reader => Reader}, Resolved);
         none ->

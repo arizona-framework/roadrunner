@@ -210,10 +210,16 @@ and `done` flips true with the stream's end.
     reads := non_neg_integer(),
     %% Present while a 100 Continue is owed to a client holding its body
     %% back: the transport socket the first read sends it on, the request
-    %% deadline and minimum byte rate of the recv that read then starts, and
-    %% the flag that has it sent once, by that read or by a streaming
-    %% response starting first.
-    continue => {term(), integer(), non_neg_integer(), atomics:atomics_ref()}
+    %% deadline and minimum byte rate of the recv that read then starts, the
+    %% flag that has it sent once, by that read or by a streaming response
+    %% starting first, and who may read the body.
+    continue => {
+        term(),
+        integer(),
+        non_neg_integer(),
+        atomics:atomics_ref(),
+        roadrunner_conn:body_source()
+    }
 }.
 
 -export([

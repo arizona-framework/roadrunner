@@ -51,6 +51,7 @@
 %% machinery directly through these functions.
 -export([
     make_recv/3,
+    body_source/0,
     armed/1,
     disarmed/0,
     drain_check_interval_ms/0,
@@ -107,6 +108,7 @@
 ]).
 
 -export_type([
+    body_source/0,
     proto_opts/0,
     close_opts/0,
     dispatch/0,
@@ -847,9 +849,42 @@ disarmed() ->
 -spec make_recv(roadrunner_transport:socket(), integer(), non_neg_integer()) ->
     fun(() -> {ok, binary()} | {error, request_timeout | slow_client | drained | term()}).
 make_recv(Socket, Deadline, MinRate) ->
+    make_recv(body_source(), Socket, Deadline, MinRate).
+
+%% `make_recv/3` for a read that may start in another process than the
+%% connection's (`body_source/0`).
+-spec make_recv(body_source(), roadrunner_transport:socket(), integer(), non_neg_integer()) ->
+    fun(
+        () -> {ok, binary()} | {error, not_owner | request_timeout | slow_client | drained | term()}
+    ).
+make_recv(Source, Socket, Deadline, MinRate) ->
     Start = erlang:monotonic_time(millisecond),
     _ = erase(?RECV_BYTES_PDKEY),
-    fun() -> recv_body_chunk(Socket, Deadline, MinRate, Start) end.
+    fun() ->
+        case reads_from(Source) of
+            connection -> recv_body_chunk(Socket, Deadline, MinRate, Start);
+            socket -> recv_body_passive(Socket, Deadline, MinRate, Start);
+            nowhere -> {error, not_owner}
+        end
+    end.
+
+%% Who may read this body off the socket: the connection's process, and how
+%% it reads. An armed socket leaves the body in the connection's mailbox,
+%% which another process cannot see: the socket would give that one the bytes
+%% behind those, and the connection would take the ones left for the next
+%% request. So such a read is refused, which leaves the body unaccounted
+%% for, and the connection closes.
+-type body_source() :: {pid(), pos_integer() | queued | undefined}.
+
+-doc false.
+-spec body_source() -> body_source().
+body_source() ->
+    {self(), get(?ACTIVE_PDKEY)}.
+
+-spec reads_from(body_source()) -> connection | socket | nowhere.
+reads_from({Conn, _Mode}) when Conn =:= self() -> connection;
+reads_from({_Conn, undefined}) -> socket;
+reads_from({_Conn, _Mode}) -> nowhere.
 
 %% One drain-aware body read, kept out of the closure so a
 %% chunk-timeout tick can recurse without rebuilding it.
@@ -1306,7 +1341,7 @@ with_body_reader(Req, StreamId, Timeout, Max, ContinueOwed) ->
 %% a body no handler reads is never asked for.
 -doc false.
 -spec continue_before_stream(roadrunner_req:request()) -> ok.
-continue_before_stream(#{body_reader := #{continue := {Socket, _Deadline, _MinRate, Owed}}}) ->
+continue_before_stream(#{body_reader := #{continue := {Socket, _Deadline, _MinRate, Owed, _}}}) ->
     send_continue_once(Owed, Socket);
 continue_before_stream(#{body_reader := #{continue := {Conn, StreamId}}}) ->
     MRef = monitor(process, Conn),
@@ -1327,7 +1362,7 @@ continue_before_stream(_Req) ->
 %% HTTP/3 the connection is told, ahead of the reads it orders after it.
 -doc false.
 -spec skip_continue(roadrunner_req:request()) -> ok.
-skip_continue(#{body_reader := #{continue := {_Socket, _Deadline, _MinRate, Owed}}}) ->
+skip_continue(#{body_reader := #{continue := {_Socket, _Deadline, _MinRate, Owed, _}}}) ->
     atomics:put(Owed, 1, 1);
 skip_continue(#{body_reader := #{continue := {Conn, StreamId}}}) ->
     _ = Conn ! {roadrunner_skip_continue, StreamId},
@@ -1640,14 +1675,19 @@ remember_reader(#{ledger := Ledger} = BS) ->
     {ok, iodata(), roadrunner_req:body_reader()}
     | {more, iodata(), roadrunner_req:body_reader()}
     | {error, term()}.
-consume_reader(#{continue := {Socket, Deadline, MinRate, Owed}} = BS, Mode) ->
+consume_reader(#{continue := {Socket, Deadline, MinRate, Owed, Source}} = BS, Mode) ->
     %% The client is holding its body back for a 100 Continue the conn left
     %% to this first read (`roadrunner_conn_loop:read_body/8`): send it,
     %% then read with a recv whose slow-client rate window starts now, as the
-    %% client can only start sending now.
-    ok = send_continue_once(Owed, Socket),
-    Recv = make_recv(Socket, Deadline, MinRate),
-    consume_reader(maps:remove(continue, BS#{recv := Recv}), Mode);
+    %% client can only start sending now. Not for a read that is refused.
+    case reads_from(Source) of
+        nowhere ->
+            {error, not_owner};
+        _ ->
+            ok = send_continue_once(Owed, Socket),
+            Recv = make_recv(Source, Socket, Deadline, MinRate),
+            consume_reader(maps:remove(continue, BS#{recv := Recv}), Mode)
+    end;
 consume_reader(#{framing := stream} = BS, all) ->
     stream_collect(BS, infinity, [], 0);
 consume_reader(#{framing := stream} = BS, {length, N}) ->
