@@ -36,6 +36,10 @@ turn took.
     refused_bytes_count_toward_turns/1,
     a_backlog_past_16_bits_keeps_a_queue/1,
     queued_counts_the_waiting_connections/1,
+    info_tells_how_many_clients_wait/1,
+    info_tells_it_on_tls_too/1,
+    info_adds_up_all_listen_sockets/1,
+    nobody_waits_once_a_drain_began/1,
     a_burst_is_taken_in_turns/1,
     a_long_turn_gives_the_acceptor_time/1,
     large_requests_put_the_look_off/1,
@@ -97,6 +101,10 @@ groups() ->
             refused_bytes_count_toward_turns,
             a_backlog_past_16_bits_keeps_a_queue,
             queued_counts_the_waiting_connections,
+            info_tells_how_many_clients_wait,
+            info_tells_it_on_tls_too,
+            info_adds_up_all_listen_sockets,
+            nobody_waits_once_a_drain_began,
             normal_acceptor_takes_no_turns,
             {group, burst}
         ]},
@@ -180,6 +188,7 @@ listener_opts(ordinary_connections_are_checked_one_in_eight) -> #{};
 listener_opts(late_bytes_count_toward_turns) -> #{};
 listener_opts(refused_bytes_count_toward_turns) -> #{};
 listener_opts(a_backlog_past_16_bits_keeps_a_queue) -> #{socket_backlog => 65536};
+listener_opts(info_tells_how_many_clients_wait) -> #{};
 listener_opts(a_burst_is_taken_in_turns) -> #{};
 listener_opts(a_long_turn_gives_the_acceptor_time) -> #{};
 listener_opts(large_requests_put_the_look_off) -> #{};
@@ -332,6 +341,82 @@ queued_counts_the_waiting_connections(_Config) ->
     ?assertEqual(0, Queued()),
     [ok = gen_tcp:close(S) || S <- [Taken | Clients]],
     ok.
+
+info_tells_how_many_clients_wait(Config) ->
+    ?assertMatch(#{waiting_clients := 0}, roadrunner_listener:info(?MODULE)),
+    [Acceptor] = acceptor_pids(?MODULE),
+    true = erlang:suspend_process(Acceptor),
+    Clients = [sent_client(?config(port, Config), ?GET) || _ <- lists:seq(1, 5)],
+    #{waiting_clients := Waiting, max_waiting_clients := Most} = roadrunner_listener:info(?MODULE),
+    %% One of the five can be out of the queue: the accept call the acceptor
+    %% was suspended in takes it on the default backend.
+    ?assert(lists:member(Waiting, [4, 5])),
+    ?assertEqual(min(1024, somaxconn()), Most),
+    true = erlang:resume_process(Acceptor),
+    answered_and_closed(Clients),
+    ?assertMatch(#{waiting_clients := 0}, roadrunner_listener:info(?MODULE)).
+
+info_tells_it_on_tls_too(_Config) ->
+    {ok, _} = roadrunner_listener:start_link(accept_steps_tls, #{
+        port => 0, tls => roadrunner_test_certs:server_opts(), routes => roadrunner_hello_handler
+    }),
+    Most = min(1024, somaxconn()),
+    ?assertMatch(
+        #{waiting_clients := 0, max_waiting_clients := Most},
+        roadrunner_listener:info(accept_steps_tls)
+    ),
+    ok = roadrunner_listener:stop(accept_steps_tls).
+
+info_adds_up_all_listen_sockets(_Config) ->
+    %% Three sockets share the port, and each client waits in the queue of one
+    %% of them.
+    Name = accept_steps_three,
+    {ok, _} = roadrunner_listener:start_link(Name, #{
+        port => 0,
+        num_acceptors => 3,
+        num_listen_sockets => 3,
+        routes => roadrunner_keepalive_handler
+    }),
+    Acceptors = acceptor_pids(Name),
+    ?assertEqual(3, length(Acceptors)),
+    [true = erlang:suspend_process(Pid) || Pid <- Acceptors],
+    Port = roadrunner_listener:port(Name),
+    Clients = [sent_client(Port, ?GET) || _ <- lists:seq(1, 30)],
+    #{waiting_clients := Waiting, max_waiting_clients := Most} = roadrunner_listener:info(Name),
+    %% Each acceptor's own call can have one in hand.
+    ?assert(Waiting >= 27 andalso Waiting =< 30, Waiting),
+    ?assertEqual(3 * min(1024, somaxconn()), Most),
+    [true = erlang:resume_process(Pid) || Pid <- Acceptors],
+    answered_and_closed(Clients),
+    ok = roadrunner_listener:stop(Name).
+
+nobody_waits_once_a_drain_began(_Config) ->
+    %% A handler that ignores the drain holds it to its deadline. The listen
+    %% sockets, and their queues with them, are gone by then.
+    Name = accept_steps_drain,
+    {ok, _} = roadrunner_listener:start_link(Name, #{
+        port => 0, routes => [{~"/sleep", roadrunner_drain_ignore_handler, #{}}]
+    }),
+    Port = roadrunner_listener:port(Name),
+    {ok, Sock} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}], 1000),
+    ok = gen_tcp:send(Sock, ~"GET /sleep HTTP/1.1\r\nHost: x\r\n\r\n"),
+    {ok, _Started} = gen_tcp:recv(Sock, 0, 2000),
+    {Pid, Mon} = spawn_monitor(fun() -> exit(roadrunner_listener:drain(Name, 1000)) end),
+    ok = draining(Name),
+    ?assertMatch(
+        #{waiting_clients := 0, max_waiting_clients := 0, active_clients := 1},
+        roadrunner_listener:info(Name)
+    ),
+    receive
+        {'DOWN', Mon, process, Pid, Result} -> ?assertEqual({timeout, 1}, Result)
+    end,
+    ok = gen_tcp:close(Sock).
+
+draining(Name) ->
+    case roadrunner_listener:status(Name) of
+        draining -> ok;
+        accepting -> draining(Name)
+    end.
 
 a_burst_is_taken_in_turns(Config) ->
     %% Ordinary clients queued at once: 202 still wait after the 128th, so

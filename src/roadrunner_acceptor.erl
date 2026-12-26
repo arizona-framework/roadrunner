@@ -131,11 +131,6 @@
 %% value is the memory the socket's receive queue holds (`held/2`).
 -define(SOL_SOCKET, 1).
 -define(SO_MEMINFO, 55).
-%% Linux's `IPPROTO_TCP` level and its `TCP_INFO` option. On a listen
-%% socket its `tcpi_unacked`, bytes 24 to 27, is the number of connections
-%% waiting to be accepted (`queued/2`).
--define(IPPROTO_TCP, 6).
--define(TCP_INFO, 11).
 
 -export([start_link/3]).
 -export([
@@ -463,10 +458,10 @@ next_turn(Start, End) ->
 %% public API.
 -doc false.
 -spec queued(roadrunner_transport:socket(), {atom(), atom()}) -> non_neg_integer().
-queued({gen_tcp, LSock}, {unix, linux}) ->
-    case inet:getopts(LSock, [{raw, ?IPPROTO_TCP, ?TCP_INFO, 28}]) of
-        {ok, [{raw, ?IPPROTO_TCP, ?TCP_INFO, <<_:24/binary, Waiting:32/native>>}]} -> Waiting;
-        _NotTold -> 0
+queued({gen_tcp, _} = LSocket, OsType) ->
+    case roadrunner_transport:listen_queue(LSocket, OsType) of
+        {Waiting, _Most} -> Waiting;
+        undefined -> 0
     end;
 queued(_LSocket, _OsType) ->
     0.

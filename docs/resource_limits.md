@@ -804,9 +804,10 @@ middle of the burst, and the new ones get started as it goes. On a server
 with more work than it can do such a turn takes long, so the acceptor
 then takes new connections for half as long before the next one, and new
 clients still get in. The rest of the burst waits in the queue meanwhile,
-so the queue has to be deep enough to hold it (`socket_backlog`). A deeper
-queue can also hold more kernel memory, see
-[Bounding total memory](#bounding-total-memory).
+so the queue has to be deep enough to hold it (`socket_backlog`):
+`waiting_clients` in `roadrunner_listener:info/1` shows how many wait, and
+`max_waiting_clients` how many fit. A deeper queue can also hold more
+kernel memory, see [Bounding total memory](#bounding-total-memory).
 
 This guard needs Linux, which reports the queue's length, and plain TCP.
 It helps on Erlang's default `inet` socket backend; on the `socket` one
@@ -1065,10 +1066,11 @@ their requests small, add `kernel_recv_buffer` to cap the kernel side
 too.
 
 Watch `roadrunner_listener:info/1` to see which bound is working:
-`rejected` counts connections turned away at `max_clients`, `throttled`
-requests shed at `max_concurrent_requests`, `lingers_skipped` closes
-that skipped their linger at `max_lingering`, and `ws`'s
-`unfinished_rejected` WebSocket sessions closed at
+`rejected` counts connections turned away at `max_clients`,
+`waiting_clients` those the kernel holds until they are accepted,
+`throttled` requests shed at `max_concurrent_requests`,
+`lingers_skipped` closes that skipped their linger at `max_lingering`,
+and `ws`'s `unfinished_rejected` WebSocket sessions closed at
 `ws.max_unfinished_bytes`.
 
 ### A ceiling per route

@@ -41,6 +41,9 @@
 
 %% The most one send hands the socket when sends are sliced (`send/2`).
 -define(SEND_SLICE, 262144).
+%% Linux's `TCP_INFO` (11) at the TCP level (6), as far as `listen_queue/2`
+%% reads it.
+-define(LISTEN_QUEUE_OPT, {raw, 6, 11, 32}).
 %% Set once a listener puts the emulator's own `send_timeout` on its
 %% sockets (`slice_sends/1`).
 -define(SLICE_KEY, {?MODULE, slice_sends}).
@@ -71,6 +74,7 @@
     tls_info/1,
     recv_count/1,
     port/1,
+    listen_queue/2,
     sendfile/4,
     setopts/2,
     messages/1,
@@ -607,6 +611,33 @@ port({ssl, S}) ->
         {ok, {_Addr, Port}} -> {ok, Port};
         {error, _} = Err -> Err
     end.
+
+-doc """
+How many connections wait to be accepted on a listen socket, and how many
+fit in its queue: the `backlog` it was opened with, or the kernel's own
+limit where that is lower (the kernel lets one more in). `undefined` where
+the system does not tell: only Linux does, and only for TCP. `OsType` is
+`os:type()`.
+""".
+-spec listen_queue(socket(), {atom(), atom()}) ->
+    {Waiting :: non_neg_integer(), Most :: non_neg_integer()} | undefined.
+listen_queue({gen_tcp, S}, {unix, linux}) ->
+    listen_queue_told(inet:getopts(S, [?LISTEN_QUEUE_OPT]));
+listen_queue({ssl, S}, {unix, linux}) ->
+    listen_queue_told(ssl:getopts(S, [?LISTEN_QUEUE_OPT]));
+listen_queue(_Socket, _OsType) ->
+    undefined.
+
+%% On a listen socket, `tcpi_unacked` (bytes 24 to 27) is the number of
+%% connections waiting and `tcpi_sacked` (28 to 31) the most that may.
+-spec listen_queue_told(
+    {ok, [gen_tcp:option() | gen_tcp:pktoptions_value()]} | {error, term()}
+) ->
+    {non_neg_integer(), non_neg_integer()} | undefined.
+listen_queue_told({ok, [{raw, _, _, <<_:24/binary, Waiting:32/native, Most:32/native>>}]}) ->
+    {Waiting, Most};
+listen_queue_told(_NotTold) ->
+    undefined.
 
 -doc """
 Send `Length` bytes of `Filename` starting at `Offset` over the

@@ -1790,6 +1790,19 @@ Return runtime introspection for a listener:
   listener was at its `max_clients` cap when they arrived. A rising
   `rejected` means the cap is the binding limit and should be raised.
   Also emitted in real time as `listener_conn_rejected`.
+- `waiting_clients`: current number of connections in the listen
+  sockets' queues in the kernel, which no acceptor has taken yet. Close
+  to 0 unless more clients connect at once than the server takes in.
+  `undefined` where the system does not tell: only Linux does, and not
+  for a Unix domain socket, and in the moment a drain closes the
+  sockets. 0 while the listener drains, and for an HTTP/3-only one,
+  which has no such queue.
+- `max_waiting_clients`: how many fit in those queues, `socket_backlog`
+  for each listen socket or the kernel's own limit where that is lower
+  (`net.core.somaxconn` on Linux, which lets one more into each). A
+  connection that finds its queue full is dropped, and its client only
+  tries again a second later. `undefined` or 0 where `waiting_clients`
+  always is.
 - `accept_turns` — cumulative count of the turns the acceptors gave
   the connections they had just started, during a burst of new
   connections that each held a large request before they were read (see
@@ -1841,6 +1854,8 @@ Useful for ops dashboards / health endpoints.
         max_clients := pos_integer(),
         requests_served := non_neg_integer(),
         rejected := non_neg_integer(),
+        waiting_clients := non_neg_integer() | undefined,
+        max_waiting_clients := non_neg_integer() | undefined,
         accept_turns := non_neg_integer(),
         max_concurrent_requests := request_cap(),
         throttled := non_neg_integer(),
@@ -1865,7 +1880,12 @@ Useful for ops dashboards / health endpoints.
         }
     }.
 info(Name) ->
-    gen_server:call(Name, info).
+    {Info, LSockets} = gen_server:call(Name, info),
+    %% Read here and not in the listener: with TLS, and on Erlang's `socket`
+    %% backend, a listen socket is asked through another process, which on a
+    %% busy node would hold up the listener once for each socket.
+    {Waiting, MaxWaiting} = waiting(LSockets, os:type()),
+    Info#{waiting_clients => Waiting, max_waiting_clients => MaxWaiting}.
 
 -doc """
 Return the listener's lifecycle phase:
@@ -2394,6 +2414,24 @@ await_acceptors_until([Ref | Refs], Deadline) ->
         true = demonitor(Ref, [flush])
     end,
     await_acceptors_until(Refs, Deadline).
+
+%% The connections waiting in the queues of all listen sockets, and how many
+%% fit there. None once they are closed (a drain), or for an HTTP/3-only
+%% listener, which has none.
+-spec waiting([roadrunner_transport:socket(), ...] | closed | none, {atom(), atom()}) ->
+    {non_neg_integer(), non_neg_integer()} | {undefined, undefined}.
+waiting([_ | _] = LSockets, OsType) ->
+    Queues = [roadrunner_transport:listen_queue(LSocket, OsType) || LSocket <- LSockets],
+    %% A drain can close them while they are read.
+    case lists:member(undefined, Queues) of
+        true ->
+            {undefined, undefined};
+        false ->
+            {Waiting, Most} = lists:unzip(Queues),
+            {lists:sum(Waiting), lists:sum(Most)}
+    end;
+waiting(_ClosedOrNone, _OsType) ->
+    {0, 0}.
 
 %% The file a Unix domain socket listener made at its path when it bound,
 %% as `{Path, Inode, Device}`, so that closing removes that file and no
@@ -4456,7 +4494,7 @@ handle_call(
     %% which is registered already and keeps the row that says it does.
     _ = ets:insert_new(Table, {Pid, no_slot}),
     {reply, ok, State};
-handle_call(info, _From, #state{proto_opts = ProtoOpts} = State) ->
+handle_call(info, _From, #state{proto_opts = ProtoOpts, listen_sockets = LSockets} = State) ->
     #proto_opts{
         client_counter = ClientCounter,
         requests_counter = RequestsCounter,
@@ -4491,7 +4529,7 @@ handle_call(info, _From, #state{proto_opts = ProtoOpts} = State) ->
             unfinished_rejected => UnfinishedRejected
         }
     },
-    {reply, Reply, State}.
+    {reply, {Reply, LSockets}, State}.
 
 %% What `info/1` reports of each route ceiling in the table, in table order.
 -spec route_info(#state{}) ->

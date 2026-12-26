@@ -142,7 +142,12 @@ unix_socket_port_is_0(Config) ->
                 bind_unix_port0, opts(Extra#{port => 0, ip => {local, Path}})
             ),
             try
-                ?assertEqual(0, roadrunner_listener:port(bind_unix_port0))
+                ?assertEqual(0, roadrunner_listener:port(bind_unix_port0)),
+                %% No system tells how many clients wait on a Unix socket.
+                ?assertMatch(
+                    #{waiting_clients := undefined, max_waiting_clients := undefined},
+                    roadrunner_listener:info(bind_unix_port0)
+                )
             after
                 ok = roadrunner_listener:stop(bind_unix_port0)
             end
