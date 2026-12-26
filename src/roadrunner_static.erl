@@ -422,14 +422,14 @@ handle(#{method := Method} = Req) when Method =:= ~"GET"; Method =:= ~"HEAD" ->
     case roadrunner_req:state(Req) of
         #static{mode = file, path = File} = State ->
             {serve(File, State, Req), Req};
-        #static{mode = dir, path = Dir} = State ->
+        #static{mode = dir} = State ->
             Segments =
                 case roadrunner_req:bindings(Req) of
                     #{~"path" := Path} -> Path;
                     #{} -> []
                 end,
             case validate_segments(Segments) of
-                ok -> {serve(filename:join([Dir | Segments]), State, Req), Req};
+                ok -> {serve(file_path(Segments, State), State, Req), Req};
                 traversal -> {roadrunner_resp:not_found(), Req}
             end
     end;
@@ -1025,7 +1025,21 @@ segment_traverses(Segment) ->
         Segment =:= ~".." orelse
         filename:split(Segment) =/= [Segment].
 
-%% A path without its `.` segments, which `filename:join/1` drops from the
+%% The path of the validated `Segments` below the docroot: the one
+%% `filename:join/1` makes of them, built in one go. That function goes over
+%% the whole path again, a byte at a time, for each segment it adds.
+-spec file_path([binary()], state()) -> binary().
+file_path([], #static{path = Dir}) -> Dir;
+file_path(Segments, #static{root = Root}) -> iolist_to_binary([Root | joined(Segments)]).
+
+%% `Segments` with a `/` between them. As in `filename:join/1`, a `.` with
+%% more after it is left out.
+-spec joined([binary(), ...]) -> iolist().
+joined([Segment]) -> [Segment];
+joined([~"." | Rest]) -> joined(Rest);
+joined([Segment | Rest]) -> [Segment, $/ | joined(Rest)].
+
+%% A path without its `.` segments, which `file_path/2` drops from the
 %% paths below it: `dir => ~"."` is the working directory with one at its
 %% end.
 -spec without_dots(binary()) -> binary().
