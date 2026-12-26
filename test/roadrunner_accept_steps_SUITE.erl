@@ -560,7 +560,7 @@ full_conn_behind_a_proxy_header_counts_once(_Config) ->
     ?assertEqual({setopts, [{active, once}]}, next_op()),
     ?assertEqual({setopts, [{buffer, 16384}]}, next_op()),
     ?assertEqual({setopts, [{active, 4}]}, next_op()),
-    Conn ! {roadrunner_fake_data, x, Rest},
+    Conn ! {roadrunner_fake_data, fake, Rest},
     ?assertMatch(<<"HTTP/1.1 200 ", _/binary>>, next_sent()),
     ok = exited(Conn),
     ?assertEqual(0, counts_of(Conn)).
@@ -572,10 +572,10 @@ a_first_head_counts_its_socket_once(_Config) ->
     <<First:5000/binary, Second:13000/binary, Rest/binary>> = large_head(),
     Conn = start_counting(shoot, [], #{grow_recv_buffer => {4096, 65536}, http1_active => 4}),
     ?assertEqual({setopts, [{active, 4}]}, next_op()),
-    Conn ! {roadrunner_fake_data, x, First},
+    Conn ! {roadrunner_fake_data, fake, First},
     ?assertEqual({setopts, [{buffer, 16384}]}, next_op()),
-    Conn ! {roadrunner_fake_data, x, Second},
-    Conn ! {roadrunner_fake_data, x, Rest},
+    Conn ! {roadrunner_fake_data, fake, Second},
+    Conn ! {roadrunner_fake_data, fake, Rest},
     ?assertMatch(<<"HTTP/1.1 200 ", _/binary>>, next_sent()),
     ok = exited(Conn),
     ?assertEqual(1, counts_of(Conn)).
@@ -593,11 +593,11 @@ a_later_request_counts_nothing(_Config) ->
                 undefined}
     }),
     ?assertEqual({setopts, [{active, 4}]}, next_op()),
-    Conn ! {roadrunner_fake_data, x, ?GET},
+    Conn ! {roadrunner_fake_data, fake, ?GET},
     ?assertMatch(<<"HTTP/1.1 200 ", _/binary>>, next_sent()),
-    Conn ! {roadrunner_fake_data, x, First},
+    Conn ! {roadrunner_fake_data, fake, First},
     ?assertEqual({setopts, [{buffer, 16384}]}, next_setopts()),
-    Conn ! {roadrunner_fake_data, x, Rest},
+    Conn ! {roadrunner_fake_data, fake, Rest},
     ?assertMatch(<<"HTTP/1.1 200 ", _/binary>>, next_sent()),
     ok = stopped(Conn),
     ?assertEqual(0, counts_of(Conn)).
@@ -653,7 +653,7 @@ full_client_with_nothing_there_waits(_Config) ->
     Conn = start({shoot, read_now}, [{error, timeout}], #{}),
     ?assertEqual({recv, 0, 0}, next_op()),
     ?assertEqual({setopts, [{active, once}]}, next_op()),
-    Conn ! {roadrunner_fake_data, x, ?GET},
+    Conn ! {roadrunner_fake_data, fake, ?GET},
     ?assertMatch({sent, <<"HTTP/1.1 200 ", _/binary>>}, next_op()),
     ok = exited(Conn).
 
@@ -661,7 +661,7 @@ full_client_with_nothing_there_waits(_Config) ->
 plain_shoot_waits_for_its_bytes(_Config) ->
     Conn = start(shoot, [], #{grow_recv_buffer => {4096, 65536}}),
     ?assertEqual({setopts, [{active, once}]}, next_op()),
-    Conn ! {roadrunner_fake_data, x, ?GET},
+    Conn ! {roadrunner_fake_data, fake, ?GET},
     ?assertMatch({sent, <<"HTTP/1.1 200 ", _/binary>>}, next_op()),
     ok = exited(Conn).
 
@@ -919,7 +919,7 @@ start(Shoot, Answers, Fields) ->
     true = erlang:resume_process(Conn),
     Conn.
 
-socket_message({data, Bytes}) -> {roadrunner_fake_data, x, Bytes};
+socket_message({data, Bytes}) -> {roadrunner_fake_data, fake, Bytes};
 socket_message(Answer) -> {roadrunner_fake_recv_reply, Answer}.
 
 %% `start/3` with the connection's calls to

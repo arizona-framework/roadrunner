@@ -2063,8 +2063,8 @@ make_recv_armed_reads_socket_messages_test_() ->
         {spawn, fun() ->
             Recv = Armed(Far(), 0),
             self() ! {push, ~"for the handler"},
-            self() ! {roadrunner_fake_passive, x},
-            self() ! {roadrunner_fake_data, x, ~"body"},
+            self() ! {roadrunner_fake_passive, fake},
+            self() ! {roadrunner_fake_data, fake, ~"body"},
             ?assertEqual({ok, ~"body"}, Recv()),
             ?assertEqual(
                 [{active, 4}],
@@ -2083,12 +2083,12 @@ make_recv_armed_reads_socket_messages_test_() ->
         end},
         {spawn, fun() ->
             Recv = Armed(Far(), 0),
-            self() ! {roadrunner_fake_closed, x},
+            self() ! {roadrunner_fake_closed, fake},
             ?assertEqual({error, closed}, Recv())
         end},
         {spawn, fun() ->
             Recv = Armed(Far(), 0),
-            self() ! {roadrunner_fake_error, x, econnreset},
+            self() ! {roadrunner_fake_error, fake, econnreset},
             ?assertEqual({error, econnreset}, Recv())
         end},
         {spawn, fun() ->
@@ -2109,7 +2109,7 @@ make_recv_armed_reads_socket_messages_test_() ->
             end,
             ok = roadrunner_conn:armed(4),
             Recv = roadrunner_conn:make_recv({fake, Dead}, Far(), 0, 0),
-            self() ! {roadrunner_fake_passive, x},
+            self() ! {roadrunner_fake_passive, fake},
             ?assertEqual({error, einval}, Recv())
         end}
     ].
@@ -2121,7 +2121,7 @@ h1_reader_set_body_timeout_test_() ->
     {spawn, fun() ->
         Req = #{body_reader => h1_reader()},
         Req1 = roadrunner_req:set_body_timeout(infinity, Req),
-        self() ! {roadrunner_fake_data, x, ~"body"},
+        self() ! {roadrunner_fake_data, fake, ~"body"},
         {ok, Body, _} = roadrunner_req:read_body(Req1),
         ?assertEqual(~"body", iolist_to_binary(Body))
     end}.
@@ -2135,7 +2135,7 @@ h1_failed_read_ends_the_body_test_() ->
         Req = #{body_reader => Reader},
         ?assertEqual({error, request_timeout}, roadrunner_req:read_body(Req)),
         ?assertEqual({error, request_timeout}, roadrunner_req:read_body(Req)),
-        self() ! {roadrunner_fake_data, x, ~"body"},
+        self() ! {roadrunner_fake_data, fake, ~"body"},
         ?assertEqual(
             {error, request_timeout},
             roadrunner_req:read_body(roadrunner_req:set_body_timeout(infinity, Req))
@@ -2181,8 +2181,8 @@ make_recv_disarmed_reads_queued_then_socket_test_() ->
         Recv = roadrunner_conn:make_recv(
             {fake, Sink}, erlang:monotonic_time(millisecond) + 5000, 0, 0
         ),
-        self() ! {roadrunner_fake_data, x, ~"first"},
-        self() ! {roadrunner_fake_data, x, ~"second"},
+        self() ! {roadrunner_fake_data, fake, ~"first"},
+        self() ! {roadrunner_fake_data, fake, ~"second"},
         ?assertEqual({ok, ~"first"}, Recv()),
         ?assertEqual({ok, ~"second"}, Recv()),
         ?assertEqual({ok, ~"third"}, Recv()),
