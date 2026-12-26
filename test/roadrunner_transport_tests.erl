@@ -734,6 +734,22 @@ send_file_to_a_closed_socket_test() ->
     ok = gen_tcp:close(LSock),
     ok = file:delete(Path).
 
+small_part_test() ->
+    Path = tmp_path(?FUNCTION_NAME),
+    ok = file:write_file(Path, binary:copy(~"0123456789abcdef", 1025)),
+    ?assertEqual({ok, ~"ef01"}, roadrunner_transport:small_part(Path, 14, 4)),
+    ?assertEqual(
+        {ok, binary:copy(~"0123456789abcdef", 1024)},
+        roadrunner_transport:small_part(Path, 16, 16384)
+    ),
+    ?assertEqual(large, roadrunner_transport:small_part(Path, 0, 16385)),
+    %% A file that ends within the part, and one that ends before it.
+    ?assertEqual({error, short_read}, roadrunner_transport:small_part(Path, 16390, 20)),
+    ?assertEqual({error, short_read}, roadrunner_transport:small_part(Path, 20000, 1)),
+    ok = file:delete(Path),
+    ?assertEqual({error, enoent}, roadrunner_transport:small_part(Path, 0, 1)),
+    ?assertEqual({ok, ~""}, roadrunner_transport:small_part(Path, 0, 0)).
+
 send_file(Path, Offset, Length) ->
     roadrunner_transport:send_file({fake, self()}, ~"head ", Path, Offset, Length).
 

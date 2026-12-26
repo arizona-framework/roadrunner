@@ -57,7 +57,7 @@
 
 -behaviour(roadrunner_stream_worker).
 %% Exported for eunit branch coverage of the stop-on-send-error path.
--export([sendfile_loop/3]).
+-export([sendfile_loop/3, send_sendfile/4]).
 
 %% Worker process-dict flag: set once a `{stream, ...}` `Send` observed
 %% a fin variant, so `send_stream/4` knows whether to auto-close. Lives
@@ -427,16 +427,29 @@ stream_send(Conn, StreamId, Data, {fin, Trailers}) ->
         true
     ).
 
-%% `{sendfile, ...}` response. There is no kernel sendfile over QUIC
-%% (the stream bytes are encrypted), so read the file in chunks and feed
-%% the streaming machinery, mirroring the h2 sendfile path. The file is
-%% opened and positioned before the HEADERS, so a failure there crashes the
-%% worker with nothing sent and the conn loop resets the stream; a read
-%% failing after them crashes it the same way, mid-response.
+%% `{sendfile, ...}` response. A small part goes out as any whole response
+%% does: one message for the headers and the data, and nothing to wait for. A
+%% file that cannot be read crashes the worker with nothing sent, and the
+%% conn loop resets the stream.
+-doc false.
 -spec send_sendfile(
     pid(), non_neg_integer(), roadrunner_http:headers(), roadrunner_handler:sendfile_spec()
 ) -> ok.
-send_sendfile(Conn, StreamId, Fields, {File, Offset, Length}) ->
+send_sendfile(Conn, StreamId, Fields, {File, Offset, Length} = Spec) ->
+    case roadrunner_transport:small_part(File, Offset, Length) of
+        {ok, Part} -> send_fields(Conn, StreamId, Fields, Part);
+        large -> send_large_part(Conn, StreamId, Fields, Spec)
+    end.
+
+%% There is no kernel sendfile over QUIC (the stream bytes are encrypted), so
+%% read the file in chunks and feed the streaming machinery, mirroring the h2
+%% sendfile path. The file is opened and positioned before the HEADERS, so a
+%% failure there crashes the worker with nothing sent as well; a read failing
+%% after them crashes it the same way, mid-response.
+-spec send_large_part(
+    pid(), non_neg_integer(), roadrunner_http:headers(), roadrunner_handler:sendfile_spec()
+) -> ok.
+send_large_part(Conn, StreamId, Fields, {File, Offset, Length}) ->
     {ok, IoDev} = file:open(File, [read, raw, binary]),
     try
         {ok, _} = file:position(IoDev, Offset),
@@ -446,11 +459,8 @@ send_sendfile(Conn, StreamId, Fields, {File, Offset, Length}) ->
     end.
 
 %% Stream `Length` bytes from the open file as DATA chunks, FIN on the
-%% last (or an immediate empty FIN for a zero-length range).
--spec sendfile_loop(file:io_device(), non_neg_integer(), roadrunner_handler:send_fun()) -> ok.
-sendfile_loop(_IoDev, 0, Send) ->
-    _ = Send(<<>>, fin),
-    ok;
+%% last.
+-spec sendfile_loop(file:io_device(), pos_integer(), roadrunner_handler:send_fun()) -> ok.
 sendfile_loop(IoDev, Remaining, Send) ->
     {ok, Bin} = file:read(IoDev, min(Remaining, ?SENDFILE_CHUNK_SIZE)),
     case Remaining - byte_size(Bin) of

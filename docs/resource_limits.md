@@ -331,7 +331,8 @@ connection at once (see the CONTINUATION flood below).
 
 A response goes out as fast as the client's flow-control windows allow
 (RFC 9113 §5.2), and what they hold back waits in the server: a buffered
-body in full, a streamed one a chunk at a time, its handler waiting for
+body in full, as does a file of up to 16 KB (neither holds an in-flight
+slot meanwhile), a streamed one a chunk at a time, its handler waiting for
 each chunk to go out before it sends the next. The body waits as one
 binary, its byte size and no more, so a stream holds at most its
 response body back and a connection at most `max_concurrent_streams`

@@ -43,6 +43,7 @@ fun does.
     continue_goes_before_a_reply_after_reading/1,
     short_file_is_500/1,
     file_failing_after_the_head_is_cut/1,
+    small_file_that_ends_early_is_not_answered/1,
     keeps_the_connection_alive/1,
     signals_close_at_the_keep_alive_ceiling/1,
     skips_interims_for_http10/1,
@@ -129,7 +130,8 @@ multiplexed() ->
         stream_over_the_client_limit_is_500,
         reply_over_the_client_limit_is_500,
         file_over_the_client_limit_is_500,
-        file_failing_after_the_head_is_cut
+        file_failing_after_the_head_is_cut,
+        small_file_that_ends_early_is_not_answered
     ].
 
 init_per_suite(Config) ->
@@ -226,7 +228,8 @@ routes(TestPid, File) ->
         {~"/bad-upgrade-caught", ?H, bad_upgrade_caught},
         {~"/missing-file", ?H, {report, TestPid, {file, {missing_file(File), 0, 4}}}},
         {~"/short-file", ?H, {report, TestPid, {file, {File, 6, 4}}}},
-        {~"/empty-device", ?H, {report, TestPid, {file, {"/dev/null", 0, 4}}}}
+        {~"/empty-device", ?H, {report, TestPid, {file, {"/dev/null", 0, 16385}}}},
+        {~"/small-empty-device", ?H, {report, TestPid, {file, {"/dev/null", 0, 4}}}}
     ].
 
 missing_file(File) ->
@@ -487,6 +490,12 @@ file_failing_after_the_head_is_cut(Config) ->
     {[200], _, <<>>, End} = get(Config, ~"/empty-device"),
     ?assertMatch({reset, _}, End),
     ?assertMatch({badmatch, eof}, crashed()).
+
+small_file_that_ends_early_is_not_answered(Config) ->
+    %% Up to 16 KB are read before the HEADERS go out, so of one that ends
+    %% early nothing is sent: the stream is reset, with no status at all.
+    ?assertMatch({[], [], <<>>, {reset, _}}, get(Config, ~"/small-empty-device")),
+    ?assertMatch({case_clause, {error, short_read}}, crashed()).
 
 client_reset_ends_the_fun(Config) ->
     %% The stream reset under a write ends the worker as for the `stream`
