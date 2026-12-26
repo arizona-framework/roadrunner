@@ -139,6 +139,14 @@ all_test_() ->
         fun synthetic_send_headers_after_reset/0,
         fun synthetic_send_response_after_reset/0,
         fun synthetic_send_trailers_after_reset/0,
+        fun waiting_responses_share_a_write/0,
+        fun shared_write_ends_at_its_count/0,
+        fun shared_write_ends_at_its_bytes/0,
+        fun shared_write_ends_at_a_body_the_window_holds/0,
+        fun large_body_waits_for_its_turn/0,
+        fun other_messages_wait_for_the_shared_write/0,
+        fun client_gone_after_its_requests_still_gets_its_answers/0,
+        fun no_continue_follows_a_held_response/0,
         fun synthetic_send_data_to_closed_stream/0,
         fun handler_returning_invalid_shape_resets_stream/0,
         fun unrelated_down_ignored/0,
@@ -3594,6 +3602,192 @@ synthetic_send_response_after_reset() ->
     after 0 -> ok
     end,
     cleanup(Pid, Ref).
+
+waiting_responses_share_a_write() ->
+    %% The buffered responses that wait in the mailbox go out in one write,
+    %% in the order they came and their header blocks in the order the
+    %% encoder saw them: with and without a body, past one whose stream is
+    %% gone.
+    {Pid, Ref, ConnPid} = responding_conn([1, 3, 5, 7], #{}),
+    serve_recv(ConnPid, roadrunner_http2_frame:encode({rst_stream, 5, cancel})),
+    ok = ping_roundtrip(ConnPid, 1),
+    ok = queue_up(ConnPid, [
+        {h2_send_response, 1, 200, [{~"x-a", ~"1"}], ~"one", 3},
+        {h2_send_response, 3, 204, [{~"x-a", ~"1"}], ~"", 0},
+        {h2_send_response, 5, 200, [], ~"gone", 4},
+        {h2_send_response, 7, 200, [{~"x-a", ~"1"}], [~"se", ~"ven"], 5}
+    ]),
+    ?assertMatch(
+        [
+            {1, [{~":status", ~"200"} | _], ~"one"},
+            {3, [{~":status", ~"204"} | _], ~""},
+            {7, [{~":status", ~"200"} | _], ~"seven"}
+        ],
+        responses_in(expect_send())
+    ),
+    ok = nothing_else_sent(ConnPid),
+    cleanup(Pid, Ref).
+
+shared_write_ends_at_its_count() ->
+    Ids = lists:seq(1, 139, 2),
+    {Pid, Ref, ConnPid} = responding_conn(Ids, #{}),
+    ok = queue_up(ConnPid, [{h2_send_response, Id, 204, [], ~"", 0} || Id <- Ids]),
+    First = [Id || {Id, _, _} <- responses_in(expect_send())],
+    ?assertEqual(64, length(First)),
+    %% The table of the encoder went on from one write to the next.
+    Rest = [Id || {headers, Id, true} <- parse_frames(expect_send())],
+    ?assertEqual(Ids, First ++ Rest),
+    ok = nothing_else_sent(ConnPid),
+    cleanup(Pid, Ref).
+
+shared_write_ends_at_its_bytes() ->
+    Ids = [1, 3, 5, 7, 9, 11],
+    {Pid, Ref, ConnPid} = responding_conn(Ids, #{}),
+    serve_recv(ConnPid, roadrunner_http2_frame:encode({window_update, 0, 200_000})),
+    Body = binary:copy(~"b", 16384),
+    ok = queue_up(ConnPid, [{h2_send_response, Id, 200, [], Body, 16384} || Id <- Ids]),
+    ?assertEqual([1, 3, 5, 7], [Id || {data, Id, true, _} <- parse_frames(expect_send())]),
+    ?assertEqual([9, 11], [Id || {data, Id, true, _} <- parse_frames(expect_send())]),
+    ok = nothing_else_sent(ConnPid),
+    cleanup(Pid, Ref).
+
+shared_write_ends_at_a_body_the_window_holds() ->
+    %% What is gathered goes out first, then the HEADERS of the response the
+    %% stream's window has no room for; its body once there is.
+    {Pid, Ref, ConnPid} = responding_conn([1, 3, 5], #{}),
+    serve_recv(ConnPid, roadrunner_http2_frame:encode({settings, 0, [{4, 2}]})),
+    _ = expect_send(),
+    ok = queue_up(ConnPid, [
+        {h2_send_response, 1, 200, [], ~"ok", 2},
+        {h2_send_response, 3, 200, [], ~"long", 4},
+        {h2_send_response, 5, 200, [], ~"ok", 2}
+    ]),
+    ?assertMatch([{headers, 1, false}, {data, 1, true, ~"ok"}], parse_frames(expect_send())),
+    ?assertMatch([{headers, 3, false}], parse_frames(expect_send())),
+    ?assertMatch([{data, 3, false, ~"lo"}], parse_frames(expect_send())),
+    ?assertMatch([{headers, 5, false}, {data, 5, true, ~"ok"}], parse_frames(expect_send())),
+    serve_recv(ConnPid, roadrunner_http2_frame:encode({window_update, 3, 10})),
+    ?assertMatch([{data, 3, true, ~"ng"}], parse_frames(expect_send())),
+    ok = asked_to_stop(3),
+    ok = nothing_else_sent(ConnPid),
+    cleanup(Pid, Ref).
+
+large_body_waits_for_its_turn() ->
+    %% A body over one DATA frame is not taken ahead of the messages before
+    %% it: the last response is written with the first.
+    {Pid, Ref, ConnPid} = responding_conn([1, 3, 5], #{}),
+    Large = binary:copy(~"b", 20_000),
+    ok = queue_up(ConnPid, [
+        {h2_send_response, 1, 200, [], ~"ok", 2},
+        {h2_send_response, 3, 200, [], Large, 20_000},
+        {h2_send_response, 5, 200, [], ~"ok", 2}
+    ]),
+    ?assertMatch(
+        [{headers, 1, false}, {data, 1, true, _}, {headers, 5, false}, {data, 5, true, _}],
+        parse_frames(expect_send())
+    ),
+    ?assertMatch([{headers, 3, false}], parse_frames(expect_send())),
+    ?assertMatch([{data, 3, false, _}, {data, 3, true, _}], parse_frames(expect_send())),
+    ok = nothing_else_sent(ConnPid),
+    cleanup(Pid, Ref).
+
+other_messages_wait_for_the_shared_write() ->
+    %% A PING read between two responses is answered behind both.
+    {Pid, Ref, ConnPid} = responding_conn([1, 3], #{}),
+    Ping = iolist_to_binary(roadrunner_http2_frame:encode({ping, 0, <<7:64>>})),
+    ok = queue_up(ConnPid, [
+        {h2_send_response, 1, 200, [], ~"ok", 2},
+        {roadrunner_fake_data, fake, Ping},
+        {h2_send_response, 3, 200, [], ~"ok", 2}
+    ]),
+    ?assertMatch([{1, _, ~"ok"}, {3, _, ~"ok"}], responses_in(expect_send())),
+    ?assertMatch(<<_:24, 6, 1, 0:32, 7:64>>, expect_send()),
+    cleanup(Pid, Ref).
+
+client_gone_after_its_requests_still_gets_its_answers() ->
+    %% The close of a client that ended its side is read behind the
+    %% responses, which are written by then.
+    {Pid, Ref, ConnPid} = responding_conn([1, 3], #{}),
+    ok = queue_up(ConnPid, [
+        {h2_send_response, 1, 200, [], ~"ok", 2},
+        {h2_send_response, 3, 200, [], ~"ok", 2},
+        {roadrunner_fake_closed, fake}
+    ]),
+    ?assertMatch([{1, _, ~"ok"}, {3, _, ~"ok"}], responses_in(expect_send())),
+    receive
+        {'DOWN', Ref, process, Pid, normal} -> ok
+    after 1_000 -> error(no_exit)
+    end.
+
+no_continue_follows_a_held_response() ->
+    %% A response taken ahead of its own worker's body read, and held by the
+    %% window: the read must not have a 100 Continue sent behind the final
+    %% HEADERS.
+    Idle = fun(_Req) ->
+        receive
+            never -> ok
+        end
+    end,
+    {Pid, Ref, ConnPid} = post_handshake_conn(#{
+        body_buffering => manual,
+        dispatch => {handler, roadrunner_hello_handler, Idle, undefined}
+    }),
+    serve_recv(ConnPid, roadrunner_http2_frame:encode({settings, 0, [{4, 0}]})),
+    _ = expect_send(),
+    serve_recv(ConnPid, open_headers(1, ~"/")),
+    serve_recv(ConnPid, post_headers(3, ~"3", ~"100-continue")),
+    ok = ping_roundtrip(ConnPid, 1),
+    ok = queue_up(ConnPid, [
+        {h2_send_response, 1, 204, [], ~"", 0},
+        {roadrunner_body_demand, self(), 3},
+        {h2_send_response, 3, 200, [], ~"hi", 2}
+    ]),
+    ?assertMatch([{headers, 1, true}], parse_frames(expect_send())),
+    ?assertMatch([{headers, 3, false}], parse_frames(expect_send())),
+    ok = nothing_else_sent(ConnPid),
+    cleanup(Pid, Ref).
+
+%% A conn with a request open on each of `Ids`, whose body may still come:
+%% no worker runs, so the test sends the responses itself.
+responding_conn(Ids, Extra) ->
+    {Pid, Ref, ConnPid} = post_handshake_conn(Extra),
+    serve_recv(ConnPid, [open_headers(Id, ~"/") || Id <- Ids]),
+    ok = ping_roundtrip(ConnPid, 0),
+    {Pid, Ref, ConnPid}.
+
+%% Have all of `Messages` in the mailbox before the conn looks at any.
+queue_up(ConnPid, Messages) ->
+    true = erlang:suspend_process(ConnPid),
+    _ = [ConnPid ! Message || Message <- Messages],
+    true = erlang:resume_process(ConnPid),
+    ok.
+
+%% The request of `StreamId` is still open as its held answer ends, so the
+%% client is asked to stop sending its body (RFC 9113 §8.1).
+asked_to_stop(StreamId) ->
+    ?assertEqual(
+        {ok, {rst_stream, StreamId, no_error}, <<>>},
+        roadrunner_http2_frame:parse(expect_send(), 16384)
+    ),
+    ok.
+
+%% The answer to a PING is the next write.
+nothing_else_sent(ConnPid) ->
+    ping_roundtrip(ConnPid, 99).
+
+%% The responses of the first write of a conn: id, headers and body, the
+%% header blocks decoded in turn.
+responses_in(Write) ->
+    responses_in(parse_full_frames(Write), roadrunner_http2_hpack:new_decoder(4096)).
+
+responses_in([], _Dec) ->
+    [];
+responses_in([{headers, Id, true, Block} | Rest], Dec) ->
+    {ok, Headers, Dec1} = roadrunner_http2_hpack:decode(Block, Dec),
+    [{Id, Headers, ~""} | responses_in(Rest, Dec1)];
+responses_in([{headers, Id, false, Block}, {data, Id, true, Body} | Rest], Dec) ->
+    {ok, Headers, Dec1} = roadrunner_http2_hpack:decode(Block, Dec),
+    [{Id, Headers, Body} | responses_in(Rest, Dec1)].
 
 synthetic_send_trailers_after_reset() ->
     {ok, _} = roadrunner_test_event_handler:start(),
