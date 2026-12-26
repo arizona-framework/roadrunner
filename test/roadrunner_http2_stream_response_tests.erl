@@ -9,12 +9,11 @@ conn_death_wakes_blocked_stream_test_() ->
     {spawn, fun() ->
         Self = self(),
         Conn = spawn(fun() -> hold_first_data(Self) end),
-        Worker = spawn(fun() ->
+        {Worker, WorkerRef} = spawn_monitor(fun() ->
             roadrunner_http2_stream_response:run(Conn, 1, 200, [], fun(Send) ->
                 Send(~"x", nofin)
             end)
         end),
-        WorkerRef = monitor(process, Worker),
         receive
             {data_held, Worker} -> ok
         after 1000 -> error(worker_not_blocked)
