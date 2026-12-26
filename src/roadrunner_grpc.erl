@@ -1049,7 +1049,8 @@ call_raised(Class, Reason, Stacktrace) ->
 %% which may be later than the reset came in. Why is the most specific of
 %% what the reset that told it said and the resets still in the mailbox (a
 %% write that failed leaves its reset there,
-%% `roadrunner_http2_worker_sync:sync/2`); a connection that crashed or was
+%% `roadrunner_http2_worker_sync:sync/2`, and on HTTP/3 one that stalled
+%% does, `roadrunner_http3_stream_worker`); a connection that crashed or was
 %% killed says nothing, and is the client's.
 %%
 %% A manual-mode read the reset failed (`info/2`) is told before the reset

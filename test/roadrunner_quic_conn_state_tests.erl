@@ -4081,6 +4081,305 @@ queued_data_without_end_closes_the_connection_test() ->
     ?assert(lists:member({emit, self(), {closed, {local, internal_error}}}, Effects)),
     ?assertEqual(draining, ?M:phase(Closed)).
 
+%% --- a response the client grants no credit for (`send_stall`) ---
+
+-define(STALL, 1000).
+-define(STALL_ERROR, 16#010C).
+
+%% The client of a connection with this one's server: it acknowledges all that
+%% reaches it, unless it is told not to, and grants no credit past what it
+%% starts with but in a packet of its own. `effects` is what the last step
+%% came to, `at` ms in.
+-record(client, {
+    state,
+    peer = ?PEER,
+    client_secret,
+    server_secret,
+    pn = 0,
+    acks = true,
+    at = 0,
+    effects = []
+}).
+
+%% One that grants `StreamCredit` bytes on each stream and `ConnCredit` in all,
+%% with the requests of `Sids` sent.
+client(StreamCredit, ConnCredit, Sids) ->
+    client(#{send_stall => {?STALL, ?STALL_ERROR}}, StreamCredit, ConnCredit, Sids).
+
+client(Settings, StreamCredit, ConnCredit, Sids) ->
+    {State, Effects, ClientApSecret, ServerApSecret} = connect_owned_effects(
+        Settings,
+        #{
+            transport_params => [
+                {initial_max_stream_data_bidi_local, StreamCredit},
+                {initial_max_stream_data_uni, StreamCredit},
+                {initial_max_data, ConnCredit}
+            ]
+        }
+    ),
+    Client = acknowledge(0, #client{
+        state = State,
+        client_secret = ClientApSecret,
+        server_secret = ServerApSecret,
+        effects = Effects
+    }),
+    lists:foldl(fun(Sid, C) -> packet([{stream, Sid, 0, ~"r", true}], 0, C) end, Client, Sids).
+
+%% The server's response on `Sid`, `Size` bytes, `After` ms in.
+respond(Sid, Size, After, Client) ->
+    step(
+        After,
+        fun(Now, State) -> ?M:handle_send_final(Sid, binary:copy(~"x", Size), Now, State) end,
+        Client
+    ).
+
+%% More of it, with more to come.
+write(Sid, Size, After, Client) ->
+    step(
+        After,
+        fun(Now, State) ->
+            Write = {queue_data, Sid, binary:copy(~"x", Size)},
+            ?M:handle_call(self(), make_ref(), Write, Now, State)
+        end,
+        Client
+    ).
+
+%% As a handler does on stream 0 that waits until its bytes are out.
+write_sync(Ref, Size, After, Client) ->
+    step(
+        After,
+        fun(Now, State) ->
+            ?M:handle_send(self(), Ref, 0, binary:copy(~"x", Size), false, Now, State)
+        end,
+        Client
+    ).
+
+%% A packet from the client.
+packet(Frames, After, #client{pn = PN, peer = Peer, client_secret = Secret} = Client) ->
+    Datagram = to_scid(Frames, PN, Secret),
+    step(
+        After,
+        fun(Now, State) -> ?M:handle_datagram(Now, Peer, Datagram, State) end,
+        Client#client{pn = PN + 1}
+    ).
+
+%% The stall timer fires: the streams the owner hears of, and those reset on
+%% the wire with how much of each had gone out.
+stall_timer(After, Client) ->
+    #client{effects = Effects, server_secret = Secret} =
+        Client1 = step(
+            After, fun(Now, State) -> ?M:handle_timeout(Now, stall, State) end, Client
+        ),
+    Told = lists:sort([Sid || {emit, _, {send_stalled, Sid}} <- Effects]),
+    Reset = lists:sort([
+        {Sid, Size}
+     || {reset_stream, Sid, ?STALL_ERROR, Size} <- sent_app_frames(Effects, Secret)
+    ]),
+    {Client1, Told, Reset}.
+
+step(After, Fun, #client{state = State} = Client) ->
+    {State1, Effects} = Fun(?NOW + After, State),
+    acknowledge(After, Client#client{state = State1, at = After, effects = Effects}).
+
+acknowledge(_After, #client{acks = false} = Client) ->
+    Client;
+acknowledge(After, #client{effects = Effects, server_secret = Secret} = Client) ->
+    case sent_app_frames(Effects, Secret) of
+        [] ->
+            Client;
+        [_ | _] ->
+            Largest = largest_app_pn(Effects, Secret),
+            Ack = [{ack, Largest, 0, Largest, [], undefined}],
+            #client{effects = More} = Client1 = packet(Ack, After, Client),
+            Client1#client{effects = Effects ++ More}
+    end.
+
+%% The timer that is armed, or `none` on a connection that has ended.
+armed(#client{effects = Effects}) ->
+    case [{Kind, At} || {arm_timer, Kind, At} <- Effects] of
+        [] -> none;
+        [_ | _] = Timers -> lists:last(Timers)
+    end.
+
+%% Fires the timers as they are armed, as the connection's process does, one
+%% due already at once, up to `Until` ms in or the connection's end: what the
+%% owner heard of, each with when, and the client then.
+run_timers(Until, Client) ->
+    run_timers(Until, Client, []).
+
+run_timers(Until, #client{at = Last} = Client, Heard) ->
+    case armed(Client) of
+        {Kind, Deadline} when Kind =/= drain, max(Last, Deadline - ?NOW) =< Until ->
+            At = max(Last, Deadline - ?NOW),
+            Client1 = step(
+                At, fun(Now, State) -> ?M:handle_timeout(Now, Kind, State) end, Client
+            ),
+            Events = [{At, Event} || {emit, _, Event} <- Client1#client.effects],
+            run_timers(Until, Client1, Heard ++ Events);
+        _ ->
+            {Heard, Client}
+    end.
+
+%% Everything it has to say of the response goes with it, one the connection
+%% holds complete included: nothing is left to send when credit comes late.
+response_without_stream_credit_is_reset_test() ->
+    Client = respond(0, 100, 0, client(10, 100000, [0])),
+    ?assertMatch(
+        [{stream, 0, 0, <<_:10/binary>>, false}],
+        sent_stream_frames(Client#client.effects, Client#client.server_secret)
+    ),
+    {Waiting, [], []} = stall_timer(?STALL - 1, Client),
+    {Reset, Told, Resets} = stall_timer(?STALL, Waiting),
+    ?assertEqual({[0], [{0, 10}]}, {Told, Resets}),
+    Late = packet([{max_stream_data, 0, 100}], ?STALL, Reset),
+    ?assertEqual([], sent_stream_frames(Late#client.effects, Late#client.server_secret)),
+    ?assertMatch({_, [], []}, stall_timer(5 * ?STALL, Late)).
+
+%% With no credit left on the connection every response waits, and all of
+%% them are reset the one time the timer fires.
+responses_without_conn_credit_are_reset_at_once_test() ->
+    Sids = [0, 4, 8],
+    Client = lists:foldl(
+        fun(Sid, C) -> respond(Sid, 100, 0, C) end, client(1000, 10, Sids), Sids
+    ),
+    ?assertMatch({_, Sids, [{0, 10}, {4, 0}, {8, 0}]}, stall_timer(?STALL, Client)).
+
+%% A client that never grants the connection any has nothing sent to it, so
+%% each stream counts from its own first byte.
+responses_without_any_conn_credit_are_reset_test() ->
+    Client = respond(4, 1, 400, respond(0, 1, 0, client(1000, 0, [0, 4]))),
+    {First, Told, Resets} = stall_timer(?STALL, Client),
+    ?assertEqual({[0], [{0, 0}]}, {Told, Resets}),
+    ?assertMatch({_, [4], [{4, 0}]}, stall_timer(400 + ?STALL, First)).
+
+%% A client that reads one stream keeps the ones queued behind it: they wait
+%% for the connection's credit, which is spent as it comes.
+response_behind_one_the_client_reads_waits_test() ->
+    Client = respond(4, 100, 0, respond(0, 100, 0, client(1000, 10, [0, 4]))),
+    Read = packet([{max_data, 20}], 900, Client),
+    {Read1, [], []} = stall_timer(?STALL, Read),
+    {Read2, [], []} = stall_timer(1899, Read1),
+    ?assertMatch({_, [0, 4], [{0, 20}, {4, 0}]}, stall_timer(1900, Read2)).
+
+%% One the client grants nothing on is reset however much of another it reads.
+response_beside_one_the_client_reads_is_reset_test() ->
+    Client = respond(4, 100, 0, respond(0, 100, 0, client(10, 100000, [0, 4]))),
+    Read = packet([{max_stream_data, 4, 20}], 900, Client),
+    ?assertMatch({_, [0], [{0, 10}]}, stall_timer(?STALL, Read)).
+
+%% Whatever goes out on a stream starts its wait over.
+sending_starts_the_wait_over_test() ->
+    Client = respond(0, 100, 0, client(10, 100000, [0])),
+    Read = packet([{max_stream_data, 0, 20}], 900, Client),
+    {Read1, [], []} = stall_timer(1899, Read),
+    ?assertMatch({_, [0], [{0, 20}]}, stall_timer(1900, Read1)).
+
+%% Granting the credit that is not the one missing does not.
+moving_the_wait_does_not_start_it_over_test() ->
+    [
+        ?assertMatch(
+            {_, [0], [{0, 10}]},
+            stall_timer(?STALL, packet([Grant], 900, respond(0, 100, 0, client(10, 10, [0]))))
+        )
+     || Grant <- [{max_stream_data, 0, 100}, {max_data, 100}]
+    ].
+
+%% A stream with nothing to send waits for nothing. The wait starts with the
+%% first bytes that stay behind, and the ones after them join it.
+wait_starts_with_what_stays_behind_test() ->
+    {Idle, [], []} = stall_timer(5000, write(0, 10, 0, client(10, 100000, [0]))),
+    Held = write(0, 2, 5900, write(0, 1, 5500, Idle)),
+    {Held1, [], []} = stall_timer(6499, Held),
+    ?assertMatch({_, [0], [{0, 10}]}, stall_timer(6500, Held1)).
+
+%% A write that waits is answered before anything else tells of the reset.
+stalled_write_is_answered_first_test() ->
+    Ref = make_ref(),
+    Client = write_sync(Ref, 100, 0, client(10, 100000, [0])),
+    ?assertEqual([], replies_for(Client#client.effects, Ref)),
+    {Reset, [0], _} = stall_timer(?STALL, Client),
+    ?assertMatch(
+        [{reply, _, Ref, {error, stalled}}, {emit, _, {send_stalled, 0}} | _],
+        Reset#client.effects
+    ),
+    ?assertEqual([{error, stalled}], replies_for(Reset#client.effects, Ref)),
+    %% The next one finds the send side gone.
+    Late = write_sync(Ref, 100, ?STALL, Reset),
+    ?assertEqual([{error, closed}], replies_for(Late#client.effects, Ref)).
+
+%% The timer is armed as soon as something waits, whichever credit it is
+%% that is missing, and only then.
+stall_timer_is_armed_while_a_response_waits_test() ->
+    Stall = {?STALL, ?STALL_ERROR},
+    ArmedAfter = fun(Writes, SendStall, StreamCredit, ConnCredit) ->
+        armed(
+            lists:foldl(
+                fun({Sid, Size, After}, C) -> write(Sid, Size, After, C) end,
+                client(#{send_stall => SendStall}, StreamCredit, ConnCredit, [0, 4]),
+                Writes
+            )
+        )
+    end,
+    Armed = {stall, ?NOW + 100 + ?STALL},
+    %% The stream's credit, or the connection's, runs out as the data goes.
+    ?assertEqual(Armed, ArmedAfter([{0, 100, 100}], Stall, 10, 1000)),
+    ?assertEqual(Armed, ArmedAfter([{0, 100, 100}], Stall, 1000, 10)),
+    %% There was none to begin with, or none is left since earlier data went.
+    ?assertEqual(Armed, ArmedAfter([{0, 100, 100}], Stall, 0, 1000)),
+    ?assertEqual(Armed, ArmedAfter([{0, 10, 0}, {0, 100, 100}], Stall, 10, 1000)),
+    ?assertEqual(Armed, ArmedAfter([{0, 10, 0}, {4, 100, 100}], Stall, 1000, 10)),
+    %% Credit that was just enough leaves nothing waiting.
+    ?assertMatch({idle, _}, ArmedAfter([{0, 10, 100}], Stall, 10, 10)),
+    ?assertMatch({idle, _}, ArmedAfter([{0, 100, 100}], Stall, 1000, 1000)),
+    ?assertMatch({idle, _}, ArmedAfter([{0, 100, 100}], infinity, 10, 10)).
+
+%% An address not validated yet takes little, and the timers for what is on
+%% its way stand still there. This one goes on.
+stall_timer_runs_at_an_address_not_validated_test() ->
+    Client = respond(0, 100, 0, client(10, 100000, [0, 4])),
+    Moved = packet([ping], 900, Client#client{peer = ?PEER2, acks = false}),
+    Held = respond(4, 100, 900, packet([ping], 900, Moved)),
+    ?assertEqual([], sent_stream_frames(Held#client.effects, Held#client.server_secret)),
+    ?assertMatch({[{?STALL, {send_stalled, 0}}], _}, run_timers(?STALL, Held)).
+
+%% The timer comes back for what did not wait long enough yet, and then stops.
+stall_timer_comes_back_for_the_next_test() ->
+    Client = respond(4, 100, 400, respond(0, 100, 0, client(10, 100000, [0, 4]))),
+    {First, [0], [{0, 10}]} = stall_timer(?STALL, Client),
+    ?assertEqual({stall, ?NOW + 400 + ?STALL}, armed(First)),
+    {Second, [4], [{4, 10}]} = stall_timer(400 + ?STALL, First),
+    ?assertMatch({idle, _}, armed(Second)).
+
+%% The end of a response takes no credit, so one with only that to go is not
+%% held back by the client's: here it waits for the congestion window, which
+%% another response keeps full.
+response_with_only_its_end_to_go_is_not_reset_test() ->
+    Client = packet([{max_stream_data, 4, 100000}], 0, write(0, 10, 0, client(10, 100000, [0, 4]))),
+    Full = write(4, 50000, 100, Client#client{acks = false}),
+    Ended = respond(0, 0, 100, Full),
+    %% Of all in flight only the last packet arrived: what was lost goes out
+    %% again first.
+    Last = largest_app_pn(Full#client.effects, Full#client.server_secret),
+    Lossy = packet([{ack, Last, 0, 0, [], undefined}], 500, Ended),
+    [
+        ?assertNot(
+            lists:keymember(0, 2, sent_stream_frames(C#client.effects, C#client.server_secret))
+        )
+     || C <- [Ended, Lossy]
+    ],
+    ?assertMatch({_, [], []}, stall_timer(100 + ?STALL, Lossy)).
+
+%% The server's own streams are never reset for it, as HTTP/3 forbids it.
+own_stream_without_credit_is_left_alone_test() ->
+    Client = write(3, 100, 0, client(0, 100000, [0])),
+    ?assertMatch({_, [], []}, stall_timer(5 * ?STALL, Client)).
+
+%% A closing connection resets nothing more.
+stall_timer_after_the_close_test() ->
+    #client{state = State} = respond(0, 100, 0, client(10, 100000, [0])),
+    {Draining, _} = ?M:handle_call(self(), make_ref(), {close, 0}, ?NOW, State),
+    ?assertEqual({Draining, []}, ?M:handle_timeout(?NOW + ?STALL, stall, Draining)).
+
 %% Once the connection is closing the bytes are dropped.
 queued_data_dropped_while_draining_test() ->
     {State, _ClientApSecret, _ServerApSecret} = connect_owned(),
@@ -5445,8 +5744,8 @@ curve(?GROUP_SECP256R1) -> secp256r1.
 new_conn(CertChain) ->
     new_conn(CertChain, #{}).
 
-%% `Extra` adds optional config keys (`stream_credit`) or overrides the
-%% defaults (`peer_scid`, `transport_params`).
+%% `Extra` adds optional config keys (`stream_credit`, `send_stall`) or
+%% overrides the defaults (`peer_scid`, `transport_params`).
 new_conn(CertChain, Extra) ->
     {Scheme, PrivKey} = ?TC:key_material(),
     {ClientPub, ClientPriv} = ?TC:gen_keypair(),
@@ -5457,7 +5756,8 @@ new_conn(CertChain, Extra) ->
         maps:get(transport_params, Extra, transport_params()),
         ?RESET_KEY,
         ?TOKEN_KEY,
-        maps:get(stream_credit, Extra, on_receipt)
+        maps:get(stream_credit, Extra, on_receipt),
+        maps:get(send_stall, Extra, infinity)
     ),
     State = ?M:new(
         Settings,

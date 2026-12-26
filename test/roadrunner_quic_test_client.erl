@@ -55,11 +55,20 @@
 %% Key material
 %% =============================================================================
 
--doc "A fresh RSA key pair and its signature scheme (rsa_pss_rsae_sha256).".
+-doc """
+An RSA key pair and its signature scheme (rsa_pss_rsae_sha256): one for all
+tests of the node, as making it takes longer than the handshakes it is for.
+""".
 -spec key_material() -> {Scheme :: 16#0804, public_key:private_key()}.
 key_material() ->
-    PrivKey = public_key:generate_key({rsa, 2048, 65537}),
-    {16#0804, PrivKey}.
+    case persistent_term:get({?MODULE, private_key}, undefined) of
+        undefined ->
+            PrivKey = public_key:generate_key({rsa, 2048, 65537}),
+            ok = persistent_term:put({?MODULE, private_key}, PrivKey),
+            {16#0804, PrivKey};
+        PrivKey ->
+            {16#0804, PrivKey}
+    end.
 
 -doc "A fresh x25519 ephemeral key pair.".
 -spec gen_keypair() -> {Pub :: binary(), Priv :: binary()}.

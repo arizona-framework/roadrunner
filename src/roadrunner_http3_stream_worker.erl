@@ -193,7 +193,7 @@ over_peer_limit(Conn, StreamId, Handler, Fields) ->
 send_interim(Conn, StreamId, Status, Headers) ->
     Fields = field_section(Status, Headers),
     case fits_peer_limit(Fields, get(?PEER_LIMIT_KEY)) of
-        true -> roadrunner_quic:send_data(Conn, StreamId, header_frame(Fields), false);
+        true -> send_data(Conn, StreamId, header_frame(Fields), false);
         false -> {error, field_section_too_large}
     end.
 
@@ -208,7 +208,7 @@ start_stream(Conn, StreamId, Handler, Status, Headers) ->
     Fields = field_section(Status, Headers),
     case fits_peer_limit(Fields, get(?PEER_LIMIT_KEY)) of
         true ->
-            Result = roadrunner_quic:send_data(Conn, StreamId, header_frame(Fields), false),
+            Result = send_data(Conn, StreamId, header_frame(Fields), false),
             Send = fun(Data, FinFlag) -> stream_send(Conn, StreamId, Data, FinFlag) end,
             {roadrunner_send_writer:started(Result, Send), Status};
         false ->
@@ -344,7 +344,7 @@ send_fields(Conn, StreamId, Fields, Body) ->
     pid(), non_neg_integer(), roadrunner_http:headers(), roadrunner_handler:stream_fun()
 ) -> ok.
 send_stream(Conn, StreamId, Fields, Fun) ->
-    _ = roadrunner_quic:send_data(Conn, StreamId, header_frame(Fields), false),
+    _ = send_data(Conn, StreamId, header_frame(Fields), false),
     erase(?FIN_KEY),
     Send = fun(Data, FinFlag) -> stream_send(Conn, StreamId, Data, FinFlag) end,
     _ = handler_code(fun() -> Fun(Send) end),
@@ -371,6 +371,22 @@ handler_code(Fun) ->
             end
     end.
 
+%% Write on the stream, waiting until the bytes are out. A write cut off as
+%% the client granted no credit for all of `send_stall_timeout` leaves that
+%% in the mailbox, as the connection loop's own word of it may come later: a
+%% gRPC call says why it ended by it. As on HTTP/2
+%% (`roadrunner_http2_worker_sync:sync/2`), the caller gets the error of any
+%% reset.
+-spec send_data(pid(), non_neg_integer(), iodata(), boolean()) -> ok | {error, term()}.
+send_data(Conn, StreamId, IoData, Fin) ->
+    case roadrunner_quic:send_data(Conn, StreamId, IoData, Fin) of
+        {error, stalled} ->
+            _ = self() ! {roadrunner_stream_reset, StreamId, send_stall},
+            {error, closed};
+        Result ->
+            Result
+    end.
+
 %% One `Send/2` emission. Empty `nofin` data is a no-op (matches the
 %% h1/h2 contract); `fin` / `{fin, Trailers}` carry the stream FIN, the
 %% trailers riding a closing HEADERS frame after the DATA (RFC 9114 §4.1).
@@ -382,13 +398,13 @@ stream_send(Conn, StreamId, Data, nofin) ->
         0 ->
             ok;
         Len ->
-            roadrunner_quic:send_data(
+            send_data(
                 Conn, StreamId, roadrunner_quic_h3_frame:encode_data(Data, Len), false
             )
     end;
 stream_send(Conn, StreamId, Data, fin) ->
     put(?FIN_KEY, true),
-    roadrunner_quic:send_data(
+    send_data(
         Conn, StreamId, roadrunner_quic_h3_frame:encode_data(Data, iolist_size(Data)), true
     );
 stream_send(Conn, StreamId, Data, {fin, Trailers}) ->
@@ -404,7 +420,7 @@ stream_send(Conn, StreamId, Data, {fin, Trailers}) ->
     ok = check_trailers(Stripped),
     put(?FIN_KEY, true),
     TrailersFrame = roadrunner_quic_h3_frame:encode_headers(roadrunner_qpack:encode(Stripped)),
-    roadrunner_quic:send_data(
+    send_data(
         Conn,
         StreamId,
         [roadrunner_quic_h3_frame:encode_data(Data, iolist_size(Data)), TrailersFrame],
@@ -462,7 +478,7 @@ sendfile_loop(IoDev, Remaining, Send) ->
 %% on to the worker and the catch-all hands it to `handle_info/3`.
 -spec send_loop(pid(), non_neg_integer(), roadrunner_http:headers(), module(), term()) -> ok.
 send_loop(Conn, StreamId, Fields, Handler, State) ->
-    _ = roadrunner_quic:send_data(Conn, StreamId, header_frame(Fields), false),
+    _ = send_data(Conn, StreamId, header_frame(Fields), false),
     %% Monitor the conn so an idle loop worker (blocked in `info_loop`)
     %% does not leak once the conn is gone: its `'DOWN'` becomes a
     %% `{roadrunner_disconnect, conn_down}` for the handler. The monitor
@@ -510,7 +526,7 @@ info_loop(Conn, StreamId, Handler, Push, State) ->
                     %% ends as it would have.
                     _ =
                         try
-                            roadrunner_quic:send_data(
+                            send_data(
                                 Conn, StreamId, roadrunner_quic_h3_frame:encode_data(<<>>, 0), true
                             )
                         catch
@@ -542,7 +558,7 @@ loop_push(Conn, StreamId, Data) ->
             ok;
         Len ->
             try
-                roadrunner_quic:send_data(
+                send_data(
                     Conn, StreamId, roadrunner_quic_h3_frame:encode_data(Data, Len), false
                 )
             catch

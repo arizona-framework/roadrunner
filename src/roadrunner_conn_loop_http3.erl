@@ -26,6 +26,8 @@
 %%   {quic, Conn, {stop_sending, StreamId, ErrorCode}}
 %%   {quic, Conn, {stream_released, StreamId}}  the last word on a stream
 %%                                              this loop released
+%%   {quic, Conn, {send_stalled, StreamId}}     response reset, the client
+%%                                              granting no credit for it
 %%   {quic, Conn, {peer_changed, Peer}}         client moved (RFC 9000 §9)
 %%   {quic, Conn, {closed, Reason}}             connection closed
 %%
@@ -506,6 +508,8 @@ loop(#h3{cfg = #h3_cfg{conn = Conn}} = State) ->
             next(handle_stop_sending(State, StreamId));
         {quic, Conn, {stream_released, StreamId}} ->
             loop(State#h3{released = maps:remove(StreamId, State#h3.released)});
+        {quic, Conn, {send_stalled, StreamId}} ->
+            loop(send_stalled(State, StreamId));
         {quic, Conn, {peer_changed, Peer}} ->
             loop(peer_changed(State, Peer));
         {quic, Conn, {closed, Reason}} ->
@@ -538,7 +542,7 @@ loop(#h3{cfg = #h3_cfg{conn = Conn}} = State) ->
         {roadrunner_slot, StreamId, Outcome} ->
             loop(handle_slot(State, StreamId, Outcome));
         {roadrunner_cancel_stream, StreamId} ->
-            loop(cancel_stream(State, StreamId));
+            loop(cancel_stream(State, StreamId, deadline));
         {timeout, _TRef, unfinished_request} ->
             loop(refuse_unfinished(State#h3{arrival_timer = undefined}));
         {roadrunner_drain, Deadline} ->
@@ -1853,48 +1857,68 @@ handle_stop_sending(#h3{released = Released} = State, StreamId) when
     is_map_key(StreamId, Released)
 ->
     State;
-handle_stop_sending(#h3{streams = Streams, worker_pids = WorkerPids} = State, StreamId) ->
+handle_stop_sending(#h3{worker_pids = WorkerPids} = State, StreamId) ->
     case WorkerPids of
         #{StreamId := WorkerPid} ->
             _ = (WorkerPid ! {roadrunner_stream_reset, StreamId, peer}),
             Cancelled = State#h3.cancelled,
             reading_stopped(State#h3{cancelled = Cancelled#{StreamId => []}}, StreamId);
         #{} ->
-            %% Not dispatched: a request parked for an in-flight slot leaves
-            %% the queue, its answer unwanted (`awaiting_slot` holds a
-            %% complete auto-mode one; a manual-mode one keeps its stream).
-            %% With no worker to write to it, the stream is released now; a
-            %% dispatched one is when its worker ends (`release_cancelled/2`).
-            State1 = withdraw_parked(State, StreamId),
-            State2 =
-                case Streams of
-                    #{StreamId := Stream} ->
-                        stop_unanswered(State1, StreamId, Stream);
-                    #{} ->
-                        %% Parked with its request complete, or stopped before
-                        %% any of the request came: what may still come of it
-                        %% will not be read, and a field section among it is
-                        %% not decoded.
-                        ok = stop_sending(State#h3.cfg#h3_cfg.conn, StreamId, ?H3_NO_ERROR),
-                        ok = unread_section_cancelled(State, StreamId),
-                        State1
-                end,
-            release_stream(State2, StreamId)
+            end_undispatched(State, StreamId)
     end.
 
+%% End a request stream no worker serves and no answer can go out on any
+%% more, the QUIC connection having reset our sending side. A request parked
+%% for an in-flight slot leaves the queue (`awaiting_slot` holds a complete
+%% auto-mode one; a manual-mode one keeps its stream). With no worker to write
+%% to it, the stream is released now; a dispatched one is when its worker ends
+%% (`release_cancelled/2`).
+-spec end_undispatched(#h3{}, non_neg_integer()) -> #h3{}.
+end_undispatched(#h3{streams = Streams} = State, StreamId) ->
+    State1 = withdraw_parked(State, StreamId),
+    State2 =
+        case Streams of
+            #{StreamId := Stream} ->
+                stop_unanswered(State1, StreamId, Stream);
+            #{} ->
+                %% Parked with its request complete, or stopped before any of
+                %% the request came: what may still come of it will not be
+                %% read, and a field section among it is not decoded.
+                ok = stop_sending(State#h3.cfg#h3_cfg.conn, StreamId, ?H3_NO_ERROR),
+                ok = unread_section_cancelled(State, StreamId),
+                State1
+        end,
+    release_stream(State2, StreamId).
+
+%% The QUIC connection reset a stream the client granted no credit for in all
+%% of `send_stall_timeout`. A worker still answering on it is told as on a
+%% client's reset. With none, what waited was a response whose worker is done,
+%% the answer to a request refused, or the 100 Continue of one still arriving
+%% or parked for a slot, which no answer can follow now.
+-spec send_stalled(#h3{}, non_neg_integer()) -> #h3{}.
+send_stalled(#h3{released = Released} = State, StreamId) when is_map_key(StreamId, Released) ->
+    State;
+send_stalled(#h3{worker_pids = WorkerPids} = State, StreamId) when
+    is_map_key(StreamId, WorkerPids)
+->
+    cancel_stream(State, StreamId, send_stall);
+send_stalled(State, StreamId) ->
+    end_undispatched(State, StreamId).
+
 %% Cancel a request stream at its worker's deadline
-%% (`roadrunner_send_writer:cancel_after/2`), as the peer cancelling it
+%% (`roadrunner_send_writer:cancel_after/2`, `Why` `deadline`) or as its
+%% response stalled (`send_stall`), as the peer cancelling it
 %% would: the response, if not complete, is reset with H3_REQUEST_CANCELLED
-%% (RFC 9114 §4.1.1, `cancel_response/2`), the worker is told so its next
+%% (RFC 9114 §4.1.1, `cancel_response/2`), the worker is told why, so its next
 %% write or read fails, and its read stops, the rest of the request being
 %% discarded once it ends. The slot is held until then (`cancelled`). A
 %% stream gone, or cancelled already, is left alone: ids are never reused.
--spec cancel_stream(#h3{}, non_neg_integer()) -> #h3{}.
-cancel_stream(#h3{worker_pids = WorkerPids, cancelled = Cancelled} = State, StreamId) ->
+-spec cancel_stream(#h3{}, non_neg_integer(), roadrunner_stream_worker:reset_why()) -> #h3{}.
+cancel_stream(#h3{worker_pids = WorkerPids, cancelled = Cancelled} = State, StreamId, Why) ->
     case WorkerPids of
         #{StreamId := WorkerPid} when not is_map_key(StreamId, Cancelled) ->
             ok = cancel_response(State, StreamId),
-            _ = (WorkerPid ! {roadrunner_stream_reset, StreamId, deadline}),
+            _ = (WorkerPid ! {roadrunner_stream_reset, StreamId, Why}),
             reading_stopped(State#h3{cancelled = Cancelled#{StreamId => []}}, StreamId);
         #{} ->
             State

@@ -807,7 +807,9 @@ or set it to `infinity`:
 protocols => [{http2, #{send_stall_timeout => 600_000}}]
 ```
 
-HTTP/3 has no such timeout yet.
+HTTP/3 has the same timeout for a client that grants no flow-control
+credit, under `{http3, #{send_stall_timeout => 600_000}}`, and resets the
+stream with `H3_REQUEST_CANCELLED`.
 
 ## Telemetry
 

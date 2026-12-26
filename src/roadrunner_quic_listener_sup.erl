@@ -66,6 +66,10 @@
     %% (`roadrunner_quic:consumed/3`): as its owner takes each chunk in (the
     %% default), or as a reader that pulls the body reads it.
     stream_credit => on_receipt | on_read,
+    %% How long what waits for the client's flow-control credit may, and the
+    %% error code its stream is reset with then; `infinity` by default
+    %% (`roadrunner_quic_conn_state:settings/8`).
+    send_stall => roadrunner_quic_conn_state:send_stall(),
     %% Shared by every listener in the pool (see
     %% `roadrunner_quic_listener:accept_gate()`).
     accept_gate => roadrunner_quic_listener:accept_gate(),
@@ -203,12 +207,10 @@ listener_opts(Port, PoolOpts, Registry, ReusePort) ->
         reuseport => ReusePort,
         registry => Registry
     },
-    %% Carry `ip` and `ipv6_v6only` (the per-listener bind), `stream_credit`,
-    %% `accept_gate` and `unvalidated_budget` through only when the pool was
-    %% started with them, so a default pool is unchanged.
-    maps:merge(
-        Base, maps:with([ip, ipv6_v6only, stream_credit, accept_gate, unvalidated_budget], PoolOpts)
-    ).
+    %% Carry these through only when the pool was started with them, so a
+    %% default pool is unchanged.
+    Optional = [ip, ipv6_v6only, stream_credit, send_stall, accept_gate, unvalidated_budget],
+    maps:merge(Base, maps:with(Optional, PoolOpts)).
 
 -spec transport_params(non_neg_integer(), pos_integer()) ->
     roadrunner_quic_transport_params:params().
