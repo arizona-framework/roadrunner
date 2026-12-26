@@ -64,7 +64,10 @@ init_per_testcase(request_tells_what_the_metadata_leaves_out, Config) ->
 init_per_testcase(stream_runs_past_the_listener_cap, Config) ->
     start(Config, tcp, capped(manual));
 init_per_testcase(http3_stream_runs_past_the_listener_cap, Config) ->
-    start(Config, tls, (capped(manual))#{protocols => [http3]});
+    %% No `verify_peer`: HTTP/3 asks no client for a certificate.
+    start(Config, tls, (capped(manual))#{
+        protocols => [http3], tls => roadrunner_test_certs:server_opts()
+    });
 init_per_testcase(auto_keeps_the_listener_cap, Config) ->
     start(Config, tcp, capped(auto));
 init_per_testcase(shadowing_route_is_refused, Config) ->

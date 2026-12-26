@@ -1068,6 +1068,16 @@ rejected at `init/1`. It co-listens with the TCP protocols: e.g.
 `[http1, http2, http3]` serves h1/h2 over TCP and h3 over UDP on the
 same port. The QUIC handshake advertises the `h3` ALPN itself, so
 `http3` does not appear in the TCP `alpn_preferred_protocols`.
+
+HTTP/3 takes only the certificate and key from `tls`, and asks no client
+for a certificate. So `http3` is refused on a listener that requires one,
+which `{verify, verify_peer}` does in `tls` or in one of its `sni_hosts`:
+serve HTTP/3 on a listener of its own there. With
+`{fail_if_no_peer_cert, false}` as well, a client may send no
+certificate, and HTTP/3 requests get `{error, no_peercert}` from
+`roadrunner_req:peercert/1`, as those of any client that sent none. What
+a `sni_fun` returns is not known at the start and is not checked: HTTP/3
+never calls it, so do not require certificates there.
 """.
 -type protocol_entry() ::
     protocol() | {http1, http1_opts()} | {http2, http2_opts()} | {http3, http3_opts()}.
@@ -3665,6 +3675,8 @@ alt_svc_value(Port) ->
 %%   entries.
 %% - `{listener_opt_conflict, protocols, V, http3_requires_tls}` for
 %%   `http3` on a listener without `tls`.
+%% - `{listener_opt_conflict, protocols, V, http3_has_no_client_certs}`
+%%   for `http3` on a listener that requires a client certificate.
 -spec normalize_protocols(opts()) -> {[protocol(), ...], [protocol_entry_norm(), ...]}.
 normalize_protocols(Opts) ->
     Raw = maps:get(protocols, Opts, [http1]),
@@ -3673,6 +3685,7 @@ normalize_protocols(Opts) ->
     Names = [N || {N, _} <- Entries],
     %% QUIC mandates TLS 1.3, so `http3` without `tls` is a config error.
     ok = require_tls_for_h3(Names, HasTls, Raw),
+    ok = refuse_client_certs_with_h3(Names, maps:get(tls, Opts, []), Raw),
     {Names, Entries}.
 
 %% Flatten each enabled protocol's sub-opts onto its fields of the
@@ -3690,6 +3703,50 @@ require_tls_for_h3(Names, HasTls, Raw) ->
         _ ->
             ok
     end.
+
+%% HTTP/3 asks no client for a certificate, so on a listener that turns away
+%% clients without one, for every server name or for some, it would let them
+%% in.
+-spec refuse_client_certs_with_h3([protocol(), ...], [ssl:tls_server_option()], term()) -> ok.
+refuse_client_certs_with_h3(Names, TlsOpts, Raw) ->
+    case lists:member(http3, Names) andalso requires_client_cert(TlsOpts) of
+        true -> error({listener_opt_conflict, protocols, Raw, http3_has_no_client_certs});
+        false -> ok
+    end.
+
+%% `ssl` turns a client without a certificate away once `verify` is
+%% `verify_peer`, unless `fail_if_no_peer_cert` is `false`. A server name in
+%% `sni_hosts` starts from the options around it, but one that turns
+%% `verify_peer` on itself starts from the default `fail_if_no_peer_cert`.
+-spec requires_client_cert([ssl:tls_server_option()]) -> boolean().
+requires_client_cert(TlsOpts) ->
+    Base = client_cert_opts(TlsOpts, {verify_none, true}),
+    lists:any(
+        fun({Verify, Fail}) -> Verify =:= verify_peer andalso Fail end,
+        [
+            Base
+            | [client_cert_opts(Opts, Base) || {_Host, Opts} <- last_opt(sni_hosts, TlsOpts, [])]
+        ]
+    ).
+
+-spec client_cert_opts([ssl:tls_server_option()], {verify_none | verify_peer, boolean()}) ->
+    {verify_none | verify_peer, boolean()}.
+client_cert_opts(Opts, {BaseVerify, BaseFail}) ->
+    Verify = last_opt(verify, Opts, BaseVerify),
+    Default = Verify =/= BaseVerify orelse BaseFail,
+    {Verify, last_opt(fail_if_no_peer_cert, Opts, Default)}.
+
+%% The value `ssl` takes for an option given more than once: the last.
+-spec last_opt(atom(), [ssl:tls_server_option()], term()) -> term().
+last_opt(Key, Opts, Default) ->
+    lists:foldl(
+        fun
+            ({K, Value}, _Last) when K =:= Key -> Value;
+            (_, Last) -> Last
+        end,
+        Default,
+        Opts
+    ).
 
 -type protocol_entry_norm() ::
     {http1, http1_opts()} | {http2, http2_opts()} | {http3, http3_opts()}.

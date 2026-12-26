@@ -92,6 +92,7 @@ process with its own listener, mirroring `roadrunner_http2_*_SUITE`.
     co_listen/1,
     ip_binds_loopback/1,
     rejects_http3_without_tls/1,
+    rejects_http3_with_required_client_certs/1,
     max_clients_refuse/1,
     single_listener_ephemeral_port/1,
     max_concurrent_requests_refuse/1,
@@ -225,6 +226,7 @@ all() ->
         co_listen,
         ip_binds_loopback,
         rejects_http3_without_tls,
+        rejects_http3_with_required_client_certs,
         max_clients_refuse,
         single_listener_ephemeral_port,
         max_concurrent_requests_refuse,
@@ -309,6 +311,7 @@ init_per_testcase(Case, Config) when
     Case =:= co_listen;
     Case =:= ip_binds_loopback;
     Case =:= rejects_http3_without_tls;
+    Case =:= rejects_http3_with_required_client_certs;
     Case =:= max_clients_refuse;
     Case =:= single_listener_ephemeral_port;
     Case =:= max_concurrent_requests_refuse;
@@ -1694,6 +1697,61 @@ rejects_http3_without_tls(_Config) ->
         {error, {{listener_opt_conflict, protocols, [http3], http3_requires_tls}, _Stack}},
         Result
     ).
+
+rejects_http3_with_required_client_certs(_Config) ->
+    %% HTTP/3 asks no client for a certificate, so it cannot serve a
+    %% listener that requires one, which `verify_peer` does unless
+    %% `fail_if_no_peer_cert` is `false`. Asking without requiring is fine,
+    %% and so is requiring one over TCP alone.
+    process_flag(trap_exit, true),
+    Name = listener_name(rejects_http3_with_required_client_certs),
+    Certs = roadrunner_test_certs:server_opts(),
+    Requires = [{verify, verify_peer} | Certs],
+    Asks = [{fail_if_no_peer_cert, false} | Requires],
+    Start = fun(Protocols, Tls) ->
+        roadrunner_listener:start_link(Name, #{
+            port => 0, protocols => Protocols, tls => Tls, routes => roadrunner_h3_test_handler
+        })
+    end,
+    [
+        ?assertMatch(
+            {error, {
+                {listener_opt_conflict, protocols, [http1, http3], http3_has_no_client_certs},
+                _Stack
+            }},
+            Start([http1, http3], Tls)
+        )
+     || Tls <- [
+            Requires,
+            [{fail_if_no_peer_cert, true} | Requires],
+            [{sni_hosts, [{"a.test", []}, {"b.test", [{verify, verify_peer}]}]} | Certs],
+            [{sni_hosts, [{"a.test", [{fail_if_no_peer_cert, true}]}]} | Asks],
+            %% `ssl` takes the last of an option given twice.
+            [{verify, verify_none}, {verify, verify_peer} | Certs],
+            Requires ++ [{fail_if_no_peer_cert, false}, {fail_if_no_peer_cert, true}],
+            [{sni_hosts, []}, {sni_hosts, [{"b.test", [{verify, verify_peer}]}]} | Certs],
+            %% A host that turns `verify_peer` on does not take the `false`
+            %% around it.
+            [
+                {fail_if_no_peer_cert, false},
+                {sni_hosts, [{"b.test", [{verify, verify_peer}]}]}
+                | Certs
+            ]
+        ]
+    ],
+    [
+        begin
+            {ok, _} = Start(Protocols, Tls),
+            ok = roadrunner_listener:stop(Name)
+        end
+     || {Protocols, Tls} <- [
+            {[http1, http3], Asks},
+            {[http1, http3], [{sni_hosts, [{"a.test", []}]} | Certs]},
+            {[http1, http3], [{sni_hosts, [{"a.test", [{verify, verify_peer}]}]} | Asks]},
+            {[http1, http3], [{verify, verify_peer}, {verify, verify_none} | Certs]},
+            {[http1, http2], Requires}
+        ]
+    ].
 
 max_clients_refuse(_Config) ->
     Name = listener_name(max_clients_refuse),
