@@ -204,8 +204,14 @@ lowercased, and its parameters, as `params/1` returns them.
 """.
 -spec disposition(binary()) -> {binary(), #{binary() => binary()}}.
 disposition(Value) when is_binary(Value) ->
-    {Type, Pairs} = split_params(Value),
-    {roadrunner_bin:ascii_lowercase(roadrunner_bin:trim_ows(Type)), params_map(Pairs)}.
+    case binary:split(Value, persistent_term:get(?SEMI_CP_KEY)) of
+        [Type] -> {disposition_type(Type), #{}};
+        [Type, Params] -> {disposition_type(Type), parse_params(Params)}
+    end.
+
+-spec disposition_type(binary()) -> binary().
+disposition_type(Type) ->
+    roadrunner_bin:ascii_lowercase(roadrunner_bin:trim_ows(Type)).
 
 -doc """
 Parse the parameters of a structured header value (e.g. `Content-Type`,
@@ -227,47 +233,87 @@ Malformed pairs (no `=`) are silently skipped.
 """.
 -spec params(binary()) -> #{binary() => binary()}.
 params(Value) when is_binary(Value) ->
-    {_Type, Pairs} = split_params(Value),
-    params_map(Pairs).
-
--spec params_map([binary()]) -> #{binary() => binary()}.
-params_map(Pairs) ->
-    parse_pairs(
-        Pairs, persistent_term:get(?EQ_CP_KEY), persistent_term:get(?QUOTE_CP_KEY), #{}
-    ).
-
-%% A header value's type (before the first `;`) and its `key=value` pieces
-%% (split on every `;` after it). A `;` inside a quoted value splits it too;
-%% `parse_pairs/4` joins those pieces back.
--spec split_params(binary()) -> {binary(), [binary()]}.
-split_params(Value) ->
-    SemiCp = persistent_term:get(?SEMI_CP_KEY),
-    case binary:split(Value, SemiCp) of
-        [Type] -> {Type, []};
-        [Type, Rest] -> {Type, binary:split(Rest, SemiCp, [global])}
+    case binary:split(Value, persistent_term:get(?SEMI_CP_KEY)) of
+        [_Type] -> #{};
+        [_Type, Params] -> parse_params(Params)
     end.
 
--spec parse_pairs([binary()], binary:cp(), binary:cp(), #{binary() => binary()}) ->
+%% The `key=value` pairs after a header value's type.
+-spec parse_params(binary()) -> #{binary() => binary()}.
+parse_params(Params) ->
+    parse_pairs(
+        Params,
+        persistent_term:get(?SEMI_CP_KEY),
+        persistent_term:get(?EQ_CP_KEY),
+        persistent_term:get(?QUOTE_CP_KEY),
+        #{}
+    ).
+
+%% One pair up to the next `;`, then the ones after it. Each byte is
+%% scanned a fixed number of times, however many `;` a quoted value holds
+%% and whether it is closed or not.
+-spec parse_pairs(binary(), binary:cp(), binary:cp(), binary:cp(), #{binary() => binary()}) ->
     #{binary() => binary()}.
-parse_pairs([], _EqCp, _QuoteCp, Acc) ->
-    Acc;
-parse_pairs([Pair | Rest], EqCp, QuoteCp, Acc) ->
+parse_pairs(Params, SemiCp, EqCp, QuoteCp, Acc) ->
+    case binary:split(Params, SemiCp) of
+        [Pair] ->
+            parse_pair(Pair, <<>>, Params, SemiCp, EqCp, QuoteCp, Acc);
+        [Pair, Rest] ->
+            parse_pair(Pair, Rest, Params, SemiCp, EqCp, QuoteCp, Acc)
+    end.
+
+%% `Params` starts with `Pair`, and `Rest` is what follows the `;` after it.
+-spec parse_pair(
+    binary(),
+    binary(),
+    binary(),
+    binary:cp(),
+    binary:cp(),
+    binary:cp(),
+    #{binary() => binary()}
+) -> #{binary() => binary()}.
+parse_pair(Pair, Rest, Params, SemiCp, EqCp, QuoteCp, Acc) ->
     case binary:split(roadrunner_bin:trim_ows(Pair), EqCp) of
         [Key, <<$", Quoted/binary>>] ->
-            case {binary:match(Quoted, QuoteCp), Rest} of
-                {{End, _}, _} ->
+            case binary:match(Quoted, QuoteCp) of
+                {End, _} ->
                     <<Val:End/binary, _/binary>> = Quoted,
-                    parse_pairs(Rest, EqCp, QuoteCp, add_pair(Key, Val, Acc));
-                {nomatch, [Next | More]} ->
-                    %% A `;` inside the quotes split the value: join it back.
-                    parse_pairs([<<Pair/binary, $;, Next/binary>> | More], EqCp, QuoteCp, Acc);
-                {nomatch, []} ->
-                    parse_pairs(Rest, EqCp, QuoteCp, add_pair(Key, Quoted, Acc))
+                    next_pair(Rest, SemiCp, EqCp, QuoteCp, add_pair(Key, Val, Acc));
+                nomatch ->
+                    %% The value goes on past the `;`: up to its closing
+                    %% quote, or to the end when it has none.
+                    [_, <<$", Open/binary>>] = binary:split(Params, EqCp),
+                    case binary:split(Open, QuoteCp) of
+                        [Val, After] ->
+                            next_pair(
+                                after_semicolon(After, SemiCp),
+                                SemiCp,
+                                EqCp,
+                                QuoteCp,
+                                add_pair(Key, Val, Acc)
+                            );
+                        [Val] ->
+                            add_pair(Key, Val, Acc)
+                    end
             end;
         [Key, Val] ->
-            parse_pairs(Rest, EqCp, QuoteCp, add_pair(Key, Val, Acc));
+            next_pair(Rest, SemiCp, EqCp, QuoteCp, add_pair(Key, Val, Acc));
         _ ->
-            parse_pairs(Rest, EqCp, QuoteCp, Acc)
+            next_pair(Rest, SemiCp, EqCp, QuoteCp, Acc)
+    end.
+
+-spec next_pair(binary(), binary:cp(), binary:cp(), binary:cp(), #{binary() => binary()}) ->
+    #{binary() => binary()}.
+next_pair(<<>>, _SemiCp, _EqCp, _QuoteCp, Acc) -> Acc;
+next_pair(Params, SemiCp, EqCp, QuoteCp, Acc) -> parse_pairs(Params, SemiCp, EqCp, QuoteCp, Acc).
+
+%% What follows the next `;`: the bytes between a closing quote and it
+%% belong to no pair.
+-spec after_semicolon(binary(), binary:cp()) -> binary().
+after_semicolon(Bytes, SemiCp) ->
+    case binary:split(Bytes, SemiCp) of
+        [_, Rest] -> Rest;
+        [_] -> <<>>
     end.
 
 %% The trim comes after the unquote, so whitespace inside quotes is kept
