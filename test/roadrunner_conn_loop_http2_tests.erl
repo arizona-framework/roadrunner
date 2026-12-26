@@ -86,14 +86,20 @@ all_test_() ->
         fun data_without_end_stream_continues_loop/0,
         fun small_data_frames_are_held_together/0,
         fun small_data_frames_are_held_together_for_a_reader/0,
+        fun pseudo_header_in_trailers_resets_the_stream/0,
+        fun large_field_sections_are_split_into_frames/0,
         fun continuation_without_end_headers_continues_loop/0,
         fun idle_timeout_emits_goaway/0,
         fun idle_timeout_is_the_keep_alive_timeout/0,
         fun zero_keep_alive_timeout_still_serves_h2/0,
         fun settings_ack_first_frame_triggers_goaway/0,
+        fun socket_closes_before_the_slot_is_released/0,
         fun handshake_closed_during_partial_preface/0,
         fun handshake_error_during_partial_preface/0,
         fun handshake_timeout_during_partial_preface/0,
+        {timeout, 30, fun opening_sent_byte_by_byte_ends_at_its_limit/0},
+        {timeout, 30, fun opening_on_a_shared_port_keeps_the_sniff_deadline/0},
+        fun drain_during_the_opening_ends_the_conn/0,
         fun handshake_succeeds_with_fragmented_preface/0,
         fun frame_loop_parse_error_triggers_goaway/0,
         fun frame_loop_parse_error_goaway_codes/0,
@@ -1152,15 +1158,13 @@ connect_answered_501() ->
             )
         )
     ),
-    <<Len:24, 1, _Flags, _:1, 1:31, Block:Len/binary, After/binary>> =
-        iolist_to_binary(expect_send()),
+    %% With no body the HEADERS frame ends the stream (as the 429 for a
+    %% rate-limited stream does), then RST_STREAM(NO_ERROR).
+    <<Len:24, 1, 16#05, _:1, 1:31, Block:Len/binary>> = iolist_to_binary(expect_send()),
     {ok, Decoded, _} = roadrunner_http2_hpack:decode(
         Block, roadrunner_http2_hpack:new_decoder(4096)
     ),
     ?assertEqual(~"501", proplists:get_value(~":status", Decoded)),
-    %% The empty body closes the stream with an END_STREAM DATA frame (as
-    %% the 429 for a rate-limited stream does), then RST_STREAM(NO_ERROR).
-    ?assertEqual(<<0:24, 0, 1, 0:1, 1:31>>, After),
     ?assertMatch(<<4:24, 3, 0, _:1, 1:31, 0:32>>, iolist_to_binary(expect_send())),
     ?assert(is_process_alive(Pid)),
     cleanup(Pid, Ref).
@@ -2050,6 +2054,102 @@ assert_small_frames_body() ->
             ?assert(erts_debug:flat_size(Body) < 100)
     end.
 
+large_field_sections_are_split_into_frames() ->
+    %% A response head, an interim head or trailers over the 16384 bytes a
+    %% frame may hold go out as HEADERS and CONTINUATION frames (RFC 9113
+    %% §4.3), all in one write, and decode to what the handler sent.
+    Big = binary:copy(~"~", 20000),
+    Handle = fun(#{target := Target} = Req) ->
+        {
+            case Target of
+                ~"/buffered" ->
+                    {200, [{~"x-big", Big}], ~"ok"};
+                ~"/empty" ->
+                    {204, [{~"x-big", Big}], ~""};
+                ~"/trailers" ->
+                    {stream, 200, [], fun(Send) -> Send(~"ok", {fin, [{~"x-big", Big}]}) end}
+            end,
+            Req
+        }
+    end,
+    [
+        begin
+            {Pid, Ref} = run_stream_request(Path, ?EMPTY_SETTINGS_FRAME, #{
+                dispatch => {handler, ?MODULE, Handle, undefined}
+            }),
+            ?assertEqual(Big, big_field(wire_frames())),
+            cleanup(Pid, Ref)
+        end
+     || Path <- [~"/buffered", ~"/empty", ~"/trailers"]
+    ].
+
+%% The `x-big` field of the field sections in `Frames`, each decoded once
+%% its CONTINUATION frames are joined to it.
+big_field(Frames) ->
+    {Fields, _Dec} = lists:foldl(
+        fun(Block, {Acc, Dec}) ->
+            {ok, Headers, Dec1} = roadrunner_http2_hpack:decode(Block, Dec),
+            {Headers ++ Acc, Dec1}
+        end,
+        {[], roadrunner_http2_hpack:new_decoder(4096)},
+        field_blocks(Frames)
+    ),
+    proplists:get_value(~"x-big", Fields).
+
+field_blocks([{headers, Id, Flags, _, Block} | Rest]) when Flags band 16#04 =:= 0 ->
+    [{continuation, Id, More, Next} | Rest1] = Rest,
+    field_blocks([{headers, Id, More, undefined, <<Block/binary, Next/binary>>} | Rest1]);
+field_blocks([{headers, _Id, _Flags, _, Block} | Rest]) ->
+    [Block | field_blocks(Rest)];
+field_blocks([_ | Rest]) ->
+    field_blocks(Rest);
+field_blocks([]) ->
+    [].
+
+pseudo_header_in_trailers_resets_the_stream() ->
+    %% RFC 9113 §8.1: trailers with a pseudo-header field are malformed, so
+    %% the stream is reset and no handler runs. The field block was decoded
+    %% all the same, so the connection's next request is served.
+    Self = self(),
+    Handle = fun(#{target := Target} = Req) ->
+        Self ! {handled, Target},
+        {roadrunner_resp:text(200, ~"ok"), Req}
+    end,
+    {Pid, Ref, ConnPid} = start_http2_conn(#{
+        dispatch => {handler, ?MODULE, Handle, undefined}
+    }),
+    _ = expect_send(),
+    serve_recv(ConnPid, ?PREFACE),
+    serve_recv(ConnPid, ?EMPTY_SETTINGS_FRAME),
+    _ = expect_send(),
+    {Head, Enc} = roadrunner_http2_hpack:encode(
+        [
+            {~":method", ~"POST"},
+            {~":scheme", ~"https"},
+            {~":authority", ~"x"},
+            {~":path", ~"/upload"}
+        ],
+        roadrunner_http2_hpack:new_encoder(4096)
+    ),
+    {Trailers, _} = roadrunner_http2_hpack:encode([{~"x-sum", ~"1"}, {~":path", ~"/other"}], Enc),
+    serve_recv(ConnPid, [
+        iolist_to_binary(roadrunner_http2_frame:encode(Frame))
+     || Frame <- [
+            {headers, 1, 16#04, undefined, Head},
+            {data, 1, 0, ~"body"},
+            {headers, 1, 16#05, undefined, Trailers}
+        ]
+    ]),
+    {ok, {rst_stream, 1, protocol_error}, <<>>} = roadrunner_http2_frame:parse(
+        iolist_to_binary(expect_send()), 16384
+    ),
+    serve_recv(ConnPid, complete_get_headers(3, ~"/next")),
+    receive
+        {handled, First} -> ?assertEqual(~"/next", First)
+    after 1000 -> error(not_handled)
+    end,
+    cleanup(Pid, Ref).
+
 continuation_without_end_headers_continues_loop() ->
     %% HEADERS without END_HEADERS, CONTINUATION without END_HEADERS,
     %% CONTINUATION with END_HEADERS. Tests `on_continuation`
@@ -2105,6 +2205,28 @@ settings_ack_first_frame_triggers_goaway() ->
     after 500 -> error(process_did_not_exit)
     end.
 
+socket_closes_before_the_slot_is_released() ->
+    %% The connection counts until its socket is closed.
+    {ok, _} = roadrunner_test_event_handler:start(),
+    drain_mailbox(),
+    {Pid, Ref, ConnPid} = start_http2_conn(),
+    ok = roadrunner_test_calls:trace(ConnPid, [
+        {roadrunner_transport, close, 1}, {roadrunner_conn, release_slot, 1}
+    ]),
+    ConnPid ! {roadrunner_fake_closed, {fake, self()}},
+    receive
+        {'DOWN', Ref, process, Pid, normal} -> ok
+    end,
+    ?assertEqual(
+        [
+            {call, roadrunner_transport, close},
+            {return, roadrunner_transport, close},
+            {call, roadrunner_conn, release_slot},
+            {return, roadrunner_conn, release_slot}
+        ],
+        roadrunner_test_calls:taken(ConnPid)
+    ).
+
 handshake_closed_during_partial_preface() ->
     %% Peer half-closes mid-preface (only 12 bytes delivered).
     {ok, _} = roadrunner_test_event_handler:start(),
@@ -2154,6 +2276,86 @@ handshake_timeout_during_partial_preface() ->
     after
         persistent_term:erase({roadrunner_conn_loop_http2, handshake_timeout})
     end.
+
+opening_sent_byte_by_byte_ends_at_its_limit() ->
+    %% The limit covers the whole opening: the bytes that keep coming do not
+    %% start it over.
+    {ok, _} = roadrunner_test_event_handler:start(),
+    drain_mailbox(),
+    persistent_term:put({roadrunner_conn_loop_http2, handshake_timeout}, 1000),
+    try
+        {_Pid, Ref, ConnPid} = start_http2_conn(),
+        serve_recv(ConnPid, ?PREFACE),
+        ?assertEqual(normal, down_while_dripping(ConnPid, Ref, long_settings()))
+    after
+        persistent_term:erase({roadrunner_conn_loop_http2, handshake_timeout})
+    end.
+
+opening_on_a_shared_port_keeps_the_sniff_deadline() ->
+    %% The preface told HTTP/2 apart, and the SETTINGS frame still has to be
+    %% in by the `request_timeout` the connection started with.
+    {ok, _} = roadrunner_test_event_handler:start(),
+    drain_mailbox(),
+    persistent_term:put({roadrunner_conn_loop_http2, handshake_timeout}, 60000),
+    try
+        {ok, ConnPid} = roadrunner_conn:start(
+            {fake, self()},
+            roadrunner_test_proto_opts:new(#{
+                listener_name => http2_test,
+                client_counter => counters:new(1, []),
+                protocols => [http1, http2],
+                request_timeout => 1000,
+                keep_alive_timeout => 60000,
+                hibernate_after => infinity,
+                max_keep_alive_requests => infinity,
+                http2_conn_window => 65535,
+                http2_stream_window => 65535,
+                max_concurrent_requests => infinity
+            })
+        ),
+        Ref = monitor(process, ConnPid),
+        ConnPid ! shoot,
+        serve_recv(ConnPid, ?PREFACE),
+        ?assertEqual(normal, down_while_dripping(ConnPid, Ref, long_settings()))
+    after
+        persistent_term:erase({roadrunner_conn_loop_http2, handshake_timeout})
+    end.
+
+%% A SETTINGS frame of a setting no one knows, 1200 bytes long.
+long_settings() ->
+    <<1200:24, 4, 0, 0:32, (binary:copy(<<16#F0F0:16, 0:32>>, 200))/binary>>.
+
+%% Why the conn went down while it was sent `Bytes` one at a time, at least
+%% 10 ms apart, or `opened` when it took them all.
+down_while_dripping(_ConnPid, _Ref, <<>>) ->
+    opened;
+down_while_dripping(ConnPid, Ref, <<Byte, Rest/binary>>) ->
+    receive
+        {'DOWN', Ref, process, _Pid, Reason} -> Reason
+    after 10 ->
+        serve_recv(ConnPid, <<Byte>>),
+        down_while_dripping(ConnPid, Ref, Rest)
+    end.
+
+drain_during_the_opening_ends_the_conn() ->
+    %% With part of the preface in, and with part of the SETTINGS frame: the
+    %% client is told to go elsewhere, and nothing waits for the rest.
+    {ok, _} = roadrunner_test_event_handler:start(),
+    lists:foreach(
+        fun(Sent) ->
+            drain_mailbox(),
+            {Pid, Ref, ConnPid} = start_http2_conn(),
+            _ = expect_send(),
+            serve_recv(ConnPid, Sent),
+            ConnPid ! {roadrunner_drain, erlang:monotonic_time(millisecond) + 60000},
+            ?assertMatch(<<8:24, 7, 0, 0:32, 0:32, 0:32>>, expect_send()),
+            expect_close(),
+            receive
+                {'DOWN', Ref, process, Pid, normal} -> ok
+            end
+        end,
+        [binary:part(?PREFACE, 0, 12), <<(?PREFACE)/binary, 0, 0>>]
+    ).
 
 handshake_succeeds_with_fragmented_preface() ->
     %% The 24-byte preface split across two TCP segments must NOT close
@@ -3493,10 +3695,15 @@ expect_continue_unrepresentable_length_resets() ->
     cleanup(Pid, Ref).
 
 other_expectation_gets_no_interim() ->
-    %% Only `100-continue` asks for the interim response.
+    %% Only `100-continue` asks for the interim response: any other
+    %% expectation gets its 417 at once, ahead of the body.
     {Pid, Ref, ConnPid} = post_handshake_conn(),
     serve_recv(ConnPid, post_headers(1, ~"3", ~"something-else")),
-    ?assertEqual(undefined, drain_send(100)),
+    <<Len:24, 1, 16#05, 1:32, Block:Len/binary>> = iolist_to_binary(expect_send()),
+    ?assertEqual(~"417", response_status(Block)),
+    {ok, {rst_stream, 1, no_error}, <<>>} = roadrunner_http2_frame:parse(
+        iolist_to_binary(expect_send()), 16384
+    ),
     cleanup(Pid, Ref).
 
 %% POST HEADERS (no END_STREAM, the body to follow) with a declared

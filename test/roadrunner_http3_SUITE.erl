@@ -71,6 +71,7 @@ process with its own listener, mirroring `roadrunner_http2_*_SUITE`.
     oversized_413/1,
     real_ip_resolves_client_behind_trusted_proxy/1,
     expect_continue_gets_interim_100/1,
+    expect_continue_without_credit_holds_up_nothing/1,
     expect_continue_without_length_gets_interim_100/1,
     expect_continue_over_the_cap_gets_413/1,
     expect_continue_unrepresentable_length_resets/1,
@@ -111,6 +112,7 @@ process with its own listener, mirroring `roadrunner_http2_*_SUITE`.
     malformed_request/1,
     connect_not_implemented/1,
     unknown_expectation_417/1,
+    refused_upload_is_stopped/1,
     data_before_headers/1,
     request_with_trailers/1,
     malformed_frame/1,
@@ -141,6 +143,7 @@ process with its own listener, mirroring `roadrunner_http2_*_SUITE`.
     drain_reaches_workers_started_after_it/1,
     request_refused_once_routes_are_gone/1,
     request_refused_once_rate_limit_table_is_gone/1,
+    unfinished_request_refused_once_rate_limit_table_is_gone/1,
     crashed_worker_frees_its_slot/1
 ]).
 
@@ -205,6 +208,7 @@ all() ->
         oversized_413,
         real_ip_resolves_client_behind_trusted_proxy,
         expect_continue_gets_interim_100,
+        expect_continue_without_credit_holds_up_nothing,
         expect_continue_without_length_gets_interim_100,
         expect_continue_over_the_cap_gets_413,
         expect_continue_unrepresentable_length_resets,
@@ -245,6 +249,7 @@ all() ->
         malformed_request,
         connect_not_implemented,
         unknown_expectation_417,
+        refused_upload_is_stopped,
         data_before_headers,
         request_with_trailers,
         malformed_frame,
@@ -275,6 +280,7 @@ all() ->
         drain_reaches_workers_started_after_it,
         request_refused_once_routes_are_gone,
         request_refused_once_rate_limit_table_is_gone,
+        unfinished_request_refused_once_rate_limit_table_is_gone,
         crashed_worker_frees_its_slot
     ].
 
@@ -303,6 +309,7 @@ init_per_testcase(Case, Config) when
     Case =:= route_rate_limit_refuses;
     Case =:= request_refused_once_routes_are_gone;
     Case =:= request_refused_once_rate_limit_table_is_gone;
+    Case =:= unfinished_request_refused_once_rate_limit_table_is_gone;
     Case =:= protocols_tuple_form;
     Case =:= certfile_keyfile;
     Case =:= certs_keys_form;
@@ -1123,6 +1130,31 @@ expect_continue_gets_interim_100(Config) ->
         ll_close(Conn)
     end.
 
+expect_continue_without_credit_holds_up_nothing(Config) ->
+    %% The client grants the stream no credit, so the 100 waits for it. The
+    %% connection's other requests are served meanwhile, and a drain reaches
+    %% the client; once the credit comes, so does the 100, and the request
+    %% goes on.
+    Conn = connect(?config(port, Config), #{stream_window => 0}),
+    {ok, Held} = roadrunner_quic_test_h3:open_request(
+        Conn, headers(~"POST", ~"/echo") ++ [{~"expect", ~"100-continue"}], false
+    ),
+    {ok, Other} = roadrunner_quic_test_h3:open_request(Conn, headers(~"GET", ~"/method")),
+    ok = roadrunner_quic_test_h3:grant_stream_credit(Conn, Other, 10_000),
+    ?assertMatch({200, _, ~"GET"}, collect(Conn, Other)),
+    [LoopPid] = drain_members(?config(listener, Config)),
+    LoopPid ! {roadrunner_drain, erlang:monotonic_time(millisecond) + 5000},
+    %% The control stream, open since the handshake, had none either.
+    ok = roadrunner_quic_test_h3:grant_stream_credit(Conn, 3, 10_000),
+    ?assertEqual({goaway, Other + 4}, await_goaway(Conn)),
+    ok = roadrunner_quic_test_h3:grant_stream_credit(Conn, Held, 10_000),
+    ok = roadrunner_quic_test_h3:send_data(Conn, Held, ~"hi", true),
+    ?assertMatch(
+        {[[{~":status", ~"100"}], [{~":status", ~"200"} | _]], ~"hi"},
+        roadrunner_quic_test_h3:collect_all(Conn, Held)
+    ),
+    close(Conn).
+
 expect_continue_without_length_gets_interim_100(Config) ->
     %% No declared length to hold against the cap: the client is asked for
     %% its body, and the cap applies as it arrives.
@@ -1222,7 +1254,24 @@ route_body_cap_raises(_Config) ->
             {fin, Bytes} = ll_collect_until_end(Raw, StreamId, <<>>),
             {ok, {headers, Final}, Rest} = roadrunner_quic_h3_frame:decode(Bytes),
             ?assertMatch({ok, [{~":status", ~"200"} | _]}, roadrunner_qpack:decode(Final)),
-            ?assertMatch({ok, {data, ~"25"}, _}, roadrunner_quic_h3_frame:decode(Rest))
+            ?assertMatch({ok, {data, ~"25"}, _}, roadrunner_quic_h3_frame:decode(Rest)),
+            %% The same with the end of the request in the chunk too.
+            Whole = roadrunner_quic_test_conn:open_bidi(Raw),
+            ok = roadrunner_quic_test_conn:send(
+                Raw,
+                Whole,
+                [
+                    roadrunner_quic_h3_frame:encode_headers(
+                        roadrunner_qpack:encode(headers(~"POST", ~"/up"))
+                    ),
+                    roadrunner_quic_h3_frame:encode_data(binary:copy(~"x", 20), 20)
+                ],
+                true
+            ),
+            {fin, WholeBytes} = ll_collect_until_end(Raw, Whole, <<>>),
+            {ok, {headers, WholeFinal}, WholeRest} = roadrunner_quic_h3_frame:decode(WholeBytes),
+            ?assertMatch({ok, [{~":status", ~"200"} | _]}, roadrunner_qpack:decode(WholeFinal)),
+            ?assertMatch({ok, {data, ~"20"}, _}, roadrunner_quic_h3_frame:decode(WholeRest))
         after
             ll_close(Raw)
         end
@@ -1327,21 +1376,15 @@ route_expect_headers(Path, ContentLength) ->
     ).
 
 other_expectation_gets_no_interim(Config) ->
-    %% Only `100-continue` asks for the interim response.
+    %% Only `100-continue` asks for the interim response. Any other
+    %% expectation is refused from the headers, before the body.
     Conn = ll_connect(?config(port, Config)),
     try
         StreamId = roadrunner_quic_test_conn:open_bidi(Conn),
         ok = roadrunner_quic_test_conn:send(
             Conn, StreamId, expect_headers(~"3", ~"something-else"), false
         ),
-        receive
-            {quic_test_stream, Conn, StreamId, _, _} -> ct:fail(unexpected_interim)
-        after 300 -> ok
-        end,
-        ok = roadrunner_quic_test_conn:send(
-            Conn, StreamId, roadrunner_quic_h3_frame:encode_data(~"abc", 3), true
-        ),
-        ?assertMatch({fin, _}, ll_collect_until_end(Conn, StreamId, <<>>))
+        ?assertMatch({417, _}, ll_collect(Conn, StreamId, <<>>))
     after
         ll_close(Conn)
     end.
@@ -2195,6 +2238,43 @@ connect_not_implemented(Config) ->
     ?assertMatch({200, _, _}, get(Conn, ~"/")),
     close(Conn).
 
+refused_upload_is_stopped(Config) ->
+    %% RFC 9114 §4.1.1: a request refused while its body is still coming has
+    %% both directions ended, whatever refused it: a bad `content-length`, a
+    %% header HTTP/3 forbids, a pseudo-header in its trailers, or a drain.
+    Conn = connect(?config(port, Config)),
+    Upload = fun(Extra) ->
+        {ok, StreamId} = roadrunner_quic_test_h3:open_request(
+            Conn, headers(~"POST", ~"/echo") ++ Extra, false
+        ),
+        StreamId
+    end,
+    ok = ended_both_ways(Conn, Upload([{~"content-length", ~"four"}]), 16#10E),
+    ok = ended_both_ways(Conn, Upload([{~"connection", ~"close"}]), 16#10E),
+    Trailed = Upload([]),
+    Trailers = roadrunner_quic_h3_frame:encode_headers(roadrunner_qpack:encode([{~":path", ~"/"}])),
+    ok = roadrunner_quic_test_conn:send(Conn, Trailed, Trailers, false),
+    ok = ended_both_ways(Conn, Trailed, 16#10E),
+    %% One still arriving holds the drained connection open for the last one.
+    Held = Upload([{~"expect", ~"100-continue"}]),
+    [LoopPid] = drain_members(?config(listener, Config)),
+    receive
+        {quic_test_stream, Conn, Held, _, false} -> ok
+    after 5000 -> ct:fail(no_interim_100)
+    end,
+    LoopPid ! {roadrunner_drain, erlang:monotonic_time(millisecond) + 5000},
+    {goaway, _} = await_goaway(Conn),
+    ok = ended_both_ways(Conn, Upload([]), 16#10B),
+    close(Conn).
+
+%% The server resets its side of the stream and asks the client to stop.
+ended_both_ways(Conn, StreamId, Code) ->
+    ?assertEqual(Code, server_reset(Conn, StreamId)),
+    receive
+        {quic_test_stop_sending, Conn, StreamId, Asked} -> ?assertEqual(Code, Asked)
+    after 5000 -> ct:fail({not_stopped, StreamId})
+    end.
+
 unknown_expectation_417(Config) ->
     %% RFC 9110 §10.1.1: an expectation other than `100-continue` gets a
     %% 417, as on HTTP/1.1, and the connection lives.
@@ -2659,6 +2739,26 @@ request_refused_once_rate_limit_table_is_gone(_Config) ->
         ),
         true = ets:delete(Table),
         ?assertEqual({error, {stream_reset, 16#10b}}, get(Conn, ~"/")),
+        ?assertMatch({goaway, _}, await_goaway(Conn))
+    after
+        close(Conn),
+        roadrunner_listener:stop(Name)
+    end.
+
+unfinished_request_refused_once_rate_limit_table_is_gone(_Config) ->
+    %% The same for a request whose body is still to come, which is charged
+    %% to its client's rate before the body: it is refused there and then.
+    Name = listener_name(unfinished_request_refused_once_rate_limit_table_is_gone),
+    {ok, _} = start_h3(Name, #{rate_limit => #{rate => 1000, sweep_interval => 3_600_000}}),
+    Conn = connect(roadrunner_listener:port(Name)),
+    try
+        ?assertMatch({200, _}, status_body(get(Conn, ~"/"))),
+        #{rate_limit := #{table := Table}} = roadrunner_test_proto_opts:to_map(
+            element(4, sys:get_state(whereis(Name)))
+        ),
+        true = ets:delete(Table),
+        {ok, StreamId} = roadrunner_quic_test_h3:open_request(Conn, headers(~"POST", ~"/"), false),
+        ?assertEqual(16#10b, ll_await_reset(Conn, StreamId)),
         ?assertMatch({goaway, _}, await_goaway(Conn))
     after
         close(Conn),

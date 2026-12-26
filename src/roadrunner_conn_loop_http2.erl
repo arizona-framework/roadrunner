@@ -98,7 +98,7 @@
 %% | `{send, _, Fun}` | yes (each `roadrunner_send` call as its shape) |
 %% | `{websocket, ...}`, `roadrunner_send:websocket/4` | 501 (RFC 8441, roadmap) |
 
--export([enter/6, preface/1]).
+-export([enter/6, enter/7, preface/1]).
 
 %% Hibernate continuation — invoked via `erlang:hibernate/3` when an
 %% idle conn parks past `hibernate_after`. Must stay exported so the
@@ -268,6 +268,13 @@
     %% for a buffered body still queued behind flow control, until that
     %% body drains, see `finish_stream/2`).
     counted = true :: boolean(),
+    %% Whether the stream holds an in-flight slot of its own, taken before
+    %% its body was read (`slot_before_body/4`), until its worker takes it
+    %% over or the stream is dropped (`uncount_stream/2`).
+    slot = false :: boolean(),
+    %% The request, built and charged to the client's rate at its headers
+    %% (`await_body/3`), while the conn buffers its body.
+    req = undefined :: undefined | roadrunner_req:request(),
     %% Field block fragments (the HEADERS frame plus any CONTINUATIONs):
     %% a bare binary for a single frame, an iolist once CONTINUATIONs
     %% append, flattened once at finalize.
@@ -380,6 +387,9 @@
     %% from then. Read from proto_opts at `enter/6`.
     body_buffering = auto :: roadrunner_listener:body_buffering(),
     request_timeout :: non_neg_integer(),
+    %% How long the client has to finish a header block, or a body the
+    %% conn buffers, from when it began (`roadrunner_conn:arrival_timeout/1`).
+    arrival_timeout :: non_neg_integer(),
     %% Decoded header-list cap (RFC 9113 §6.5.2 SETTINGS_MAX_HEADER_LIST_SIZE):
     %% advertised in our SETTINGS and enforced after HPACK decode in
     %% `finalize_headers/2`. Read from proto_opts at `enter/6`.
@@ -388,11 +398,10 @@
     %% When > 0 and no streams are in flight, the idle-wait path parks
     %% for this window and hibernates. Read from proto_opts at `enter/6`.
     hibernate_after = 0 :: non_neg_integer(),
-    %% Read-deadline caps, cached once at `enter/6` so the per-iteration
-    %% handshake/idle waits read a record field instead of re-reading
-    %% persistent_term every loop. The persistent_term override (a test
-    %% hook) is captured at `enter/6`, so it must be set before connect.
-    handshake_timeout = ?HANDSHAKE_TIMEOUT_DEFAULT :: non_neg_integer(),
+    %% Read-deadline cap, cached once at `enter/6` so the per-iteration
+    %% idle wait reads a record field instead of re-reading persistent_term
+    %% every loop. The persistent_term override (a test hook) is captured
+    %% at `enter/6`, so it must be set before connect.
     idle_timeout :: non_neg_integer(),
     %% The client PING policy (`http2_ping_*` proto_opts, `ping_policy/1`):
     %% `off`, or the least time between two PINGs with a stream open and
@@ -518,6 +527,10 @@
     %% The one timer that checks `send_stall_timeout`, armed while a
     %% stream holds DATA back (`arm_stall_timer/1`).
     stall_timer = undefined :: reference() | undefined,
+    %% The one timer that checks for requests the client leaves unfinished
+    %% (`refuse_unfinished/1`), armed as one starts to wait for the rest of
+    %% its header block or body unless it is already.
+    arrival_timer = undefined :: reference() | undefined,
     %% Since when a stream has held DATA back for the connection window
     %% with no DATA sent on the connection at all, or `undefined` once
     %% some goes out: a client that reads one stream keeps the others
@@ -559,6 +572,8 @@
     %% frame MUST be a CONTINUATION on the same stream — anything
     %% else is a connection error per RFC 9113 §6.10.
     awaiting_continuation = undefined :: undefined | stream_id(),
+    %% When (`erlang:monotonic_time(millisecond)`) the last such block began.
+    block_since = 0 :: integer(),
     %% Peer-advertised SETTINGS_INITIAL_WINDOW_SIZE for stream send
     %% windows. Default per §6.9.2 is 65535. New streams use this
     %% value; existing stream send-windows shift by the delta when
@@ -600,9 +615,8 @@ slot and firing the `listener_conn_close` event for `ConnSpan`.
 
 `Buffered` seeds the connection's initial read buffer: the bytes a
 coalesced TCP segment carried after a stripped PROXY-protocol header
-(which may be the start of the client preface), or, on a plain-TCP port
-shared with HTTP/1.1, the bytes that matched the preface. Empty for the
-normal path.
+(which may be the start of the client preface). Empty for the normal
+path.
 """.
 -spec enter(
     roadrunner_transport:socket(),
@@ -613,6 +627,25 @@ normal path.
     binary()
 ) -> no_return().
 enter(Socket, ProtoOpts, ListenerName, Peer, ConnSpan, Buffered) ->
+    enter(Socket, ProtoOpts, ListenerName, Peer, ConnSpan, Buffered, infinity).
+
+-doc """
+`enter/6` for a connection whose client already spent some of its time to
+open HTTP/2: on a plain-TCP port shared with HTTP/1.1, `Buffered` holds the
+bytes that matched the preface, and `SniffDeadline` (monotonic ms) is when
+the wait for them would have ended. The rest of the opening ends by then
+too, so a client gets no more time for being told apart first.
+""".
+-spec enter(
+    roadrunner_transport:socket(),
+    roadrunner_conn:proto_opts(),
+    atom(),
+    roadrunner_event_handler:peer(),
+    roadrunner_event_handler:span(),
+    binary(),
+    integer() | infinity
+) -> no_return().
+enter(Socket, ProtoOpts, ListenerName, Peer, ConnSpan, Buffered, SniffDeadline) ->
     proc_lib:set_label({roadrunner_conn_loop_http2, ListenerName, Peer}),
     Scheme = roadrunner_conn:scheme(Socket),
     {Data, Closed, Error} = roadrunner_transport:messages(Socket),
@@ -639,7 +672,7 @@ enter(Socket, ProtoOpts, ListenerName, Peer, ConnSpan, Buffered) ->
         overload = Overload
     } = ProtoOpts,
     {ConnThreshold, StreamThreshold} = refill_thresholds(RefillThreshold, ConnPeak, StreamPeak),
-    HandshakeTimeout = handshake_timeout(),
+    Now = erlang:monotonic_time(millisecond),
     IdleTimeout = idle_timeout(ProtoOpts),
     Cfg = #h2_cfg{
         socket = Socket,
@@ -666,6 +699,7 @@ enter(Socket, ProtoOpts, ListenerName, Peer, ConnSpan, Buffered) ->
         max_content_length = MaxContentLength,
         body_buffering = BodyBuffering,
         request_timeout = RequestTimeout,
+        arrival_timeout = roadrunner_conn:arrival_timeout(ProtoOpts),
         hibernate_after = HibernateAfter,
         alt_svc = AltSvc,
         max_concurrent_requests = MaxConcReq,
@@ -674,7 +708,6 @@ enter(Socket, ProtoOpts, ListenerName, Peer, ConnSpan, Buffered) ->
         overload = Overload,
         rate_limit = roadrunner_conn:resolve_rate_limit(ProtoOpts, Peer),
         real_ip = roadrunner_conn:resolve_real_ip(ProtoOpts, Peer),
-        handshake_timeout = HandshakeTimeout,
         idle_timeout = IdleTimeout,
         ping_policy = ping_policy(ProtoOpts),
         send_stall_timeout = SendStallTimeout
@@ -686,10 +719,10 @@ enter(Socket, ProtoOpts, ListenerName, Peer, ConnSpan, Buffered) ->
         hpack_enc = roadrunner_http2_hpack:new_encoder(?HPACK_TABLE_SIZE),
         buffer = Buffered,
         stream_limit = max(MaxStreams, ?PRE_SETTINGS_STREAMS),
-        idle_deadline = erlang:monotonic_time(millisecond) + IdleTimeout
+        idle_deadline = Now + IdleTimeout
     },
     ok = start_connection_age(ProtoOpts),
-    handshake(State).
+    handshake(State, min(Now + handshake_timeout(), SniffDeadline)).
 
 %% The listener's `connection_age`: one timer for the conn's whole life,
 %% at its age, carrying the grace that follows (`handle_timer/3`).
@@ -742,7 +775,10 @@ refill_thresholds(Threshold, _ConnPeak, _StreamPeak) ->
 %% Handshake — RFC 9113 §3.4
 %% =============================================================================
 
--spec handshake(#loop{}) -> no_return().
+%% The client's preface and first SETTINGS frame must both be in by
+%% `Deadline`, however many reads they take: a client that sends a byte now
+%% and then would otherwise hold its connection for hours.
+-spec handshake(#loop{}, integer()) -> no_return().
 handshake(
     #loop{
         cfg = #h2_cfg{
@@ -750,7 +786,8 @@ handshake(
             max_concurrent_streams = MaxStreams,
             max_header_list_size = MaxHeaderListSize
         }
-    } = State
+    } = State,
+    Deadline
 ) ->
     _ = send_frame(State, server_settings_frame(MaxStreams, MaxHeaderListSize)),
     %% RFC 9113 §6.9.2: SETTINGS_INITIAL_WINDOW_SIZE only affects
@@ -766,7 +803,7 @@ handshake(
             false ->
                 State
         end,
-    handshake_phase_preface(State1).
+    handshake_phase_preface(State1, Deadline).
 
 -spec server_settings_frame(pos_integer(), pos_integer()) -> iodata().
 server_settings_frame(MaxStreams, MaxHeaderListSize) ->
@@ -813,16 +850,16 @@ preface(Buf) when byte_size(Buf) < ?PREFACE_LEN ->
 preface(_Buf) ->
     http1.
 
--spec handshake_phase_preface(#loop{}) -> no_return().
-handshake_phase_preface(#loop{buffer = <<?PREFACE, Rest/binary>>} = State) ->
-    handshake_phase_settings(State#loop{buffer = Rest});
-handshake_phase_preface(#loop{buffer = <<_:?PREFACE_LEN/binary, _/binary>>} = State) ->
+-spec handshake_phase_preface(#loop{}, integer()) -> no_return().
+handshake_phase_preface(#loop{buffer = <<?PREFACE, Rest/binary>>} = State, Deadline) ->
+    handshake_phase_settings(State#loop{buffer = Rest}, Deadline);
+handshake_phase_preface(#loop{buffer = <<_:?PREFACE_LEN/binary, _/binary>>} = State, _Deadline) ->
     exit_clean(State, {protocol_error, protocol_error});
-handshake_phase_preface(State) ->
-    handshake_recv(State, fun handshake_phase_preface/1).
+handshake_phase_preface(State, Deadline) ->
+    handshake_recv(State, Deadline, fun handshake_phase_preface/2).
 
--spec handshake_phase_settings(#loop{}) -> no_return().
-handshake_phase_settings(#loop{buffer = Buf} = State) ->
+-spec handshake_phase_settings(#loop{}, integer()) -> no_return().
+handshake_phase_settings(#loop{buffer = Buf} = State, Deadline) ->
     case roadrunner_http2_frame:parse(Buf, ?MAX_FRAME_SIZE) of
         {ok, {settings, Flags, Params}, Rest} when (Flags band 1) =:= 0 ->
             %% RFC 9113 §3.4: the connection-preface SETTINGS is a normal
@@ -836,28 +873,36 @@ handshake_phase_settings(#loop{buffer = Buf} = State) ->
         {ok, _, _} ->
             goaway_exit(State, protocol_error);
         {more, _Need} ->
-            handshake_recv(State, fun handshake_phase_settings/1);
+            handshake_recv(State, Deadline, fun handshake_phase_settings/2);
         {error, Reason} ->
             goaway_exit(State, parse_error_code(Reason))
     end.
 
--spec handshake_recv(#loop{}, fun((#loop{}) -> no_return())) -> no_return().
+%% One read toward `Cont`. A drain ends the connection: its client has sent
+%% no request yet, and the GOAWAY, which says that none was taken, sends it
+%% to another connection.
+-spec handshake_recv(#loop{}, integer(), fun((#loop{}, integer()) -> no_return())) ->
+    no_return().
 handshake_recv(
     #loop{
         cfg = #h2_cfg{socket = Sock, msg_data = MData, msg_closed = MClosed, msg_error = MError},
         buffer = Buf
     } = State,
+    Deadline,
     Cont
 ) ->
     _ = roadrunner_transport:setopts(Sock, [{active, once}]),
     receive
         {MData, _, Bytes} ->
-            Cont(State#loop{buffer = roadrunner_bin:append(Buf, Bytes)});
+            Cont(State#loop{buffer = roadrunner_bin:append(Buf, Bytes)}, Deadline);
         {MClosed, _} ->
             exit_clean(State, peer_closed);
         {MError, _, Reason} ->
-            exit_clean(State, {transport, Reason})
-    after State#loop.cfg#h2_cfg.handshake_timeout ->
+            exit_clean(State, {transport, Reason});
+        {roadrunner_drain, _DrainDeadline} ->
+            _ = send_goaway(State, no_error),
+            exit_lingering(State, drained)
+    after max(0, Deadline - erlang:monotonic_time(millisecond)) ->
         exit_clean(State, request_timeout)
     end.
 
@@ -1312,6 +1357,7 @@ peer_goaway(State) ->
     | {connection_age, timeout()}
     | connection_age_grace
     | send_stall
+    | unfinished_request
 ) -> #loop{}.
 handle_timer(#loop{goaway = {announced, TRef, Reason}} = State, TRef, goaway_ping) ->
     final_goaway(State, Reason);
@@ -1324,8 +1370,89 @@ handle_timer(State, _TRef, send_stall) ->
     %% The streams reset held their responses back, which leaves room for
     %% queued streams (`has_room/1`).
     run_queued(maybe_exit_when_drained(reset_stalled(State#loop{stall_timer = undefined})));
+handle_timer(State, _TRef, unfinished_request) ->
+    run_queued(maybe_exit_when_drained(refuse_unfinished(State#loop{arrival_timer = undefined})));
 handle_timer(State, _TRef, goaway_ping) ->
     State.
+
+%% One timer for the conn, armed as a request starts to wait for the rest
+%% of its header block or body unless one is already: it checks them all
+%% when it fires (`refuse_unfinished/1`), and is armed again for the next
+%% to run out.
+-spec arm_arrival_timer(#loop{}) -> #loop{}.
+arm_arrival_timer(
+    #loop{cfg = #h2_cfg{arrival_timeout = Timeout}, arrival_timer = undefined} = State
+) ->
+    State#loop{arrival_timer = start_arrival_timer(Timeout)};
+arm_arrival_timer(State) ->
+    State.
+
+-spec start_arrival_timer(non_neg_integer()) -> reference().
+start_arrival_timer(Timeout) ->
+    erlang:start_timer(Timeout, self(), {?MODULE, unfinished_request}).
+
+%% The arrival timer fired. A body the conn buffers that is still not
+%% whole after `arrival_timeout` is answered 408, as on HTTP/1.1, and its
+%% stream reset: whatever else the client sends (a PING, another stream's
+%% frames) does not give it more time. A header block that old closes the
+%% connection, as no other frame can come before it ends (RFC 9113 §6.10)
+%% and the HPACK state needs all of it. A body a handler reads (`manual`
+%% mode) has its read's deadline instead.
+-spec refuse_unfinished(#loop{}) -> #loop{}.
+refuse_unfinished(
+    #loop{
+        cfg = #h2_cfg{arrival_timeout = Timeout},
+        streams = Streams,
+        awaiting_continuation = Awaiting,
+        block_since = BlockSince
+    } = State
+) ->
+    Now = erlang:monotonic_time(millisecond),
+    BlockLeft =
+        case Awaiting of
+            undefined -> infinity;
+            _ -> BlockSince + Timeout - Now
+        end,
+    case BlockLeft =< 0 of
+        true -> goaway_exit(State, enhance_your_calm);
+        false -> ok
+    end,
+    {Expired, Next} = maps:fold(
+        fun
+            (
+                StreamId,
+                #stream{state = open, manual = false, end_stream_seen = false} = Stream,
+                Acc
+            ) when
+                is_integer(Stream#stream.headers_at)
+            ->
+                time_left(StreamId, Stream#stream.headers_at + Timeout - Now, Acc);
+            (_StreamId, _Stream, Acc) ->
+                Acc
+        end,
+        {[], BlockLeft},
+        Streams
+    ),
+    State1 = lists:foldl(
+        fun(StreamId, Acc) ->
+            Acc1 = refuse_request(Acc, StreamId, 408, ~"Request Timeout"),
+            _ = send_rst_stream(Acc1, StreamId, no_error),
+            remove_reset_stream(Acc1, StreamId)
+        end,
+        State,
+        Expired
+    ),
+    case Next of
+        infinity -> State1;
+        Left -> State1#loop{arrival_timer = start_arrival_timer(Left)}
+    end.
+
+%% A header block whose CONTINUATION frames are still to come.
+-spec await_continuation(#loop{}, stream_id()) -> #loop{}.
+await_continuation(State, StreamId) ->
+    arm_arrival_timer(State#loop{
+        awaiting_continuation = StreamId, block_since = erlang:monotonic_time(millisecond)
+    }).
 
 -spec start_grace(timeout()) -> ok.
 start_grace(infinity) ->
@@ -1648,14 +1775,9 @@ on_headers(StreamId, Flags, Priority, Fragment, #loop{streams = Streams} = State
                     refuse_block(StreamId, EndHeaders, Fragment, protocol_error, State1);
                 _ ->
                     State1 = update_stream(State, StreamId, Stream1),
-                    State2 =
-                        case EndHeaders of
-                            true -> State1;
-                            false -> State1#loop{awaiting_continuation = StreamId}
-                        end,
                     case EndHeaders of
-                        true -> finalize_trailers(StreamId, State2);
-                        false -> frame_loop(State2)
+                        true -> finalize_trailers(StreamId, State1);
+                        false -> frame_loop(await_continuation(State1, StreamId))
                     end
             end;
         false ->
@@ -1724,16 +1846,11 @@ on_headers(StreamId, Flags, _Priority, Fragment, State) ->
         live_streams = State#loop.live_streams + 1,
         idle_deadline = undefined,
         last_stream_id = StreamId,
-        peer_stream_id = StreamId,
-        awaiting_continuation =
-            if
-                EndHeaders -> undefined;
-                true -> StreamId
-            end
+        peer_stream_id = StreamId
     },
     if
         EndHeaders -> finalize_headers(StreamId, State1);
-        true -> frame_loop(State1)
+        true -> frame_loop(await_continuation(State1, StreamId))
     end.
 
 %% A stream over the concurrency limit is refused with REFUSED_STREAM, which
@@ -1801,7 +1918,7 @@ refuse_new_stream(StreamId, Flags, Fragment, Code, State0) ->
 refuse_block(StreamId, true, Fragment, Code, State) ->
     reset_refused(StreamId, Fragment, Code, State);
 refuse_block(StreamId, false, _Fragment, _Code, State) ->
-    frame_loop(State#loop{awaiting_continuation = StreamId}).
+    frame_loop(await_continuation(State, StreamId)).
 
 %% Decode a refused stream's complete field block for its HPACK side
 %% effects only, then reset the stream with `Code`, or drop it with
@@ -1916,19 +2033,26 @@ on_continuation(
 %% decoded fields (handlers don't see request trailers yet) but
 %% MUST advance the HPACK decoder context so subsequent header
 %% blocks decode correctly. After consuming, dispatch the
-%% pending request (END_STREAM was already set by `on_headers/5`).
+%% pending request (END_STREAM was already set by `on_headers/5`), or
+%% reset its stream when a pseudo-header is among them (RFC 9113 §8.1).
 finalize_trailers(StreamId, #loop{streams = Streams, hpack_dec = Dec} = State) ->
     #{StreamId := #stream{header_fragment = Fragment} = Stream} = Streams,
     case roadrunner_http2_hpack:decode(iolist_to_binary(Fragment), Dec) of
-        {ok, _Trailers, Dec1} ->
+        {ok, Trailers, Dec1} ->
             Stream1 = Stream#stream{header_fragment = <<>>},
             State1 = State#loop{
                 hpack_dec = Dec1,
                 streams = Streams#{StreamId := Stream1}
             },
-            case State1#loop.cfg#h2_cfg.body_buffering of
-                auto -> dispatch_stream(StreamId, State1);
-                manual -> body_in(StreamId, Stream1, State1)
+            case roadrunner_http:has_pseudo_header(Trailers) of
+                true ->
+                    _ = send_rst_stream(State1, StreamId, protocol_error),
+                    frame_loop(reset_stream(State1, StreamId, peer));
+                false ->
+                    case Stream1#stream.manual of
+                        false -> dispatch_stream(StreamId, State1);
+                        true -> body_in(StreamId, Stream1, State1)
+                    end
             end;
         {error, Reason} ->
             goaway_exit(State, decode_error_code(Reason))
@@ -1999,8 +2123,13 @@ finalize_headers(
             goaway_exit(State, decode_error_code(Reason))
     end.
 
-%% A request whose body is still to come waits for its DATA, or, in manual
-%% body mode, has its worker start now and read it (`dispatch_reading/3`).
+%% A request whose body is still to come. In manual body mode its worker
+%% starts now and reads it (`dispatch_reading/3`). In auto mode the conn
+%% buffers the body, so all that can refuse the request does so first, as
+%% on HTTP/1.1 (`roadrunner_conn_loop:read_body_phase/3`): it is built and
+%% checked, charged to its client's rate (`admission/5`), and given its
+%% in-flight slot (`slot_before_body/4`). A client over its rate so never
+%% holds a slot, and one that leaves its bodies unfinished pays for each.
 %% RFC 9110 §10.1.1: one that expects `100-continue` (HTTP/2 being
 %% "HTTP/1.1 or later") gets an answer instead of leaving the client to time
 %% out its wait: a 413 when its declared `content-length` is already over
@@ -2010,6 +2139,27 @@ finalize_headers(
 %% never has the client upload the body.
 -spec await_body(stream_id(), roadrunner_http:headers(), #loop{}) -> no_return().
 await_body(
+    StreamId, Headers, #loop{cfg = #h2_cfg{body_buffering = manual}} = State
+) ->
+    Continue = expects_continue(StreamId, Headers, State),
+    dispatch_reading(StreamId, Continue, State);
+await_body(StreamId, Headers, #loop{streams = Streams} = State) ->
+    #{StreamId := Stream} = Streams,
+    case admission(StreamId, Stream, Headers, {body, <<>>}, State) of
+        {ok, Req, NewBuf} ->
+            State1 = State#loop{
+                req_id_buffer = NewBuf, streams = Streams#{StreamId := Stream#stream{req = Req}}
+            },
+            Continue = expects_continue(StreamId, Headers, State1),
+            slot_before_body(StreamId, Req, Continue, State1);
+        {refused, State1} ->
+            frame_loop(State1)
+    end.
+
+%% Whether the client waits for a 100 before it sends the body; a request
+%% refused for what it expects does not come back.
+-spec expects_continue(stream_id(), roadrunner_http:headers(), #loop{}) -> boolean().
+expects_continue(
     StreamId,
     Headers,
     #loop{cfg = #h2_cfg{proto_opts = ProtoOpts, max_content_length = MaxCL}} = State
@@ -2020,25 +2170,89 @@ await_body(
         malformed ->
             _ = send_rst_stream(State, StreamId, protocol_error),
             frame_loop(remove_reset_stream(State, StreamId));
-        continue ->
-            body_wanted(StreamId, State);
-        none ->
-            body_follows(StreamId, State)
+        Answer ->
+            Answer =:= continue
     end.
 
-%% A body expected with `100-continue`, to be asked for.
--spec body_wanted(stream_id(), #loop{}) -> no_return().
-body_wanted(StreamId, #loop{cfg = #h2_cfg{body_buffering = auto}} = State) ->
-    frame_loop(send_continue(State, StreamId));
-body_wanted(StreamId, State) ->
-    dispatch_reading(StreamId, true, State).
+%% Take the in-flight slot of a request whose body the conn is about to
+%% buffer, as HTTP/1.1 does on a shed listener and manual mode does by
+%% starting its worker: `max_concurrent_requests` then bounds the bodies
+%% held as well as the handlers, and a request over it is refused before
+%% it sends its body. A request no route answers would hold a slot for a
+%% body nobody reads: its 404 or 405 goes out now instead, from a worker
+%% started as in manual mode, and the body is dropped. In queue mode a
+%% request waits for its slot with its body in hand, so it asks for one
+%% only then (`start_request/5`).
+-spec slot_before_body(stream_id(), roadrunner_req:request(), boolean(), #loop{}) -> no_return().
+slot_before_body(
+    StreamId, _Req, Continue, #loop{cfg = #h2_cfg{max_concurrent_requests = infinity}} = State
+) ->
+    body_arriving(StreamId, Continue, State);
+slot_before_body(StreamId, _Req, Continue, #loop{cfg = #h2_cfg{overload = Overload}} = State) when
+    element(1, Overload) =:= queue
+->
+    body_arriving(StreamId, Continue, State);
+slot_before_body(
+    StreamId,
+    Req,
+    Continue,
+    #loop{
+        cfg = #h2_cfg{
+            proto_opts = #proto_opts{dispatch = Dispatch},
+            max_concurrent_requests = Max,
+            inflight_counter = Counter,
+            slot_cell = Cell,
+            overload = Overload
+        },
+        streams = Streams
+    } = State
+) ->
+    case roadrunner_conn:resolve_handler(Dispatch, Req) of
+        {ok, _Handler, _Bindings, _Pipeline, _State, _Limits} ->
+            case roadrunner_conn:acquire_request_slot(Max, Counter, Cell, Overload, StreamId) of
+                true ->
+                    #{StreamId := Stream} = Streams,
+                    body_arriving(StreamId, Continue, State#loop{
+                        streams = Streams#{StreamId := Stream#stream{slot = true}}
+                    });
+                Over ->
+                    ok = count_request(State),
+                    frame_loop(over_ceiling(State, StreamId, Over))
+            end;
+        _Unanswered ->
+            dispatch_reading(StreamId, Continue, State)
+    end.
 
-%% A body on its way, the client expecting nothing.
--spec body_follows(stream_id(), #loop{}) -> no_return().
-body_follows(_StreamId, #loop{cfg = #h2_cfg{body_buffering = auto}} = State) ->
-    frame_loop(State);
-body_follows(StreamId, State) ->
-    dispatch_reading(StreamId, false, State).
+%% Wait for the body of an admitted request, asked for with a 100 when the
+%% client waits for one. It has `arrival_timeout` to arrive.
+-spec body_arriving(stream_id(), boolean(), #loop{}) -> no_return().
+body_arriving(StreamId, true, State) ->
+    frame_loop(send_continue(arm_arrival_timer(State), StreamId));
+body_arriving(_StreamId, false, State) ->
+    frame_loop(arm_arrival_timer(State)).
+
+%% Count a request the conn answers itself, as `start_request/5` does one
+%% it dispatches.
+-spec count_request(#loop{}) -> ok.
+count_request(#loop{cfg = #h2_cfg{proto_opts = #proto_opts{requests_counter = Counter}}}) ->
+    atomics:add(Counter, 1, 1).
+
+%% Refuse a request over the in-flight ceiling, with no worker started:
+%% retry-safe with REFUSED_STREAM, or, on a shed listener, with a 503 and
+%% `Retry-After`, so the client waits instead of retrying the stream at
+%% once.
+-spec over_ceiling(#loop{}, stream_id(), false | {shed, pos_integer()}) -> #loop{}.
+over_ceiling(#loop{cfg = #h2_cfg{listener_name = ListenerName}} = State, StreamId, Over) ->
+    ok = throttle_stream(State, ListenerName),
+    State1 =
+        case Over of
+            false ->
+                _ = send_rst_stream(State, StreamId, refused_stream),
+                State;
+            {shed, RetryAfter} ->
+                retry_later(State, StreamId, 503, RetryAfter)
+        end,
+    remove_reset_stream(State1, StreamId).
 
 %% The interim `100 (Continue)`: a HEADERS frame with `:status` alone and
 %% no END_STREAM, the final response following on the same stream.
@@ -2046,7 +2260,7 @@ body_follows(StreamId, State) ->
 send_continue(#loop{hpack_enc = Enc} = State, StreamId) ->
     {Block, Enc1} = roadrunner_http2_hpack:encode([{~":status", ~"100"}], Enc),
     _ = send_frame(
-        State, roadrunner_http2_frame:encode({headers, StreamId, 16#04, undefined, Block})
+        State, roadrunner_http2_frame:encode_field_block(StreamId, 16#04, Block)
     ),
     State#loop{
         hpack_enc = Enc1,
@@ -2065,11 +2279,11 @@ reject_too_large(State, StreamId) ->
     frame_loop(remove_reset_stream(State1, StreamId)).
 
 %% The answer the conn gives a request it refuses itself, before any
-%% handler runs (431, 413): its status and a short text when the client's
+%% handler runs (431, 413, 408): its status and a short text when the client's
 %% flow-control windows take the text (RFC 9113 §6.9.1), else the status
 %% alone. The stream is reset right after, so a text held back for a
 %% window to open would never be sent.
--spec refuse_request(#loop{}, stream_id(), 413 | 431, binary()) -> #loop{}.
+-spec refuse_request(#loop{}, stream_id(), 408 | 413 | 431, binary()) -> #loop{}.
 refuse_request(#loop{streams = Streams} = State, StreamId, Status, Text) ->
     #{StreamId := Stream} = Streams,
     Len = byte_size(Text),
@@ -2165,8 +2379,8 @@ on_data(StreamId, Flags, Payload, FlowLen, #loop{streams = Streams} = State) ->
                                 streams = Streams#{StreamId := Stream1},
                                 conn_recv_window = ConnWindow - FlowLen
                             },
-                            case State1#loop.cfg#h2_cfg.body_buffering of
-                                auto ->
+                            case Stream1#stream.manual of
+                                false ->
                                     %% The DATA that ends the body leaves the
                                     %% stream no more to receive, so only the
                                     %% connection's window may need credit back.
@@ -2176,9 +2390,9 @@ on_data(StreamId, Flags, Payload, FlowLen, #loop{streams = Streams} = State) ->
                                         false ->
                                             frame_loop(maybe_refill_recv_windows(State1, StreamId))
                                     end;
-                                manual ->
-                                    %% Every stream with a body is already
-                                    %% dispatched to a reading worker.
+                                true ->
+                                    %% Already dispatched to a worker that
+                                    %% may read it.
                                     body_in(StreamId, Stream1, refill_conn_window(State1))
                             end
                     end
@@ -2635,9 +2849,9 @@ dispatch_queued(#loop{queued = Queued, streams = Streams} = State) ->
             State
     end.
 
-%% Build the request of `Stream` and admit it: refused over its rate, then
-%% given a worker, parked for an in-flight slot, or refused over the
-%% ceiling.
+%% Admit the request of `Stream` (`admission/5`, unless its headers were
+%% admitted before its body came): given a worker, parked for an in-flight
+%% slot, or refused over the ceiling.
 -spec start_request(
     stream_id(), #stream{}, roadrunner_http:headers(), {body, iodata()} | reader, #loop{}
 ) ->
@@ -2649,11 +2863,6 @@ start_request(
     Body,
     #loop{
         cfg = #h2_cfg{
-            proto_opts = #proto_opts{requests_counter = ReqCounter},
-            peer = Peer,
-            conn_info = ConnInfo,
-            scheme = Scheme,
-            listener_name = ListenerName,
             max_concurrent_requests = MaxConcReq,
             inflight_counter = InflightCounter,
             slot_cell = SlotCell,
@@ -2662,92 +2871,109 @@ start_request(
         streams = Streams
     } = State
 ) ->
+    case admission(StreamId, Stream, Headers, Body, State) of
+        {ok, Req0, NewBuf} ->
+            %% Counted once its request is built, as HTTP/1.1 counts one
+            %% once its head parses: whatever answers it from here on.
+            ok = count_request(State),
+            Req = request_body(StreamId, Stream, Body, Req0, State),
+            %% The new request-id buffer is stored by each branch's own final
+            %% update (no separate copy of the ~50-word state first): the
+            %% worker start does not read it. A request whose body was
+            %% buffered may hold its slot already.
+            case
+                Stream#stream.slot orelse
+                    roadrunner_conn:acquire_request_slot(
+                        MaxConcReq, InflightCounter, SlotCell, Overload, StreamId
+                    )
+            of
+                true ->
+                    {WorkerPid, MonRef} = start_worker(State, StreamId, Req),
+                    Stream1 = Stream#stream{
+                        slot = false,
+                        req = undefined,
+                        worker_pid = WorkerPid,
+                        worker_ref = MonRef
+                    },
+                    State#loop{
+                        req_id_buffer = NewBuf,
+                        streams = Streams#{StreamId := Stream1},
+                        workers = (State#loop.workers)#{WorkerPid => StreamId}
+                    };
+                queued ->
+                    %% Over the ceiling, but this listener parks rather than
+                    %% sheds. Keep the assembled request and go back to the
+                    %% frame loop; the grant arrives as a message.
+                    Awaiting = State#loop.awaiting_slot,
+                    State#loop{
+                        req_id_buffer = NewBuf,
+                        streams = Streams#{StreamId := Stream#stream{req = undefined}},
+                        awaiting_slot = Awaiting#{StreamId => Req},
+                        parked = watch_queue(State#loop.parked, Overload)
+                    };
+                Over ->
+                    over_ceiling(State#loop{req_id_buffer = NewBuf}, StreamId, Over)
+            end;
+        {refused, State1} ->
+            State1
+    end.
+
+%% Build the request of `Stream` and charge it to its client's rate, once:
+%% at dispatch, or, for one whose body the conn buffers, at its headers
+%% (`await_body/3`), its body then only put in place here. One that is
+%% malformed, cannot be served, or is over its rate is answered and its
+%% stream dropped. Comes with the request-id buffer left.
+-spec admission(
+    stream_id(), #stream{}, roadrunner_http:headers(), {body, iodata()} | reader, #loop{}
+) ->
+    {ok, roadrunner_req:request(), binary()} | {refused, #loop{}}.
+admission(_StreamId, #stream{req = #{} = Req}, _Headers, Body, #loop{req_id_buffer = Buf}) ->
+    {ok, Req#{body := buffered_body(Body)}, Buf};
+admission(
+    StreamId,
+    Stream,
+    Headers,
+    Body,
+    #loop{
+        cfg = #h2_cfg{
+            peer = Peer,
+            conn_info = ConnInfo,
+            scheme = Scheme,
+            listener_name = ListenerName,
+            real_ip = RealIp
+        }
+    } = State
+) ->
     {RequestId, NewBuf} = roadrunner_conn:generate_request_id(State#loop.req_id_buffer),
     RequestContext = roadrunner_http:request_context(
         Peer, ConnInfo, Scheme, ListenerName, RequestId, headers_at(Stream)
     ),
     case roadrunner_http2_request:from_headers(Headers, buffered_body(Body), RequestContext) of
         {ok, Req0} ->
-            %% Counted once its request is built, as HTTP/1.1 counts one
-            %% once its head parses: whatever answers it from here on.
-            _ = atomics:add(ReqCounter, 1, 1),
-            Req = request_body(
-                StreamId,
-                Stream,
-                Body,
-                roadrunner_conn:with_client_ip(Req0, State#loop.cfg#h2_cfg.real_ip, Peer),
-                State
-            ),
-            %% The new request-id buffer is stored by each branch's own final
-            %% update (no separate copy of the ~50-word state first): neither
-            %% the rate check nor the worker start reads it.
+            Req = roadrunner_conn:with_client_ip(Req0, RealIp, Peer),
             case rate_limit_refused(State, StreamId, Req) of
+                ok ->
+                    {ok, Req, NewBuf};
                 {refused, State1} ->
                     %% Per-peer rate exceeded: 429 + RST(no_error) sent,
                     %% no worker spawned. 429 (not REFUSED_STREAM) so the
                     %% client backs off per Retry-After instead of
                     %% retrying the stream immediately. Or the listener's
                     %% bucket store is gone: REFUSED_STREAM sent.
-                    remove_reset_stream(State1#loop{req_id_buffer = NewBuf}, StreamId);
-                ok ->
-                    case
-                        roadrunner_conn:acquire_request_slot(
-                            MaxConcReq, InflightCounter, SlotCell, Overload, StreamId
-                        )
-                    of
-                        true ->
-                            {WorkerPid, MonRef} = start_worker(State, StreamId, Req),
-                            Stream1 = Stream#stream{
-                                worker_pid = WorkerPid,
-                                worker_ref = MonRef
-                            },
-                            State#loop{
-                                req_id_buffer = NewBuf,
-                                streams = Streams#{StreamId := Stream1},
-                                workers = (State#loop.workers)#{WorkerPid => StreamId}
-                            };
-                        queued ->
-                            %% Over the ceiling, but this listener
-                            %% parks rather than sheds. Keep the
-                            %% assembled request and go back to the
-                            %% frame loop; the grant arrives as a
-                            %% message.
-                            Awaiting = State#loop.awaiting_slot,
-                            State#loop{
-                                req_id_buffer = NewBuf,
-                                streams = Streams#{StreamId := Stream},
-                                awaiting_slot = Awaiting#{StreamId => Req},
-                                parked = watch_queue(State#loop.parked, Overload)
-                            };
-                        false ->
-                            %% Listener-wide in-flight ceiling reached —
-                            %% refuse with retry-safe REFUSED_STREAM, no
-                            %% worker spawned.
-                            StateBuf = State#loop{req_id_buffer = NewBuf},
-                            ok = throttle_stream(StateBuf, ListenerName),
-                            _ = send_rst_stream(StateBuf, StreamId, refused_stream),
-                            remove_reset_stream(StateBuf, StreamId);
-                        {shed, RetryAfter} ->
-                            %% Over the ceiling on a shed listener: 503 +
-                            %% Retry-After, no worker spawned, so the client
-                            %% waits instead of retrying the stream at once.
-                            StateBuf = State#loop{req_id_buffer = NewBuf},
-                            ok = throttle_stream(StateBuf, ListenerName),
-                            State1 = retry_later(StateBuf, StreamId, 503, RetryAfter),
-                            remove_reset_stream(State1, StreamId)
-                    end
+                    ok = count_request(State),
+                    {refused, remove_reset_stream(State1#loop{req_id_buffer = NewBuf}, StreamId)}
             end;
         {error, Reason} when Reason =:= not_implemented; Reason =:= unsupported_expectation ->
             %% A well-formed request roadrunner can't serve, answered as on
             %% HTTP/1.1, then the stream closed: 501 for a CONNECT (no
             %% tunnels), 417 for an expectation other than `100-continue`.
             Status = roadrunner_conn:parse_error_status(Reason),
-            State1 = encode_and_send_response_atomic(State, StreamId, Status, [], ~"", 0),
+            State1 = encode_and_send_headers(State, StreamId, Status, [], true),
             _ = send_rst_stream(State1, StreamId, no_error),
-            remove_reset_stream(State1#loop{req_id_buffer = NewBuf}, StreamId);
+            {refused, remove_reset_stream(State1#loop{req_id_buffer = NewBuf}, StreamId)};
         {error, _Reason} ->
             _ = send_rst_stream(State, StreamId, protocol_error),
-            remove_reset_stream(State#loop{req_id_buffer = NewBuf}, StreamId)
+            {refused, remove_reset_stream(State#loop{req_id_buffer = NewBuf}, StreamId)}
     end.
 
 %% When the request's header block was decoded: noted on a stream whose
@@ -3021,7 +3247,7 @@ encode_and_send_headers(
             EndStream -> 16#04 bor 16#01;
             true -> 16#04
         end,
-    Frame = roadrunner_http2_frame:encode({headers, StreamId, Flags, undefined, HpackBlock}),
+    Frame = roadrunner_http2_frame:encode_field_block(StreamId, Flags, HpackBlock),
     _ = send_frame(State, Frame),
     case EndStream of
         true ->
@@ -3046,8 +3272,11 @@ encode_and_send_headers(
 %% is iodata; the frame encoder accepts it and the transport
 %% `writev()`s the assembled iolist so no flatten happens here.
 %% Caller has already verified `BodyLen` fits in a single DATA
-%% frame AND in the current send window. Consumes the window by
-%% `BodyLen` and marks the stream's send side closed.
+%% frame AND in the current send window, and that it is not empty: DATA
+%% that carries bytes shows the client reading, so it starts the wait of
+%% the streams held by the connection window over (`conn_stalled_at`).
+%% Consumes the window by `BodyLen` and marks the stream's send side
+%% closed.
 encode_and_send_response_atomic(
     #loop{hpack_enc = Enc, streams = Streams} = State,
     StreamId,
@@ -3062,9 +3291,7 @@ encode_and_send_response_atomic(
     {HpackBlock, Enc1} = roadrunner_http2_hpack:encode(
         response_fields(State, Status, Headers), Enc
     ),
-    HFrame = roadrunner_http2_frame:encode(
-        {headers, StreamId, 16#04, undefined, HpackBlock}
-    ),
+    HFrame = roadrunner_http2_frame:encode_field_block(StreamId, 16#04, HpackBlock),
     DFrame = roadrunner_http2_frame:encode({data, StreamId, 16#01, Body}),
     _ = send(State, [HFrame, DFrame], BodyLen),
     %% The encoder, both send windows and the closed send side land in one
@@ -3088,9 +3315,7 @@ encode_and_send_trailers(#loop{hpack_enc = Enc} = State, StreamId, Trailers) ->
     %% the worker already checked them for CR/LF/NUL and stripped the
     %% connection-specific fields (`roadrunner_http2_stream_response`).
     {HpackBlock, Enc1} = roadrunner_http2_hpack:encode(Trailers, Enc),
-    Frame = roadrunner_http2_frame:encode(
-        {headers, StreamId, 16#04 bor 16#01, undefined, HpackBlock}
-    ),
+    Frame = roadrunner_http2_frame:encode_field_block(StreamId, 16#04 bor 16#01, HpackBlock),
     _ = send_frame(State, Frame),
     State1 = State#loop{hpack_enc = Enc1},
     close_stream_send_side(State1, StreamId).
@@ -3268,8 +3493,10 @@ consume_send_window(
 %% heap, and it may wait here for as long as the client grants no window.
 %% A stream whose own window is closed waits on its own clock, kept while
 %% it sends nothing; one held by the connection window waits on the
-%% connection's, kept while no DATA goes out on the connection. Either way
-%% the stall timer is armed if it is not already.
+%% connection's, kept while no DATA goes out on the connection. One that
+%% goes from the second to the first keeps the connection's time, so a
+%% client cannot start the wait over by moving the window it waits on.
+%% Either way the stall timer is armed if it is not already.
 -spec hold_back(
     #loop{},
     stream_id(),
@@ -3294,7 +3521,8 @@ hold_back(
             );
         false ->
             Held = Stream#stream{
-                pending_sends = queue:in(Entry, Pending), stalled = stream_stall(Stalled)
+                pending_sends = queue:in(Entry, Pending),
+                stalled = stream_stall(Stalled, ConnStalledAt)
             },
             arm_stall_timer(update_stream(State, StreamId, Held))
     end.
@@ -3304,10 +3532,13 @@ stalled_since(undefined) -> erlang:monotonic_time(millisecond);
 stalled_since(StalledAt) -> StalledAt.
 
 %% A stream whose own window is closed keeps the time it started waiting
-%% on it, and starts now if it was not.
--spec stream_stall(undefined | conn | {stream, integer()}) -> {stream, integer()}.
-stream_stall({stream, _Since} = Stalled) -> Stalled;
-stream_stall(_Stalled) -> {stream, erlang:monotonic_time(millisecond)}.
+%% on it, and takes the connection's when that window held it before; else
+%% it starts now.
+-spec stream_stall(undefined | conn | {stream, integer()}, integer() | undefined) ->
+    {stream, integer()}.
+stream_stall({stream, _Since} = Stalled, _ConnStalledAt) -> Stalled;
+stream_stall(conn, ConnStalledAt) -> {stream, stalled_since(ConnStalledAt)};
+stream_stall(undefined, _ConnStalledAt) -> {stream, erlang:monotonic_time(millisecond)}.
 
 %% One timer for the conn, armed as a stream starts to hold DATA back
 %% unless one is already: it checks every stream when it fires
@@ -3343,9 +3574,9 @@ reset_stalled(
     {Expired, Next} = maps:fold(
         fun
             (StreamId, #stream{stalled = {stream, Since}}, Acc) ->
-                stall_left(StreamId, Since + Timeout - Now, Acc);
+                time_left(StreamId, Since + Timeout - Now, Acc);
             (StreamId, #stream{stalled = conn}, Acc) when is_integer(ConnStalledAt) ->
-                stall_left(StreamId, ConnStalledAt + Timeout - Now, Acc);
+                time_left(StreamId, ConnStalledAt + Timeout - Now, Acc);
             (_StreamId, _Stream, Acc) ->
                 Acc
         end,
@@ -3360,11 +3591,11 @@ reset_stalled(
         Left -> State1#loop{stall_timer = erlang:start_timer(Left, self(), {?MODULE, send_stall})}
     end.
 
-%% A waiting stream with `Left` ms of its timeout to go: expired at 0.
--spec stall_left(stream_id(), integer(), {[stream_id()], integer() | infinity}) ->
+%% A stream with `Left` ms of its timeout to go: expired at 0.
+-spec time_left(stream_id(), integer(), {[stream_id()], integer() | infinity}) ->
     {[stream_id()], integer() | infinity}.
-stall_left(StreamId, Left, {Ids, Min}) when Left =< 0 -> {[StreamId | Ids], Min};
-stall_left(_StreamId, Left, {Ids, Min}) -> {Ids, min(Left, Min)}.
+time_left(StreamId, Left, {Ids, Min}) when Left =< 0 -> {[StreamId | Ids], Min};
+time_left(_StreamId, Left, {Ids, Min}) -> {Ids, min(Left, Min)}.
 
 %% Wake the worker blocked on a send once its data is on the wire. A
 %% buffered response's body has no worker waiting (`handle_send_response/6`).
@@ -3446,9 +3677,17 @@ update_stream(#loop{streams = Streams} = State, StreamId, Stream) ->
 %% Idempotent via the `counted` flag; called by every teardown path so
 %% a stream that never reached `close_stream_send_side/2` with both
 %% sides ended (peer RST, worker crash, early response) cannot leak a
-%% slot when its map entry is dropped.
+%% slot when its map entry is dropped. A stream dropped with its body still
+%% arriving gives back the in-flight slot it took for it, too.
 uncount_stream(#loop{streams = Streams, live_streams = Live} = State, StreamId) ->
     case Streams of
+        #{StreamId := #stream{slot = true} = Stream} ->
+            uncount_stream(
+                give_back_slot(State#loop{
+                    streams = Streams#{StreamId := Stream#stream{slot = false}}
+                }),
+                StreamId
+            );
         #{StreamId := #stream{counted = true} = Stream} ->
             State#loop{
                 streams = Streams#{StreamId := Stream#stream{counted = false}},
@@ -3997,8 +4236,8 @@ refuse_gone(State) ->
 %% wanted (RFC 9113 §8.1).
 -spec retry_later(#loop{}, stream_id(), 429 | 503, pos_integer()) -> #loop{}.
 retry_later(State, StreamId, Status, RetryAfter) ->
-    State1 = encode_and_send_response_atomic(
-        State, StreamId, Status, [{~"retry-after", integer_to_binary(RetryAfter)}], ~"", 0
+    State1 = encode_and_send_headers(
+        State, StreamId, Status, [{~"retry-after", integer_to_binary(RetryAfter)}], true
     ),
     _ = send_rst_stream(State1, StreamId, no_error),
     State1.
@@ -4052,10 +4291,7 @@ exit_clean(
     ok = tell_reset(State, Reason, Linger),
     ok = linger(State, Linger),
     ok = roadrunner_event:listener_conn_close(ConnSpan, 0, Reason),
-    Close = roadrunner_conn:close_opts(ProtoOpts),
-    ok = roadrunner_conn:unregister_for_drain(Close),
-    ok = roadrunner_conn:release_slot(Close),
-    ok = roadrunner_transport:close(Socket),
+    ok = roadrunner_conn:close(Socket, roadrunner_conn:close_opts(ProtoOpts), Reason),
     exit(normal).
 
 %% Tell each worker still running that its stream is reset, before the

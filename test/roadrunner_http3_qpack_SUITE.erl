@@ -391,6 +391,10 @@ blocked_stream_reset_is_cancelled(Config) ->
     ok = roadrunner_quic_test_conn:send(Conn, Stopped, headers_frame(dynamic_section()), true),
     ok = roadrunner_quic_test_conn:stop_sending(Conn, Stopped, ?H3_REQUEST_CANCELLED),
     ok = await_decoder(Conn, stream_cancellation(Stopped)),
+    %% One stopped before any of its request came is not read either.
+    Early = roadrunner_quic_test_conn:open_bidi(Conn),
+    ok = roadrunner_quic_test_conn:stop_sending(Conn, Early, ?H3_REQUEST_CANCELLED),
+    ok = await_decoder(Conn, stream_cancellation(Early)),
     StreamId = roadrunner_quic_test_conn:open_bidi(Conn),
     ok = roadrunner_quic_test_conn:send(Conn, StreamId, headers_frame(dynamic_section()), true),
     ok = roadrunner_quic_test_conn:send(Conn, Encoder, second_insert(), false),
@@ -571,9 +575,10 @@ insert_one(Conn) ->
 second_insert() ->
     <<16#48, "x-custom", 13, "dynamic-value">>.
 
-%% `:authority: localhost` again, absolute 2 after `insert_two/1`.
+%% `x-sum: abc` with a literal name, absolute 2 after `insert_two/1`: an
+%% ordinary field, as trailers may carry.
 third_insert() ->
-    <<16#C0, 9, "localhost">>.
+    <<16#45, "x-sum", 3, "abc">>.
 
 %% A POST of `/echo` with Required Insert Count `Ric`, its `:authority`
 %% from absolute 0 (relative `Ric - 1`).

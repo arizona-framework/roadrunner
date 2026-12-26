@@ -68,7 +68,8 @@ new_request_stream_test() ->
             body_error => undefined,
             declared => undefined,
             fin => false,
-            headers_at => undefined
+            headers_at => undefined,
+            request => undefined
         },
         fields(new(8))
     ).
@@ -126,10 +127,38 @@ body_too_large_test() ->
 trailers_accepted_test() ->
     %% HEADERS, DATA, then trailing HEADERS — trailers are accepted but
     %% not surfaced (header_block keeps the request headers).
-    Buf = <<(hf(~"req"))/binary, (df(~"body"))/binary, (hf(<<0, "trailer">>))/binary>>,
+    Trailers = hf(roadrunner_qpack:encode([{~"x-checksum", ~"abc"}])),
+    Buf = <<(hf(~"req"))/binary, (df(~"body"))/binary, Trailers/binary>>,
     {ok, Stream} = decode(Buf, 1000),
     ?assertEqual(expecting_done, maps:get(frame_state, fields(Stream))),
     ?assertEqual(~"req", maps:get(header_block, fields(Stream))).
+
+pseudo_header_in_trailers_is_malformed_test() ->
+    %% RFC 9114 §4.3: trailers carry no pseudo-header, whether they use the
+    %% dynamic table (and are then owed an acknowledgment) or not.
+    Request = <<(hf(<<0, 0, 16#D1>>))/binary, (df(~"body"))/binary>>,
+    Static = hf(roadrunner_qpack:encode([{~"x-checksum", ~"abc"}, {~":path", ~"/admin"}])),
+    ?assertEqual({malformed_trailers, 0}, decode(<<Request/binary, Static/binary>>, 1000)),
+    ?assertEqual(
+        {malformed_trailers, 1},
+        roadrunner_conn_loop_http3:decode_request_frames(
+            <<Request/binary, (hf(<<2, 0, 16#80>>))/binary>>,
+            new(1000),
+            ?HANDLER,
+            16384,
+            qpack_table([{~":path", ~"/admin"}])
+        )
+    ).
+
+trailers_are_held_to_the_header_limits_test() ->
+    %% Decoding them is bounded as the request's own field section is, and
+    %% one that does not decode is H3_QPACK_DECOMPRESSION_FAILED.
+    Request = <<(hf(~"req"))/binary, (df(~"body"))/binary>>,
+    Large = hf(<<0, 0, (binary:copy(<<16#D1>>, 100))/binary>>),
+    ?assertEqual(headers_too_large, decode(<<Request/binary, Large/binary>>, 1000, 50)),
+    ?assertMatch(
+        {conn_error, 16#0200, _}, decode(<<Request/binary, (hf(<<0, "trailer">>))/binary>>, 1000)
+    ).
 
 dynamic_trailers_acknowledged_test() ->
     %% Trailers that use the QPACK dynamic table (RFC 9204 §2.2.2.1) are
@@ -188,7 +217,8 @@ blocked_trailers_test() ->
 
 frame_after_trailers_test() ->
     %% A DATA frame after the trailing HEADERS → H3_FRAME_UNEXPECTED.
-    Buf = <<(hf(~"req"))/binary, (hf(<<0, "trailer">>))/binary, (df(~"x"))/binary>>,
+    Trailers = hf(roadrunner_qpack:encode([{~"x-checksum", ~"abc"}])),
+    Buf = <<(hf(~"req"))/binary, Trailers/binary, (df(~"x"))/binary>>,
     ?assertMatch({conn_error, 16#0105, _}, decode(Buf, 1000)).
 
 settings_on_request_stream_test() ->
@@ -361,6 +391,90 @@ raises_with_decoded_headers() ->
     ).
 
 %% =============================================================================
+%% The QUIC connection ends under the loop: its `max_clients` slot is freed
+%% =============================================================================
+
+%% A connection its first datagram closed can be gone before the loop asks
+%% for its peer.
+connection_gone_at_start_frees_the_slot_test() ->
+    ?assertEqual({0, normal}, loop_ended(fun() -> ok end)).
+
+%% The connection crashes: no `closed` event comes, only its exit.
+connection_crash_frees_the_slot_test() ->
+    ?assertEqual(
+        {0, {shutdown, crashed}},
+        loop_ended(fun() ->
+            _Loop = answer(peername, {ok, {{127, 0, 0, 1}, 4433}}),
+            exit(crashed)
+        end)
+    ).
+
+%% The connection closes and is gone while the loop has work of its own for
+%% it: opening the control stream, then the QPACK decoder stream.
+connection_gone_mid_call_frees_the_slot_test() ->
+    Peer = {ok, {{127, 0, 0, 1}, 4433}},
+    ?assertEqual(
+        {0, normal},
+        loop_ended(fun() ->
+            Loop = answer(peername, Peer),
+            Loop ! {quic, self(), {connected, #{}}},
+            Loop ! {quic, self(), {closed, {peer, 0}}}
+        end)
+    ),
+    %% Encoder stream: its type, a 4096-byte table, one literal insert.
+    Insert = <<2, 16#3F, 16#E1, 16#1F, 16#41, $x, 1, $y>>,
+    ?assertEqual(
+        {0, normal},
+        loop_ended(fun() ->
+            Loop = answer(peername, Peer),
+            Loop ! {quic, self(), {connected, #{}}},
+            Loop = answer(open_uni, {ok, 3}),
+            Loop = answer_send(ok),
+            Loop ! {quic, self(), {stream_data, 6, Insert, false}},
+            Loop ! {quic, self(), {closed, {peer, 0}}}
+        end)
+    ).
+
+%% With the QPACK decoder stream never opened, what the client sent before
+%% the end is read without it: here a field section that uses the table and a
+%% request reset.
+connection_gone_before_the_decoder_stream_frees_the_slot_test() ->
+    Insert = <<2, 16#3F, 16#E1, 16#1F, 16#41, $x, 1, $y>>,
+    ?assertEqual(
+        {0, normal},
+        loop_ended(fun() ->
+            Loop = answer(peername, {ok, {{127, 0, 0, 1}, 4433}}),
+            Loop ! {quic, self(), {connected, #{}}},
+            Loop = answer(open_uni, {ok, 3}),
+            Loop = answer_send(ok),
+            Loop ! {quic, self(), {stream_data, 6, Insert, false}},
+            Loop ! {quic, self(), {stream_data, 0, hf(<<2, 0, 16#80>>), true}},
+            Loop ! {quic, self(), {stream_data, 4, <<1>>, false}},
+            Loop ! {quic, self(), {stream_reset, 4, 16#10C}},
+            Loop ! {quic, self(), {closed, {peer, 0}}}
+        end)
+    ).
+
+%% With the control stream never opened there is none for the GOAWAY of a
+%% listener that stopped, whose rate-limit store is gone.
+connection_gone_before_the_control_stream_frees_the_slot_test() ->
+    Table = ets:new(?MODULE, [public]),
+    true = ets:delete(Table),
+    RateLimit = #{rate => 1, period => 1, burst => 1, table => Table},
+    ?assertEqual(
+        {0, normal},
+        loop_ended(
+            #{rate_limit => RateLimit, rate_limited_counter => atomics:new(1, [])},
+            fun() ->
+                Loop = answer(peername, {ok, {{127, 0, 0, 1}, 4433}}),
+                Loop ! {quic, self(), {connected, #{}}},
+                Loop ! {quic, self(), {stream_data, 0, hf(req_block(~"/")), true}},
+                Loop ! {quic, self(), {closed, {peer, 0}}}
+            end
+        )
+    ).
+
+%% =============================================================================
 %% `tls_handshake_timeout`
 %% =============================================================================
 
@@ -369,7 +483,7 @@ raises_with_decoded_headers() ->
 handshake_timeout_closes_the_connection_test() ->
     ?assertEqual(
         {0, normal},
-        loop_ended(1, fun() ->
+        loop_ended(#{tls_handshake_timeout => 1}, fun() ->
             _ = answer(peername, {ok, {{127, 0, 0, 1}, 4433}}),
             _ = answer({close, 16#0100, ~"handshake timeout"}, ok)
         end)
@@ -379,7 +493,7 @@ handshake_timeout_closes_the_connection_test() ->
 handshake_timeout_spares_an_established_connection_test() ->
     ?assertEqual(
         {0, normal},
-        loop_ended(60000, fun() ->
+        loop_ended(#{}, fun() ->
             Loop = answer(peername, {ok, {{127, 0, 0, 1}, 4433}}),
             Loop ! {quic, self(), {connected, #{}}},
             Loop = answer(open_uni, {ok, 3}),
@@ -395,19 +509,30 @@ handshake_timeout_spares_an_established_connection_test() ->
     ).
 
 %% Run the loop over a fake QUIC connection running `Script`, holding one
-%% `max_clients` slot; the slots left and the loop's exit reason.
-loop_ended(HandshakeTimeout, Script) ->
+%% `max_clients` slot; the slots left and the loop's exit reason. `Extra`
+%% sets options over the defaults.
+loop_ended(Script) ->
+    loop_ended(#{}, Script).
+
+loop_ended(Extra, Script) ->
     Counter = counters:new(1, []),
-    ProtoOpts = roadrunner_test_proto_opts:new(#{
+    Defaults = #{
         dispatch => {handler, some_mod, fun some_mod:handle/1, undefined},
         listener_name => ?MODULE,
         client_counter => Counter,
         max_clients => 1,
-        tls_handshake_timeout => HandshakeTimeout
-    }),
-    Conn = spawn(Script),
+        tls_handshake_timeout => 60000
+    },
+    ProtoOpts = roadrunner_test_proto_opts:new(maps:merge(Defaults, Extra)),
+    Conn = spawn(fun() ->
+        receive
+            go -> Script()
+        end
+    end),
     {ok, Loop} = roadrunner_conn_loop_http3:start(Conn, ProtoOpts),
     Mon = monitor(process, Loop),
+    ?assertEqual(1, counters:get(Counter, 1)),
+    Conn ! go,
     receive
         {'DOWN', Mon, process, Loop, Reason} -> {counters:get(Counter, 1), Reason}
     end.
@@ -419,9 +544,65 @@ answer(Request, Result) ->
 
 answer_send(Result) ->
     receive
-        {quic_send, From, Ref, _StreamId, _IoData, _Fin} -> reply(From, Ref, Result)
+        {quic_call, From, Ref, {queue_data, _StreamId, _IoData}} -> reply(From, Ref, Result)
     end.
 
 reply(From, Ref, Result) ->
     From ! {quic_reply, Ref, Result},
     From.
+
+%% The loop reports each chunk of a client's stream consumed once it has
+%% dealt with it, one that carries nothing left out. The client earns its
+%% credit there (the QUIC connection holds it back until then).
+uni_stream_chunks_are_reported_consumed_test() ->
+    %% The encoder stream's type and capacity, half an instruction, nothing.
+    Chunks = [{2, <<2, 16#3F, 16#E1, 16#1F>>}, {2, <<16#41, $x>>}, {2, <<>>}],
+    ?assertEqual([{2, 4}, {2, 2}], consumed(#{}, [{Sid, C, false} || {Sid, C} <- Chunks])).
+
+%% So it does a request stream's, one it refused included, but for the chunk
+%% that ends it. In manual mode the handler's reads give the credit back.
+request_stream_chunks_are_reported_consumed_test() ->
+    Head = hf(req_block(~"/")),
+    Refused = hf(<<0, 0, 16#D1>>),
+    Chunks = [
+        {0, Head, false}, {0, <<0, 1>>, false}, {0, <<"x", 0, 0>>, false}, {0, <<33, 0>>, true}
+    ],
+    Late = [{4, Refused, false}, {4, ~"late", false}],
+    ?assertEqual(
+        [{0, byte_size(Head)}, {0, 2}, {0, 3}, {4, byte_size(Refused)}, {4, 4}],
+        consumed(#{}, Chunks ++ Late)
+    ),
+    ?assertEqual([], consumed(#{body_buffering => manual}, Late)).
+
+%% What the loop reports consumed of `Chunks`, handed to it one by one.
+consumed(Extra, Chunks) ->
+    Test = self(),
+    Conn = spawn(fun() ->
+        Loop = answer(peername, {ok, {{127, 0, 0, 1}, 4433}}),
+        [Loop ! {quic, self(), {stream_data, Sid, C, Fin}} || {Sid, C, Fin} <- Chunks],
+        Loop ! {quic, self(), {closed, {peer, 0}}},
+        Test ! {consumed, consumed_until_down(monitor(process, Loop))}
+    end),
+    Defaults = #{
+        dispatch => {handler, some_mod, fun some_mod:handle/1, undefined},
+        listener_name => ?MODULE,
+        client_counter => counters:new(1, []),
+        max_clients => 1
+    },
+    {ok, _Loop} = roadrunner_conn_loop_http3:start(
+        Conn, roadrunner_test_proto_opts:new(maps:merge(Defaults, Extra))
+    ),
+    receive
+        {consumed, Reports} -> Reports
+    end.
+
+consumed_until_down(Mon) ->
+    receive
+        {quic_consumed, StreamId, Bytes} ->
+            [{StreamId, Bytes} | consumed_until_down(Mon)];
+        {quic_call, From, Ref, _Request} ->
+            From = reply(From, Ref, ok),
+            consumed_until_down(Mon);
+        {'DOWN', Mon, process, _Loop, _Reason} ->
+            []
+    end.

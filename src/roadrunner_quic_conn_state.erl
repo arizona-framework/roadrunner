@@ -143,6 +143,10 @@
 -type validated() :: boolean() | {retry, ODCID :: binary()}.
 
 %% RFC 9000 §17.2: the server uses a fixed-length SCID so short headers demux.
+%% The most bytes the owner's own writes (`queue_data`) may leave unsent on
+%% one stream: far over the QPACK instructions, interim answers and GOAWAY of
+%% a connection whose peer grants credit at all.
+-define(MAX_QUEUED_UNSENT, 65536).
 -define(SCID_LEN, 8).
 %% The most connection ids the server keeps active per connection, however
 %% many the client accepts (RFC 9000 §5.1.1 lets an endpoint limit them):
@@ -278,13 +282,15 @@
     %% (initial_max_streams_uni, RFC 9000 §4.6), checked like
     %% `#state.max_streams_bidi`. Never raised.
     max_streams_uni :: non_neg_integer(),
-    %% When a request stream's receive credit is granted back: as its data
-    %% arrives in order (`on_receipt`), or as the owner consumes it
-    %% (`on_read`, `handle_consumed/4`), so a request body is held to one
-    %% window past what the owner reports consumed. Connection-level credit
-    %% is always granted as data arrives in order, so one slow reader never
-    %% stalls the connection's other streams. Data past a gap earns none at
-    %% either level until the gap is filled.
+    %% What the owner reports consumed (`handle_consumed/4`) of a request
+    %% stream: each chunk as it takes it in (`on_receipt`), or what a reader
+    %% behind it has read (`on_read`). Either way the stream's credit comes
+    %% back only then, so the client is held to one window past it. The
+    %% connection's comes back then too, but for `on_read`, where it does as
+    %% data arrives in order, so one slow reader never stalls the
+    %% connection's other streams (`conn_delivered/6`). Data past a gap earns
+    %% none at either level until the gap is filled. Whatever this is, a
+    %% client's unidirectional stream earns credit as its owner takes it in.
     stream_credit = on_receipt :: on_receipt | on_read
 }).
 
@@ -559,6 +565,7 @@
 
 %% Async owner notifications (conn -> owner). `stream_data` carries the
 %% FIN-only end-of-stream as `{stream_data, Sid, <<>>, true}`.
+%% `stream_released` is the last one about a stream its owner released.
 %% `peer_changed` names the address the connection moved to (RFC 9000 §9).
 %% `closed` is the terminal event: `{peer, ErrorCode}` is a peer
 %% CONNECTION_CLOSE, `{peer, stateless_reset}` a client's stateless reset
@@ -572,6 +579,7 @@
     | {stream_data, non_neg_integer(), binary(), boolean()}
     | {stream_reset, non_neg_integer(), non_neg_integer()}
     | {stop_sending, non_neg_integer(), non_neg_integer()}
+    | {stream_released, non_neg_integer()}
     | {peer_changed, address()}
     | {closed, {peer, non_neg_integer() | stateless_reset} | {local, atom()} | drained}.
 
@@ -588,8 +596,8 @@ certificate chain (leaf first) and private key, the ALPN protocol, the base
 transport parameters (each connection adds its connection ids and reset
 token), the key the stateless reset tokens of its connection ids derive from,
 the key its NEW_TOKEN tokens are sealed under, and when a request stream's
-receive credit is granted back: as its data arrives in order (`on_receipt`), or as its
-owner consumes it (`on_read`, `roadrunner_quic:consumed/3`).
+receive credit is granted back (`roadrunner_quic:consumed/3`): as its owner
+takes each chunk in (`on_receipt`), or as the body is read (`on_read`).
 """.
 -spec settings(
     [binary()],
@@ -1118,6 +1126,7 @@ with async `{emit, _, _}` effects, so it never blocks on the owner.
         | tls_info
         | {set_owner, pid()}
         | open_uni
+        | {queue_data, non_neg_integer(), iodata()}
         | {reset_stream, non_neg_integer(), non_neg_integer()}
         | {release_stream, non_neg_integer()}
         | {stop_sending, non_neg_integer(), non_neg_integer()}
@@ -1147,6 +1156,22 @@ handle_call(From, Ref, open_uni, Now, #state{next_uni = Id, peer_max_streams_uni
             {State2, SendEffects} = send_pass(Now, State1),
             {State2, [{reply, From, Ref, {error, stream_limit}} | SendEffects]}
     end;
+handle_call(From, Ref, {queue_data, _Sid, _IoData}, _Now, #state{phase = draining} = State) ->
+    %% As for `handle_send/7`: nothing but a CONNECTION_CLOSE goes out now.
+    {State, [{reply, From, Ref, ok}]};
+handle_call(From, Ref, {queue_data, Sid, IoData}, Now, #state{phase = Before} = State) ->
+    %% A write of the owner's: answered at once, whatever credit there is,
+    %% as the owner is the one that has to read what the peer sends next. So
+    %% nothing slows down a peer that has us answer and grants no credit for
+    %% the answers: past what any other leaves unsent, it is closed.
+    {State1, SendEffects} =
+        case unsent(Sid, State) > ?MAX_QUEUED_UNSENT of
+            true ->
+                finish_datagram(Now, Before, connection_fatal(application, internal_error, State));
+            false ->
+                send_pass(Now, enqueue_send(Sid, IoData, false, State))
+        end,
+    {State1, [{reply, From, Ref, ok} | SendEffects]};
 handle_call(From, Ref, {reset_stream, Sid, ErrorCode}, Now, State) ->
     {State1, SendEffects} = do_reset_stream(Sid, ErrorCode, Now, State),
     {State1, [{reply, From, Ref, ok} | SendEffects]};
@@ -1162,14 +1187,17 @@ handle_call(
             #{} ->
                 State
         end,
+    %% The last event of the stream, behind every other one it had, so its
+    %% owner knows when it has read them all.
+    Released = [{emit, From, {stream_released, Sid}}, {reply, From, Ref, ok}],
     case State1 of
         #state{max_streams_bidi = Max} ->
-            {State1, [{reply, From, Ref, ok}]};
+            {State1, Released};
         #state{} ->
             %% Pruned now, the request stream gave its credit back and the
             %% bidi limit rose: send the MAX_STREAMS.
             {State2, SendEffects} = send_pass(Now, State1),
-            {State2, [{reply, From, Ref, ok} | SendEffects]}
+            {State2, Released ++ SendEffects}
     end;
 handle_call(From, Ref, {stop_sending, Sid, ErrorCode}, Now, State) ->
     {State1, SendEffects} = do_stop_sending(Sid, ErrorCode, Now, State),
@@ -1212,20 +1240,48 @@ handle_call(From, Ref, {shutdown, _ErrorCode}, _Now, State) ->
     {State, [{reply, From, Ref, ok}]}.
 
 -doc """
-The owner consumed `Bytes` of a request stream whose credit it holds
-(`stream_credit => on_read`): count them, and once enough of the stream's
-window is consumed grant the peer a fresh MAX_STREAM_DATA and flush it. A
-stream already gone (ended, pruned, reset) has no credit left to grant.
+The owner consumed `Bytes` of a client's stream: count them, and once enough
+of the stream's window is consumed grant the peer a fresh MAX_STREAM_DATA and
+flush it. A stream already gone (ended, pruned, reset) has no credit left to
+grant. They count for the connection's window too, the stream gone or not,
+and may earn a MAX_DATA, except those of a request stream under
+`stream_credit => on_read`, which counted as they arrived.
 """.
 -spec handle_consumed(non_neg_integer(), non_neg_integer(), integer(), t()) -> {t(), [effect()]}.
-handle_consumed(Sid, Bytes, Now, #state{streams = Streams} = State) ->
+handle_consumed(_Sid, _Bytes, _Now, #state{phase = Phase} = State) when Phase =/= connected ->
+    %% The connection is closing: it grants nothing more, and sends nothing.
+    {State, []};
+handle_consumed(Sid, Bytes, Now, State) ->
+    #space{pending = Pending} = space(application, State),
+    State1 = stream_consumed(Sid, Bytes, conn_consumed(Sid, Bytes, State)),
+    case space(application, State1) of
+        #space{pending = Pending} ->
+            %% Most reports earn no credit yet, and leave nothing to send.
+            {State1, []};
+        #space{} ->
+            send_pass(Now, State1)
+    end.
+
+-spec conn_consumed(non_neg_integer(), non_neg_integer(), t()) -> t().
+conn_consumed(Sid, _Bytes, #state{cfg = #quic_cfg{stream_credit = on_read}} = State) when
+    Sid rem 4 =:= 0
+->
+    State;
+conn_consumed(_Sid, Bytes, #state{conn_flow = ConnFlow} = State) ->
+    {ConnFlow1, State1} = grant_conn_credit(
+        roadrunner_quic_flow:on_data_consumed(Bytes, ConnFlow), State
+    ),
+    State1#state{conn_flow = ConnFlow1}.
+
+-spec stream_consumed(non_neg_integer(), non_neg_integer(), t()) -> t().
+stream_consumed(Sid, Bytes, #state{streams = Streams} = State) ->
     case Streams of
         #{Sid := {Stream, Flow}} ->
             Consumed = roadrunner_quic_flow:on_data_consumed(Bytes, Flow),
             {Flow1, State1} = grant_stream_credit(Sid, Consumed, State),
-            send_pass(Now, put_stream(Sid, Stream, Flow1, State1));
+            put_stream(Sid, Stream, Flow1, State1);
         #{} ->
-            {State, []}
+            State
     end.
 
 %% The owner closes the connection (RFC 9000 §10.2.2): send one application
@@ -1307,11 +1363,19 @@ reset_send_side(Sid, ErrorCode, Stream, Flow, State) ->
 
 %% Ask the peer to stop sending on a stream with a STOP_SENDING (RFC 9000
 %% §19.5): queue the frame at the application level and flush it. The h3 layer
-%% uses this to decline a request body it will not read.
+%% uses this to decline a request body it will not read. Nothing goes out for
+%% a side already asked, or already over, a stream both sides finished with
+%% included (`roadrunner_quic_stream:ask_stop/1`).
 -spec do_stop_sending(non_neg_integer(), non_neg_integer(), integer(), t()) -> {t(), [effect()]}.
-do_stop_sending(Sid, ErrorCode, Now, State) ->
-    State1 = queue_frame(application, {stop_sending, Sid, ErrorCode}, State),
-    send_pass(Now, State1).
+do_stop_sending(Sid, ErrorCode, Now, #state{streams = Streams} = State) ->
+    maybe
+        #{Sid := {Stream, Flow}} ?= Streams,
+        {send, Stream1} ?= roadrunner_quic_stream:ask_stop(Stream),
+        State1 = put_stream(Sid, Stream1, Flow, State),
+        send_pass(Now, queue_frame(application, {stop_sending, Sid, ErrorCode}, State1))
+    else
+        _ -> {State, []}
+    end.
 
 %% Install the owner. When the handshake already completed before the owner
 %% was set (the deferred path), emit the once-only `{connected, Alpn}` now;
@@ -1363,19 +1427,16 @@ handle_send_final(_Sid, _IoData, _Now, #state{phase = draining} = State) ->
 handle_send_final(Sid, IoData, Now, State) ->
     send_pass(Now, enqueue_send(Sid, IoData, true, State)).
 
-%% Decide a send's reply: park (withhold) it iff this is a client-initiated
-%% bidi request stream (`Sid rem 4 =:= 0`, where response workers write) that
-%% is still present, not abandoned, and did not fully drain this pass —
-%% mirroring `release_result/2`. An abandoned stream (peer reset / STOP_SENDING)
+%% Decide a send's reply: park (withhold) it iff the stream is still present,
+%% not abandoned, and did not fully drain this pass — mirroring
+%% `release_result/2`. An abandoned stream (peer reset / STOP_SENDING)
 %% replies `{error, closed}` at once so the worker does not park on a dead
-%% stream. A fully-drained or pruned send, or a server-uni control send
-%% (`Sid rem 4 =/= 0`, which the conn-loop owner makes synchronously and must
-%% never block), replies `ok`.
+%% stream. A fully-drained or pruned send replies `ok`. Only response workers
+%% send this way: the owner must never wait, so its writes are `queue_data`
+%% calls (`handle_call/5`).
 -spec park_send(non_neg_integer(), pid(), reference(), t()) ->
     {parked, t()} | {reply, ok | {error, closed}}.
-park_send(Sid, From, Ref, #state{streams = Streams, parked = Parked} = State) when
-    Sid rem 4 =:= 0
-->
+park_send(Sid, From, Ref, #state{streams = Streams, parked = Parked} = State) ->
     case Streams of
         #{Sid := {Stream, _Flow}} ->
             case roadrunner_quic_stream:send_abandoned(Stream) of
@@ -1389,9 +1450,7 @@ park_send(Sid, From, Ref, #state{streams = Streams, parked = Parked} = State) wh
             end;
         #{} ->
             {reply, ok}
-    end;
-park_send(_Sid, _From, _Ref, _State) ->
-    {reply, ok}.
+    end.
 
 %% Append outbound bytes to a stream's send buffer (creating the stream on
 %% first reference) and flag the FIN when this is the final write. A write
@@ -1399,6 +1458,13 @@ park_send(_Sid, _From, _Ref, _State) ->
 %% may go on it (RFC 9000 §3.1), and keeping the bytes would only hold
 %% memory until the stream is pruned. So is one to a client request stream
 %% already pruned, which must not be opened again from offset 0 (§4.5).
+-spec unsent(non_neg_integer(), t()) -> non_neg_integer().
+unsent(Sid, #state{streams = Streams}) ->
+    case Streams of
+        #{Sid := {Stream, _Flow}} -> roadrunner_quic_stream:unsent(Stream);
+        #{} -> 0
+    end.
+
 -spec enqueue_send(non_neg_integer(), iodata(), boolean(), t()) -> t().
 enqueue_send(Sid, IoData, Fin, #state{streams = Streams} = State) ->
     case Streams of
@@ -1517,6 +1583,13 @@ process_outcome(_Now, {held, _Packet}, State) ->
     %% client MUST NOT migrate (RFC 9000 §9), so one from elsewhere neither
     %% moves the connection nor is answered there. The client resends its
     %% frames once our acknowledgments show the packet lost.
+    State;
+process_outcome(_Now, {frame_error, Level, _Reason}, #state{spaces = Spaces} = State) when
+    not is_map_key(Level, Spaces)
+->
+    %% A packet for a space discarded by an earlier packet of this datagram,
+    %% opened with the keys the datagram began with: ignored like any other
+    %% late packet for it (RFC 9001 §4.9), whatever it holds.
     State;
 process_outcome(_Now, {frame_error, Level, protocol_violation}, State) ->
     %% A protocol violation the recv pipeline flagged after the packet
@@ -1808,6 +1881,19 @@ process_frame(
     %% §19.19); one decoded from an Initial/Handshake packet is a protocol
     %% violation.
     connection_fatal(Level, protocol_violation, State);
+process_frame(_Now, Level, {crypto, _, _}, #state{spaces = Spaces} = State) when
+    not is_map_key(Level, Spaces)
+->
+    %% The Finished ahead of this frame in its packet confirmed the handshake
+    %% and discarded the Handshake space (RFC 9001 §4.9.2): what is left for
+    %% the space has nothing to act on.
+    State;
+process_frame(_Now, Level, {ack, _, _, _, _, _}, #state{spaces = Spaces} = State) when
+    not is_map_key(Level, Spaces)
+->
+    %% As for the CRYPTO data above. A client may acknowledge the server's
+    %% flight in the packet of its Finished.
+    State;
 process_frame(_Now, Level, {crypto, Offset, Data}, State) ->
     process_crypto(Level, Offset, Data, State);
 process_frame(Now, Level, {ack, _, _, _, _, _} = Ack, State) ->
@@ -1822,14 +1908,21 @@ process_frame(_Now, application, {max_data, Max}, #state{conn_flow = ConnFlow} =
     %% pass at the end of the datagram serves any stream this unblocks.
     State#state{conn_flow = roadrunner_quic_flow:on_max_data_received(Max, ConnFlow)};
 process_frame(_Now, application, {max_stream_data, Sid, Max}, State) ->
-    case is_sendable_stream(Sid, State) of
-        true -> on_max_stream_data(Sid, Max, State);
-        false -> connection_fatal(application, stream_state_error, State)
+    case sending_stream(Sid, State) of
+        {ok, Stream, Flow, State1} ->
+            %% Raise the stream's send limit (RFC 9000 §4.1).
+            Flow1 = roadrunner_quic_flow:on_max_data_received(Max, Flow),
+            put_stream(Sid, Stream, Flow1, State1);
+        closed ->
+            State;
+        {error, Reason} ->
+            connection_fatal(application, Reason, State)
     end;
 process_frame(_Now, application, {stop_sending, Sid, ErrorCode}, State) ->
-    case is_sendable_stream(Sid, State) of
-        true -> process_stop_sending(Sid, ErrorCode, State);
-        false -> connection_fatal(application, stream_state_error, State)
+    case sending_stream(Sid, State) of
+        {ok, Stream, Flow, State1} -> process_stop_sending(Sid, ErrorCode, Stream, Flow, State1);
+        closed -> State;
+        {error, Reason} -> connection_fatal(application, Reason, State)
     end;
 process_frame(
     _Now, application, {max_streams, uni, Max}, #state{peer_max_streams_uni = Current} = State
@@ -1868,31 +1961,34 @@ process_frame(_Now, Level, _Frame, State) ->
     %% handled above; any other frame there is a PROTOCOL_VIOLATION.
     connection_fatal(Level, protocol_violation, State).
 
-%% Whether a stream id names a stream the server sends on, the only kind a
-%% MAX_STREAM_DATA or STOP_SENDING can address (RFC 9000 §19.10, §19.5): a
-%% client-initiated bidirectional stream, or a server-initiated
-%% unidirectional one already opened. The others are receive-only (client
-%% unidirectional) or were never created (the server opens no
-%% bidirectional streams), and a frame naming one is a STREAM_STATE_ERROR.
--spec is_sendable_stream(non_neg_integer(), t()) -> boolean().
-is_sendable_stream(Sid, _State) when Sid band 3 =:= 0 ->
-    true;
-is_sendable_stream(Sid, #state{next_uni = NextUni}) when Sid band 3 =:= 3 ->
-    Sid < NextUni;
-is_sendable_stream(_Sid, _State) ->
-    false.
-
-%% Raise a stream's send limit from a received MAX_STREAM_DATA (RFC 9000 §4.1).
-%% Only a tracked stream can have unsent data to unblock; a grant for an unknown
-%% id is ignored.
--spec on_max_stream_data(non_neg_integer(), non_neg_integer(), t()) -> t().
-on_max_stream_data(Sid, Max, #state{streams = Streams} = State) ->
+%% The stream a MAX_STREAM_DATA or STOP_SENDING names, which has to be one the
+%% server sends on (RFC 9000 §19.10, §19.5): a client-initiated bidirectional
+%% stream, or a server-initiated unidirectional one already opened. The
+%% others are receive-only (client unidirectional) or were never created (the
+%% server opens no bidirectional streams), and a frame naming one is a
+%% STREAM_STATE_ERROR. A client's stream may hear of either ahead of its first
+%% STREAM frame, when packets are reordered: the frame then opens it (§3.2),
+%% as the client does not repeat a credit it saw acknowledged and the response
+%% would wait on it for good. It counts against the stream limit as any other
+%% (§4.6). `closed` is a stream finished and pruned, or one of the server's
+%% it has not written to yet, which the client cannot know of.
+-spec sending_stream(non_neg_integer(), t()) ->
+    {ok, roadrunner_quic_stream:t(), roadrunner_quic_flow:t(), t()}
+    | closed
+    | {error, stream_limit_error | stream_state_error}.
+sending_stream(Sid, #state{max_streams_bidi = Max}) when Sid rem 4 =:= 0, Sid div 4 >= Max ->
+    {error, stream_limit_error};
+sending_stream(Sid, State) when Sid rem 4 =:= 0 ->
+    ensure_stream(Sid, State);
+sending_stream(Sid, #state{next_uni = NextUni, streams = Streams} = State) when
+    Sid rem 4 =:= 3, Sid < NextUni
+->
     case Streams of
-        #{Sid := {Stream, Flow}} ->
-            put_stream(Sid, Stream, roadrunner_quic_flow:on_max_data_received(Max, Flow), State);
-        #{} ->
-            State
-    end.
+        #{Sid := {Stream, Flow}} -> {ok, Stream, Flow, State};
+        #{} -> closed
+    end;
+sending_stream(_Sid, _State) ->
+    {error, stream_state_error}.
 
 %% =============================================================================
 %% Connection ids (RFC 9000 §5.1)
@@ -2931,7 +3027,8 @@ apply_cc_signal(
 %% the peer is a later slice). Emits {stream_opened, Sid} on a peer stream's
 %% first frame and {stream_data, Sid,
 %% Bin, Fin} (including the FIN-only {<<>>, true}). The bytes this delivers in
-%% order earn the peer fresh credit (MAX_DATA / MAX_STREAM_DATA).
+%% order earn the peer fresh credit (MAX_DATA / MAX_STREAM_DATA) once the
+%% owner consumes them (`handle_consumed/4`).
 -spec process_stream(non_neg_integer(), non_neg_integer(), binary(), boolean(), t()) -> t().
 process_stream(Sid, _Offset, _Data, _Fin, State) when Sid rem 4 =:= 1; Sid rem 4 =:= 3 ->
     connection_fatal(application, stream_state_error, State);
@@ -2963,19 +3060,45 @@ process_stream(Sid, Offset, Data, Fin, State) ->
                     roadrunner_quic_stream:receive_data(Offset, Data, Fin, Stream0),
                 {ok, State2} ?= count_gaps(Sid, Stream0, Stream1, State1),
                 {ConnFlow2, State3} = grant_conn_credit(
-                    roadrunner_quic_flow:on_data_delivered(byte_size(Deliverable), ConnFlow1),
+                    conn_delivered(
+                        Sid, byte_size(Deliverable), FinReached, Stream1, State2, ConnFlow1
+                    ),
                     State2
                 ),
-                {StreamFlow2, State4} = grant_stream_credit(
-                    Sid,
-                    roadrunner_quic_flow:on_data_delivered(byte_size(Deliverable), StreamFlow1),
-                    State3
-                ),
-                State5 = put_stream(Sid, Stream1, StreamFlow2, State4#state{conn_flow = ConnFlow2}),
-                deliver_stream(Sid, Deliverable, FinReached, Stream1, State5)
+                State4 = put_stream(Sid, Stream1, StreamFlow1, State3#state{conn_flow = ConnFlow2}),
+                deliver_stream(Sid, Deliverable, FinReached, Stream1, State4)
             else
                 {error, Reason} -> connection_fatal(application, Reason, State)
             end
+    end.
+
+%% The connection's credit for bytes delivered in order. It waits for the
+%% owner to consume them (`handle_consumed/4`), as a chunk of a few bytes can
+%% be more work than the packet around it: an owner that falls behind has to
+%% slow the client down rather than let its mailbox grow. The owner never
+%% waits on anything of the client's to consume these, so they cannot hold the
+%% window for good. Three kinds count at once. The bytes of a stream the owner
+%% released are dropped here. Those of a request stream under `on_read` wait
+%% for a reader that may be slow, which must not stall the other streams. And
+%% the chunk that ends a request stream is the stream's last, of at most one
+%% per stream open, so the owner reports none for it: a request that comes
+%% whole costs no more than its own event.
+-spec conn_delivered(
+    non_neg_integer(),
+    non_neg_integer(),
+    boolean(),
+    roadrunner_quic_stream:t(),
+    t(),
+    roadrunner_quic_flow:t()
+) ->
+    roadrunner_quic_flow:t().
+conn_delivered(Sid, _Size, _FinReached, _Stream, _State, ConnFlow) when Sid rem 4 =:= 2 ->
+    ConnFlow;
+conn_delivered(_Sid, Size, FinReached, Stream, State, ConnFlow) ->
+    #state{cfg = #quic_cfg{stream_credit = Credit}} = State,
+    case FinReached orelse Credit =:= on_read orelse roadrunner_quic_stream:released(Stream) of
+        true -> roadrunner_quic_flow:on_data_consumed(Size, ConnFlow);
+        false -> ConnFlow
     end.
 
 %% Count the gaps a frame opened or filled. Each one held is work for every
@@ -3064,10 +3187,15 @@ process_reset_stream(Sid, ErrorCode, FinalSize, State) ->
                 {ok, State2} = count_gaps(Sid, Stream0, Stream1, State1),
                 Undelivered = FinalSize - roadrunner_quic_stream:recv_offset(Stream0),
                 {ConnFlow2, State3} = grant_conn_credit(
-                    roadrunner_quic_flow:on_data_delivered(Undelivered, ConnFlow1), State2
+                    roadrunner_quic_flow:on_data_consumed(Undelivered, ConnFlow1), State2
                 ),
                 State4 = put_stream(Sid, Stream1, Flow1, State3#state{conn_flow = ConnFlow2}),
-                emit({stream_reset, Sid, ErrorCode}, State4)
+                case roadrunner_quic_stream:was_reset(Stream0) of
+                    %% A repeated RESET_STREAM, checked against the first one's
+                    %% final size like it: the owner knows already.
+                    true -> State4;
+                    false -> emit_unreleased({stream_reset, Sid, ErrorCode}, Stream1, State4)
+                end
             else
                 {error, Reason} -> connection_fatal(application, Reason, State)
             end
@@ -3082,19 +3210,21 @@ process_reset_stream(Sid, ErrorCode, FinalSize, State) ->
 %% whose FIN is already out is left to finish (§3.5 lets it). Either way it
 %% is surfaced to the owner, as `{stop_sending, _, _}`, so a response
 %% worker stops rather than buffering more onto a stopped stream; unlike a
-%% RESET_STREAM the request side may still be sending. A frame for a stream
-%% we hold no send state for is ignored, like a late RESET_STREAM.
--spec process_stop_sending(non_neg_integer(), non_neg_integer(), t()) -> t().
-process_stop_sending(Sid, ErrorCode, #state{streams = Streams} = State) ->
-    case Streams of
-        #{Sid := {Stream, Flow}} ->
+%% RESET_STREAM the request side may still be sending. A repeated one is no
+%% news to the owner.
+-spec process_stop_sending(
+    non_neg_integer(), non_neg_integer(), roadrunner_quic_stream:t(), roadrunner_quic_flow:t(), t()
+) -> t().
+process_stop_sending(Sid, ErrorCode, Stream0, Flow, State) ->
+    case roadrunner_quic_stream:peer_stopped(Stream0) of
+        {first, Stream} ->
             State1 =
                 case roadrunner_quic_stream:send_ended(Stream) of
-                    true -> State;
+                    true -> put_stream(Sid, Stream, Flow, State);
                     false -> reset_send_side(Sid, ErrorCode, Stream, Flow, State)
                 end,
-            emit({stop_sending, Sid, ErrorCode}, State1);
-        #{} ->
+            emit_unreleased({stop_sending, Sid, ErrorCode}, Stream, State1);
+        repeated ->
             State
     end.
 
@@ -3124,10 +3254,12 @@ connection_fatal(Level, Reason, State) ->
 
 %% The level to send a CONNECTION_CLOSE at: the triggering packet's, except
 %% once the handshake is confirmed, when it MUST be 1-RTT (RFC 9000 §10.2.3);
-%% the Handshake keys are gone by then.
+%% the Handshake keys are gone by then. During the handshake the Initial keys
+%% go first (RFC 9001 §4.9.1), leaving the Handshake ones.
 -spec close_level(level(), t()) -> level().
 close_level(_Level, #state{phase = connected}) -> application;
-close_level(Level, _State) -> Level.
+close_level(Level, #state{spaces = Spaces}) when is_map_key(Level, Spaces) -> Level;
+close_level(_Level, _State) -> handshake.
 
 %% The terminal phase a close moves to (RFC 9000 §10.2): an established
 %% connection lingers in `draining` for 3x PTO so the peer's reordered 1-RTT
@@ -3272,24 +3404,13 @@ opened_before(Sid, #state{uni_opened = Opened}) ->
     {ok, roadrunner_quic_stream:t(), roadrunner_quic_flow:t(), t()}.
 open_stream(
     Sid,
-    #state{cfg = #quic_cfg{params = TP, stream_credit = Credit}, peer_params = PeerParams} =
-        State
+    #state{cfg = #quic_cfg{params = TP}, peer_params = PeerParams} = State
 ) ->
     Stream = roadrunner_quic_stream:new(),
     Flow = roadrunner_quic_flow:new(
         stream_recv_window(Sid, TP), peer_stream_send_window(Sid, PeerParams)
     ),
-    {ok, Stream, request_flow(Sid, Credit, Flow),
-        emit({stream_opened, Sid}, bump_opened(Sid, State))}.
-
-%% A client request stream (bidirectional) under `stream_credit => on_read`
-%% grants its credit as the owner consumes its data.
--spec request_flow(non_neg_integer(), on_receipt | on_read, roadrunner_quic_flow:t()) ->
-    roadrunner_quic_flow:t().
-request_flow(Sid, on_read, Flow) when Sid rem 4 =:= 0 ->
-    roadrunner_quic_flow:hold(Flow);
-request_flow(_Sid, _Credit, Flow) ->
-    Flow.
+    {ok, Stream, Flow, emit({stream_opened, Sid}, bump_opened(Sid, State))}.
 
 %% The send window for a stream the server writes to: the limit the client
 %% advertised for that stream type (RFC 9000 §18.2; absent -> 0). A
@@ -3430,8 +3551,7 @@ stream_closed(_Sid, State) ->
 
 %% Emit {stream_data, ...} when there are newly-contiguous bytes OR the FIN
 %% was reached (the FIN-only {<<>>, true} end-of-stream the h3 layer needs).
-%% A stream the owner released (`release_stream`) is one it is done with:
-%% its bytes are dropped and only its end is told, so what the peer still
+%% Those of a stream the owner released are dropped, so what the peer still
 %% sends on it can never be read as a fresh request, which would run a
 %% handler on a stream whose credit is about to come back.
 -spec deliver_stream(non_neg_integer(), binary(), boolean(), roadrunner_quic_stream:t(), t()) ->
@@ -3439,13 +3559,18 @@ stream_closed(_Sid, State) ->
 deliver_stream(Sid, Deliverable, FinReached, Stream, State) when
     Deliverable =/= <<>>; FinReached
 ->
-    case roadrunner_quic_stream:released(Stream) of
-        false -> emit({stream_data, Sid, Deliverable, FinReached}, State);
-        true when FinReached -> emit({stream_data, Sid, <<>>, true}, State);
-        true -> State
-    end;
+    emit_unreleased({stream_data, Sid, Deliverable, FinReached}, Stream, State);
 deliver_stream(_Sid, _Deliverable, _FinReached, _Stream, State) ->
     State.
+
+%% Tell the owner of something on a stream, unless it released the stream
+%% (`release_stream`): `stream_released` was then the last it hears of it.
+-spec emit_unreleased(event(), roadrunner_quic_stream:t(), t()) -> t().
+emit_unreleased(Event, Stream, State) ->
+    case roadrunner_quic_stream:released(Stream) of
+        true -> State;
+        false -> emit(Event, State)
+    end.
 
 %% =============================================================================
 %% Outbound send pass

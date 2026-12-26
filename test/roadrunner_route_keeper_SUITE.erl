@@ -47,6 +47,7 @@ watching a dead owner's workers before taking its registration.
     table_deleted_mid_admission/1,
     killed_worker_frees_its_slot/1,
     dead_waiter_leaves_the_queue/1,
+    waiters_gone_behind_another_leave_no_tokens/1,
     reset_stops_the_wait/1,
     reset_after_a_grant_frees_the_slot/1,
     reset_waiter_times_out/1,
@@ -121,6 +122,7 @@ all() ->
         table_deleted_mid_admission,
         killed_worker_frees_its_slot,
         dead_waiter_leaves_the_queue,
+        waiters_gone_behind_another_leave_no_tokens,
         reset_stops_the_wait,
         reset_after_a_grant_frees_the_slot,
         reset_waiter_times_out,
@@ -536,6 +538,31 @@ dead_waiter_leaves_the_queue(_Config) ->
     ok = stop_keeper(Keeper).
 
 %% --- a stream reset while waiting ---
+
+waiters_gone_behind_another_leave_no_tokens(_Config) ->
+    %% The slot stays taken, so no pop reaches the tokens of the requests
+    %% that leave behind the oldest one: they go all at once instead, and
+    %% those still waiting keep their order.
+    {Keeper, C} = route(1, {queue, 60000, 300}),
+    Holder = holder(C),
+    {ok, _} = result(Holder),
+    Oldest = parked(Keeper, C),
+    Leaving = [parked(Keeper, C) || _ <- lists:seq(1, 200)],
+    Newest = parked(Keeper, C),
+    lists:foreach(fun(Pid) -> exit(Pid, kill) end, Leaving),
+    ok = wait_queued(Keeper, C, 2),
+    ?assert(tokens(Keeper) < 100),
+    ok = release(Holder),
+    {ok, _} = result(Oldest),
+    ok = release(Oldest),
+    {ok, _} = result(Newest),
+    ?assertEqual(0, tokens(Keeper)),
+    ok = stop_keeper(Keeper).
+
+%% How many tokens the keeper's queue holds, the stale ones included.
+tokens(Keeper) ->
+    [Order] = [Field || Field <- tuple_to_list(sys:get_state(Keeper)), queue:is_queue(Field)],
+    queue:len(Order).
 
 reset_stops_the_wait(_Config) ->
     {Keeper, C} = route(1, {queue, 5000, 10}),

@@ -318,6 +318,52 @@ authority_and_equal_host_leave_one_host_test() ->
         [{~"host", ~"example.com"}, {~"accept", ~"*/*"}], maps:get(headers, Req)
     ).
 
+cookie_fields_are_joined_test() ->
+    % RFC 9113 §8.2.3: a client may split its cookies over several
+    % `cookie` fields; the request holds them as one, joined with "; ".
+    Fields = [
+        {~":method", ~"GET"},
+        {~":scheme", ~"https"},
+        {~":authority", ~"example.com"},
+        {~":path", ~"/"}
+    ],
+    Build = fun(Regular) ->
+        {ok, Req} = roadrunner_http2_request:from_headers(
+            Fields ++ Regular, <<>>, request_context()
+        ),
+        Req
+    end,
+    Split = Build([
+        {~"cookie", ~"a=1"}, {~"accept", ~"*/*"}, {~"cookie", ~"b=2"}, {~"cookie", ~"c=3; d=4"}
+    ]),
+    ?assertEqual(
+        [{~"host", ~"example.com"}, {~"cookie", ~"a=1; b=2; c=3; d=4"}, {~"accept", ~"*/*"}],
+        maps:get(headers, Split)
+    ),
+    ?assertEqual(
+        [{~"a", ~"1"}, {~"b", ~"2"}, {~"c", ~"3"}, {~"d", ~"4"}],
+        roadrunner_req:parse_cookies(Split)
+    ),
+    %% The joined field takes the place of the first, what came before it
+    %% kept where it was.
+    Later = Build([
+        {~"accept", ~"*/*"}, {~"cookie", ~"a=1"}, {~"x-id", ~"7"}, {~"cookie", ~"b=2"}
+    ]),
+    ?assertEqual(
+        [
+            {~"host", ~"example.com"},
+            {~"accept", ~"*/*"},
+            {~"cookie", ~"a=1; b=2"},
+            {~"x-id", ~"7"}
+        ],
+        maps:get(headers, Later)
+    ),
+    Whole = Build([{~"accept", ~"*/*"}, {~"cookie", ~"a=1; b=2"}]),
+    ?assertEqual(
+        [{~"host", ~"example.com"}, {~"accept", ~"*/*"}, {~"cookie", ~"a=1; b=2"}],
+        maps:get(headers, Whole)
+    ).
+
 %% --- helpers ---
 
 request_context() ->

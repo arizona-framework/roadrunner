@@ -64,8 +64,8 @@
 %% same field section (`field_section/3`, which the conn builds it with)
 %% and decides: a handler response over the limit is answered 500
 %% instead, before anything is sent, and reported as 500; trailers over
-%% it, or one of the worker's own answers (404, 413, 500, ...) over it,
-%% crash the worker, so the conn resets the stream (INTERNAL_ERROR). The
+%% it, or one of its own answers (404, 413, 500, ...) over it, end the
+%% worker, so the conn resets the stream (INTERNAL_ERROR). The
 %% oversized fields never reach the conn's HPACK encoder. HTTP/3 does the
 %% same (`roadrunner_http3_stream_worker`).
 
@@ -207,19 +207,22 @@ emit_handler_response(ConnPid, StreamId, Handler, Response) ->
 %% RFC 9113 §6.5.2: the client will likely refuse a header section over its
 %% SETTINGS_MAX_HEADER_LIST_SIZE. Nothing is sent yet, so answer 500, as for
 %% an unsafe header, and report it; only the sizes are logged, never the
-%% fields.
+%% fields, and as an error only for a usual limit
+%% (`roadrunner_stream_worker:log_over_limit/2`).
 -spec over_peer_limit(pid(), pos_integer(), module(), non_neg_integer(), non_neg_integer()) ->
     500.
 over_peer_limit(ConnPid, StreamId, Handler, Size, Limit) ->
-    logger:error(#{
-        msg => "roadrunner h2 response headers exceed the client's limit",
-        handler => Handler,
-        size => Size,
-        limit => Limit
-    }),
-    ok = send_buffered(
-        ConnPid, StreamId, 500, [{~"content-type", ~"text/plain"}], ~"Internal Server Error"
+    Headers = [{~"content-type", ~"text/plain"}],
+    ok = check_own_answer(500, Headers),
+    ok = roadrunner_stream_worker:log_over_limit(
+        #{
+            msg => "roadrunner h2 response headers exceed the client's limit",
+            handler => Handler,
+            size => Size
+        },
+        Limit
     ),
+    ok = send_response(ConnPid, StreamId, 500, Headers, ~"Internal Server Error"),
     500.
 
 %% An interim 1xx for `roadrunner_send:inform/3`: a HEADERS frame without
@@ -386,12 +389,19 @@ emit_501(ConnPid, StreamId) ->
     pid(), non_neg_integer(), roadrunner_http:status(), roadrunner_http:headers(), iodata()
 ) -> ok.
 send_buffered(ConnPid, StreamId, Status, Headers, Body) ->
-    ok =
-        case get(?PEER_LIMIT_KEY) of
-            undefined -> ok;
-            {Limit, AltSvc} -> check_fits(field_section(Status, Headers, AltSvc), Limit)
-        end,
+    ok = check_own_answer(Status, Headers),
     send_response(ConnPid, StreamId, Status, Headers, Body).
+
+%% A client whose header limit is under even the server's own short answers
+%% can be told nothing: exit, so the conn resets the stream. The client
+%% asked for that, so it is no crash to report, and nothing is logged for
+%% it, or any client could fill the log.
+-spec check_own_answer(roadrunner_http:status(), roadrunner_http:headers()) -> ok.
+check_own_answer(Status, Headers) ->
+    case peer_overflow(Status, Headers) of
+        none -> ok;
+        {_Size, _Limit} -> exit(header_list_too_large)
+    end.
 
 -spec send_response(
     pid(), non_neg_integer(), roadrunner_http:status(), roadrunner_http:headers(), iodata()
@@ -448,23 +458,30 @@ pieces_left(_Piece, Left) ->
     Left - 1.
 
 %% Trailers over the client's header limit (RFC 9113 §6.5.2) go out after
-%% the status, so they cannot become a 500: crash, so the conn resets the
-%% stream. `Trailers` are the section as sent (already stripped).
+%% the status, so they cannot become a 500: exit, so the conn resets the
+%% stream. The client set the limit, so this is no crash to report; it is
+%% logged as headers over it are. `Trailers` are the section as sent
+%% (already stripped).
 -doc false.
 -spec check_trailers(roadrunner_http:headers()) -> ok.
 check_trailers(Trailers) ->
     case get(?PEER_LIMIT_KEY) of
-        undefined -> ok;
-        {Limit, _AltSvc} -> check_fits(Trailers, Limit)
-    end.
-
-%% A section the client will likely refuse, sent after the handler's
-%% status is decided (trailers) or as the worker's own answer: crash.
--spec check_fits(roadrunner_http:headers(), non_neg_integer()) -> ok.
-check_fits(Fields, Limit) ->
-    case roadrunner_http:fits_header_list_size(Fields, Limit) of
-        true -> ok;
-        false -> error(header_list_too_large)
+        undefined ->
+            ok;
+        {Limit, _AltSvc} ->
+            case roadrunner_http:header_list_size(Trailers) of
+                Size when Size =< Limit ->
+                    ok;
+                Size ->
+                    ok = roadrunner_stream_worker:log_over_limit(
+                        #{
+                            msg => "roadrunner h2 response trailers exceed the client's limit",
+                            size => Size
+                        },
+                        Limit
+                    ),
+                    exit(header_list_too_large)
+            end
     end.
 
 %% The response field section as the conn sends it: `:status` + the

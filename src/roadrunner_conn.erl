@@ -46,8 +46,11 @@
     reclaim_request_slots/4,
     with_slot_cell/1,
     consume_body_reader/2,
+    arrival_timeout/1,
     register_for_drain/2,
-    unregister_for_drain/1
+    unregister_for_drain/1,
+    close/3,
+    leave/1
 ]).
 %% Internal helpers shared with `roadrunner_conn_loop`. Marked `-doc false`
 %% individually so they stay invisible to the public API surface but
@@ -120,6 +123,7 @@
     final_response/3,
     response_kind/1,
     head_response/2,
+    no_content_headers/2,
     take_request_slot/5
 ]).
 
@@ -305,6 +309,20 @@ register_for_drain(Pid, #proto_opts{drain_table = Table, slot_cell = Cell}) ->
     end.
 
 -doc """
+How long, in milliseconds, an HTTP/2 or HTTP/3 client has to finish a request
+head, or a body the connection buffers (`auto` mode), from when it began: the
+longer of the two deadlines HTTP/1.1 reads a request within, `request_timeout`
+for a connection's first and `keep_alive_timeout` (at least 1 s, as those
+connections' idle timeout) for the next, so an upload HTTP/1.1 has time for is
+never cut short there.
+""".
+-spec arrival_timeout(proto_opts()) -> non_neg_integer().
+arrival_timeout(#proto_opts{
+    request_timeout = RequestTimeout, keep_alive_timeout = KeepAliveTimeout
+}) ->
+    max(RequestTimeout, max(KeepAliveTimeout, 1000)).
+
+-doc """
 Remove the calling process from its listener's drain registry, paired
 with `register_for_drain/2`. The listener owns the table, and `stop/1`
 does not wait for in-flight conns, so a conn that outlives its listener
@@ -336,17 +354,14 @@ acceptors in flight at the moment of the storm: bounded and harmless.
 
 ## Slot leak under abnormal exits
 
-The slot is released by `roadrunner_conn_loop:exit_clean/2` on every
-normal exit path (handler crash, parse error, drain stop, peer
-close). Under `exit(Pid, kill)` — sent by a supervisor or by an
-operator using `recon:proc_count/2`-style cleanup — the runtime
-skips the cleanup funnel, so the slot is **leaked** for the lifetime
-of the listener process. This is bounded:
-`max_clients` accepted connections each leak at most one slot
-under killing, and the listener restart resets the counter. If
-leaks become a real concern under chaos-test conditions, the
-`slot_reconciliation` reaper (on by default) compares the registered
-conns still alive against the live counter and reconciles the difference.
+The slot is released by `close/2` on every normal exit path (handler
+crash, parse error, drain stop, peer close), once the connection's socket
+is closed. Under `exit(Pid, kill)`, sent by a supervisor or by an operator
+using `recon:proc_count/2`-style cleanup, the runtime skips the cleanup
+funnel, so the slot stays taken until the `slot_reconciliation` reaper (on
+by default) finds the conn dead with its row still in the drain registry
+and gives it back. A listener without that registry (`graceful_drain =>
+false`) gets it back when it restarts.
 """.
 -spec try_acquire_slot(proto_opts()) -> boolean().
 try_acquire_slot(#proto_opts{client_counter = Ref, max_clients = Max}) ->
@@ -358,6 +373,45 @@ try_acquire_slot(#proto_opts{client_counter = Ref, max_clients = Max}) ->
             ok = counters:sub(Ref, 1, 1),
             false
     end.
+
+-doc """
+Close the calling connection's socket, then take the connection out of
+the drain registry and give its slot back (`leave/1`).
+
+In that order: a client that does not read what it was sent keeps the
+socket, the unsent bytes and this process alive
+(`roadrunner_transport:close_sent/1`), so it has to count toward
+`max_clients`, and a drain has to wait for it and be able to kill it. The
+slot comes back even when the close raises. A drain does not wait for a
+TLS client to answer the close, as other closes do.
+""".
+-spec close(roadrunner_transport:socket(), close_opts(), roadrunner_event_handler:close_reason()) ->
+    ok.
+close(Socket, Close, Reason) ->
+    Answer =
+        case Reason of
+            drained -> no_wait;
+            _ -> wait
+        end,
+    try
+        roadrunner_transport:close_sent(Socket, Answer)
+    after
+        ok = leave(Close)
+    end.
+
+-doc """
+Take the calling connection, its socket closed, out of the drain registry
+and give its slot back. A connection killed before this keeps both, and
+the listener's reaper gives the slot back with the row it removes.
+""".
+-spec leave(close_opts()) -> ok.
+leave(Close) ->
+    %% A kill takes effect where a process is scheduled out. Yielding first
+    %% leaves a full turn for the two steps below, so none falls between
+    %% them, where the slot would be lost with no row left to tell.
+    true = erlang:yield(),
+    ok = unregister_for_drain(Close),
+    release_slot(Close).
 
 -doc "Decrement the live-connection counter, paired with `try_acquire_slot/1`.".
 -spec release_slot(close_opts()) -> ok.
@@ -2411,7 +2465,8 @@ response_kind({Status, _, _}) when is_integer(Status) -> buffered.
 
 %% RFC 9110 §9.3.2: a HEAD response carries the same headers the GET
 %% would but no content. Collapse the body-bearing shapes (buffered,
-%% sendfile) to a header-only response on a HEAD request; the streaming
+%% sendfile) to a header-only response on a HEAD request, and for a 204 or
+%% a 304, which never carry content (RFC 9110 §6.4.1); the streaming
 %% shapes (stream / loop) are left to the handler, matching h1 (which
 %% strips only buffered + sendfile). Used by the h2 / h3 workers, which
 %% otherwise have no method-aware response step — h1 handles HEAD
@@ -2422,8 +2477,21 @@ head_response({sendfile, Status, Headers, _Spec}, ~"HEAD") ->
     {Status, Headers, <<>>};
 head_response({Status, Headers, _Body}, ~"HEAD") when is_integer(Status) ->
     {Status, Headers, <<>>};
+head_response({sendfile, Status, Headers, _Spec}, _Method) when Status =:= 204; Status =:= 304 ->
+    {Status, no_content_headers(Status, Headers), <<>>};
+head_response({Status, Headers, _Body}, _Method) when Status =:= 204; Status =:= 304 ->
+    {Status, no_content_headers(Status, Headers), <<>>};
 head_response(Response, _Method) ->
     Response.
+
+%% A 204 names no `content-length` (RFC 9110 §8.6); a 304 may, for the
+%% content a 200 would have.
+-doc false.
+-spec no_content_headers(204 | 304, roadrunner_http:headers()) -> roadrunner_http:headers().
+no_content_headers(204, Headers) ->
+    [Header || {Name, _} = Header <- Headers, Name =/= ~"content-length"];
+no_content_headers(304, Headers) ->
+    Headers.
 
 %% HTTP/1.0 default close. HTTP/1.1 keep-alive unless either side
 %% set Connection: close.
@@ -2465,6 +2533,7 @@ keep_alive_decision_full(Req, RespHeaders) ->
             %% `has_token` only fires when the client opted in.
             case
                 has_token(ReqConn, ~"keep-alive") andalso
+                    not has_token(ReqConn, Close) andalso
                     not has_token(RespConn, Close)
             of
                 true -> keep_alive;

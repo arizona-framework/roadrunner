@@ -105,6 +105,28 @@ slot_released_on_drain_in_awaiting_shoot_test() ->
     end,
     ?assertEqual(0, counters:get(Counter, 1)).
 
+socket_closes_before_the_slot_is_released_test() ->
+    %% The connection counts until its socket is closed.
+    {ok, _} = roadrunner_test_event_handler:start(),
+    {ok, Pid} = roadrunner_conn_loop:start({fake, spawn_sink()}, fake_opts(close_order)),
+    ok = roadrunner_test_calls:trace(Pid, [
+        {roadrunner_transport, close, 1}, {roadrunner_conn, release_slot, 1}
+    ]),
+    Ref = monitor(process, Pid),
+    Pid ! {roadrunner_drain, infinity},
+    receive
+        {'DOWN', Ref, process, Pid, normal} -> ok
+    end,
+    ?assertEqual(
+        [
+            {call, roadrunner_transport, close},
+            {return, roadrunner_transport, close},
+            {call, roadrunner_conn, release_slot},
+            {return, roadrunner_conn, release_slot}
+        ],
+        roadrunner_test_calls:taken(Pid)
+    ).
+
 %% --- read_request + dispatch ---
 
 shoot_then_valid_request_dispatches_hello_handler_test() ->

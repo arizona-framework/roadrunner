@@ -246,6 +246,46 @@ port_on_closed_ssl_socket_returns_error_test() ->
     ?assertMatch({error, _}, roadrunner_transport:port(S)).
 
 %% =============================================================================
+%% close_sent/1, await_closed/2: a socket gone when they return.
+%% =============================================================================
+
+close_sent_drops_what_the_emulator_timeout_leaves_test_() ->
+    %% The emulator's own `send_timeout` runs on a send only, so the close
+    %% ends the wait for a client that takes nothing, and drops the rest:
+    %% the client then finds the connection ended before the last byte.
+    {timeout, 30, fun() ->
+        Size = 40_000_000,
+        {ok, LSock} = gen_tcp:listen(0, [binary, {active, false}, {send_timeout, 100}]),
+        {ok, Port} = inet:port(LSock),
+        {ok, Client} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}], 1000),
+        {ok, Sock} = roadrunner_transport:accept({gen_tcp, LSock}),
+        _ = roadrunner_transport:send(Sock, binary:copy(~"x", Size)),
+        ok = roadrunner_transport:close_sent(Sock, wait),
+        ?assert(received_until_closed(Client) < Size),
+        %% Closed already: nothing left to wait for.
+        ok = roadrunner_transport:close_sent(Sock, wait),
+        gen_tcp:close(Client),
+        gen_tcp:close(LSock)
+    end}.
+
+emulator_send_timeout_is_the_sockets_own_test() ->
+    {ok, LSock} = gen_tcp:listen(0, [{send_timeout, 100}]),
+    ?assertEqual(100, roadrunner_transport:emulator_send_timeout({gen_tcp, LSock})),
+    ok = gen_tcp:close(LSock),
+    ?assertEqual(infinity, roadrunner_transport:emulator_send_timeout({gen_tcp, LSock})).
+
+await_closed_closes_a_socket_left_open_test() ->
+    {ok, LSock} = gen_tcp:listen(0, []),
+    ok = roadrunner_transport:await_closed({gen_tcp, LSock}, 0),
+    ?assertMatch({error, _}, inet:port(LSock)).
+
+received_until_closed(Sock) ->
+    case gen_tcp:recv(Sock, 0) of
+        {ok, Data} -> byte_size(Data) + received_until_closed(Sock);
+        {error, _ClosedOrReset} -> 0
+    end.
+
+%% =============================================================================
 %% Fake transport — message-driven test backend.
 %% =============================================================================
 

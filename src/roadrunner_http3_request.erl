@@ -45,6 +45,7 @@
     | pseudo_after_regular
     | empty_path
     | bad_path
+    | bad_method
     | bad_connect
     | not_implemented
     | connection_specific_header

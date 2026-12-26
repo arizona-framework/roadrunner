@@ -187,7 +187,32 @@ forwarded_test_() ->
         ?_assertEqual(?PROXY, Resolve(~"for=_hidden")),
         ?_assertEqual(?PROXY, Resolve(~"proto=https;by=10.0.0.5")),
         ?_assertEqual(?PROXY, Resolve(~"secret;proto=https")),
-        ?_assertEqual(?PROXY, Resolve(~"for=\"203.0.113.7"))
+        ?_assertEqual(?PROXY, Resolve(~"for=\"203.0.113.7")),
+        %% A `,` or a `;` in a quoted value belongs to it, so a value a
+        %% client chose, such as the host, names no address.
+        ?_assertEqual(
+            {203, 0, 113, 7}, Resolve(~"for=203.0.113.7;host=\"a,for=1.2.3.4;b\"")
+        ),
+        ?_assertEqual(
+            {203, 0, 113, 7}, Resolve(~"host=\"a,for=1.2.3.4;b\";for=203.0.113.7")
+        ),
+        ?_assertEqual(
+            {203, 0, 113, 7}, Resolve(~"host=\"a\\\",for=1.2.3.4;b\";for=203.0.113.7")
+        ),
+        ?_assertEqual(
+            {203, 0, 113, 7}, Resolve(~"for=203.0.113.7;host=\"a\\\",for=1.2.3.4;b\\\\\"")
+        ),
+        %% The client's own header line comes first: a quote it leaves open
+        %% does not take in the element the proxy added.
+        ?_assertEqual({203, 0, 113, 7}, Resolve(~"for=1.2.3.4;a=\", for=203.0.113.7")),
+        ?_assertEqual(
+            {203, 0, 113, 7},
+            Resolve(~"for=1.2.3.4;a=\", for=203.0.113.7;host=\"b\"")
+        ),
+        %% Quotes that do not pair up name no address.
+        ?_assertEqual(?PROXY, Resolve(~"\"")),
+        ?_assertEqual(?PROXY, Resolve(~"\\\"\"")),
+        ?_assertEqual(?PROXY, Resolve(~"a\\\"\""))
     ].
 
 %% `~"unix:"` trusts a Unix domain socket's clients, which have no address,

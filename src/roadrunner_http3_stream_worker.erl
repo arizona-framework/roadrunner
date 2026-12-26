@@ -166,18 +166,22 @@ emit_handler_response(Conn, StreamId, Handler, Response) ->
 
 %% RFC 9114 §4.2.2: the client will likely refuse a header section over its
 %% SETTINGS_MAX_FIELD_SECTION_SIZE. Nothing is sent yet, so answer 500, as
-%% for an unsafe header; only the sizes are logged, never the fields.
+%% for an unsafe header; only the sizes are logged, never the fields, and
+%% as an error only for a usual limit
+%% (`roadrunner_stream_worker:log_over_limit/2`).
 -spec over_peer_limit(pid(), non_neg_integer(), module(), roadrunner_http:headers()) -> 500.
 over_peer_limit(Conn, StreamId, Handler, Fields) ->
-    logger:error(#{
-        msg => "roadrunner h3 response headers exceed the client's limit",
-        handler => Handler,
-        size => roadrunner_http:header_list_size(Fields),
-        limit => get(?PEER_LIMIT_KEY)
-    }),
-    ok = send_buffered(
-        Conn, StreamId, 500, [{~"content-type", ~"text/plain"}], ~"Internal Server Error"
+    Answer = field_section(500, [{~"content-type", ~"text/plain"}]),
+    ok = check_own_answer(Answer),
+    ok = roadrunner_stream_worker:log_over_limit(
+        #{
+            msg => "roadrunner h3 response headers exceed the client's limit",
+            handler => Handler,
+            size => roadrunner_http:header_list_size(Fields)
+        },
+        get(?PEER_LIMIT_KEY)
     ),
+    ok = send_fields(Conn, StreamId, Answer, ~"Internal Server Error"),
     500.
 
 %% An interim 1xx for `roadrunner_send:inform/3`: a HEADERS frame ahead of
@@ -241,14 +245,35 @@ fits_peer_limit(_Fields, undefined) ->
 fits_peer_limit(Fields, MaxFieldSection) ->
     roadrunner_http:fits_header_list_size(Fields, MaxFieldSection).
 
-%% A section the client will likely refuse, sent after the handler's
-%% status is decided (trailers) or as the worker's own answer (404, 500,
-%% ...): crash, so the conn loop resets the stream.
--spec check_peer_limit(roadrunner_http:headers()) -> ok.
-check_peer_limit(Fields) ->
+%% A client whose header limit is under even the server's own short answers
+%% (404, 500, ...) can be told nothing: exit, so the conn loop resets the
+%% stream. The client asked for that, so it is no crash to report, and
+%% nothing is logged for it, or any client could fill the log.
+-spec check_own_answer(roadrunner_http:headers()) -> ok.
+check_own_answer(Fields) ->
     case fits_peer_limit(Fields, get(?PEER_LIMIT_KEY)) of
         true -> ok;
-        false -> error(field_section_too_large)
+        false -> exit(field_section_too_large)
+    end.
+
+%% Trailers the client will likely refuse come after the handler's status:
+%% exit, so the conn loop resets the stream. The client set the limit, so
+%% this is no crash to report; it is logged as headers over it are.
+-spec check_trailers(roadrunner_http:headers()) -> ok.
+check_trailers(Trailers) ->
+    Limit = get(?PEER_LIMIT_KEY),
+    case fits_peer_limit(Trailers, Limit) of
+        true ->
+            ok;
+        false ->
+            ok = roadrunner_stream_worker:log_over_limit(
+                #{
+                    msg => "roadrunner h3 response trailers exceed the client's limit",
+                    size => roadrunner_http:header_list_size(Trailers)
+                },
+                Limit
+            ),
+            exit(field_section_too_large)
     end.
 
 %% The `websocket` response shape is not yet wired for HTTP/3 (it needs
@@ -290,7 +315,7 @@ emit_501(Conn, StreamId) ->
     ok.
 send_buffered(Conn, StreamId, Status, Headers, Body) ->
     Fields = field_section(Status, Headers),
-    ok = check_peer_limit(Fields),
+    ok = check_own_answer(Fields),
     send_fields(Conn, StreamId, Fields, Body).
 
 -spec send_fields(pid(), non_neg_integer(), roadrunner_http:headers(), iodata()) -> ok.
@@ -376,7 +401,7 @@ stream_send(Conn, StreamId, Data, {fin, Trailers}) ->
     %% and so must the one for trailers over the client's header limit
     %% (RFC 9114 §4.2.2), which cannot become a 500 either.
     Stripped = roadrunner_http:strip_connection_specific_fields_safe(Trailers),
-    ok = check_peer_limit(Stripped),
+    ok = check_trailers(Stripped),
     put(?FIN_KEY, true),
     TrailersFrame = roadrunner_quic_h3_frame:encode_headers(roadrunner_qpack:encode(Stripped)),
     roadrunner_quic:send_data(

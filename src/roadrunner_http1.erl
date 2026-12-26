@@ -985,18 +985,26 @@ compute_cached_decisions_loop([{~"expect", V} | Rest], TE, Was, Conn, CL, Host, 
         end,
     compute_cached_decisions_loop(Rest, TE, Expect, Conn, CL, Host, CT);
 compute_cached_decisions_loop(
-    [{~"connection", ~"keep-alive"} | Rest], TE, Expect, _Conn, CL, Host, CT
+    [{~"connection", ~"keep-alive"} | Rest], TE, Expect, ~"", CL, Host, CT
 ) ->
     compute_cached_decisions_loop(Rest, TE, Expect, ~"keep-alive", CL, Host, CT);
 compute_cached_decisions_loop(
-    [{~"connection", ~"close"} | Rest], TE, Expect, _Conn, CL, Host, CT
+    [{~"connection", ~"close"} | Rest], TE, Expect, ~"", CL, Host, CT
 ) ->
     compute_cached_decisions_loop(Rest, TE, Expect, ~"close", CL, Host, CT);
 compute_cached_decisions_loop(
-    [{~"connection", V} | Rest], TE, Expect, _Conn, CL, Host, CT
+    [{~"connection", V} | Rest], TE, Expect, ~"", CL, Host, CT
 ) ->
     compute_cached_decisions_loop(
         Rest, TE, Expect, roadrunner_bin:ascii_lowercase(V), CL, Host, CT
+    );
+compute_cached_decisions_loop(
+    [{~"connection", V} | Rest], TE, Expect, Conn, CL, Host, CT
+) ->
+    %% Repeated `Connection` lines are one list (RFC 9110 §5.3).
+    Lower = roadrunner_bin:ascii_lowercase(V),
+    compute_cached_decisions_loop(
+        Rest, TE, Expect, <<Conn/binary, ", ", Lower/binary>>, CL, Host, CT
     );
 compute_cached_decisions_loop(
     [{~"content-length", V} | Rest], TE, Expect, Conn, _CL, Host, CT

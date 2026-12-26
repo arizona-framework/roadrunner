@@ -43,11 +43,13 @@ accessors that operate on it.
 -export([strip_connection_specific_fields/1, strip_connection_specific_fields_safe/1]).
 -export([
     request_pseudo_headers/1,
+    has_pseudo_header/1,
     check_request_authority/3,
     request_context/6,
     request_context_scheme/1,
     valid_host/1,
     valid_target_bytes/1,
+    valid_method/1,
     check_fields/1,
     valid_field_name/1,
     valid_field_value/1,
@@ -118,6 +120,7 @@ accessors that operate on it.
     | pseudo_after_regular
     | empty_path
     | bad_path
+    | bad_method
     | bad_connect
     | not_implemented.
 
@@ -442,6 +445,13 @@ pseudo(Regular, Method, Scheme, Authority, Path) ->
         {error, _} = E -> E
     end.
 
+%% Whether trailers carry a pseudo-header, which makes the request
+%% malformed (RFC 9113 §8.1, RFC 9114 §4.3).
+-doc false.
+-spec has_pseudo_header(headers()) -> boolean().
+has_pseudo_header(Trailers) ->
+    no_pseudo(Trailers) =/= ok.
+
 %% A pseudo-header arriving after a regular header is malformed (RFC 9113
 %% §8.1.2.1, RFC 9114 §4.3.1).
 -spec no_pseudo(headers()) -> ok | {error, pseudo_after_regular}.
@@ -477,12 +487,41 @@ validate_pseudo(_Method, _Scheme, _Authority, ~"", _Regular) ->
 validate_pseudo(Method, Scheme, Authority, Path, Regular) when
     Method =/= undefined, Scheme =/= undefined, Path =/= undefined
 ->
-    case valid_path(Method, Path) of
-        true -> {ok, Method, Path, Authority, Regular};
-        false -> {error, bad_path}
+    case valid_method(Method) of
+        true ->
+            case valid_path(Method, Path) of
+                true -> {ok, Method, Path, Authority, Regular};
+                false -> {error, bad_path}
+            end;
+        false ->
+            {error, bad_method}
     end;
 validate_pseudo(_Method, _Scheme, _Authority, _Path, _Regular) ->
     {error, missing_pseudo_header}.
+
+%% A request method on HTTP/2 and HTTP/3: any RFC 9110 token (§9.1), so an
+%% extension method like UPnP's M-SEARCH, or a lowercase one, reaches the
+%% handler, but nothing with a space or a control byte in it does. The
+%% usual ones are matched whole. HTTP/1.1 takes uppercase letters only
+%% (`roadrunner_http1:validate_method/1`).
+-doc false.
+-spec valid_method(binary()) -> boolean().
+valid_method(~"GET") -> true;
+valid_method(~"POST") -> true;
+valid_method(~"HEAD") -> true;
+valid_method(~"PUT") -> true;
+valid_method(~"DELETE") -> true;
+valid_method(~"PATCH") -> true;
+valid_method(~"OPTIONS") -> true;
+valid_method(<<>>) -> false;
+valid_method(Method) -> method_token(Method).
+
+%% A token byte is a field name's, which are lowercase on these protocols,
+%% or an uppercase letter.
+-spec method_token(binary()) -> boolean().
+method_token(<<C, Rest/binary>>) when C >= $A, C =< $Z -> method_token(Rest);
+method_token(<<>>) -> true;
+method_token(<<C, Rest/binary>>) -> field_name(<<C>>) andalso method_token(Rest).
 
 -spec valid_path(binary(), binary()) -> boolean().
 valid_path(_Method, <<$/, _/binary>> = Path) -> valid_target_bytes(Path);
@@ -928,7 +967,8 @@ request_context_scheme(#request_context{scheme = Scheme}) ->
 %% code that reads `Host` still works (RFC 9113 §8.3.1 and RFC 9114
 %% §4.3.1 treat `:authority` like `Host`); a client-sent `host`, already
 %% checked equal by `check_request_authority/2`, is dropped first so a
-%% single canonical entry survives instead of a duplicate. The connection
+%% single canonical entry survives instead of a duplicate. Split `cookie`
+%% fields are joined (`join_cookies/1`). The connection
 %% context is read in one match.
 -doc false.
 -spec build_request(
@@ -940,7 +980,8 @@ request_context_scheme(#request_context{scheme = Scheme}) ->
     iodata(),
     request_context()
 ) -> roadrunner_req:request().
-build_request(Version, Method, Path, Authority, Regular, Body, RequestContext) ->
+build_request(Version, Method, Path, Authority, Regular0, Body, RequestContext) ->
+    Regular = join_cookies(Regular0),
     HeadersWithHost =
         case Authority of
             undefined -> Regular;
@@ -969,3 +1010,25 @@ build_request(Version, Method, Path, Authority, Regular, Body, RequestContext) -
         listener_name => ListenerName,
         headers_at => HeadersAt
     }.
+
+%% A client may send its cookies as several `cookie` fields, which
+%% compress better, and the server must join them with `"; "` before the
+%% request reaches the application (RFC 9113 §8.2.3, RFC 9114 §4.2.1). The
+%% joined field takes the first one's place.
+-spec join_cookies(headers()) -> headers().
+join_cookies(Headers) ->
+    case lists:keymember(~"cookie", 1, Headers) of
+        false ->
+            Headers;
+        true ->
+            case [Value || {~"cookie", Value} <- Headers] of
+                [_] -> Headers;
+                Values -> join_at_first(Headers, iolist_to_binary(lists:join(~"; ", Values)))
+            end
+    end.
+
+-spec join_at_first(headers(), binary()) -> headers().
+join_at_first([{~"cookie", _} | Rest], Joined) ->
+    [{~"cookie", Joined} | [Field || {Name, _} = Field <- Rest, Name =/= ~"cookie"]];
+join_at_first([Field | Rest], Joined) ->
+    [Field | join_at_first(Rest, Joined)].

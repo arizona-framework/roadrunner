@@ -11,10 +11,10 @@
 %% sends DATA_BLOCKED), and a received MAX_DATA frame raises the limit.
 %% Receive side: bytes received are tracked against our advertised limit,
 %% an overrun is rejected as a flow-control error (§4.1), and once enough
-%% of the window has been delivered in order, or, held, consumed by its
-%% owner, a fresh limit is granted so the peer is not stalled. Bytes held
-%% past a gap earn none, so what is held stays within the window. Pure: the connection sends the frames and feeds the byte
-%% counts back in.
+%% of the window has been consumed a fresh limit is granted so the peer is
+%% not stalled. The connection says which bytes are, and when: bytes held
+%% past a gap never are, so what is held stays within the window. Pure: the
+%% connection sends the frames and feeds the byte counts back in.
 
 -export([
     new/2,
@@ -23,8 +23,6 @@
     on_max_data_received/2,
     send_blocked/1,
     on_data_received/2,
-    hold/1,
-    on_data_delivered/2,
     on_data_consumed/2,
     should_send_max_data/1,
     grant_max_data/1,
@@ -50,12 +48,8 @@
     %% Receive side: our advertised limit on the peer.
     bytes_received = 0 :: non_neg_integer(),
     recv_max :: non_neg_integer(),
-    %% A held window grants new credit from the bytes its owner has consumed
-    %% (`on_data_consumed/2`) rather than the bytes delivered in order
-    %% (`on_data_delivered/2`), so an owner that falls behind holds the peer
-    %% to one window past what it reports consumed.
-    held = false :: boolean(),
-    %% The bytes the window's credit is counted from.
+    %% The bytes consumed, which the window's credit is counted from: the
+    %% peer is held to one window past them.
     bytes_credited = 0 :: non_neg_integer(),
     %% The window size granted each refill.
     initial_max :: non_neg_integer()
@@ -123,27 +117,9 @@ on_data_received(Size, #flow{bytes_received = Received, recv_max = Max} = Flow) 
         false -> {ok, Flow#flow{bytes_received = NewReceived}}
     end.
 
--doc """
-Grant this window's credit from the bytes its owner consumes
-(`on_data_consumed/2`) instead of the bytes delivered in order.
-""".
--spec hold(t()) -> t().
-hold(Flow) ->
-    Flow#flow{held = true}.
-
--doc "Record `Size` bytes the owner consumed from a held window.".
+-doc "Record `Size` of the bytes received as consumed: they earn the peer credit again.".
 -spec on_data_consumed(non_neg_integer(), t()) -> t().
 on_data_consumed(Size, #flow{bytes_credited = Credited} = Flow) ->
-    Flow#flow{bytes_credited = Credited + Size}.
-
--doc """
-Record `Size` bytes delivered in order. A held window ignores them: its
-owner's reads count.
-""".
--spec on_data_delivered(non_neg_integer(), t()) -> t().
-on_data_delivered(_Size, #flow{held = true} = Flow) ->
-    Flow;
-on_data_delivered(Size, #flow{bytes_credited = Credited} = Flow) ->
     Flow#flow{bytes_credited = Credited + Size}.
 
 -doc "Whether enough of the window has been consumed to grant a new limit (RFC 9000 §4.1).".

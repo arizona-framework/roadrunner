@@ -145,6 +145,8 @@
 
 %% The keys the keeper tries in turn before it scans the table.
 -define(PROBES, 16).
+%% The fewest stale tokens worth a pass over `order` to drop them.
+-define(MIN_COMPACT, 64).
 
 %% A keeper idle this long hibernates, giving back the heap that a burst
 %% of connections it watched grew.
@@ -209,8 +211,10 @@
     %% The gate as written in `regs`; only this keeper writes it.
     gate :: non_neg_integer(),
     %% Waiting tokens in arrival order. One that stopped waiting (served,
-    %% expired, gone) leaves `waiters` but stays here until a pop reaches
-    %% it, so a removal does not search the queue.
+    %% expired, gone) leaves `waiters` but, unless served, stays here,
+    %% counted in `stale`, so a removal does not search the queue. Stale
+    %% tokens are dropped as a pop reaches them, and all at once when they
+    %% outnumber the requests waiting.
     order = queue:new() :: queue:queue(reference()),
     waiters = #{} :: #{reference() => #waiter{}},
     %% Every monitor this keeper holds.
@@ -222,7 +226,10 @@
     %% Owners that died, whose workers' intents the keeper looks for again
     %% when `sweep` fires.
     late = [] :: [pid()],
-    sweep :: reference() | undefined
+    sweep :: reference() | undefined,
+    %% Tokens in `order` of requests that stopped waiting. Last, so the
+    %% positions of the fields above, which the property test reads, stay.
+    stale = 0 :: non_neg_integer()
 }).
 
 %% --- listener side ---
@@ -891,7 +898,7 @@ park(Token, Pid, Kind, Timeout, #state{counts = Counts} = State) ->
 
 %% Hand free slots to the waiting requests, oldest first.
 -spec serve(#state{}) -> #state{}.
-serve(#state{order = Order, waiters = Waiters} = State) ->
+serve(#state{order = Order, waiters = Waiters, stale = Stale} = State) ->
     case queue:out(Order) of
         {empty, _} ->
             State;
@@ -909,7 +916,7 @@ serve(#state{order = Order, waiters = Waiters} = State) ->
                             State1
                     end;
                 #{} ->
-                    serve(State#state{order = Rest})
+                    serve(State#state{order = Rest, stale = Stale - 1})
             end
     end.
 
@@ -1237,11 +1244,27 @@ open_gate(State) ->
     State.
 
 %% A request stops waiting: expired or gone. Its token stays in `order`
-%% until a pop reaches it.
+%% until a pop reaches it, or until there are more such tokens than
+%% requests waiting: then one pass drops them all, so clients that leave
+%% behind a request that is never served cannot grow it without bound.
 -spec forget_waiter(reference(), reference(), #state{}) -> #state{}.
-forget_waiter(Token, Mon, #state{waiters = Waiters, monitors = Monitors, counts = Counts} = State) ->
+forget_waiter(Token, Mon, State) ->
+    #state{waiters = Waiters, monitors = Monitors, counts = Counts, stale = Stale} = State,
     ok = atomics:sub(Counts, ?QUEUED, 1),
-    State#state{waiters = maps:remove(Token, Waiters), monitors = maps:remove(Mon, Monitors)}.
+    compact(State#state{
+        waiters = maps:remove(Token, Waiters),
+        monitors = maps:remove(Mon, Monitors),
+        stale = Stale + 1
+    }).
+
+-spec compact(#state{}) -> #state{}.
+compact(#state{stale = Stale, waiters = Waiters} = State) when
+    Stale < ?MIN_COMPACT; Stale =< map_size(Waiters)
+->
+    State;
+compact(#state{order = Order, waiters = Waiters} = State) ->
+    Live = queue:filter(fun(Token) -> is_map_key(Token, Waiters) end, Order),
+    State#state{order = Live, stale = 0}.
 
 %% The end of every step: the gate opens when it may, and a draining keeper
 %% with nothing running or waiting stops, in the same step it finds so: no

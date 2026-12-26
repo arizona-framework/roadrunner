@@ -32,6 +32,11 @@ send_data_relays_error_test() ->
     %% Drain the request report so it does not bleed into the next test.
     ?assertEqual({send, 4, ~"x", false}, recv_request()).
 
+queue_data_round_trips_test() ->
+    Conn = replier(ok),
+    ?assertEqual(ok, ?M:queue_data(Conn, 4, ~"frames")),
+    ?assertEqual({queue_data, 4, ~"frames"}, recv_request()).
+
 reset_stream_round_trips_test() ->
     Conn = replier(ok),
     ?assertEqual(ok, ?M:reset_stream(Conn, 0, 16#0100)),

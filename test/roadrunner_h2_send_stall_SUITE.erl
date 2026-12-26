@@ -26,7 +26,9 @@ Drives the conn through the `{fake, Pid}` transport, as
     settings_shrink_moves_wait_to_stream_window/1,
     idle_loop_stream_is_not_reset/1,
     window_opened_in_time_completes/1,
-    held_small_body_is_one_binary/1
+    held_small_body_is_one_binary/1,
+    bodyless_answer_keeps_the_wait/1,
+    settings_change_keeps_the_wait/1
 ]).
 
 -define(PREFACE, ~"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").
@@ -49,7 +51,9 @@ all() ->
         settings_shrink_moves_wait_to_stream_window,
         idle_loop_stream_is_not_reset,
         window_opened_in_time_completes,
-        held_small_body_is_one_binary
+        held_small_body_is_one_binary,
+        bodyless_answer_keeps_the_wait,
+        settings_change_keeps_the_wait
     ].
 
 init_per_testcase(_Case, Config) ->
@@ -111,9 +115,9 @@ conn_window_stall_resets_every_waiting_stream(_Config) ->
     handshake(ConnPid, [{?INITIAL_WINDOW_SIZE, 1_000_000}]),
     request(ConnPid, 1, ~"/large100k"),
     {65535, false} = data_bytes(1, 65535),
+    %% The timeout may pass for stream 1 before stream 3 is answered.
     request(ConnPid, 3, ~"/large100k"),
-    3 = headers_stream(expect_send_type(1)),
-    [{1, cancel}, {3, cancel}] = lists:sort([expect_rst(), expect_rst()]),
+    [{1, cancel}, {3, cancel}] = lists:sort(resets(2)),
     ping_pong(ConnPid),
     cleanup(Pid, Ref).
 
@@ -283,6 +287,91 @@ held_small_body_is_one_binary(_Config) ->
     serve_recv(ConnPid, encode_frame({window_update, 1, 2000})),
     {2000, true} = data_bytes(1, 2000),
     cleanup(Pid, Ref).
+
+bodyless_answer_keeps_the_wait(_Config) ->
+    %% Streams 1 and 3 wait for the connection window. A 501 with no body
+    %% sends no DATA, so it does not count as the client reading: both are
+    %% still reset at the timeout.
+    {Pid, Ref, ConnPid} = start_conn(#{http2_send_stall_timeout => 100}),
+    handshake(ConnPid, [{?INITIAL_WINDOW_SIZE, 1_000_000}]),
+    request(ConnPid, 1, ~"/large100k"),
+    {65535, false} = data_bytes(1, 65535),
+    %% The timeout may pass for stream 1 before stream 3 is answered.
+    request(ConnPid, 3, ~"/large100k"),
+    connect_request(ConnPid, 5),
+    [{1, cancel}, {3, cancel}, {5, no_error}] = lists:sort(resets(3)),
+    ping_pong(ConnPid),
+    cleanup(Pid, Ref).
+
+settings_change_keeps_the_wait(_Config) ->
+    %% The connection window is spent, and SETTINGS frames keep opening and
+    %% closing the stream's own window: no DATA can go out, so the stream
+    %% is reset at the timeout, however often what it waits on changes.
+    {Pid, Ref, ConnPid} = start_conn(#{http2_send_stall_timeout => 300}),
+    handshake(ConnPid, [{?INITIAL_WINDOW_SIZE, 1_000_000}]),
+    request(ConnPid, 1, ~"/large100k"),
+    {65535, false} = data_bytes(1, 65535),
+    ok = toggle_until_reset(ConnPid, 20),
+    ok = ping_answered(ConnPid),
+    cleanup(Pid, Ref).
+
+%% Stream 1 has sent 65535 bytes: an initial window of 65536 leaves its own
+%% window open, and one of 65535 closed.
+toggle_until_reset(_ConnPid, 0) ->
+    ct:fail(never_reset);
+toggle_until_reset(ConnPid, Left) ->
+    serve_recv(ConnPid, [
+        encode_frame({settings, 0, [{?INITIAL_WINDOW_SIZE, Window}]})
+     || Window <- [65536, 65535]
+    ]),
+    ok = spin_past(erlang:monotonic_time(millisecond) + 100),
+    case sent_reset() of
+        true -> ok;
+        false -> toggle_until_reset(ConnPid, Left - 1)
+    end.
+
+%% The conn is alive, past the SETTINGS ACKs it may still have to send.
+ping_answered(ConnPid) ->
+    serve_recv(ConnPid, encode_frame({ping, 0, <<1:64>>})),
+    ping_answer().
+
+ping_answer() ->
+    case expect_send() of
+        <<_:24, 6, 1, _/binary>> -> ok;
+        <<_:24, 4, 1, _/binary>> -> ping_answer()
+    end.
+
+%% Whether an RST_STREAM(CANCEL) of stream 1 is among the frames sent so
+%% far, all of which this takes.
+sent_reset() ->
+    receive
+        {roadrunner_fake_send, _Pid, Data} ->
+            case roadrunner_http2_frame:parse(iolist_to_binary(Data), 16384) of
+                {ok, {rst_stream, 1, cancel}, <<>>} -> true;
+                {ok, {settings, 1, []}, <<>>} -> sent_reset()
+            end
+    after 0 -> false
+    end.
+
+%% A CONNECT, which the conn answers itself with a 501 and no body.
+connect_request(ConnPid, StreamId) ->
+    {Hpack, _} = roadrunner_http2_hpack:encode(
+        [{~":method", ~"CONNECT"}, {~":authority", ~"localhost:443"}],
+        roadrunner_http2_hpack:new_encoder(4096)
+    ),
+    serve_recv(ConnPid, encode_frame({headers, StreamId, 16#04 bor 16#01, undefined, Hpack})).
+
+%% The next `N` streams reset, whatever else is sent between.
+resets(0) ->
+    [];
+resets(N) ->
+    case expect_send() of
+        <<_:24, ?RST_STREAM, _/binary>> = Bin ->
+            {ok, {rst_stream, StreamId, Code}, <<>>} = roadrunner_http2_frame:parse(Bin, 16384),
+            [{StreamId, Code} | resets(N - 1)];
+        _ ->
+            resets(N)
+    end.
 
 %% =============================================================================
 %% Helpers

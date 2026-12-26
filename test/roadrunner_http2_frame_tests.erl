@@ -360,6 +360,38 @@ encode_settings_with_unknown_int_code_round_trips_test() ->
     Frame = {rst_stream, 3, 16#1234},
     ?assertEqual({ok, Frame, <<>>}, parse(Frame)).
 
+field_block_within_a_frame_is_one_headers_frame_test() ->
+    Block = [~"ab", binary:copy(~"c", ?MAX - 2)],
+    ?assertEqual(
+        iolist_to_binary(roadrunner_http2_frame:encode({headers, 1, 16#05, undefined, Block})),
+        iolist_to_binary(roadrunner_http2_frame:encode_field_block(1, 16#05, Block))
+    ).
+
+field_block_over_a_frame_continues_test_() ->
+    %% RFC 9113 §4.3: END_STREAM goes on the HEADERS frame, END_HEADERS on
+    %% the last CONTINUATION, and no frame is over the size every peer
+    %% takes.
+    [
+        {
+            integer_to_list(Size),
+            ?_test(begin
+                Block = binary:copy(~"x", Size),
+                [{headers, 7, 16#01, undefined, First} | Rest] = parse_all(
+                    iolist_to_binary(
+                        roadrunner_http2_frame:encode_field_block(7, 16#05, [Block])
+                    )
+                ),
+                ?assertEqual(
+                    [{continuation, 7, 0} || _ <- tl(Rest)] ++ [{continuation, 7, 16#04}],
+                    [{Type, Id, Flags} || {Type, Id, Flags, _} <- Rest]
+                ),
+                ?assertEqual(Frames, 1 + length(Rest)),
+                ?assertEqual(Block, iolist_to_binary([First | [F || {_, _, _, F} <- Rest]]))
+            end)
+        }
+     || {Size, Frames} <- [{?MAX + 1, 2}, {2 * ?MAX, 2}, {2 * ?MAX + 1, 3}]
+    ].
+
 %% =============================================================================
 %% helpers
 %% =============================================================================
@@ -367,3 +399,9 @@ encode_settings_with_unknown_int_code_round_trips_test() ->
 parse(Frame) ->
     Bin = iolist_to_binary(roadrunner_http2_frame:encode(Frame)),
     roadrunner_http2_frame:parse(Bin, ?MAX).
+
+parse_all(<<>>) ->
+    [];
+parse_all(Bin) ->
+    {ok, Frame, Rest} = roadrunner_http2_frame:parse(Bin, ?MAX),
+    [Frame | parse_all(Rest)].

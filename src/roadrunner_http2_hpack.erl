@@ -614,6 +614,8 @@ lookup(Idx, #hpack_ctx{table = Table, count = Count}) ->
 lookup_indexed(0, _Ctx) -> {error, invalid_index};
 lookup_indexed(Idx, Ctx) -> lookup(Idx, Ctx).
 
+%% The decoder's entries are copies: they outlive the block they came in,
+%% and a slice would keep everything read with it alive.
 -spec insert(header(), context()) -> context().
 insert({Name, Value} = H, #hpack_ctx{max_size = Max} = Ctx) ->
     EntrySize = byte_size(Name) + byte_size(Value) + 32,
@@ -627,8 +629,13 @@ insert({Name, Value} = H, #hpack_ctx{max_size = Max} = Ctx) ->
             };
         false ->
             Evicted = evict_to(Max - EntrySize, Ctx),
+            Entry =
+                case Evicted of
+                    #hpack_ctx{index = none} -> {binary:copy(Name), binary:copy(Value)};
+                    #hpack_ctx{} -> H
+                end,
             Added = Evicted#hpack_ctx{
-                table = erlang:insert_element(1, Evicted#hpack_ctx.table, H),
+                table = erlang:insert_element(1, Evicted#hpack_ctx.table, Entry),
                 size = Evicted#hpack_ctx.size + EntrySize,
                 count = Evicted#hpack_ctx.count + 1
             },

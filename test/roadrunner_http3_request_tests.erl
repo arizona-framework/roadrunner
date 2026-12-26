@@ -220,3 +220,33 @@ content_length_multi_valued_test() ->
         {error, content_length_mismatch},
         from(base() ++ [{~"content-length", ~"5"}, {~"content-length", ~"5"}], ~"abcde")
     ).
+
+cookie_fields_are_joined_test() ->
+    % RFC 9114 §4.2.1: a client may split its cookies over several
+    % `cookie` fields; the request holds them as one, joined with "; ".
+    Fields = [
+        {~":method", ~"GET"},
+        {~":scheme", ~"https"},
+        {~":authority", ~"example.com"},
+        {~":path", ~"/"}
+    ],
+    Build = fun(Regular) ->
+        {ok, Req} = roadrunner_http3_request:from_headers(Fields ++ Regular, <<>>, ctx()),
+        Req
+    end,
+    Split = Build([
+        {~"cookie", ~"a=1"}, {~"accept", ~"*/*"}, {~"cookie", ~"b=2"}, {~"cookie", ~"c=3; d=4"}
+    ]),
+    ?assertEqual(
+        [{~"host", ~"example.com"}, {~"cookie", ~"a=1; b=2; c=3; d=4"}, {~"accept", ~"*/*"}],
+        maps:get(headers, Split)
+    ),
+    ?assertEqual(
+        [{~"a", ~"1"}, {~"b", ~"2"}, {~"c", ~"3"}, {~"d", ~"4"}],
+        roadrunner_req:parse_cookies(Split)
+    ),
+    Whole = Build([{~"accept", ~"*/*"}, {~"cookie", ~"a=1; b=2"}]),
+    ?assertEqual(
+        [{~"host", ~"example.com"}, {~"accept", ~"*/*"}, {~"cookie", ~"a=1; b=2"}],
+        maps:get(headers, Whole)
+    ).

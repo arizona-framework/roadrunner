@@ -24,6 +24,8 @@ picks what it does with the body.
     streamed_answer_asks_for_the_body_first/1,
     read_then_streamed_answer_gets_one_100/1,
     expect_continue_rejected_on_the_headers/1,
+    expect_continue_over_the_cap_gets_413/1,
+    other_expectations_get_no_100/1,
     reset_after_the_answer_is_not_answered/1,
     body_over_the_cap_fails_the_read/1,
     credit_waits_for_the_reader/1,
@@ -76,6 +78,8 @@ all() ->
         streamed_answer_asks_for_the_body_first,
         read_then_streamed_answer_gets_one_100,
         expect_continue_rejected_on_the_headers,
+        expect_continue_over_the_cap_gets_413,
+        other_expectations_get_no_100,
         reset_after_the_answer_is_not_answered,
         body_over_the_cap_fails_the_read,
         credit_waits_for_the_reader,
@@ -294,6 +298,25 @@ expect_continue_rejected_on_the_headers(Config) ->
     StreamId = open(Conn, ~"/reject", Expect),
     ?assertMatch({401, _, ~"no"}, roadrunner_quic_test_h3:collect(Conn, StreamId)).
 
+expect_continue_over_the_cap_gets_413(Config) ->
+    %% The declared length settles it: the connection answers, not the
+    %% handler, whose own 413 names the failed read.
+    Conn = ?config(conn, Config),
+    Expect = [{~"expect", ~"100-continue"}, {~"content-length", ~"65"}],
+    StreamId = open(Conn, ~"/read", Expect),
+    ?assertEqual({[413], ~"Payload Too Large"}, statuses_and_body(Conn, StreamId)).
+
+other_expectations_get_no_100(Config) ->
+    %% RFC 9110 §10.1.1: an expectation the server does not know is refused
+    %% from the headers, and an empty `Expect` asks for nothing, so the body
+    %% is read with no 100 first.
+    Conn = ?config(conn, Config),
+    Unknown = open(Conn, ~"/read", [{~"expect", ~"a-miracle"}]),
+    ?assertEqual({[417], <<>>}, statuses_and_body(Conn, Unknown)),
+    Empty = open(Conn, ~"/read", [{~"expect", <<>>}]),
+    ok = roadrunner_quic_test_h3:send_data(Conn, Empty, ~"hello", true),
+    ?assertEqual({[200], ~"5"}, statuses_and_body(Conn, Empty)).
+
 %% =============================================================================
 %% Caps and credit
 %% =============================================================================
@@ -396,7 +419,14 @@ content_length_overrun_resets(Config) ->
 malformed_content_length_resets(Config) ->
     Conn = ?config(conn, Config),
     StreamId = open(Conn, ~"/read", [{~"content-length", ~"abc"}]),
-    ?assertEqual(?H3_MESSAGE_ERROR, reset_code(Conn, StreamId)).
+    ?assertEqual(?H3_MESSAGE_ERROR, reset_code(Conn, StreamId)),
+    %% No 100 asks for a body of no known length.
+    Expecting = open(Conn, ~"/read", [{~"expect", ~"100-continue"}, {~"content-length", ~"abc"}]),
+    ?assertEqual(?H3_MESSAGE_ERROR, reset_code(Conn, Expecting)),
+    receive
+        {quic_test_stream, Conn, Expecting, Bytes, _} -> ct:fail({answered, Bytes})
+    after 0 -> ok
+    end.
 
 %% =============================================================================
 %% Ending the read

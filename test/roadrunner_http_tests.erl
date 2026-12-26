@@ -453,3 +453,51 @@ append_body_test_() ->
     ].
 
 flip_append(Payload, Body) -> roadrunner_http:append_body(Body, Payload).
+
+valid_method_test_() ->
+    %% HTTP/2 and HTTP/3 take any RFC 9110 token, extension methods and
+    %% lowercase included, and nothing that could end a request line.
+    [
+        {Method, ?_assertEqual(Want, roadrunner_http:valid_method(Method))}
+     || {Want, Methods} <- [
+            {true, [
+                ~"GET",
+                ~"HEAD",
+                ~"POST",
+                ~"PUT",
+                ~"DELETE",
+                ~"PATCH",
+                ~"OPTIONS",
+                ~"CONNECT",
+                ~"TRACE",
+                ~"MKCOL",
+                ~"M-SEARCH",
+                ~"VERSION-CONTROL",
+                ~"patch",
+                ~"X1.a~z"
+            ]},
+            {false, [
+                ~"",
+                ~"GET /admin HTTP/1.1",
+                ~"GE T",
+                ~"GET\t",
+                ~"GET\r\n",
+                ~"GET:",
+                ~"(GET)",
+                <<"G", 0>>,
+                <<"G", 200>>
+            ]}
+        ],
+        Method <- Methods
+    ].
+
+bad_method_is_malformed_test_() ->
+    [
+        ?_assertEqual(
+            {error, bad_method},
+            roadrunner_http:request_pseudo_headers([
+                {~":method", Method}, {~":scheme", ~"https"}, {~":path", ~"/"}
+            ])
+        )
+     || Method <- [~"", ~"GE T", ~"GET /admin HTTP/1.1"]
+    ].
