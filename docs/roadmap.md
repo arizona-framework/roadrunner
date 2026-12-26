@@ -108,10 +108,23 @@ need.
   transfer that fills a non-zero window — already emits the frame on the
   flow's blocked transition; this remainder is the never-sent-a-byte case a
   conformant peer never produces — small
-- One RTT estimate per path (RFC 9002 §5): each packet number space keeps
-  its own, so the application space starts from the 333 ms initial RTT
-  rather than the handshake's samples, and its first probe timeouts run
-  long — small
+- Pacing (RFC 9002 §7.7): a send pass puts out all that the congestion window
+  has room for in one go. The RFC asks a sender to pace, or to limit such
+  bursts to the initial window, since a burst into a slow link's buffer is
+  itself a cause of loss — medium
+- Congestion control that models the path, as BBR does
+  (draft-ietf-ccwg-bbr): NewReno takes every lost packet for congestion, so
+  on a path that loses packets at random a connection gets a small part of
+  what the link carries, about 1.3 of 20 Mbit/s at 2% loss and a 60 ms round
+  trip. It needs a sample of the delivery rate with every ACK, and pacing —
+  large
+- CUBIC (RFC 9438) as the congestion controller: on a link shared with other
+  traffic, most of which uses it, a NewReno connection gets much less than
+  its half, and it takes long to win back a large window. On paths that lose
+  packets at random it gains only about a tenth — medium
+- Two datagrams per probe timeout (RFC 9002 §6.2.4), the second with other data
+  than the first: a transfer that loses its last packets, or the probe, then
+  waits for one timeout less — small
 
 ### QUIC frames that serve no request — medium
 

@@ -2978,12 +2978,18 @@ connection_keys(Aead, Secret, Direction) ->
 %% The application space opens when its keys install, after the ClientHello
 %% brought the peer's transport parameters: it times its probes and reads
 %% ACK delays by the peer's max_ack_delay and ack_delay_exponent (RFC 9000
-%% §18.2), the defaults when absent. Initial and Handshake open at birth.
+%% §18.2), the defaults when absent. Initial and Handshake open at birth. It
+%% takes over what a HelloRetryRequest may have taught of the path's round
+%% trip (`share_rtt/2`).
 -spec ensure_space(level(), t()) -> t().
 ensure_space(application, #state{spaces = #{application := _}} = State) ->
     State;
-ensure_space(application, #state{spaces = Spaces, peer_params = PeerParams} = State) ->
-    State#state{spaces = Spaces#{application => new_space(peer_loss(PeerParams))}};
+ensure_space(
+    application,
+    #state{spaces = #{initial := #space{loss = Known}} = Spaces, peer_params = PeerParams} = State
+) ->
+    Loss = roadrunner_quic_loss:share_rtt(Known, peer_loss(PeerParams)),
+    State#state{spaces = Spaces#{application => new_space(Loss)}};
 ensure_space(_Level, State) ->
     State.
 
@@ -3063,7 +3069,7 @@ apply_ack(Now, Level, Ack, Space, #state{cc = Cc} = State) ->
         {Loss, Acked, Lost} ->
             Signal = roadrunner_quic_loss:cc_signal(Loss),
             Cc1 = apply_cc_signal(Signal, Now, total_bytes_in_flight(State), Cc),
-            put_space(
+            State1 = put_space(
                 Level,
                 Space#space{
                     loss = Loss,
@@ -3071,8 +3077,25 @@ apply_ack(Now, Level, Ack, Space, #state{cc = Cc} = State) ->
                     pending = lists:reverse(retransmittable(Lost, State), Space#space.pending)
                 },
                 State#state{cc = Cc1}
-            )
+            ),
+            share_rtt(Loss, State1)
     end.
+
+%% One RTT estimate serves the whole path (RFC 9002 §3): what an ACK in one
+%% packet number space taught holds in the others, so the packets that follow
+%% it do not wait for a probe timeout made for an unknown path, a second. Once
+%% the handshake is confirmed there is one space left, and nothing to do.
+-spec share_rtt(roadrunner_quic_loss:t(), t()) -> t().
+share_rtt(_Loss, #state{spaces = Spaces} = State) when map_size(Spaces) =:= 1 ->
+    State;
+share_rtt(Loss, #state{spaces = Spaces} = State) ->
+    State#state{
+        spaces =
+            #{
+                Level => Space#space{loss = roadrunner_quic_loss:share_rtt(Loss, SpaceLoss)}
+             || Level := #space{loss = SpaceLoss} = Space <- Spaces
+            }
+    }.
 
 %% Feed the loss layer's congestion signal to NewReno in the RFC 9002 Appendix
 %% A.7 order: react to any loss first (a congestion event, Appendix B.8, then

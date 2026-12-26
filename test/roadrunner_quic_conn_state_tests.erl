@@ -152,6 +152,64 @@ p256_handshake_reaches_connected_test() ->
         ?TC:parse_server_hello(Body)
     ).
 
+%% RFC 9002 §3: the round trip is the path's. The client acknowledges the
+%% ServerHello 40 ms after it went out, and the probe timeouts of the rest of
+%% the flight and of the first 1-RTT packets are made of that: 40 + 4 * 20,
+%% and the 25 ms a client may hold back a 1-RTT ACK. Until then it is the
+%% second for an unknown path.
+round_trip_of_the_handshake_holds_for_every_space_test() ->
+    {State0, #{client_priv := ClientPriv} = Ctx} = new_conn([~"leaf-cert-der"], #{}),
+    {Hello, HelloFramed} = client_hello_datagram(Ctx),
+    {State1, Effects1} = ?M:handle_datagram(?NOW, ?PEER, Hello, State0),
+    ?assertEqual([?NOW + 333 + 4 * 166], probe_timeouts(Effects1)),
+    {State2, Effects2} = ?M:handle_datagram(
+        ?NOW + 40, ?PEER, initial_frames(1, [{ack, 0, 0, 0, [], undefined}]), State1
+    ),
+    ?assertEqual([?NOW + 40 + 4 * 20], probe_timeouts(Effects2)),
+    #{state2 := State3, effects2 := Effects3} =
+        finish_handshake(State2, Effects1, HelloFramed, ClientPriv),
+    ?assertEqual(connected, ?M:phase(State3)),
+    ?assertEqual([?NOW + 40 + 4 * 20 + 25], probe_timeouts(Effects3)).
+
+%% So does the one a HelloRetryRequest took, for the space that opens with the
+%% second ClientHello too.
+round_trip_of_a_hello_retry_request_is_kept_test() ->
+    {State0, #{scheme := Scheme, client_pub := ClientPub, client_priv := ClientPriv}} =
+        new_conn([~"leaf-cert-der"]),
+    Hello = fun(KeyShares) ->
+        ?TC:client_hello_framed(#{
+            scheme => Scheme,
+            key_shares => KeyShares,
+            groups => [?GROUP_X25519],
+            client_scid => ?CLIENT_SCID
+        })
+    end,
+    Hello1 = Hello([]),
+    Hello2 = Hello([{?GROUP_X25519, ClientPub}]),
+    {State1, Effects1} = ?M:handle_datagram(?NOW, ?PEER, initial_datagram(0, 0, Hello1), State0),
+    Answer = [{ack, 0, 0, 0, [], undefined}, {crypto, byte_size(Hello1), Hello2}],
+    {State2, Effects2} = ?M:handle_datagram(
+        ?NOW + 40, ?PEER, initial_frames(1, Answer), State1
+    ),
+    ?assertEqual([?NOW + 40 + 40 + 4 * 20], probe_timeouts(Effects2)),
+    Retry = ?TC:crypto_bytes(
+        sends(Effects1),
+        initial,
+        #{initial => roadrunner_quic_keys:initial_server(?DCID)},
+        byte_size(?DCID)
+    ),
+    Digest = crypto:hash(sha256, Hello1),
+    #{effects2 := Effects3} = finish_handshake(
+        State2,
+        Effects2,
+        [<<254, (byte_size(Digest)):24, Digest/binary>>, Retry, Hello2],
+        ClientPriv
+    ),
+    ?assertEqual([?NOW + 40 + 4 * 20 + 25], probe_timeouts(Effects3)).
+
+probe_timeouts(Effects) ->
+    [At || {arm_timer, pto, At} <- Effects].
+
 %% A client that lists x25519 but sends no key share gets a HelloRetryRequest
 %% as the only Initial CRYPTO data (RFC 8446 §4.1.4, RFC 9001 §4.7), and the
 %% connection keeps handshaking. Its second ClientHello follows in the Initial
@@ -5953,14 +6011,11 @@ client_hello_datagram(#{scheme := Scheme, client_pub := ClientPub}, HelloOpts) -
 %% A client Initial carrying `Bytes` at CRYPTO `Offset`, with packet number
 %% `PN`.
 initial_datagram(PN, Offset, Bytes) ->
-    ?TC:seal(
-        initial,
-        PN,
-        roadrunner_quic_keys:initial_client(?DCID),
-        [{crypto, Offset, Bytes}],
-        ?DCID,
-        ?SCID
-    ).
+    initial_frames(PN, [{crypto, Offset, Bytes}]).
+
+%% One carrying any frames.
+initial_frames(PN, Frames) ->
+    ?TC:seal(initial, PN, roadrunner_quic_keys:initial_client(?DCID), Frames, ?DCID, ?SCID).
 
 sends(Effects) ->
     [Datagram || {send, Datagram} <- Effects].

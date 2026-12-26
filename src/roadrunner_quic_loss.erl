@@ -29,6 +29,7 @@
     detect_lost/2,
     loss_time/1,
     update_rtt/3,
+    share_rtt/2,
     reset_rtt/2,
     set_ack_delay/3,
     get_pto/1,
@@ -391,6 +392,32 @@ update_rtt(
         min_rtt = NewMinRtt,
         rtt_var = (3 * RttVar + abs(SRtt - Adjusted)) div 4,
         smoothed_rtt = (7 * SRtt + Adjusted) div 8
+    }.
+
+-doc """
+Take the RTT estimate of `From`, the loss state of another packet number
+space of the same connection: the round trip is the path's, not a space's
+(RFC 9002 §3), so what one space learned of it holds for all.
+""".
+-spec share_rtt(From :: t(), t()) -> t().
+share_rtt(
+    #loss{
+        latest_rtt = LatestRtt,
+        smoothed_rtt = SRtt,
+        rtt_var = RttVar,
+        min_rtt = MinRtt,
+        has_sample = HasSample,
+        first_rtt_sample_at = FirstAt
+    },
+    Loss
+) ->
+    Loss#loss{
+        latest_rtt = LatestRtt,
+        smoothed_rtt = SRtt,
+        rtt_var = RttVar,
+        min_rtt = MinRtt,
+        has_sample = HasSample,
+        first_rtt_sample_at = FirstAt
     }.
 
 %% The ACK delay an RTT sample takes off: none in a handshake space, whose
