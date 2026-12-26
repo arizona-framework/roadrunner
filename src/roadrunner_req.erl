@@ -487,6 +487,10 @@ effect — the buffered bytes are returned in one shot.
 
 A read that fails ends the body: every later read of it, in the process
 that read it, returns the same error.
+
+In `manual` mode over HTTP/1.1 a body is read once: hand the request each
+read returns to whatever reads next, and back from the handler. Reading from
+an older one returns `{error, body_already_read}`.
 """.
 -spec read_body(request(), #{length => non_neg_integer()}) ->
     read_result().

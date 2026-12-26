@@ -30,6 +30,7 @@ alone.
     continue_is_never_sent_when_refused/1,
     pipelined_requests_take_turns/1,
     pipelined_refusal_keeps_the_rest/1,
+    manual_pipelined_refusal_keeps_the_rest/1,
     idle_connection_drops_the_route_heap/1,
     wait_does_not_eat_the_body_deadline/1,
     h2_connection_gone_leaves_the_queue/1,
@@ -74,6 +75,7 @@ all() ->
         continue_is_never_sent_when_refused,
         pipelined_requests_take_turns,
         pipelined_refusal_keeps_the_rest,
+        manual_pipelined_refusal_keeps_the_rest,
         idle_connection_drops_the_route_heap,
         wait_does_not_eat_the_body_deadline,
         h2_connection_gone_leaves_the_queue,
@@ -195,6 +197,8 @@ case_opts(queue_full_answers_503) ->
     {#{overload_mode => {queue, #{max_queued => 1}}}, #{}};
 case_opts(route_slot_comes_before_the_listener_slot) ->
     {#{}, #{max_concurrent_requests => 1, overload_mode => {shed, #{retry_after => 9}}}};
+case_opts(manual_pipelined_refusal_keeps_the_rest) ->
+    {#{}, #{body_buffering => manual}};
 case_opts(_Case) ->
     {#{}, #{}}.
 
@@ -470,6 +474,11 @@ pipelined_refusal_keeps_the_rest(Config) ->
     {503, _, _} = recv_response(Sock),
     First ! release,
     {200, _, ~"ok"} = recv_response(Holder).
+
+%% Nor does reading bodies on demand make a refusal without one close the
+%% connection, or lose the requests behind it.
+manual_pipelined_refusal_keeps_the_rest(Config) ->
+    pipelined_refusal_keeps_the_rest(Config).
 
 %% --- the connection's heap ---
 
