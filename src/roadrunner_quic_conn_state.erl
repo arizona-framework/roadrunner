@@ -166,6 +166,17 @@
 %% asks for at least 4096; a client's handshake messages (its ClientHello
 %% and Finished) fit far inside this.
 -define(CRYPTO_BUFFER_LIMIT, 65536).
+%% Gaps a client may leave in its CRYPTO data, per level. What fits in
+%% ?CRYPTO_BUFFER_LIMIT takes about 60 packets, so losing every other one
+%% leaves half as many, and a ClientHello cut in shuffled pieces a dozen.
+-define(MAX_CRYPTO_GAPS, 64).
+%% Gaps a client may leave in its streams (RFC 9000 §21.7): one for each of
+%% these bytes of the window, a stream's own, or the connection's for all of
+%% them together, and at least ?MIN_GAPS. A megabyte is about 850 full
+%% packets, and losing every other one leaves half as many gaps, so honest
+%% loss stays under it; frames that touch leave none.
+-define(BYTES_PER_GAP, 1024).
+-define(MIN_GAPS, 256).
 %% How long a 1-RTT ACK may wait for a packet to ride in (RFC 9000 §13.2.1),
 %% in milliseconds: inside the 25 ms max_ack_delay a peer assumes when, as
 %% here, none is advertised (§18.2), with room for timer lateness.
@@ -257,11 +268,12 @@
     %% `#state.max_streams_bidi`. Never raised.
     max_streams_uni :: non_neg_integer(),
     %% When a request stream's receive credit is granted back: as its data
-    %% arrives (`on_receipt`), or as the owner consumes it (`on_read`,
-    %% `handle_consumed/4`), so a request body is held to one window past
-    %% what the owner reports consumed. Connection-level credit is always
-    %% granted on receipt, so one slow reader never stalls the connection's
-    %% other streams.
+    %% arrives in order (`on_receipt`), or as the owner consumes it
+    %% (`on_read`, `handle_consumed/4`), so a request body is held to one
+    %% window past what the owner reports consumed. Connection-level credit
+    %% is always granted as data arrives in order, so one slow reader never
+    %% stalls the connection's other streams. Data past a gap earns none at
+    %% either level until the gap is filled.
     stream_credit = on_receipt :: on_receipt | on_read
 }).
 
@@ -388,6 +400,9 @@
     %% by stream id (peer-initiated on receive; server-initiated and client
     %% request streams on send).
     streams = #{} :: #{non_neg_integer() => stream()},
+    %% The gaps the client has left in all of `streams` (bounded by
+    %% `count_gaps/4`).
+    stream_gaps = 0 :: non_neg_integer(),
     %% The subset of `streams` ids with unsent data or an unsent FIN, kept
     %% ascending (RFC 9000 stream priority: lowest id first). The send pass
     %% walks only these instead of re-sorting and scanning every stream, so
@@ -556,7 +571,7 @@ certificate chain (leaf first) and private key, the ALPN protocol, the base
 transport parameters (each connection adds its connection ids and reset
 token), the key the stateless reset tokens of its connection ids derive from,
 the key its NEW_TOKEN tokens are sealed under, and when a request stream's
-receive credit is granted back: as its data arrives (`on_receipt`), or as its
+receive credit is granted back: as its data arrives in order (`on_receipt`), or as its
 owner consumes it (`on_read`, `roadrunner_quic:consumed/3`).
 """.
 -spec settings(
@@ -2509,7 +2524,8 @@ path_sent(Now, probe, Sent, Size, #state{probe_path = {Addr, Seq, Amp}} = State)
 %% TLS sequencer. A frame reaching more than ?CRYPTO_BUFFER_LIMIT bytes past
 %% what TLS has consumed (the delivered prefix less the bytes still waiting
 %% to deframe) would make us hold that much, out of order or as one
-%% unfinished message: close with CRYPTO_BUFFER_EXCEEDED (RFC 9000 §7.5).
+%% unfinished message: close with CRYPTO_BUFFER_EXCEEDED (RFC 9000 §7.5), as
+%% for a client that leaves more than ?MAX_CRYPTO_GAPS gaps.
 -spec process_crypto(level(), non_neg_integer(), binary(), t()) -> t().
 process_crypto(Level, Offset, Data, State) ->
     #space{crypto = Crypto0, crypto_in = CryptoIn} = Space = space(Level, State),
@@ -2526,9 +2542,18 @@ reassemble_crypto(Level, Offset, Data, Space, State) ->
     {ok, NewBytes, _Fin, Crypto} = roadrunner_quic_stream:receive_data(
         Offset, Data, false, Space#space.crypto
     ),
+    case roadrunner_quic_stream:gaps(Crypto) of
+        Gaps when Gaps > ?MAX_CRYPTO_GAPS ->
+            connection_fatal(Level, crypto_buffer_exceeded, State);
+        _ ->
+            read_crypto(Level, NewBytes, Space#space{crypto = Crypto}, State)
+    end.
+
+-spec read_crypto(level(), binary(), #space{}, t()) -> t().
+read_crypto(Level, NewBytes, Space, State) ->
     Buffer = <<(Space#space.crypto_in)/binary, NewBytes/binary>>,
     {Messages, Rest} = deframe(Buffer),
-    State1 = put_space(Level, Space#space{crypto = Crypto, crypto_in = Rest}, State),
+    State1 = put_space(Level, Space#space{crypto_in = Rest}, State),
     lists:foldl(
         fun(Message, S) -> process_handshake_message(Level, Message, S) end, State1, Messages
     ).
@@ -2816,9 +2841,8 @@ apply_cc_signal(
 %% ({closed, {local, Reason}}), not a crash (transmitting a CONNECTION_CLOSE to
 %% the peer is a later slice). Emits {stream_opened, Sid} on a peer stream's
 %% first frame and {stream_data, Sid,
-%% Bin, Fin} (including the FIN-only {<<>>, true}). Granting more credit
-%% (MAX_DATA / MAX_STREAM_DATA) and seeding the windows from the advertised
-%% transport parameters are send-side follow-ups.
+%% Bin, Fin} (including the FIN-only {<<>>, true}). The bytes this delivers in
+%% order earn the peer fresh credit (MAX_DATA / MAX_STREAM_DATA).
 -spec process_stream(non_neg_integer(), non_neg_integer(), binary(), boolean(), t()) -> t().
 process_stream(Sid, _Offset, _Data, _Fin, State) when Sid rem 4 =:= 1; Sid rem 4 =:= 3 ->
     connection_fatal(application, stream_state_error, State);
@@ -2848,14 +2872,50 @@ process_stream(Sid, Offset, Data, Fin, State) ->
                 {ok, StreamFlow1} ?= roadrunner_quic_flow:on_data_received(Delta, StreamFlow0),
                 {ok, Deliverable, FinReached, Stream1} ?=
                     roadrunner_quic_stream:receive_data(Offset, Data, Fin, Stream0),
-                {ConnFlow2, State2} = grant_conn_credit(ConnFlow1, State1),
-                {StreamFlow2, State3} = grant_stream_credit(Sid, StreamFlow1, State2),
-                State4 = put_stream(Sid, Stream1, StreamFlow2, State3#state{conn_flow = ConnFlow2}),
-                deliver_stream(Sid, Deliverable, FinReached, Stream1, State4)
+                {ok, State2} ?= count_gaps(Sid, Stream0, Stream1, State1),
+                {ConnFlow2, State3} = grant_conn_credit(
+                    roadrunner_quic_flow:on_data_delivered(byte_size(Deliverable), ConnFlow1),
+                    State2
+                ),
+                {StreamFlow2, State4} = grant_stream_credit(
+                    Sid,
+                    roadrunner_quic_flow:on_data_delivered(byte_size(Deliverable), StreamFlow1),
+                    State3
+                ),
+                State5 = put_stream(Sid, Stream1, StreamFlow2, State4#state{conn_flow = ConnFlow2}),
+                deliver_stream(Sid, Deliverable, FinReached, Stream1, State5)
             else
                 {error, Reason} -> connection_fatal(application, Reason, State)
             end
     end.
+
+%% Count the gaps a frame opened or filled. Each one held is work for every
+%% later frame below it, so past the limits (`max_gaps/1`) the connection
+%% closes with INTERNAL_ERROR, no transport error naming this (RFC 9000
+%% §20.1, §21.7).
+-spec count_gaps(
+    non_neg_integer(), roadrunner_quic_stream:t(), roadrunner_quic_stream:t(), t()
+) -> {ok, t()} | {error, internal_error}.
+count_gaps(Sid, Before, After, #state{stream_gaps = Total} = State) ->
+    Gaps = roadrunner_quic_stream:gaps(After),
+    case Gaps - roadrunner_quic_stream:gaps(Before) of
+        0 ->
+            {ok, State};
+        Opened when Opened < 0 ->
+            {ok, State#state{stream_gaps = Total + Opened}};
+        Opened ->
+            #state{cfg = #quic_cfg{params = Params}} = State,
+            MaxStream = max_gaps(stream_recv_window(Sid, Params)),
+            MaxConn = max_gaps(roadrunner_quic_transport_params:initial_max_data(Params)),
+            case Gaps =< MaxStream andalso Total + Opened =< MaxConn of
+                true -> {ok, State#state{stream_gaps = Total + Opened}};
+                false -> {error, internal_error}
+            end
+    end.
+
+-spec max_gaps(non_neg_integer()) -> pos_integer().
+max_gaps(Window) ->
+    max(?MIN_GAPS, Window div ?BYTES_PER_GAP).
 
 %% Refill the connection-level receive window as the peer consumes it (RFC 9000
 %% §4.1): once more than the refill threshold is used, advertise a fresh window
@@ -2883,7 +2943,9 @@ grant_stream_credit(Sid, StreamFlow, State) ->
             {StreamFlow, State}
     end.
 
-%% A RESET_STREAM aborts the peer's send side and surfaces the abort code. On
+%% A RESET_STREAM aborts the peer's send side and surfaces the abort code. Its
+%% final size is charged to both windows, as data up to there would be (RFC
+%% 9000 §4.5), and the connection gets back what was not delivered of it. On
 %% a server-initiated id it is the peer resetting a stream it cannot send on
 %% (RFC 9000 §19.4 STREAM_STATE_ERROR).
 -spec process_reset_stream(non_neg_integer(), non_neg_integer(), non_neg_integer(), t()) -> t().
@@ -2904,12 +2966,21 @@ process_reset_stream(Sid, ErrorCode, FinalSize, State) ->
         closed ->
             %% Late/reordered RESET_STREAM for a pruned stream (RFC 9000 §3).
             State;
-        {ok, Stream0, Flow, State1} ->
-            case roadrunner_quic_stream:reset(FinalSize, Stream0) of
-                {ok, Stream1} ->
-                    emit({stream_reset, Sid, ErrorCode}, put_stream(Sid, Stream1, Flow, State1));
-                {error, Reason} ->
-                    connection_fatal(application, Reason, State)
+        {ok, Stream0, Flow, #state{conn_flow = ConnFlow} = State1} ->
+            Delta = max(0, FinalSize - roadrunner_quic_flow:bytes_received(Flow)),
+            maybe
+                {ok, Stream1} ?= roadrunner_quic_stream:reset(FinalSize, Stream0),
+                {ok, ConnFlow1} ?= roadrunner_quic_flow:on_data_received(Delta, ConnFlow),
+                {ok, Flow1} ?= roadrunner_quic_flow:on_data_received(Delta, Flow),
+                {ok, State2} = count_gaps(Sid, Stream0, Stream1, State1),
+                Undelivered = FinalSize - roadrunner_quic_stream:recv_offset(Stream0),
+                {ConnFlow2, State3} = grant_conn_credit(
+                    roadrunner_quic_flow:on_data_delivered(Undelivered, ConnFlow1), State2
+                ),
+                State4 = put_stream(Sid, Stream1, Flow1, State3#state{conn_flow = ConnFlow2}),
+                emit({stream_reset, Sid, ErrorCode}, State4)
+            else
+                {error, Reason} -> connection_fatal(application, Reason, State)
             end
     end.
 
@@ -3013,6 +3084,7 @@ close_code(Reason) when
     Reason =:= stream_limit_error;
     Reason =:= protocol_violation;
     Reason =:= crypto_buffer_exceeded;
+    Reason =:= internal_error;
     Reason =:= frame_encoding_error;
     Reason =:= transport_parameter_error;
     Reason =:= key_update_error;

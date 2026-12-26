@@ -9,10 +9,10 @@
 %% `receive_data/4` and turns the result into a `{stream_data, StreamId,
 %% Bytes, Fin}` event, including the FIN-only `{<<>>, true}` case the
 %% HTTP/3 layer dispatches a request on. A RESET_STREAM aborts the receive
-%% side via `reset/2`. Buffered out-of-order data is a sorted,
-%% non-overlapping list of `{Offset, Bytes}` segments (overlaps trimmed on
-%% insert, since the bytes at an offset never change), so the contiguous
-%% prefix drains cleanly from the read cursor.
+%% side via `reset/2`. Data held out of order is a list of runs, one per
+%% stretch of touching bytes (`t:run/0`), so its length is the number of
+%% gaps the peer left, not the number of pieces it sent. `gaps/1` tells it:
+%% the connection loop bounds it, as each piece walks the runs above it.
 %%
 %% SEND side: holds only the not-yet-sent bytes plus the send offset. The
 %% loop `enqueue/2`s outbound bytes, `finish/1`es the stream, and pulls the
@@ -30,7 +30,7 @@
 %% FIN bookkeeping. The loop holds one of these per stream id, alongside
 %% the per-stream flow window.
 
--export([new/0, receive_data/4, reset/2]).
+-export([new/0, receive_data/4, reset/2, gaps/1]).
 -export([
     enqueue/2,
     finish/1,
@@ -50,13 +50,25 @@
 
 -export_type([t/0]).
 
+%% The largest binary joining two pieces copies into, so a run of tiny ones
+%% is held in few binaries and a join never copies a run whole.
+-define(MAX_JOINED, 1024).
+
+%% Touching bytes held above the read cursor: their start and end offsets
+%% (end excluded) and the bytes, one binary up to ?MAX_JOINED. A longer run
+%% keeps its first and last binaries apart, where the next piece joins it.
+-type run() :: {non_neg_integer(), non_neg_integer(), run_data()}.
+-type run_data() :: binary() | {binary(), iodata(), binary()}.
+
 -record(stream, {
     %% Next byte to deliver: the length of the contiguous prefix already
-    %% handed to the application.
+    %% handed to the application, or the final size once reset.
     offset = 0 :: non_neg_integer(),
-    %% Buffered gaps: sorted ascending, non-overlapping, every offset
-    %% strictly above `offset`.
-    segments = [] :: [{non_neg_integer(), binary()}],
+    %% Data held above a gap: highest run first, as most out-of-order data
+    %% arrives at the end, no two touching, every one strictly above `offset`.
+    runs = [] :: [run()],
+    %% `length(runs)`.
+    gaps = 0 :: non_neg_integer(),
     %% The stream's final size once a FIN (or RESET_STREAM) sets it.
     final_size = undefined :: non_neg_integer() | undefined,
     %% Whether the FIN has already been delivered (so a retransmit does
@@ -116,13 +128,11 @@ receive_data(Offset, Data, Fin, #stream{offset = Cursor} = Stream) ->
             Error;
         {ok, FinalSize} ->
             {KeepOffset, KeepData} = trim(Offset, Data, Cursor),
-            Segments = insert_segment(KeepOffset, KeepData, Stream#stream.segments),
-            {Deliverable, NewCursor, Rest} = drain(Cursor, Segments),
+            {Deliverable, NewCursor, Stream1} = hold_or_deliver(KeepOffset, KeepData, Stream),
             FinReached = FinalSize =/= undefined andalso NewCursor >= FinalSize,
             DeliverFin = FinReached andalso not Stream#stream.fin_delivered,
-            {ok, Deliverable, DeliverFin, Stream#stream{
+            {ok, Deliverable, DeliverFin, Stream1#stream{
                 offset = NewCursor,
-                segments = Rest,
                 final_size = FinalSize,
                 fin_delivered = FinReached
             }}
@@ -131,8 +141,9 @@ receive_data(Offset, Data, Fin, #stream{offset = Cursor} = Stream) ->
 -doc """
 Abort the receive side on a RESET_STREAM, validating its final size
 against what was already received (RFC 9000 §4.5). On success the receive
-side is terminal: buffered data is discarded and later STREAM frames
-deliver nothing (RFC 9000 §3.2). Returns `{error, final_size_error}` on a
+side is terminal: buffered data is discarded, later STREAM frames deliver
+nothing (RFC 9000 §3.2), and `recv_offset/1` is the final size, all of it
+accounted for. Returns `{error, final_size_error}` on a
 conflicting or too-small final size.
 """.
 -spec reset(non_neg_integer(), t()) -> {ok, t()} | {error, final_size_error}.
@@ -141,9 +152,21 @@ reset(FinalSize, #stream{final_size = Existing} = Stream) ->
         (Existing =/= undefined andalso FinalSize =/= Existing) orelse
             FinalSize < highest_received(Stream)
     of
-        true -> {error, final_size_error};
-        false -> {ok, Stream#stream{final_size = FinalSize, segments = [], aborted = true}}
+        true ->
+            {error, final_size_error};
+        false ->
+            {ok, Stream#stream{
+                offset = FinalSize, final_size = FinalSize, runs = [], gaps = 0, aborted = true
+            }}
     end.
+
+-doc """
+How many gaps the peer has left in what it sent: the runs of bytes held out
+of order, each waiting on the bytes before it.
+""".
+-spec gaps(t()) -> non_neg_integer().
+gaps(#stream{gaps = Gaps}) ->
+    Gaps.
 
 %% =============================================================================
 %% Send side
@@ -231,7 +254,7 @@ request stream that is a response still owed, or still in flight.
 send_owed(#stream{fin_sent = true}) -> false;
 send_owed(#stream{aborted = true}) -> false;
 send_owed(#stream{send_stopped = true}) -> false;
-send_owed(#stream{offset = 0, segments = [], final_size = undefined}) -> false;
+send_owed(#stream{offset = 0, runs = [], final_size = undefined}) -> false;
 send_owed(#stream{}) -> true.
 
 -doc """
@@ -302,7 +325,7 @@ send_offset(#stream{send_offset = Offset}) -> Offset.
 
 -doc """
 The receive offset: the length of the contiguous prefix already delivered, so
-every buffered out-of-order byte lies above it.
+every buffered out-of-order byte lies above it; the final size once reset.
 """.
 -spec recv_offset(t()) -> non_neg_integer().
 recv_offset(#stream{offset = Offset}) -> Offset.
@@ -339,11 +362,10 @@ final_size(End, Fin, #stream{final_size = Final} = Stream) ->
 %% The offset one past the highest byte received so far (delivered or
 %% buffered).
 -spec highest_received(t()) -> non_neg_integer().
-highest_received(#stream{offset = Cursor, segments = []}) ->
+highest_received(#stream{offset = Cursor, runs = []}) ->
     Cursor;
-highest_received(#stream{segments = Segments}) ->
-    {Offset, Data} = lists:last(Segments),
-    Offset + byte_size(Data).
+highest_received(#stream{runs = [{_Start, End, _Data} | _]}) ->
+    End.
 
 %% Drop the part of a piece that the read cursor has already delivered.
 -spec trim(non_neg_integer(), binary(), non_neg_integer()) -> {non_neg_integer(), binary()}.
@@ -356,58 +378,111 @@ trim(Offset, Data, Cursor) ->
         _ -> {Cursor, <<>>}
     end.
 
-%% Insert a piece into the sorted, non-overlapping segment list, keeping
-%% existing bytes where they overlap (the wire guarantees the bytes at an
-%% offset are identical, RFC 9000 §2.2). An empty piece is a no-op.
--spec insert_segment(non_neg_integer(), binary(), [{non_neg_integer(), binary()}]) ->
-    [{non_neg_integer(), binary()}].
-insert_segment(_Offset, <<>>, Segments) ->
-    Segments;
-insert_segment(Offset, Data, []) ->
-    [{Offset, Data}];
-insert_segment(Offset, Data, [{SegOffset, SegData} = Segment | Rest]) ->
-    End = Offset + byte_size(Data),
-    SegEnd = SegOffset + byte_size(SegData),
-    if
-        End =< SegOffset ->
-            [{Offset, Data}, Segment | Rest];
-        Offset >= SegEnd ->
-            [Segment | insert_segment(Offset, Data, Rest)];
-        true ->
-            before_segment(
-                Offset, Data, SegOffset, [Segment | after_segment(Offset, Data, End, SegEnd, Rest)]
-            )
+%% Take a piece at or above the read cursor: hold it when it leaves a gap,
+%% deliver it at the cursor, with the run it reaches if any. What is
+%% delivered is a copy, so what the owner keeps of a tiny piece does not hold
+%% the packet it came in; what is held is copied by `own/1`.
+-spec hold_or_deliver(non_neg_integer(), binary(), t()) -> {binary(), non_neg_integer(), t()}.
+hold_or_deliver(_Offset, <<>>, #stream{offset = Cursor} = Stream) ->
+    {<<>>, Cursor, Stream};
+hold_or_deliver(Cursor, Data, #stream{offset = Cursor, runs = []} = Stream) ->
+    {binary:copy(Data), Cursor + byte_size(Data), Stream};
+hold_or_deliver(Offset, Data, #stream{offset = Cursor, runs = Runs, gaps = Gaps} = Stream) ->
+    case insert(Offset, Offset + byte_size(Data), Data, Runs, Gaps, []) of
+        held ->
+            {<<>>, Cursor, Stream};
+        {Runs1, Gaps1} when Offset =:= Cursor ->
+            {{Cursor, End, RunData}, Rest} = take_lowest(Runs1),
+            {flatten(RunData), End, Stream#stream{runs = Rest, gaps = Gaps1 - 1}};
+        {Runs1, Gaps1} ->
+            {<<>>, Cursor, Stream#stream{runs = Runs1, gaps = Gaps1}}
     end.
 
-%% The part of an overlapping piece that falls before the segment it hit, consed
-%% onto the rest of the segment list (no list append).
--spec before_segment(non_neg_integer(), binary(), non_neg_integer(), [
-    {non_neg_integer(), binary()}
-]) ->
-    [{non_neg_integer(), binary()}].
-before_segment(Offset, Data, SegOffset, Tail) when Offset < SegOffset ->
-    [{Offset, binary:part(Data, 0, SegOffset - Offset)} | Tail];
-before_segment(_Offset, _Data, _SegOffset, Tail) ->
-    Tail.
+%% Insert a piece into the runs, `held` when one has all its bytes already.
+%% `Above` holds the runs wholly above it that were passed, lowest first, and
+%% `Gaps` the number of runs.
+-spec insert(
+    non_neg_integer(), non_neg_integer(), binary(), [run()], non_neg_integer(), [run()]
+) -> {[run(), ...], pos_integer()} | held.
+insert(Start, End, Data, [{RunStart, _, _} = Run | Runs], Gaps, Above) when End < RunStart ->
+    insert(Start, End, Data, Runs, Gaps, [Run | Above]);
+insert(Start, End, _Data, [{RunStart, RunEnd, _} | _], _Gaps, _Above) when
+    RunStart =< Start, End =< RunEnd
+->
+    held;
+insert(Start, End, Data, Runs, Gaps, Above) ->
+    {Runs1, Gaps1} = place(Start, End, Data, Runs, Gaps),
+    {lists:reverse(Above, Runs1), Gaps1}.
 
-%% The part of an overlapping piece that falls after the segment it hit,
-%% re-inserted against the remaining segments.
--spec after_segment(
-    non_neg_integer(), binary(), non_neg_integer(), non_neg_integer(), [
-        {non_neg_integer(), binary()}
-    ]
-) -> [{non_neg_integer(), binary()}].
-after_segment(Offset, Data, End, SegEnd, Rest) when End > SegEnd ->
-    insert_segment(SegEnd, binary:part(Data, SegEnd - Offset, End - SegEnd), Rest);
-after_segment(_Offset, _Data, _End, _SegEnd, Rest) ->
-    Rest.
+%% Place a piece above or against the highest of these runs, keeping the
+%% bytes already held where they overlap (the wire guarantees the bytes at an
+%% offset are identical, RFC 9000 §2.2). A piece that touches a run joins it:
+%% its bytes past the run go on the run's end, and those before it join the
+%% runs below first.
+-spec place(non_neg_integer(), non_neg_integer(), binary(), [run()], non_neg_integer()) ->
+    {[run(), ...], pos_integer()}.
+place(Start, End, Data, [{RunStart, RunEnd, _} = Run | Runs], Gaps) when Start =< RunEnd ->
+    Extended = extend(Run, Start, End, Data),
+    case Start < RunStart of
+        true ->
+            Before = binary:part(Data, 0, RunStart - Start),
+            {[Below | Lower], Gaps1} = place(Start, RunStart, Before, Runs, Gaps),
+            {[join(Below, Extended) | Lower], Gaps1 - 1};
+        false ->
+            {[Extended | Runs], Gaps}
+    end;
+place(Start, End, Data, Runs, Gaps) ->
+    {[{Start, End, own(Data)} | Runs], Gaps + 1}.
 
-%% Pop the contiguous prefix starting at the cursor, advancing through
-%% adjacent segments; body recursion, consing the bytes on the way out.
--spec drain(non_neg_integer(), [{non_neg_integer(), binary()}]) ->
-    {binary(), non_neg_integer(), [{non_neg_integer(), binary()}]}.
-drain(Cursor, [{Cursor, Data} | Rest]) ->
-    {More, NewCursor, Remaining} = drain(Cursor + byte_size(Data), Rest),
-    {<<Data/binary, More/binary>>, NewCursor, Remaining};
-drain(Cursor, Segments) ->
-    {<<>>, Cursor, Segments}.
+%% Add to a run the bytes a piece has past its end, if any.
+-spec extend(run(), non_neg_integer(), non_neg_integer(), binary()) -> run().
+extend({_RunStart, RunEnd, _RunData} = Run, Start, End, Data) when End > RunEnd ->
+    join(Run, {RunEnd, End, own(binary:part(Data, RunEnd - Start, End - RunEnd))});
+extend(Run, _Start, _End, _Data) ->
+    Run.
+
+%% A piece is a view into the packet it came in and keeps all of it, up to
+%% 64 KB, while it is held. One that is less than half of what it keeps is
+%% copied out, so a stream holds at most about twice the bytes flow control
+%% counts.
+-spec own(binary()) -> binary().
+own(Data) ->
+    case binary:referenced_byte_size(Data) > 2 * byte_size(Data) of
+        true -> binary:copy(Data);
+        false -> Data
+    end.
+
+%% Join two runs, the second starting where the first ends.
+-spec join(run(), run()) -> run().
+join({Start, Mid, Low}, {Mid, End, High}) ->
+    {Start, End, join_data(Low, High)}.
+
+%% Only the binaries on each side of the seam are copied together, while they
+%% fit in ?MAX_JOINED.
+-spec join_data(run_data(), run_data()) -> run_data().
+join_data({First, Inner, Last}, {First1, Inner1, Last1}) ->
+    {First, [Inner, Last, First1 | Inner1], Last1};
+join_data({First, Inner, Last}, High) when byte_size(Last) + byte_size(High) =< ?MAX_JOINED ->
+    {First, Inner, <<Last/binary, High/binary>>};
+join_data({First, Inner, Last}, High) ->
+    {First, [Inner, Last], High};
+join_data(Low, {First, Inner, Last}) when byte_size(Low) + byte_size(First) =< ?MAX_JOINED ->
+    {<<Low/binary, First/binary>>, Inner, Last};
+join_data(Low, {First, Inner, Last}) ->
+    {Low, [First | Inner], Last};
+join_data(Low, High) when byte_size(Low) + byte_size(High) =< ?MAX_JOINED ->
+    <<Low/binary, High/binary>>;
+join_data(Low, High) ->
+    {Low, [], High}.
+
+%% Split off the lowest run, the last of the list.
+-spec take_lowest([run(), ...]) -> {run(), [run()]}.
+take_lowest([Run]) ->
+    {Run, []};
+take_lowest([Run | Runs]) ->
+    {Lowest, Rest} = take_lowest(Runs),
+    {Lowest, [Run | Rest]}.
+
+-spec flatten(run_data()) -> binary().
+flatten({First, Inner, Last}) -> iolist_to_binary([First, Inner, Last]);
+flatten(Data) -> Data.

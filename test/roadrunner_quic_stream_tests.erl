@@ -70,6 +70,101 @@ multi_segment_span_test() ->
     ?assertEqual(<<"01ccEEgg">>, D).
 
 %% =============================================================================
+%% Gaps: a run of touching bytes counts once, however many pieces made it.
+%% =============================================================================
+
+gaps_count_runs_test() ->
+    ?assertEqual(0, ?M:gaps(?M:new())),
+    S1 = hold([4, 8, 12], ?M:new()),
+    ?assertEqual(3, ?M:gaps(S1)),
+    %% Held bytes again open nothing; a piece touching a run on either side
+    %% joins it, one touching two joins both.
+    ?assertEqual(3, ?M:gaps(hold([8, 4, 12], S1))),
+    ?assertEqual(3, ?M:gaps(hold([5, 7], S1))),
+    ?assertEqual(2, ?M:gaps(hold([5, 6, 7], S1))),
+    %% A piece over several runs leaves one.
+    {ok, <<>>, false, S2} = ?M:receive_data(3, bytes(3, 11), false, S1),
+    ?assertEqual(1, ?M:gaps(S2)),
+    %% Filling up to the first run leaves the others.
+    {ok, Filled, false, S3} = ?M:receive_data(0, bytes(0, 4), false, S1),
+    ?assertEqual(bytes(0, 5), Filled),
+    ?assertEqual(2, ?M:gaps(S3)),
+    {ok, Reset} = ?M:reset(20, S1),
+    ?assertEqual(0, ?M:gaps(Reset)).
+
+%% Runs too large to copy whole on each join, built upward, downward, from
+%% both ends, and bridged, still deliver the bytes in order.
+large_runs_join_in_order_test() ->
+    Total = 20000,
+    Up = lists:seq(1, Total - 1),
+    Orders = [
+        Up,
+        lists:reverse(Up),
+        [O || O <- Up, O rem 7000 =/= 0] ++ [7000, 14000],
+        lists:reverse([O || O <- Up, O rem 7000 =/= 0]) ++ [14000, 7000]
+    ],
+    [
+        begin
+            S = hold(Order, ?M:new()),
+            ?assertEqual(1, ?M:gaps(S)),
+            {ok, D, false, S1} = ?M:receive_data(0, bytes(0, 1), false, S),
+            ?assertEqual(bytes(0, Total), D),
+            ?assertEqual(0, ?M:gaps(S1))
+        end
+     || Order <- Orders
+    ].
+
+%% A held piece is not a view into the packet it came in, which would keep
+%% the whole packet: a new run, one joined on either side, and the part of a
+%% piece that was not held yet.
+held_pieces_do_not_keep_their_packet_test() ->
+    Packet = bytes(0, 60000),
+    Piece = fun(Offset, Len) -> binary:part(Packet, Offset, Len) end,
+    Hold = fun({Offset, Len}, S) ->
+        {ok, <<>>, false, S1} = ?M:receive_data(Offset, Piece(Offset, Len), false, S),
+        S1
+    end,
+    S = lists:foldl(Hold, ?M:new(), [
+        {5000, 1100}, {6100, 1100}, {3900, 1100}, {3800, 3600}, {20000, 65}, {9000, 900}
+    ]),
+    [?assert(binary:referenced_byte_size(Bin) =< 2 * byte_size(Bin)) || Bin <- binaries(S)],
+    {ok, D, false, _} = ?M:receive_data(0, Piece(0, 3800), false, S),
+    ?assertEqual(bytes(0, 7400), D),
+    ?assert(binary:referenced_byte_size(D) =< 2 * byte_size(D)).
+
+%% Bytes already held change nothing, however many gaps there are.
+held_bytes_again_change_nothing_test() ->
+    S = hold([4, 6, 7, 8, 12], ?M:new()),
+    [
+        begin
+            {ok, <<>>, false, S1} = ?M:receive_data(Offset, bytes(Offset, Len), false, S),
+            ?assertEqual(S, S1)
+        end
+     || {Offset, Len} <- [{4, 1}, {6, 3}, {7, 1}, {7, 2}, {12, 1}]
+    ].
+
+%% Every binary in a term.
+binaries(Bin) when is_binary(Bin) -> [Bin];
+binaries([Head | Tail]) -> binaries(Head) ++ binaries(Tail);
+binaries(Tuple) when is_tuple(Tuple) -> binaries(tuple_to_list(Tuple));
+binaries(_Term) -> [].
+
+%% Buffer the byte at each offset, delivering nothing.
+hold(Offsets, Stream) ->
+    lists:foldl(
+        fun(Offset, S) ->
+            {ok, <<>>, false, S1} = ?M:receive_data(Offset, bytes(Offset, 1), false, S),
+            S1
+        end,
+        Stream,
+        Offsets
+    ).
+
+%% The stream's bytes from `Offset`: each byte tells its offset apart.
+bytes(Offset, Len) ->
+    <<<<(I * 7 rem 251)>> || I <- lists:seq(Offset, Offset + Len - 1)>>.
+
+%% =============================================================================
 %% FIN / end-of-stream.
 %% =============================================================================
 

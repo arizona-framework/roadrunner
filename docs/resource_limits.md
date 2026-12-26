@@ -436,6 +436,24 @@ with `H3_INTERNAL_ERROR`, as does a limit too small for even the 500. A
 request served before the client's SETTINGS arrive has no limit (RFC
 9114 §7.2.4.2).
 
+A client is granted more flow-control credit (RFC 9000 §4.1) for the data
+that has arrived in order, not for data that waits behind a gap, so what a
+stream holds out of order stays within its window (256 KB), and what all
+of a connection's streams hold so within the connection's (1 MB). A stream
+the client resets gives the connection its credit back (§4.5).
+
+Data that arrives ahead of a lost packet waits for it, and each gap left
+in a stream makes the frames after it more work to place. A client may
+leave up to 256 gaps in one stream and 1024 in all of a connection's
+streams together, one for each KB of the window, and past that the
+connection is closed with `INTERNAL_ERROR` (RFC 9000 §21.7). Frames that
+touch leave no gap, and a lost packet leaves one in each stream it carried,
+so a client that fills the window with full packets and loses every other
+one leaves about half as many. The handshake's
+own messages may leave up to 64 gaps, within the 64 KB held of them, or the
+connection is closed with `CRYPTO_BUFFER_EXCEEDED` (§7.5). These limits are
+fixed.
+
 The QPACK dynamic table a client may fill to compress its request
 headers is capped per connection at `qpack_max_table_capacity` bytes
 (name + value + 32 per entry, RFC 9204 §3.2.1), set under
