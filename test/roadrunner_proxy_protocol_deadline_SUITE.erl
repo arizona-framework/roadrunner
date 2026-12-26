@@ -200,7 +200,9 @@ tcp_transport_error_before_its_header(_Config) ->
     Port = start_tcp_listener(#{}),
     {ok, Tcp} = connect(Port),
     Conn = waiting_for_header(Tcp, ~""),
-    Conn ! {tcp_error, Tcp, econnreset},
+    {links, Links} = process_info(Conn, links),
+    [ConnSock] = [Port1 || Port1 <- Links, is_port(Port1)],
+    Conn ! {tcp_error, ConnSock, econnreset},
     ?assertEqual({proxy_protocol, econnreset}, await_accept_error()),
     ok = gen_tcp:close(Tcp).
 

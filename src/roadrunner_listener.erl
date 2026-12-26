@@ -1152,8 +1152,11 @@ cookies / tracing metadata); lower them to tighten the attack surface.
   armed while a handler runs, so a handler's mailbox can hold the
   connection's own socket messages (the next pipelined request, a
   close); a handler that receives only what it waits for, as
-  `gen_server:call/2` does, never sees them. Stream, loop and WebSocket
-  responses get a passive socket, as with `once`.
+  `gen_server:call/2` does, never sees them. A handler must not empty its
+  mailbox (`receive _ -> ... end` in a loop): that throws away bytes of
+  the client's, and what comes after them is read as if it were the start
+  of a request. With `once` there are none to lose. Stream, loop and
+  WebSocket responses get a passive socket, as with `once`.
 """.
 -type http1_opts() :: #{
     max_request_line => positive_limit(),

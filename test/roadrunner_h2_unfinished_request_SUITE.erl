@@ -369,7 +369,7 @@ rate_limit(Burst) ->
 
 stop(Conn) ->
     Ref = monitor(process, Conn),
-    Conn ! {roadrunner_fake_closed, {fake, self()}},
+    Conn ! {roadrunner_fake_closed, fake},
     receive
         {'DOWN', Ref, process, Conn, Reason} -> ?assertEqual(normal, Reason)
     end.
@@ -399,7 +399,7 @@ serve(Conn, Frame) ->
 
 serve_all(Conn, Frames) ->
     Bytes = iolist_to_binary([roadrunner_http2_frame:encode(Frame) || Frame <- Frames]),
-    Conn ! {roadrunner_fake_data, {fake, self()}, Bytes},
+    Conn ! {roadrunner_fake_data, fake, Bytes},
     ok.
 
 %% A PING answered with its ACK: the conn has handled all sent before it,

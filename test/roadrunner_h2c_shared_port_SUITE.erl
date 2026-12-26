@@ -277,7 +277,9 @@ peer_close_before_any_byte(Config) ->
 transport_error_before_any_byte(Config) ->
     Sock = connect(Config),
     Conn = accepted(),
-    Conn ! {tcp_error, Sock, econnreset},
+    {links, Links} = process_info(Conn, links),
+    [ConnSock] = [Port || Port <- Links, is_port(Port)],
+    Conn ! {tcp_error, ConnSock, econnreset},
     ?assertMatch(#{reason := {transport, econnreset}}, conn_close()),
     ok = gen_tcp:close(Sock).
 

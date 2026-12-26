@@ -1120,8 +1120,9 @@ recv_body_chunk(Socket, Deadline, MinRate, Seed) ->
     {ok, binary()} | {error, request_timeout | slow_client | drained | term()}.
 recv_body_queued(Socket, Deadline, MinRate, Seed, Now) ->
     {DataTag, _ClosedTag, _ErrorTag} = roadrunner_transport:messages(Socket),
+    Sock = roadrunner_transport:message_socket(Socket),
     receive
-        {DataTag, _Sock, Data} ->
+        {DataTag, Sock, Data} ->
             rate_checked(Data, 0, MinRate, Seed)
     after 0 ->
         recv_body_passive(Socket, Deadline, MinRate, Seed, Now)
@@ -1182,13 +1183,14 @@ recv_body_passive(Socket, Deadline, MinRate, Seed, Now) ->
     {ok, binary()} | {error, request_timeout | slow_client | drained | term()}.
 recv_body_active(Socket, Deadline, MinRate, Seed, N, Now) ->
     {DataTag, ClosedTag, ErrorTag} = roadrunner_transport:messages(Socket),
+    Sock = roadrunner_transport:message_socket(Socket),
     PassiveTag = roadrunner_transport:passive_message(Socket),
     Remaining = remaining(Deadline, Now div 1000),
     Wait = rate_tick(Remaining, MinRate),
     receive
-        {DataTag, _Sock, Data} ->
+        {DataTag, Sock, Data} ->
             rate_checked(Data, erlang:monotonic_time(microsecond) - Now, MinRate, Seed);
-        {PassiveTag, _Sock} ->
+        {PassiveTag, Sock} ->
             case roadrunner_transport:setopts(Socket, [{active, N}]) of
                 ok ->
                     Then = erlang:monotonic_time(microsecond),
@@ -1197,9 +1199,9 @@ recv_body_active(Socket, Deadline, MinRate, Seed, N, Now) ->
                 {error, _} = E ->
                     E
             end;
-        {ClosedTag, _Sock} ->
+        {ClosedTag, Sock} ->
             {error, closed};
-        {ErrorTag, _Sock, Reason} ->
+        {ErrorTag, Sock, Reason} ->
             {error, Reason};
         {roadrunner_drain, _DrainDeadline} ->
             {error, drained}
