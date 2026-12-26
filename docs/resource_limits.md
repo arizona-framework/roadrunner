@@ -1415,7 +1415,9 @@ starts each worker at it. A worker's heap at the end of its request says
 little of what the request needed, since a full sweep can shrink it back
 toward what is live, so a worker instead tells whether it collected at all: one
 that did raises the floor by half, and the workers after it raise it again
-until they run without collecting. Every 16th stream starts at half the
+until they run without collecting. A collection can leave a worker's heap at
+the size it had, which most workers then miss, so one in eight checks
+exactly. Every 16th stream starts at half the
 floor and, if it runs without collecting, lowers the floor to that, so a
 connection whose requests got smaller stops sizing workers for the larger
 ones. A streamed or file response teaches the floor only what happened
