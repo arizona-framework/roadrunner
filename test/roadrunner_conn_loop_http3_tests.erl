@@ -705,6 +705,54 @@ refused_request_holds_nothing_test() ->
      || Mode <- [auto, manual]
     ].
 
+%% The encoder stream applies the same a byte at a time: two inserts, each
+%% told to the encoder as its last byte comes, or both at once when it all
+%% comes together.
+encoder_stream_in_pieces_test() ->
+    Bytes = <<2, 16#3F, 16#E1, 16#1F, 16#41, $x, 1, $y, 16#C1, 2, "/a">>,
+    Increments = fun(Chunks) ->
+        [Sent || {queue_data, 3, Sent} <- calls(#{}, [{2, C, false} || C <- Chunks])]
+    end,
+    ?assertEqual([<<16#03, 2>>], [iolist_to_binary(Sent) || Sent <- Increments([Bytes])]),
+    ?assertEqual(
+        [<<16#03, 1>>, <<1>>],
+        [iolist_to_binary(Sent) || Sent <- Increments([<<B>> || <<B>> <= Bytes])]
+    ).
+
+%% An encoder instruction that comes in pieces costs what its bytes do,
+%% however long the part of it that is in takes to decode: here a name of one
+%% byte or of 2,000, all in, before a value a byte at a time.
+encoder_instruction_in_pieces_costs_its_bytes_test() ->
+    Cost = fun(NameLen) ->
+        Name = roadrunner_http2_hpack_huffman:encode(binary:copy(<<1>>, NameLen)),
+        Begun = iolist_to_binary([
+            <<2, 16#3F, 16#E1, 16#1F>>,
+            roadrunner_http2_hpack:encode_integer(5, 2#01100000, byte_size(Name)),
+            Name,
+            roadrunner_http2_hpack:encode_integer(7, 0, 1000)
+        ]),
+        reductions(#{}, Begun, lists:duplicate(999, ~"v"))
+    end,
+    {Short, Long} = {Cost(1), Cost(2000)},
+    ?assert(Long < 2 * Short, {Short, Long}).
+
+%% The reductions the loop takes for `Chunks` of the encoder stream, one by
+%% one, after `Begun`.
+reductions(Extra, Begun, Chunks) ->
+    Test = self(),
+    _ = told_by(Extra, fun(Loop) ->
+        Loop ! {quic, self(), {stream_data, 2, Begun, false}},
+        ok = settle(Loop),
+        {reductions, Before} = process_info(Loop, reductions),
+        [Loop ! {quic, self(), {stream_data, 2, Chunk, false}} || Chunk <- Chunks],
+        ok = settle(Loop),
+        {reductions, After} = process_info(Loop, reductions),
+        Test ! {reductions, After - Before}
+    end),
+    receive
+        {reductions, Reductions} -> Reductions
+    end.
+
 %% The bytes of the binaries the loop holds once it has dealt with `Chunk` of
 %% a request.
 held(Extra, Chunk) ->

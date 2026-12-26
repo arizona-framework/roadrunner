@@ -182,8 +182,9 @@
 %% varint is still arriving, `control` once it is known to be the peer
 %% control stream (with the frame it is in + its SETTINGS once seen,
 %% `false` before), `qpack_encoder` for the peer's encoder stream (holding
-%% the bytes of an instruction not fully received yet; `uni_event/4` hands the
-%% stream's bytes back this way and `encoder_stream_in/3` applies them),
+%% the bytes of an instruction not fully received yet and how many more it
+%% takes, at least; `uni_event/4` hands the stream's bytes back this way and,
+%% once it misses none, `encoder_stream_in/3` applies them),
 %% `qpack_decoder` for its decoder stream (tracking how many continuation
 %% bytes of an instruction's integer it is inside, `none` between
 %% instructions), and `drain` for an unknown stream type whose bytes we
@@ -191,7 +192,7 @@
 -type uni_state() ::
     {pending, binary()}
     | {control, roadrunner_quic_h3_frame:partial(), #h3_control{}}
-    | {qpack_encoder, binary()}
+    | {qpack_encoder, binary(), Missing :: integer()}
     | {qpack_decoder, qpack_continuation()}
     | drain.
 
@@ -1655,7 +1656,7 @@ handle_uni_stream(#h3{uni = Uni, critical = Critical} = State, StreamId, Data, F
             ConnError;
         {drop, Critical1} ->
             State#h3{uni = maps:remove(StreamId, Uni), critical = Critical1};
-        {{qpack_encoder, Instructions}, Critical1} ->
+        {{qpack_encoder, Instructions, Missing}, Critical1} when Missing =< 0 ->
             encoder_stream_in(State#h3{critical = Critical1}, StreamId, Instructions);
         {{control, _, #h3_control{settings = PeerSettings}} = UniState1, Critical1} ->
             State#h3{
@@ -1680,10 +1681,10 @@ peer_max_field_section_size(_PeerSettings) -> infinity.
 -spec encoder_stream_in(#h3{}, non_neg_integer(), binary()) -> handle_result().
 encoder_stream_in(#h3{qpack = Table, uni = Uni} = State, StreamId, Instructions) ->
     case roadrunner_qpack:encoder_instructions(Instructions, Table) of
-        {ok, Table1, Pending} ->
+        {ok, Table1, Pending, Missing} ->
             unblock(
                 insert_count_increment(State#h3{
-                    qpack = Table1, uni = Uni#{StreamId => {qpack_encoder, Pending}}
+                    qpack = Table1, uni = Uni#{StreamId => {qpack_encoder, Pending, Missing}}
                 })
             );
         {error, _} ->
@@ -2299,8 +2300,11 @@ uni_event({pending, Buf}, Critical, Data, Fin) ->
     uni_classify(<<Buf/binary, Data/binary>>, Critical, Fin);
 uni_event({control, Partial, Control}, Critical, Data, Fin) ->
     uni_control(Data, Partial, Control, Critical, Fin);
-uni_event({qpack_encoder, Pending}, Critical, Data, Fin) ->
-    qpack_stream_open({qpack_encoder, <<Pending/binary, Data/binary>>}, Critical, Fin);
+uni_event({qpack_encoder, Pending, Missing}, Critical, Data, Fin) ->
+    %% Not looked at until it misses nothing: the emulator adds to a binary
+    %% in place only while nothing has matched on it.
+    Pending1 = <<Pending/binary, Data/binary>>,
+    qpack_stream_open({qpack_encoder, Pending1, Missing - byte_size(Data)}, Critical, Fin);
 uni_event({qpack_decoder, Continuation}, Critical, Data, Fin) ->
     uni_qpack_decoder(Data, Continuation, Critical, Fin);
 uni_event(drain, Critical, _Data, Fin) ->
@@ -2357,7 +2361,7 @@ uni_qpack(Critical, Role, Rest, Fin) ->
 -spec uni_qpack_instructions(qpack_encoder | qpack_decoder, binary(), critical_set(), boolean()) ->
     uni_result().
 uni_qpack_instructions(qpack_encoder, Data, Critical, Fin) ->
-    qpack_stream_open({qpack_encoder, Data}, Critical, Fin);
+    qpack_stream_open({qpack_encoder, Data, 0}, Critical, Fin);
 uni_qpack_instructions(qpack_decoder, Data, Critical, Fin) ->
     uni_qpack_decoder(Data, none, Critical, Fin).
 
@@ -2525,7 +2529,7 @@ is_control_allowed(_Frame) -> true.
 %% stream (so it must close the connection).
 -spec uni_reset(uni_state()) -> critical | noncritical.
 uni_reset({control, _, _}) -> critical;
-uni_reset({qpack_encoder, _}) -> critical;
+uni_reset({qpack_encoder, _, _}) -> critical;
 uni_reset({qpack_decoder, _}) -> critical;
 uni_reset(_UniState) -> noncritical.
 
