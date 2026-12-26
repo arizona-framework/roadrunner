@@ -18,6 +18,7 @@ gRPC's health service (`roadrunner_grpc_health`) over HTTP/2: `Check`,
     watch_sends_each_change/1,
     watch_ends_when_the_connection_goes/1,
     malformed_request_is_internal/1,
+    request_past_its_size_is_refused/1,
     watch_ends_on_drain/1,
     watch_ends_when_the_store_restarts/1,
     store_drops_stray_messages/1,
@@ -40,6 +41,7 @@ all() ->
         watch_sends_each_change,
         watch_ends_when_the_connection_goes,
         malformed_request_is_internal,
+        request_past_its_size_is_refused,
         watch_ends_on_drain,
         watch_ends_when_the_store_restarts,
         store_drops_stray_messages,
@@ -145,6 +147,13 @@ malformed_request_is_internal(Config) ->
     C = watch(Config, {raw, <<10, 9, "ab">>}),
     {Headers, [], trailers_only, _} = roadrunner_grpc_test_client:response(C, 1),
     ?assertEqual(~"13", proplists:get_value(~"grpc-status", Headers)).
+
+%% A request names one service, so its messages are held to 4 KB, not to
+%% the services' 4 MB: health routes run without a ceiling.
+request_past_its_size_is_refused(Config) ->
+    Named = fun(Size) -> {raw, [<<10, 16#80, 16#1F>>, binary:copy(~"n", Size)]} end,
+    ?assertEqual({status, ~"5"}, check(Config, Named(3968))),
+    ?assertEqual({status, ~"8"}, check(Config, {raw, binary:copy(<<16, 0>>, 2049)})).
 
 %% A listener that drains has a Watch send NOT_SERVING and end, so the
 %% drain does not wait out its timeout.

@@ -47,7 +47,6 @@ frames.
 -define(EXT_PARAM_CP_KEY, {?MODULE, ext_param_cp}).
 -define(EXT_KV_CP_KEY, {?MODULE, ext_kv_cp}).
 -define(EXT_QUOTE_CP_KEY, {?MODULE, ext_quote_cp}).
--define(UPGRADE_CP_KEY, {?MODULE, upgrade_cp}).
 
 -doc """
 WebSocket frame opcodes (RFC 6455 §11.8). `continuation` only
@@ -359,8 +358,11 @@ collect_upgrade_headers([{~"upgrade", V} | Rest]) ->
     {_, C, Ver, K} = collect_upgrade_headers(Rest),
     {V, C, Ver, K};
 collect_upgrade_headers([{~"connection", V} | Rest]) ->
-    {U, _, Ver, K} = collect_upgrade_headers(Rest),
-    {U, V, Ver, K};
+    %% Several `Connection` lines are one list (RFC 9110 §5.3).
+    case collect_upgrade_headers(Rest) of
+        {U, undefined, Ver, K} -> {U, V, Ver, K};
+        {U, More, Ver, K} -> {U, <<V/binary, ",", More/binary>>, Ver, K}
+    end;
 collect_upgrade_headers([{~"sec-websocket-version", V} | Rest]) ->
     {U, C, _, K} = collect_upgrade_headers(Rest),
     {U, C, V, K};
@@ -388,10 +390,15 @@ is_websocket_upgrade(Value) -> roadrunner_bin:ascii_lowercase(Value) =:= ~"webso
 has_upgrade_token(undefined) ->
     false;
 has_upgrade_token(Value) ->
-    %% Connection may be a comma-separated token list — match
-    %% case-insensitively against any token.
-    binary:match(roadrunner_bin:ascii_lowercase(Value), persistent_term:get(?UPGRADE_CP_KEY)) =/=
-        nomatch.
+    %% A comma-separated list of case-insensitive tokens (RFC 9110
+    %% §7.6.1), most often just the one.
+    case roadrunner_bin:ascii_lowercase(Value) of
+        ~"upgrade" ->
+            true;
+        Lower ->
+            Tokens = binary:split(Lower, persistent_term:get(?EXT_OFFER_CP_KEY), [global]),
+            lists:any(fun(Token) -> roadrunner_bin:trim_ows(Token) =:= ~"upgrade" end, Tokens)
+    end.
 
 -spec header_lookup(binary(), roadrunner_http:headers()) -> binary() | undefined.
 header_lookup(Name, Headers) ->
@@ -1138,5 +1145,4 @@ init_patterns() ->
     persistent_term:put(?EXT_PARAM_CP_KEY, binary:compile_pattern(~";")),
     persistent_term:put(?EXT_KV_CP_KEY, binary:compile_pattern(~"=")),
     persistent_term:put(?EXT_QUOTE_CP_KEY, binary:compile_pattern(~"\"")),
-    persistent_term:put(?UPGRADE_CP_KEY, binary:compile_pattern(~"upgrade")),
     ok.

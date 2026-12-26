@@ -17,7 +17,7 @@ start_with_unloadable_handler_sends_500_and_no_101_test() ->
         this_module_does_not_exist_xyz_42,
         undefined,
         roadrunner_ws_session:handshake(Req, #{}, ws_proto_opts()),
-        <<>>
+        fun() -> {ok, <<>>} end
     ),
     Sent = iolist_to_binary(collect_sends(Tag, 100)),
     Sink ! stop,
@@ -42,7 +42,7 @@ start_with_bad_handshake_still_returns_400_test() ->
         roadrunner_ws_echo_handler,
         undefined,
         roadrunner_ws_session:handshake(Req, #{}, ws_proto_opts()),
-        <<>>
+        fun() -> {ok, <<>>} end
     ),
     Sent = iolist_to_binary(collect_sends(Tag, 100)),
     Sink ! stop,
@@ -69,7 +69,7 @@ start_with_unsupported_version_sends_426_test() ->
         roadrunner_ws_echo_handler,
         undefined,
         roadrunner_ws_session:handshake(Req, #{}, ws_proto_opts()),
-        <<>>
+        fun() -> {ok, <<>>} end
     ),
     Sent = iolist_to_binary(collect_sends(Tag, 100)),
     Sink ! stop,
@@ -2970,6 +2970,106 @@ pmd_multi_frame_check(NoTakeover, Script, Messages, Count) ->
     ok = zlib:close(Z),
     ?assertEqual(lists:duplicate(Count, ~"hello world"), Texts).
 
+pmd_reads_on_after_a_final_deflate_block_test() ->
+    %% RFC 7692 §7.2.3.5: a message may end in a block with BFINAL set, here
+    %% the RFC's own bytes for "Hello". The messages after it are read too,
+    %% and their context is taken over from it on (§7.2.3.2's bytes).
+    Final = <<16#F3, 16#48, 16#CD, 16#C9, 16#C9, 16#07, 0>>,
+    Hello = <<16#F2, 16#48, 16#CD, 16#C9, 16#C9, 16#07, 0>>,
+    Again = <<16#F2, 0, 16#11, 0, 0>>,
+    Messages = [Hello, Again, <<Final/binary, 0>>, <<Final/binary, 0>>, Hello, Again],
+    Wire = pmd_echoes(Messages, ws_proto_opts()),
+    Z = zlib:open(),
+    ok = zlib:inflateInit(Z, -15),
+    Texts = [
+        iolist_to_binary(zlib:inflate(Z, <<Payload/binary, 0, 0, 16#FF, 16#FF>>))
+     || {16#C1, Payload} <- server_frames(Wire)
+    ],
+    ok = zlib:close(Z),
+    ?assertEqual(lists:duplicate(6, ~"Hello"), Texts).
+
+pmd_final_blocks_count_toward_the_message_cap_test() ->
+    %% One message of many deflate streams, each ended by a final block, is
+    %% held to `max_message_size` over all of them.
+    Z = zlib:open(),
+    ok = zlib:deflateInit(Z, default, deflated, -15, 8, default),
+    Stream = iolist_to_binary(zlib:deflate(Z, binary:copy(~"a", 600), finish)),
+    ok = zlib:close(Z),
+    Message = <<(binary:copy(Stream, 3))/binary, 0>>,
+    ?assertEqual(
+        <<16#88, 2, 1009:16>>, pmd_echoes([Message], ws_proto_opts(1500, 1500))
+    ),
+    <<16#C1, _/binary>> = pmd_echoes([Message], ws_proto_opts(1800, 1800)).
+
+pmd_empty_final_blocks_count_toward_the_message_cap_test() ->
+    %% Each final block costs a round of inflating, whatever comes out of
+    %% it, so a message made of empty ones is over the cap long before its
+    %% output is.
+    Empty = <<3, 0>>,
+    ?assertEqual(
+        <<16#88, 2, 1009:16>>,
+        pmd_echoes([<<(binary:copy(Empty, 5000))/binary, 0>>], ws_proto_opts(100000, 100000))
+    ),
+    %% A few are no reason to refuse a message.
+    ?assertMatch(
+        <<16#C1, _/binary>>, pmd_echoes([<<(binary:copy(Empty, 10))/binary, 0>>], ws_proto_opts())
+    ).
+
+pmd_a_message_at_the_cap_is_taken_test_() ->
+    %% Rounds are charged only once a message takes more of them than its
+    %% size explains: one of exactly the cap passes, in one deflate stream or
+    %% ended by a final block, and a byte more does not.
+    Cap = 200000,
+    Deflated = fun(Size, Flush) ->
+        Z = zlib:open(),
+        ok = zlib:deflateInit(Z, default, deflated, -15, 8, default),
+        Bin = iolist_to_binary(zlib:deflate(Z, binary:copy(~"a", Size), Flush)),
+        ok = zlib:close(Z),
+        case Flush of
+            sync -> binary:part(Bin, 0, byte_size(Bin) - 4);
+            finish -> <<Bin/binary, 0>>
+        end
+    end,
+    [
+        ?_assertMatch(
+            <<First, _/binary>> when First =:= Want,
+            pmd_echoes([Deflated(Size, Flush)], ws_proto_opts(Cap, Cap))
+        )
+     || Flush <- [sync, finish], {Size, Want} <- [{Cap, 16#C1}, {Cap + 1, 16#88}]
+    ].
+
+%% What an echo session writes for compressed text messages, until the
+%% client goes.
+pmd_echoes(Messages, ProtoOpts) ->
+    Tag = make_ref(),
+    Script = [{recv, pmd_text(Message)} || Message <- Messages] ++ [{error, closed}],
+    Sink = spawn_active_sink(self(), Tag, Script),
+    {ok, Pid} = start_ws_session(
+        roadrunner_ws_session,
+        {
+            {fake, Sink},
+            roadrunner_ws_echo_handler,
+            undefined,
+            ws_ctx(),
+            pmd_negotiated(),
+            <<>>,
+            ProtoOpts
+        },
+        []
+    ),
+    Ref = monitor(process, Pid),
+    Pid ! socket_ready,
+    ok = await_down(Ref, Pid),
+    Sent = iolist_to_binary(collect_sends(Tag, 1000)),
+    Sink ! stop,
+    Sent.
+
+%% A compressed text message in one frame, of any size up to 64 KB.
+pmd_text(Message) when byte_size(Message) < 126 ->
+    pmd_frame(text, Message);
+pmd_text(Message) ->
+    <<16#C1, 16#FE, (byte_size(Message)):16, 1, 2, 3, 4, (mask(Message, <<1, 2, 3, 4>>))/binary>>.
+
 %% The frames a server wrote (unmasked, short payloads): first byte and
 %% payload.
 server_frames(<<>>) ->
@@ -3034,6 +3134,231 @@ echo_sends(Script) ->
     _ = stop_ws_session(Pid),
     Sink ! stop,
     Sends.
+
+replies_to_frames_read_together_go_out_as_they_add_up_test() ->
+    %% One read of many frames with a reply each: the replies are not held
+    %% until the last frame, which is as much memory as the handler's
+    %% replies take, but written each time they pass 64 KB, in order.
+    Payload = binary:copy(~"r", 10000),
+    Frames = binary:copy(frame16(text, Payload), 20),
+    Sends = echo_sends([{recv, Frames}, {error, closed}]),
+    Reply = <<16#81, 126, 10000:16, Payload/binary>>,
+    ?assertEqual(binary:copy(Reply, 20), iolist_to_binary(Sends)),
+    ?assertEqual([7, 7, 6], [byte_size(Send) div byte_size(Reply) || Send <- Sends]).
+
+a_large_message_is_not_kept_by_an_idle_session_test_() ->
+    %% The handler is done with the message, but a process that runs nothing
+    %% collects nothing: the session collects once itself.
+    Size = 1000000,
+    Payload = binary:copy(~"b", Size),
+    Half = Size div 2,
+    <<First:Half/binary, Second/binary>> = Payload,
+    Fragmented = iolist_to_binary([
+        <<16#02, 16#FF, Half:64, 1, 2, 3, 4>>,
+        mask(First, <<1, 2, 3, 4>>),
+        <<16#80, 16#FF, Half:64, 1, 2, 3, 4>>,
+        mask(Second, <<1, 2, 3, 4>>)
+    ]),
+    Compressed = pmd_compress(Payload),
+    Deflated = iolist_to_binary([
+        <<16#C2, 16#FE, (byte_size(Compressed)):16, 1, 2, 3, 4>>,
+        mask(Compressed, <<1, 2, 3, 4>>)
+    ]),
+    [
+        {What,
+            {timeout, 30, fun() ->
+                Sink = self(),
+                {ok, Pid} = start_ws_session(
+                    roadrunner_ws_session,
+                    {
+                        {fake, Sink},
+                        roadrunner_ws_multi_frame_handler,
+                        undefined,
+                        ws_ctx(),
+                        Negotiated,
+                        <<>>,
+                        ws_proto_opts()
+                    },
+                    []
+                ),
+                1 = erlang:trace(Pid, true, [garbage_collection]),
+                Pid ! socket_ready,
+                receive
+                    {roadrunner_fake_setopts, Pid, _} ->
+                        Pid ! {roadrunner_fake_data, self(), Bytes}
+                after 2000 -> error(not_armed)
+                end,
+                %% Armed again: the message was handled.
+                receive
+                    {roadrunner_fake_setopts, Pid, _} -> ok
+                after 5000 -> error(not_armed_again)
+                end,
+                ?assertEqual(ok, await_binaries_gone(Pid)),
+                ok = stop_ws_session(Pid)
+            end}}
+     || {What, Bytes, Negotiated} <- [
+            {"one frame", frame64(binary, Payload), none},
+            {"in fragments", Fragmented, none},
+            {"compressed", Deflated, pmd_negotiated()}
+        ]
+    ].
+
+hibernating_after_a_large_message_drops_its_collection_test() ->
+    %% Hibernating collects already: the timer would only wake the session.
+    Frame = frame64(binary, binary:copy(~"b", 100000)),
+    {ok, Pid} = start_ws_session(
+        roadrunner_ws_session,
+        {
+            {fake, self()},
+            roadrunner_ws_multi_frame_handler,
+            undefined,
+            ws_ctx(),
+            none,
+            <<>>,
+            ws_proto_opts_with(#{ws_hibernate_after => 100})
+        },
+        []
+    ),
+    Pid ! socket_ready,
+    receive
+        {roadrunner_fake_setopts, Pid, _} -> Pid ! {roadrunner_fake_data, self(), Frame}
+    after 2000 -> error(not_armed)
+    end,
+    %% Armed again: the message was handled.
+    receive
+        {roadrunner_fake_setopts, Pid, _} -> ok
+    after 5000 -> error(not_armed_again)
+    end,
+    ?assert(is_hibernating(Pid, 5000)),
+    {dictionary, Dictionary} = process_info(Pid, dictionary),
+    ?assertNot(lists:keymember('$roadrunner_ws_collect_timer', 1, Dictionary)),
+    ok = stop_ws_session(Pid).
+
+hibernating_drops_a_collection_that_is_already_due_test_() ->
+    %% The timer fired while the handler was busy: its message is in the
+    %% mailbox when the handler asks to hibernate, and would wake the
+    %% session at once.
+    {timeout, 30, fun() ->
+        Pid = start_gate_session(),
+        ok = armed(Pid),
+        1 = erlang:trace(Pid, true, ['receive']),
+        Pid ! {roadrunner_fake_data, self(), frame64(binary, binary:copy(~"b", 100000))},
+        ok = armed(Pid),
+        Pid ! {roadrunner_fake_data, self(), frame(text, ~"wait")},
+        ok = waiting(Pid),
+        receive
+            {trace, Pid, 'receive', {timeout, _, ws_collect}} -> ok
+        after 10000 -> error(no_collection_due)
+        end,
+        Pid ! go,
+        ok = armed(Pid),
+        ?assertNotEqual({current_function, {roadrunner_ws_session, recv_loop, 1}}, parked(Pid)),
+        ok = stop_ws_session(Pid)
+    end}.
+
+hibernating_when_the_handler_took_the_due_collection_test_() ->
+    %% The timer fired, but the handler emptied its mailbox: the session
+    %% hibernates without its message, and serves the next frame.
+    {timeout, 30, fun() ->
+        Pid = start_gate_session(),
+        ok = armed(Pid),
+        1 = erlang:trace(Pid, true, ['receive']),
+        Pid ! {roadrunner_fake_data, self(), frame64(binary, binary:copy(~"b", 100000))},
+        ok = armed(Pid),
+        Pid ! {roadrunner_fake_data, self(), frame(text, ~"flush")},
+        ok = waiting(Pid),
+        receive
+            {trace, Pid, 'receive', {timeout, _, ws_collect}} -> ok
+        after 10000 -> error(no_collection_due)
+        end,
+        Pid ! go,
+        ok = armed(Pid),
+        ?assertNotEqual({current_function, {roadrunner_ws_session, recv_loop, 1}}, parked(Pid)),
+        Pid ! {roadrunner_fake_data, self(), frame(text, ~"wait")},
+        ?assertEqual(ok, waiting(Pid)),
+        Pid ! go,
+        ok = armed(Pid),
+        ok = stop_ws_session(Pid)
+    end}.
+
+large_messages_in_a_row_share_one_collection_test() ->
+    %% The four frames come in one read, so the session takes no message of
+    %% its own between them: the collection the first large one asked for is
+    %% still to come at the second, which does not ask for another.
+    Pid = start_gate_session(),
+    ok = armed(Pid),
+    Large = frame64(binary, binary:copy(~"b", 100000)),
+    Wait = frame(text, ~"wait"),
+    Pid ! {roadrunner_fake_data, self(), iolist_to_binary([Large, Wait, Large, Wait])},
+    ok = waiting(Pid),
+    First = collect_timer(Pid),
+    Pid ! go,
+    ok = waiting(Pid),
+    ?assert(is_reference(First)),
+    ?assertEqual(First, collect_timer(Pid)),
+    Pid ! go,
+    ok = armed(Pid),
+    ok = stop_ws_session(Pid).
+
+start_gate_session() ->
+    {ok, Pid} = start_ws_session(
+        roadrunner_ws_session,
+        {
+            {fake, self()},
+            roadrunner_ws_gate_handler,
+            self(),
+            ws_ctx(),
+            none,
+            <<>>,
+            ws_proto_opts()
+        },
+        []
+    ),
+    Pid ! socket_ready,
+    Pid.
+
+%% The session asked its socket for more: what it read is handled.
+armed(Pid) ->
+    receive
+        {roadrunner_fake_setopts, Pid, _} -> ok
+    after 5000 -> error(not_armed)
+    end.
+
+%% The session is in `roadrunner_ws_gate_handler`, held there until `go`.
+waiting(Pid) ->
+    receive
+        {waiting, Pid} -> ok
+    after 5000 -> error(not_waiting)
+    end.
+
+%% The timer of the collection still to come.
+collect_timer(Pid) ->
+    {dictionary, Dictionary} = process_info(Pid, dictionary),
+    proplists:get_value('$roadrunner_ws_collect_timer', Dictionary).
+
+%% Where the session waits, once it does.
+parked(Pid) ->
+    case process_info(Pid, [status, message_queue_len, current_function]) of
+        [{status, waiting}, {message_queue_len, 0}, Where] ->
+            Where;
+        _ ->
+            erlang:yield(),
+            parked(Pid)
+    end.
+
+%% Wait until the session refers to no binaries worth 64 KB, looking again
+%% after each collection it runs: `{kept, Bytes}` when none comes.
+await_binaries_gone(Pid) ->
+    {binary, Refs} = process_info(Pid, binary),
+    case lists:sum([Size || {_Id, Size, _Count} <- Refs]) of
+        Held when Held < 65536 ->
+            ok;
+        Held ->
+            receive
+                {trace, Pid, gc_major_end, _Info} -> await_binaries_gone(Pid)
+            after 10000 -> {kept, Held}
+            end
+    end.
 
 %% The proc_lib loop speaks the OTP sys protocol via `roadrunner_loop_sys`
 %% (mirroring the conn loops): `sys:get_state/1` works, a stray
@@ -3116,7 +3441,11 @@ start_upgrade(Socket, Req, Mod, State, Opts, Buffered, ProtoOpts) ->
     Self = self(),
     {Pid, Ref} = spawn_monitor(fun() ->
         Handshake = roadrunner_ws_session:handshake(Req, Opts, ProtoOpts),
-        case roadrunner_ws_session:start(Socket, Req, Mod, State, Handshake, Buffered) of
+        case
+            roadrunner_ws_session:start(Socket, Req, Mod, State, Handshake, fun() ->
+                {ok, Buffered}
+            end)
+        of
             {upgrade, Run} ->
                 Self ! {upgraded, self()},
                 Run(fun() -> exit(normal) end);

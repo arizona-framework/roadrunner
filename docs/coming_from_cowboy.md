@@ -615,7 +615,9 @@ Notable differences:
 - `handle_frame/2` gets a map such as `#{opcode := text, payload := Bin}`.
   Fragmented messages arrive whole, and ping, pong, and close are handled for
   you; export the optional `handle_control/2` to also see each ping and pong
-- To refuse the upgrade, return a normal response from `handle/1` instead
+- To refuse the upgrade, return a normal response from `handle/1` instead.
+  As with Cowboy, nothing checks `Origin` for you: an endpoint that relies on
+  cookies has to (see `roadrunner_ws_handler`)
 - Cowboy's per-upgrade options go in a map: `{websocket, Mod, State, Opts}`.
   `headers` adds headers to the `101` (a `sec-websocket-protocol` or a
   cookie); `compress`, `idle_timeout`, `max_frame_size`, `max_message_size`

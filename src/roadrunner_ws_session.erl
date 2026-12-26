@@ -147,6 +147,10 @@
 %% The session `start/6` hands back, run with the connection's `finish()`.
 -type run() :: fun((finish()) -> no_return()).
 
+%% The bytes read past the upgrade request, asked for once the upgrade is
+%% certain (`start/6`).
+-type past_request() :: fun(() -> {ok, binary()} | {rejected, roadrunner_http:status()}).
+
 %% The answer to an upgrade request, worked out by `handshake/3` before
 %% anything is sent: the 101 with the negotiated extension and the
 %% session's settings, or the refusal the handshake check calls for.
@@ -325,8 +329,9 @@
     %% alongside `frame_validated`.
     unmasked_buf = <<>> :: binary(),
     %% Encoded outbound frames queued during the current buffer-drain
-    %% pass, written in ONE send by `flush_out/1` before every park and
-    %% before a close-frame exit. Order is dispatch order. Always empty
+    %% pass, written in ONE send by `flush_out/1` before every park,
+    %% before a close-frame exit and whenever the replies queued reach
+    %% `?FLUSH_SIZE` bytes. Order is dispatch order. Always empty
     %% while the session is idle in `recv_loop/1`.
     out = [] :: iodata(),
     %% About how many bytes `out` holds (its payloads), so its send does not
@@ -368,6 +373,11 @@
         | undefined
 }).
 
+%% The rounds of inflating a message takes for free, and what each further
+%% one adds, at least, toward `max_message_size` (`bounded_inflate/6`).
+-define(FREE_INFLATE_ROUNDS, 16).
+-define(INFLATE_ROUND_OVERHEAD, 64).
+
 %% Per-message DEFLATE trailer (RFC 7692 §7.2.1). Sender strips it
 %% from the deflate output; receiver appends it before inflating to
 %% terminate the deflate block.
@@ -375,6 +385,10 @@
 %% The pongs a session queues between two flushes before it answers only
 %% the latest ping (`#data.pongs`).
 -define(MAX_PONGS, 16).
+
+%% The payload bytes queued on `out` that write it before the drain pass
+%% ends (`queue_reply/4`).
+-define(FLUSH_SIZE, 65536).
 
 %% Least charge (bytes) a fragment adds to the running message size.
 %% Without a floor a flood of empty continuation frames would never
@@ -403,6 +417,12 @@
 %% (`0..16#7FFFFFFF`), checked here because upgrade options are not
 %% validated before they reach the session.
 -define(WS_SIZE_LIMIT, 16#7FFFFFFF).
+%% A message of at least `?LARGE_MESSAGE` bytes is collected
+%% `?COLLECT_AFTER` milliseconds later (`collect_later/1`); the process
+%% dictionary key holds the timer armed for it.
+-define(LARGE_MESSAGE, 65536).
+-define(COLLECT_AFTER, 1000).
+-define(COLLECT_TIMER, '$roadrunner_ws_collect_timer').
 -define(BUF_SMALL_RUN, '$roadrunner_ws_buf_small_run').
 -define(HEAP_FLOOR_LEFT, '$roadrunner_ws_heap_floor_left').
 %% The cells of an `unfinished_budget()`'s counts, and the process
@@ -457,9 +477,11 @@ module cannot serve a session (not loadable, or no `handle_frame/2`:
 500), all sent before any 101 and carrying `connection: close`, so the
 caller just runs its normal close path, reporting `Status`.
 
-`Buffered` is any bytes the conn already read past the upgrade request
-(a client that pipelines its first frame in the handshake segment).
-They seed the session buffer so the first frame isn't lost.
+`PastRequest` is called once neither refuses the upgrade, and returns any
+bytes the conn already read past the upgrade request (a client that
+pipelines its first frame in the handshake segment), which seed the session
+buffer so the first frame isn't lost; or `{rejected, Status}` when the
+request has no end to start from, that answer already sent.
 """.
 -spec start(
     roadrunner_transport:socket(),
@@ -467,14 +489,14 @@ They seed the session buffer so the first frame isn't lost.
     module(),
     term(),
     handshake(),
-    binary()
-) -> {upgrade, run()} | {rejected, 400 | 426 | 500}.
-start(Socket, Req, Mod, State, {upgrade, UpgradeResp, Negotiated, ProtoOpts}, Buffered) ->
-    upgrade(Socket, Req, Mod, State, UpgradeResp, Negotiated, Buffered, ProtoOpts);
-start(Socket, _Req, _Mod, _State, upgrade_required, _Buffered) ->
+    past_request()
+) -> {upgrade, run()} | {rejected, roadrunner_http:status()}.
+start(Socket, Req, Mod, State, {upgrade, UpgradeResp, Negotiated, ProtoOpts}, PastRequest) ->
+    upgrade(Socket, Req, Mod, State, UpgradeResp, Negotiated, PastRequest, ProtoOpts);
+start(Socket, _Req, _Mod, _State, upgrade_required, _PastRequest) ->
     _ = send_upgrade_required(Socket),
     {rejected, 426};
-start(Socket, _Req, _Mod, _State, bad_request, _Buffered) ->
+start(Socket, _Req, _Mod, _State, bad_request, _PastRequest) ->
     _ = roadrunner_conn:send_bad_request(Socket),
     {rejected, 400}.
 
@@ -563,18 +585,18 @@ send_upgrade_required(Socket) ->
     term(),
     iodata(),
     roadrunner_ws:negotiated(),
-    binary(),
+    past_request(),
     roadrunner_conn:proto_opts()
-) -> {upgrade, run()} | {rejected, 500}.
-upgrade(Socket, Req, Mod, State, UpgradeResp, Negotiated, Buffered, ProtoOpts) ->
+) -> {upgrade, run()} | {rejected, roadrunner_http:status()}.
+upgrade(Socket, Req, Mod, State, UpgradeResp, Negotiated, PastRequest, ProtoOpts) ->
     %% The handler is checked **before** the 101 goes out, so a module
     %% that cannot serve a session is answered 500 with no upgrade on the
     %% wire.
     case
         code:ensure_loaded(Mod) =:= {module, Mod} andalso
-            erlang:function_exported(Mod, handle_frame, 2)
+            erlang:function_exported(Mod, handle_frame, 2) andalso PastRequest()
     of
-        true ->
+        {ok, Buffered} ->
             ok = apply_ws_buffer(Socket, ProtoOpts),
             {ListenerName, Peer, RequestId} = ws_context(Req),
             Span = roadrunner_event:ws_upgrade(ListenerName, Peer, RequestId, Mod),
@@ -583,6 +605,8 @@ upgrade(Socket, Req, Mod, State, UpgradeResp, Negotiated, Buffered, ProtoOpts) -
             ),
             Args = {Socket, Mod, State, {ListenerName, Span}, Negotiated, Buffered, ProtoOpts},
             {upgrade, fun(Finish) -> serve(Finish, Args) end};
+        {rejected, _Status} = Rejected ->
+            Rejected;
         false ->
             _ = roadrunner_conn:send_internal_error(Socket),
             {rejected, 500}
@@ -775,6 +799,11 @@ apply_gc_settings(SpawnOpts) ->
 %% inflate decompresses what the client deflated). Deflate uses the
 %% server's max-window-bits. RFC 7692 §7.2.1 specifies raw DEFLATE
 %% (no zlib header), so windowBits is negative in zlib's convention.
+%%
+%% A message may end in a block with BFINAL set (RFC 7692 §7.2.3.5), which
+%% ends the deflate stream zlib reads. `reset` starts the next one, for the
+%% rest of that message and the messages after it; by default zlib drops
+%% whatever follows, so they would come out empty.
 -spec init_pmd(roadrunner_ws:negotiated()) ->
     {undefined, undefined, undefined}
     | {roadrunner_ws:permessage_deflate_params(), zlib:zstream(), zlib:zstream()}.
@@ -787,7 +816,7 @@ init_pmd({permessage_deflate, Params, _ResponseValue}) ->
         mem_level := MemLevel
     } = Params,
     InflateZ = zlib:open(),
-    ok = zlib:inflateInit(InflateZ, -ClientWB),
+    ok = zlib:inflateInit(InflateZ, -ClientWB, reset),
     DeflateZ = zlib:open(),
     ok = zlib:deflateInit(DeflateZ, default, deflated, -ServerWB, MemLevel, default),
     {Params, InflateZ, DeflateZ}.
@@ -903,6 +932,10 @@ recv_loop(
             end;
         {timeout, IdleTimer, ws_idle} ->
             idle_check(Data);
+        {timeout, _Timer, ws_collect} ->
+            _ = erase(?COLLECT_TIMER),
+            true = erlang:garbage_collect(),
+            recv_loop(Data);
         {roadrunner_drain, Deadline} ->
             %% Drain broadcast — dispatch to optional handle_drain/2 and
             %% drop. Drain messages never reach handle_info/2 so handlers
@@ -920,7 +953,7 @@ recv_loop(
         %% the continuation straight back into this receive. With the
         %% default `infinity` this clause never fires. The heap floor
         %% drops first, or the session would wake at it.
-        erlang:hibernate(?MODULE, resume, [reset_heap_floor(Data)])
+        hibernate(Data)
     end.
 
 %% Give back what the session holds of an unfinished message to the
@@ -1088,8 +1121,13 @@ dispatch_whole_frame(Opcode, false, Payload, Rest, Data, Hibernate) ->
 dispatch_whole_frame(Opcode, true, Compressed, Rest, Data, Hibernate) ->
     ok = roadrunner_event:ws_frame_in(Data#data.cfg#ws_cfg.span, Opcode, byte_size(Compressed)),
     case complete_message(Opcode, true, Compressed, Data) of
-        {ok, Payload} -> dispatch_message(Opcode, Payload, Rest, Data, Hibernate);
-        finished -> finished
+        {ok, Payload} ->
+            %% Only an inflated message can be large here: an uncompressed
+            %% one over 64 KB takes the general path.
+            ok = collect_later(byte_size(Payload)),
+            dispatch_message(Opcode, Payload, Rest, Data, Hibernate);
+        finished ->
+            finished
     end.
 
 %% Hand a complete message to the handler. When the reply is the only
@@ -1744,8 +1782,43 @@ flush_and_wait(Data, Hibernate) ->
 %% Back to `recv_loop/1`, hibernating first when a handler asked, with the
 %% heap floor dropped so the session wakes at its base.
 -spec wait(#data{}, boolean()) -> finished.
-wait(Data, true) -> erlang:hibernate(?MODULE, resume, [reset_heap_floor(Data)]);
+wait(Data, true) -> hibernate(Data);
 wait(Data, false) -> recv_loop(Data).
+
+%% Hibernating collects, so a collection still to come (`collect_later/1`),
+%% or due already, would only wake the session for nothing.
+-spec hibernate(#data{}) -> no_return().
+hibernate(Data) ->
+    _ =
+        case erase(?COLLECT_TIMER) of
+            undefined ->
+                ok;
+            Timer ->
+                erlang:cancel_timer(Timer) =:= false andalso
+                    receive
+                        {timeout, Timer, ws_collect} -> ok
+                    after 0 -> ok
+                    end
+        end,
+    erlang:hibernate(?MODULE, resume, [reset_heap_floor(Data)]).
+
+%% Have the session collect once, a second after a large message. The
+%% handler is done with the message by then, but its bytes, and those it
+%% was read and reassembled from, are garbage a process that runs nothing
+%% never collects: an idle session kept its last large message for good,
+%% outside the listener's budget for unfinished ones. Waiting costs a busy
+%% session at most one collection a second, whatever it receives.
+-spec collect_later(non_neg_integer()) -> ok.
+collect_later(Size) when Size < ?LARGE_MESSAGE ->
+    ok;
+collect_later(_Size) ->
+    case get(?COLLECT_TIMER) of
+        undefined ->
+            _ = put(?COLLECT_TIMER, erlang:start_timer(?COLLECT_AFTER, self(), ws_collect)),
+            ok;
+        _Timer ->
+            ok
+    end.
 
 %% Under full sweeps a session's heap starts each event small and grows
 %% over several collections to what the event needs, so a handler that
@@ -2129,23 +2202,46 @@ finalize_message(
 -spec bounded_inflate(zlib:zstream(), iodata(), non_neg_integer()) ->
     {ok, binary()} | {error, {message_too_big, non_neg_integer()}}.
 bounded_inflate(Z, Compressed, Max) ->
-    bounded_inflate(zlib:safeInflate(Z, Compressed), Z, Max, 0, []).
+    bounded_inflate(zlib:safeInflate(Z, Compressed), Z, Max, 0, 0, []).
 
+%% A round ends when its output buffer is full (16 KB), or at a block with
+%% BFINAL set, which ends a deflate stream (`init_pmd/1`): a message of tiny
+%% streams takes a round for every two bytes, with little or nothing to show
+%% for it. So past the few rounds a message may take that way, each counts
+%% as `?INFLATE_ROUND_OVERHEAD` bytes at least, which bounds the rounds by
+%% `max_message_size` as well. A full round is far over that, so what an
+%% ordinary message is charged is its size.
 -spec bounded_inflate(
-    {continue | finished, iolist()}, zlib:zstream(), non_neg_integer(), non_neg_integer(), iolist()
+    {continue | finished, iolist()},
+    zlib:zstream(),
+    non_neg_integer(),
+    non_neg_integer(),
+    non_neg_integer(),
+    iolist()
 ) -> {ok, binary()} | {error, {message_too_big, non_neg_integer()}}.
-bounded_inflate({continue, Output}, Z, Max, Total, Acc) ->
-    NewTotal = Total + iolist_size(Output),
-    case NewTotal > Max of
-        true -> {error, {message_too_big, NewTotal}};
-        false -> bounded_inflate(zlib:safeInflate(Z, []), Z, Max, NewTotal, [Acc, Output])
+bounded_inflate({continue, Output}, Z, Max, Total, Rounds, Acc) ->
+    case Total + round_charge(Rounds, iolist_size(Output)) of
+        NewTotal when NewTotal > Max ->
+            {error, {message_too_big, NewTotal}};
+        NewTotal ->
+            bounded_inflate(
+                zlib:safeInflate(Z, []), Z, Max, NewTotal, Rounds + 1, gather(Acc, Output)
+            )
     end;
-bounded_inflate({finished, Output}, _Z, Max, Total, Acc) ->
+bounded_inflate({finished, Output}, _Z, Max, Total, _Rounds, Acc) ->
     Final = Total + iolist_size(Output),
     case Final > Max of
         true -> {error, {message_too_big, Final}};
         false -> {ok, iolist_to_binary([Acc, Output])}
     end.
+
+-spec round_charge(non_neg_integer(), non_neg_integer()) -> non_neg_integer().
+round_charge(Rounds, Size) when Rounds < ?FREE_INFLATE_ROUNDS -> Size;
+round_charge(_Rounds, Size) -> max(Size, ?INFLATE_ROUND_OVERHEAD).
+
+-spec gather(iolist(), iolist()) -> iolist().
+gather(Acc, []) -> Acc;
+gather(Acc, Output) -> [Acc, Output].
 
 %% RFC 6455 §7.4: 1002 = protocol error.
 -spec close_protocol_error() -> binary().
@@ -2264,7 +2360,12 @@ control_frame(
     process_buffer(Data, Hibernate).
 
 -spec dispatch_data_frame(roadrunner_ws:frame(), #data{}, boolean()) -> finished.
-dispatch_data_frame(Frame, #data{cfg = #ws_cfg{mod = Mod}, mod_state = State} = Data, Hibernate) ->
+dispatch_data_frame(
+    #{payload := Payload} = Frame,
+    #data{cfg = #ws_cfg{mod = Mod}, mod_state = State} = Data,
+    Hibernate
+) ->
+    ok = collect_later(byte_size(Payload)),
     apply_handler_result(
         Mod:handle_frame(Frame, State), Data, Hibernate, fun process_buffer/2, normal
     ).
@@ -2436,6 +2537,10 @@ queue_frames(#data{cfg = #ws_cfg{span = Span}, out = Out, out_size = OutSize} = 
 %% buffer the session continues from, in a single `#data{}` update: on
 %% a small-frame stream each extra record copy is a large share of what
 %% the session allocates per message.
+%% What is queued is written once it reaches `?FLUSH_SIZE` bytes, so a
+%% client that sends many small frames in one read, each with a large
+%% reply, and does not read, has the session wait on its socket
+%% (`send_timeout`) instead of holding every reply.
 %% A `close` frame in the list ends it, as in `queue_frames/2`.
 -spec queue_reply(#data{}, binary(), [{roadrunner_ws:opcode(), iodata()}], term()) ->
     #data{} | {close, #data{}, iodata()}.
@@ -2446,13 +2551,20 @@ queue_reply(
     NewState
 ) ->
     case encode_frames(Data, Span, OutFrames) of
-        {Encoded, Size} ->
+        {Encoded, Size} when OutSize + Size < ?FLUSH_SIZE ->
             Data#data{
                 buffer = Buffer,
                 mod_state = NewState,
                 out = [Out | Encoded],
                 out_size = OutSize + Size
             };
+        {Encoded, Size} ->
+            flush_out(Data#data{
+                buffer = Buffer,
+                mod_state = NewState,
+                out = [Out | Encoded],
+                out_size = OutSize + Size
+            });
         {Encoded, Size, {close, Payload}} ->
             {close,
                 Data#data{
@@ -2465,8 +2577,8 @@ queue_reply(
     end.
 
 %% Write everything queued since the last flush in ONE `send` and reset
-%% the accumulator. Called before every park (`arm_and_recv/2`) and
-%% before a close-frame exit, so a buffer-drain pass that dispatched
+%% the accumulator. Called before every park (`arm_and_recv/2`), before a
+%% close-frame exit and when `?FLUSH_SIZE` bytes are queued, so a buffer-drain pass that dispatched
 %% many frames pays one write instead of one per reply — under bursty
 %% inbound traffic (a pipelined client, a fragmented delivery carrying
 %% several frames) the syscall count drops by the batch factor. A send

@@ -70,6 +70,38 @@ handshake_wrong_upgrade_value_test() ->
         roadrunner_ws:handshake_response(Headers, [], roadrunner_ws:compress_config(true))
     ).
 
+handshake_connection_names_upgrade_as_a_whole_token_test_() ->
+    %% RFC 9110 §7.6.1: `Connection` is a list of tokens, over as many lines
+    %% as the client sends.
+    Headers = fun(Lines) ->
+        [{~"upgrade", ~"websocket"} | [{~"connection", Line} || Line <- Lines]] ++
+            [
+                {~"sec-websocket-key", ~"dGhlIHNhbXBsZSBub25jZQ=="},
+                {~"sec-websocket-version", ~"13"}
+            ]
+    end,
+    Answer = fun(Lines) ->
+        element(
+            1,
+            roadrunner_ws:handshake_response(
+                Headers(Lines), [], roadrunner_ws:compress_config(false)
+            )
+        )
+    end,
+    [
+        ?_assertEqual(Want, Answer(Lines))
+     || {Lines, Want} <- [
+            {[~"upgrade"], ok},
+            {[~"UPGRADE"], ok},
+            {[~"keep-alive ,\tUpgrade , x"], ok},
+            {[~"Upgrade", ~"keep-alive"], ok},
+            {[~"keep-alive", ~"Upgrade"], ok},
+            {[~"x-upgrade"], error},
+            {[~"upgrade-insecure, keep-alive"], error},
+            {[~"not an upgrade"], error}
+        ]
+    ].
+
 handshake_missing_connection_test() ->
     Headers = [
         {~"upgrade", ~"websocket"},

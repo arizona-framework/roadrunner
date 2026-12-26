@@ -281,6 +281,9 @@ listener's `ws => #{compress => true}` and it is negotiated when the client
 asks for it. Optional `init/1`, `handle_info/2`, and `handle_drain/2`
 callbacks cover setup, process messages, and drain.
 
+Browsers send your cookies with an upgrade from any site, so an endpoint that
+relies on them checks the request's `Origin` first (see `roadrunner_ws_handler`).
+
 ### Static files
 
 ```erlang

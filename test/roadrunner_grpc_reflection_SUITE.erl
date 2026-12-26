@@ -22,7 +22,8 @@ FileDescriptorProtos in `roadrunner_grpc_reflection_test_files`.
     no_request/1,
     builtin_files/1,
     requests_on_one_stream/1,
-    malformed_request_is_internal/1
+    malformed_request_is_internal/1,
+    request_past_its_size_is_refused/1
 ]).
 
 -define(F, roadrunner_grpc_reflection_test_files).
@@ -44,7 +45,8 @@ groups() ->
         no_request,
         builtin_files,
         requests_on_one_stream,
-        malformed_request_is_internal
+        malformed_request_is_internal,
+        request_past_its_size_is_refused
     ],
     [{v1, [], Cases}, {v1alpha, [], Cases}].
 
@@ -255,6 +257,19 @@ malformed_request_is_internal(Config) ->
         C, 1, ?config(path, Config), [<<10, 9, "ab">>]
     ),
     ?assertEqual(~"13", proplists:get_value(~"grpc-status", Headers)).
+
+%% A request names a host and one file or symbol, so its messages are
+%% held to 16 KB, not to the services' 4 MB.
+request_past_its_size_is_refused(Config) ->
+    Status = fun(Request) ->
+        C = roadrunner_grpc_test_client:open(?config(port, Config)),
+        case roadrunner_grpc_test_client:call(C, 1, ?config(path, Config), [Request]) of
+            {Headers, [], trailers_only, _} -> proplists:get_value(~"grpc-status", Headers);
+            {_Headers, [_], Trailers, _} -> proplists:get_value(~"grpc-status", Trailers)
+        end
+    end,
+    ?assertEqual(~"0", Status(request(<<>>, ?F:field(4, binary:copy(~"s", 16000))))),
+    ?assertEqual(~"8", Status(binary:copy(<<16#40, 0>>, 8193))).
 
 %% --- helpers ---
 

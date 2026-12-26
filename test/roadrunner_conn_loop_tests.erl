@@ -2058,11 +2058,10 @@ websocket_handler_crash_closes_conn_and_releases_slot_test() ->
     ?assertEqual(0, counters:get(Counter, 1)),
     Sink ! stop.
 
-websocket_close_lingers_over_an_unrequested_body_test() ->
-    %% Manual body mode, an upgrade request that announced a body and
-    %% waits for `100 Continue`: the handler upgrades without asking for
-    %% it, and when the session ends the close path lingers over whatever
-    %% the client still sends, the body included, until the client
+websocket_close_lingers_after_an_unread_body_test() ->
+    %% Manual body mode, an upgrade request with a body the handler does not
+    %% read: the session starts after it, and when it ends the close path
+    %% lingers over whatever the client still sends until the client
     %% closes, then exits normally.
     Self = self(),
     Tag = make_ref(),
@@ -2075,6 +2074,7 @@ websocket_close_lingers_over_an_unrequested_body_test() ->
         "Sec-WebSocket-Version: 13\r\n"
         "Content-Length: 5\r\n"
         "Expect: 100-continue\r\n\r\n"
+        "hello"
     >>),
     Counter = counters:new(1, [write_concurrency]),
     ok = counters:add(Counter, 1, 1),

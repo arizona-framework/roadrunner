@@ -63,7 +63,9 @@ from starting:
 
 The health and reflection routes keep the defaults: the other shared
 options apply to the services' routes. A ceiling never applies to them,
-so a health check is answered while the services are at theirs.
+so a health check is answered while the services are at theirs. Their
+requests are a name or two, so a message is held to 4 KB for health and
+16 KB for reflection, compressed and decompressed alike.
 
 ## Body buffering
 
@@ -194,6 +196,10 @@ to read what the metadata leaves out: the client's certificate, the
 %% stops the method at its next write or read, after a read waiting at the
 %% deadline had the time to answer.
 -define(CANCEL_GRACE, 1000).
+%% The largest request message of the health service, which names a service,
+%% and of reflection, which names a host and a file or a symbol.
+-define(HEALTH_MAX_MESSAGE_SIZE, 4096).
+-define(REFLECTION_MAX_MESSAGE_SIZE, 16384).
 -define(OPTS, [service, codecs, max_message_size, send_compression, reflection]).
 
 -doc """
@@ -402,7 +408,10 @@ health_route(#{health := true}, Keys) ->
             path => <<"/", (roadrunner_grpc_health:name())/binary, "/:method">>,
             handler => ?MODULE,
             methods => [~"POST"],
-            state => #{service => roadrunner_grpc_health}
+            state => #{
+                service => roadrunner_grpc_health,
+                max_message_size => ?HEALTH_MAX_MESSAGE_SIZE
+            }
         }
     ];
 health_route(#{health := false}, _Keys) ->
@@ -426,7 +435,11 @@ reflection_routes(#{reflection := true}, Services, Health, Keys) ->
             path => <<"/", Name/binary, "/:method">>,
             handler => ?MODULE,
             methods => [~"POST"],
-            state => #{service => Service, reflection => Described}
+            state => #{
+                service => Service,
+                reflection => Described,
+                max_message_size => ?REFLECTION_MAX_MESSAGE_SIZE
+            }
         }
      || #{name := Name} = Service <- Reflection
     ];

@@ -30,6 +30,32 @@ with zero or more frames (each `{Opcode, Payload}` — always
 
 State is passed through unchanged by the framework.
 
+## Check the `Origin` of a cookie's session
+
+A browser lets any site open a WebSocket to yours, and sends your cookies
+with the upgrade request: neither the same-origin policy nor CORS applies
+to it (`roadrunner_cors` does not stop it). So an endpoint that knows its
+user by a cookie would let another site the user visits talk to it as that
+user, and read the answers. The browser names that site in `Origin`, which
+a page cannot change, so check it before the upgrade:
+
+```erlang
+handle(Req) ->
+    case roadrunner_req:header(~"origin", Req) of
+        ~"https://app.example.com" -> {{websocket, chat_ws, #{}}, Req};
+        _ -> {roadrunner_resp:text(403, ~"Forbidden"), Req}
+    end.
+```
+
+Compare the whole value with the origins you serve, scheme included: a
+prefix or suffix match lets `https://app.example.com.evil.example` in.
+Clients that are not browsers may send no `Origin`, or any. An endpoint
+that takes a token the page has to send itself, in the first message say,
+does not depend on this, and `SameSite` cookies narrow it without replacing
+it: they still come from every site under your own domain.
+
+## The session's process
+
 The session runs in the connection's own process, the one that served
 the upgrade request, so `self()` in a callback is the connection.
 Anything that raises while the session runs, in a callback or in what

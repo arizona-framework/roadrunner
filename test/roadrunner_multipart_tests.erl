@@ -759,3 +759,28 @@ stream_req(ContentType, Body) ->
         headers => [{~"content-type", ContentType}],
         body => Body
     }.
+
+read_part_body_looks_no_further_than_the_piece_it_returns_test_() ->
+    %% Small pieces of a large part already in memory: looking for the part's
+    %% end over all that is left at every piece would take minutes here, far
+    %% past the timeout, where the pieces together take about a second.
+    Body = binary:copy(~"\r\n--", 2000000),
+    Wire = <<"--B\r\n\r\n", Body/binary, "\r\n--B--">>,
+    {timeout, 30, fun() ->
+        Req = #{
+            method => ~"POST",
+            headers => [{~"content-type", ~"multipart/form-data; boundary=B"}],
+            body => Wire
+        },
+        {ok, [], Req1} = roadrunner_multipart:read_part(Req),
+        ?assertEqual(crypto:hash(sha256, Body), read_pieces(Req1, crypto:hash_init(sha256)))
+    end}.
+
+read_pieces(Req, Hash) ->
+    case roadrunner_multipart:read_part_body(Req, #{length => 16}) of
+        {more, Piece, Req1} ->
+            read_pieces(Req1, crypto:hash_update(Hash, Piece));
+        {ok, Piece, Req1} ->
+            {done, _} = roadrunner_multipart:read_part(Req1),
+            crypto:hash_final(crypto:hash_update(Hash, Piece))
+    end.

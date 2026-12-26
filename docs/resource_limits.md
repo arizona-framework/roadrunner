@@ -143,7 +143,11 @@ Notes:
   started after it
 - what `max_unfinished_bytes` does not count: a frame still arriving,
   which `max_frame_size` bounds per connection, and the copy a message
-  makes once its final fragment arrives, before the handler gets it
+  makes once its final fragment arrives, before the handler gets it. The
+  session gives a message of 64 KB or more back to the system within
+  about a second of handling it, also when nothing else arrives; an idle
+  session can keep a few hundred KB of smaller ones until it next
+  collects or hibernates (`ws.hibernate_after`)
 - `roadrunner_listener:info/1` reports the budget under `ws`: the bytes
   counted against it now (`unfinished_bytes`, which a fragment being
   refused can take over the budget for an instant) and how many sessions
@@ -157,6 +161,10 @@ Notes:
 - permessage-deflate is inflated in bounded chunks against
   `max_message_size`, so a small high-ratio frame cannot expand into
   gigabytes before the cap fires
+- the replies to frames that arrived together are written together, but
+  never held past about 64 KB plus one reply, so a client that sends many
+  small frames with large replies and reads nothing makes the session
+  wait on the socket, as one reply would
 - a session answers up to 16 pings per write with a pong each; past that
   it answers only the latest (RFC 6455 §5.5.3), so a client that floods
   pings and reads nothing has a few pongs queued per write, not one per
@@ -202,6 +210,7 @@ it. See the [gRPC guide](grpc.md).
 | Limit | Default | What it bounds |
 |---|---|---|
 | `max_message_size` | 4 MB | one request message, both as it arrives and after it is decompressed; over it the call ends with `RESOURCE_EXHAUSTED` |
+| the health and reflection services' messages | 4 KB and 16 KB, not configurable | one request message of `health => true` and `reflection => true`, which only name what they ask about; over it the call ends with `RESOURCE_EXHAUSTED` |
 | `max_content_length` | `infinity` | all of a call's request messages together, set on each gRPC route; over it the call ends with `RESOURCE_EXHAUSTED`. With `body_buffering => auto` a route at `infinity` keeps the listener's cap, and a body over it is answered 413 |
 | `max_concurrent_requests` | none | the calls each service runs at once, set on each service's route; over it a call is answered `503` (`UNAVAILABLE`), or waits in queue mode. See [A ceiling per route](#a-ceiling-per-route) |
 
