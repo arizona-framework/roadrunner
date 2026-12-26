@@ -25,6 +25,7 @@
     tls_info/1,
     open_unidirectional_stream/1,
     send_data/4,
+    queue_data/3,
     send_final/3,
     reset_stream/3,
     release_stream/2,
@@ -65,13 +66,26 @@ open_unidirectional_stream(Conn) ->
 -doc """
 Write stream data (an iolist of h3 frames), optionally finishing the stream.
 Returns once the connection has accepted it, the synchronous point that gives
-the stream worker flow-control back-pressure.
+the stream worker flow-control back-pressure: for a stream worker alone, as
+the wait lasts for as long as the peer grants no credit. The connection's
+owner writes with `queue_data/3`.
 """.
 -spec send_data(pid(), non_neg_integer(), iodata(), boolean()) -> ok | {error, term()}.
 send_data(Conn, StreamId, IoData, Fin) ->
     Mon = monitor(process, Conn),
     _ = Conn ! {quic_send, self(), Mon, StreamId, IoData, Fin},
     await(Conn, Mon).
+
+-doc """
+Write stream data and leave the stream open, without waiting for the bytes to
+go out: the connection holds what flow and congestion control do not let
+through yet. The connection's owner writes with this. It alone reads the
+connection's events, so a peer that grants no credit must not be able to stop
+it. The bytes are dropped on a connection already closing.
+""".
+-spec queue_data(pid(), non_neg_integer(), iodata()) -> ok.
+queue_data(Conn, StreamId, IoData) ->
+    call(Conn, {queue_data, StreamId, IoData}).
 
 -doc """
 Write a stream's last data (an iolist of h3 frames) and finish it, one way:
@@ -94,22 +108,27 @@ reset_stream(Conn, StreamId, ErrorCode) ->
 Tell the connection the owner will write no more on a stream whose send side
 was reset, so it can be dropped once the peer's side ends too. Until then
 writes to it are dropped and fail, and after it a write to it is dropped
-too, rather than opening it again.
+too, rather than opening it again. The owner is told nothing more of it: a
+`{stream_released, StreamId}` event follows those it was sent already.
 """.
 -spec release_stream(pid(), non_neg_integer()) -> ok.
 release_stream(Conn, StreamId) ->
     call(Conn, {release_stream, StreamId}).
 
--doc "Ask the peer to stop sending on a stream with a STOP_SENDING carrying the h3 error code.".
+-doc """
+Ask the peer to stop sending on a stream with a STOP_SENDING carrying the h3
+error code. Sent once per stream, and not when the peer's side has ended.
+""".
 -spec stop_sending(pid(), non_neg_integer(), non_neg_integer()) -> ok.
 stop_sending(Conn, StreamId, ErrorCode) ->
     call(Conn, {stop_sending, StreamId, ErrorCode}).
 
 -doc """
-Report `Bytes` consumed of a stream that grants its credit as the owner
-consumes it: a client's unidirectional stream, or a request stream on a
-connection with `stream_credit => on_read`. The connection grants the peer
-more once enough of the stream's window is consumed.
+Report `Bytes` consumed of a client's stream, which earns its credit back
+this way: each chunk once the owner has dealt with it, or, for a request
+stream on a connection with `stream_credit => on_read`, what a reader has
+read of it. The connection grants the peer more once enough of the window is
+consumed. The chunk that ends a request stream needs no report.
 Asynchronous, so the reader never waits on it.
 """.
 -spec consumed(pid(), non_neg_integer(), non_neg_integer()) -> ok.

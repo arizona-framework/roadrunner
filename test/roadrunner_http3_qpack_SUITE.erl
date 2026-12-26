@@ -391,6 +391,10 @@ blocked_stream_reset_is_cancelled(Config) ->
     ok = roadrunner_quic_test_conn:send(Conn, Stopped, headers_frame(dynamic_section()), true),
     ok = roadrunner_quic_test_conn:stop_sending(Conn, Stopped, ?H3_REQUEST_CANCELLED),
     ok = await_decoder(Conn, stream_cancellation(Stopped)),
+    %% One stopped before any of its request came is not read either.
+    Early = roadrunner_quic_test_conn:open_bidi(Conn),
+    ok = roadrunner_quic_test_conn:stop_sending(Conn, Early, ?H3_REQUEST_CANCELLED),
+    ok = await_decoder(Conn, stream_cancellation(Early)),
     StreamId = roadrunner_quic_test_conn:open_bidi(Conn),
     ok = roadrunner_quic_test_conn:send(Conn, StreamId, headers_frame(dynamic_section()), true),
     ok = roadrunner_quic_test_conn:send(Conn, Encoder, second_insert(), false),

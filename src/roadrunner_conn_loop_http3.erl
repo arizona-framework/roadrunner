@@ -24,6 +24,8 @@
 %%   {quic, Conn, {stream_data, StreamId, Bin, Fin}}
 %%   {quic, Conn, {stream_reset, StreamId, ErrorCode}}
 %%   {quic, Conn, {stop_sending, StreamId, ErrorCode}}
+%%   {quic, Conn, {stream_released, StreamId}}  the last word on a stream
+%%                                              this loop released
 %%   {quic, Conn, {peer_changed, Peer}}         client moved (RFC 9000 §9)
 %%   {quic, Conn, {closed, Reason}}             connection closed
 %%
@@ -322,6 +324,10 @@
     %% (`release_cancelled/2`), so a write after the reset finds the stream
     %% stopped rather than opening it again.
     cancelled = #{} :: #{non_neg_integer() => []},
+    %% Streams released to the QUIC connection (`release_stream/2`) whose
+    %% `stream_released` has not come yet: what it sent of them before is
+    %% still in the mailbox, and dropped as it is read.
+    released = #{} :: #{non_neg_integer() => []},
     %% StreamId => peer-uni-stream state (see `uni_event/4`).
     uni = #{} :: #{non_neg_integer() => uni_state()},
     %% Critical stream roles already claimed, so a duplicate control or
@@ -490,6 +496,8 @@ loop(#h3{cfg = #h3_cfg{conn = Conn}} = State) ->
                 {conn_error, Code, Reason} -> conn_error(State, Code, Reason);
                 State1 -> loop(State1)
             end;
+        {quic, Conn, {stream_released, StreamId}} ->
+            loop(State#h3{released = maps:remove(StreamId, State#h3.released)});
         {quic, Conn, {peer_changed, Peer}} ->
             loop(peer_changed(State, Peer));
         {quic, Conn, {closed, Reason}} ->
@@ -567,10 +575,14 @@ while_up(Call, Conn) ->
     end.
 
 %% Fire-and-forget writes and aborts on a stream: a connection that is
-%% closing, or gone, has no use for them.
+%% closing, or gone, has no use for them. The connection answers each at once
+%% (`roadrunner_quic:queue_data/3`), never once the bytes are out: this loop
+%% must not wait on credit only the client can grant, or it reads no more
+%% events, enforces no deadline and hears of no drain for as long as the
+%% client likes.
 -spec send_data(pid(), non_neg_integer(), iodata()) -> ok.
 send_data(Conn, StreamId, IoData) ->
-    _ = while_up(fun(C) -> roadrunner_quic:send_data(C, StreamId, IoData, false) end, Conn),
+    _ = while_up(fun(C) -> roadrunner_quic:queue_data(C, StreamId, IoData) end, Conn),
     ok.
 
 -spec reset_stream(pid(), non_neg_integer(), non_neg_integer()) -> ok.
@@ -578,9 +590,9 @@ reset_stream(Conn, StreamId, ErrorCode) ->
     _ = while_up(fun(C) -> roadrunner_quic:reset_stream(C, StreamId, ErrorCode) end, Conn),
     ok.
 
--spec stop_sending(pid(), non_neg_integer()) -> ok.
-stop_sending(Conn, StreamId) ->
-    _ = while_up(fun(C) -> roadrunner_quic:stop_sending(C, StreamId, ?H3_NO_ERROR) end, Conn),
+-spec stop_sending(pid(), non_neg_integer(), non_neg_integer()) -> ok.
+stop_sending(Conn, StreamId, ErrorCode) ->
+    _ = while_up(fun(C) -> roadrunner_quic:stop_sending(C, StreamId, ErrorCode) end, Conn),
     ok.
 
 -spec peer_changed(#h3{}, {inet:ip_address(), inet:port_number()}) -> #h3{}.
@@ -599,10 +611,10 @@ peer_changed(#h3{cfg = #h3_cfg{proto_opts = ProtoOpts}} = State, Peer) ->
 %%
 %% The SETTINGS send is fire-and-forget (`_ =`, as in `start_drain/2`): a
 %% peer that closes right after the handshake (e.g. rejecting a field
-%% section) leaves the connection draining, so the send returns
-%% `{error, {invalid_state, draining}}`. That is an expected race, not a
-%% fault — the queued `{closed, _}` event terminates the loop cleanly, so
-%% there is nothing to recover and no reason to crash on it.
+%% section) leaves the connection draining, so the bytes are dropped. That
+%% is an expected race, not a fault — the queued `{closed, _}` event
+%% terminates the loop cleanly, so there is nothing to recover and no reason
+%% to crash on it.
 %%
 %% The open itself fails only on the peer's stream limit (RFC 9000 §4.6).
 %% RFC 9114 §6.2 says a peer's transport parameters MUST allow at least
@@ -689,9 +701,10 @@ drain(State, Deadline) ->
 %% (`last_request_id + 4`, the next client-initiated bidirectional id),
 %% mark the connection draining so later request streams are refused, and
 %% have the QUIC connection close once every response is sent. A repeated
-%% drain message changes nothing. The control stream exists here:
-%% `drain/2` closes a connection that has not reached `connected` (which
-%% opens it).
+%% drain message changes nothing. Without a control stream there is no
+%% connection to wind down: `drain/2` closes one that has not reached
+%% `connected` (which opens it), and one that was gone by then has its end in
+%% the mailbox.
 %%
 %% Every stream worker also gets the same `{roadrunner_drain, Deadline}`
 %% this loop did. The handler runs in the worker, not here, so this is how
@@ -718,6 +731,8 @@ drain(State, Deadline) ->
 -spec start_drain(#h3{}, integer()) -> #h3{}.
 start_drain(#h3{drain_deadline = Deadline} = State, _Deadline) when is_integer(Deadline) ->
     State;
+start_drain(#h3{control_stream_id = undefined} = State, _Deadline) ->
+    State;
 start_drain(
     #h3{
         cfg = #h3_cfg{conn = Conn},
@@ -726,9 +741,7 @@ start_drain(
         worker_pids = WorkerPids
     } = State,
     Deadline
-) when
-    is_integer(CtrlId)
-->
+) ->
     GoawayId = LastId + 4,
     ok = send_data(Conn, CtrlId, roadrunner_quic_h3_frame:encode_goaway(GoawayId)),
     _ = while_up(
@@ -787,18 +800,44 @@ handle_stream_data(State, StreamId, Data, Fin) ->
     case StreamId rem 4 of
         %% Client-initiated bidirectional stream — an HTTP/3 request.
         0 ->
-            handle_request_stream(State, StreamId, Data, Fin);
+            Result = handle_request_stream(State, StreamId, Data, Fin),
+            ok = request_consumed(State, StreamId, byte_size(Data), Fin),
+            Result;
         %% Client-initiated unidirectional (control / QPACK / push /
         %% unknown) — demultiplexed by stream type (RFC 9114 §6.2).
         2 ->
             Result = handle_uni_stream(State, StreamId, Data, Fin),
-            ok = uni_consumed(State, StreamId, byte_size(Data)),
+            ok = chunk_consumed(State, StreamId, byte_size(Data)),
             Result
         %% Server-initiated ids (1, 3) only carry data this side writes,
         %% so inbound `stream_data` for one cannot occur.
     end.
 
+%% A chunk of a request stream whose body this loop buffers is dealt with. In
+%% manual mode its worker's reads give the stream's credit back instead
+%% (`deliver/3`), and a stream's last chunk needs no report
+%% (`roadrunner_quic:consumed/3`).
+-spec request_consumed(#h3{}, non_neg_integer(), non_neg_integer(), boolean()) -> ok.
+request_consumed(#h3{cfg = #h3_cfg{body_buffering = auto}} = State, StreamId, Bytes, false) ->
+    chunk_consumed(State, StreamId, Bytes);
+request_consumed(_State, _StreamId, _Bytes, _Fin) ->
+    ok.
+
+%% A chunk of a client's stream is dealt with, whatever came of it: its QUIC
+%% credit goes back only now, so a client whose frames or QPACK instructions
+%% take this loop longer than they take to send is held to one window ahead of
+%% it, not to what the mailbox can hold.
+-spec chunk_consumed(#h3{}, non_neg_integer(), non_neg_integer()) -> ok.
+chunk_consumed(_State, _StreamId, 0) ->
+    ok;
+chunk_consumed(#h3{cfg = #h3_cfg{conn = Conn}}, StreamId, Bytes) ->
+    roadrunner_quic:consumed(Conn, StreamId, Bytes).
+
 -spec handle_request_stream(#h3{}, non_neg_integer(), binary(), boolean()) -> handle_result().
+handle_request_stream(#h3{released = Released} = State, StreamId, _Data, _Fin) when
+    is_map_key(StreamId, Released)
+->
+    State;
 handle_request_stream(#h3{goaway_id = GoawayId} = State, StreamId, _Data, _Fin) when
     is_integer(GoawayId), StreamId >= GoawayId
 ->
@@ -960,7 +999,7 @@ blocked_in(
 %% credit, until it is unblocked, for what arrives while it is blocked, so
 %% its window bounds what it takes in then, on top of what came before the
 %% block. An
-%% auto-mode stream's credit comes back as its bytes arrive, so it is
+%% auto-mode stream's credit comes back as its bytes are read in, so it is
 %% bounded here: by its body cap plus two field sections' worth (the
 %% request's and its trailers'), frame headers counted. Its route, which
 %% may allow a larger body, cannot be known before its headers are
@@ -1328,7 +1367,8 @@ refuse_arriving(State, StreamId, Stream, Status, RetryAfter) ->
     refuse_request(State, StreamId, Stream, false, Status, Headers, ~"").
 
 %% The interim `100 (Continue)`: a HEADERS frame with `:status` alone and
-%% no FIN, the final response following on the same stream.
+%% no FIN, the final response following on the same stream, behind it when the
+%% client's credit holds the 100 back.
 -spec send_continue(#h3{}, non_neg_integer()) -> #h3{}.
 send_continue(State, StreamId) ->
     Continue = roadrunner_quic_h3_frame:encode_headers(
@@ -1371,7 +1411,7 @@ refuse_request(State0, StreamId, Stream0, Fin, Status, Headers, Body) ->
         true ->
             drop_stream(State, StreamId);
         false ->
-            ok = stop_sending(Conn, StreamId),
+            ok = stop_sending(Conn, StreamId, ?H3_NO_ERROR),
             State#h3{
                 streams = Streams#{
                     StreamId => Stream0#h3_stream{
@@ -1640,16 +1680,6 @@ handle_uni_stream(#h3{uni = Uni, critical = Critical} = State, StreamId, Data, F
             State#h3{uni = Uni#{StreamId => UniState1}, critical = Critical1}
     end.
 
-%% A chunk of a peer-initiated unidirectional stream is dealt with, whatever
-%% came of it: its QUIC credit goes back only now, so a client whose QPACK
-%% instructions or control frames take this loop longer than they take to
-%% send is held to one window ahead of it, not to what the mailbox can hold.
--spec uni_consumed(#h3{}, non_neg_integer(), non_neg_integer()) -> ok.
-uni_consumed(_State, _StreamId, 0) ->
-    ok;
-uni_consumed(#h3{cfg = #h3_cfg{conn = Conn}}, StreamId, Bytes) ->
-    roadrunner_quic:consumed(Conn, StreamId, Bytes).
-
 %% The client's SETTINGS_MAX_FIELD_SECTION_SIZE, `infinity` when it sent
 %% none (RFC 9114 §7.2.4.1) or its SETTINGS have not arrived yet.
 -spec peer_max_field_section_size(false | map()) -> roadrunner_stream_worker:peer_limit().
@@ -1717,11 +1747,13 @@ open_decoder_stream(State, Instruction) ->
 
 %% Send a decoder instruction on the open decoder stream. Fire-and-forget,
 %% like the control stream's sends: a connection already closing has no use
-%% for it.
+%% for it. Nor has one that was gone when the first insert asked for the
+%% stream: there is none then, and what the client sent before the end is
+%% still read, up to the `closed` event or the `'EXIT'` behind it.
 -spec decoder_instruction(#h3{}, iodata()) -> ok.
-decoder_instruction(#h3{cfg = #h3_cfg{conn = Conn}, decoder_stream_id = StreamId}, Instruction) when
-    is_integer(StreamId)
-->
+decoder_instruction(#h3{decoder_stream_id = undefined}, _Instruction) ->
+    ok;
+decoder_instruction(#h3{cfg = #h3_cfg{conn = Conn}, decoder_stream_id = StreamId}, Instruction) ->
     send_data(Conn, StreamId, Instruction).
 
 %% A Section Acknowledgment (RFC 9204 §4.4.1) for a field section just
@@ -1743,6 +1775,16 @@ stream_cancellation(#h3{qpack = Table} = State, StreamId) ->
         0 -> ok;
         _ -> decoder_instruction(State, roadrunner_qpack:stream_cancellation(StreamId))
     end.
+
+%% The Stream Cancellation of a request stream stopped before any of it was
+%% read. A parked one had its field section decoded, and acknowledged.
+-spec unread_section_cancelled(#h3{}, non_neg_integer()) -> ok.
+unread_section_cancelled(#h3{awaiting_slot = Awaiting}, StreamId) when
+    is_map_key(StreamId, Awaiting)
+->
+    ok;
+unread_section_cancelled(State, StreamId) ->
+    stream_cancellation(State, StreamId).
 
 %% Decode a request stream's field section (RFC 9204 §4.5). One with a
 %% Required Insert Count of 0 (first byte 0) takes the static-only decoder
@@ -1770,6 +1812,10 @@ decode_section(#h3{qpack = Table} = State, StreamId, Block) ->
 %% Cancellation (RFC 9204 §4.4.2): sections on it may be undecoded. A
 %% blocked one stops being blocked (§2.2.2.2).
 -spec handle_stream_reset(#h3{}, non_neg_integer()) -> handle_result().
+handle_stream_reset(#h3{released = Released} = State, StreamId) when
+    is_map_key(StreamId, Released)
+->
+    State;
 handle_stream_reset(#h3{uni = Uni} = State0, StreamId) ->
     case Uni of
         #{StreamId := UniState} ->
@@ -1781,7 +1827,7 @@ handle_stream_reset(#h3{uni = Uni} = State0, StreamId) ->
             end;
         _ ->
             ok = stream_cancellation(State0, StreamId),
-            #h3{streams = Streams, worker_pids = WorkerPids} =
+            #h3{worker_pids = WorkerPids} =
                 State = settled(not_blocked(State0, StreamId), StreamId),
             case WorkerPids of
                 #{StreamId := WorkerPid} ->
@@ -1805,9 +1851,8 @@ handle_stream_reset(#h3{uni = Uni} = State0, StreamId) ->
                     %% worker left to write, release the stream. An answer
                     %% already complete (its FIN out) is left as it is
                     %% (`do_reset_stream` sends nothing on it).
-                    ok = cancel_and_release(State, StreamId),
-                    Withdrawn = withdraw_parked(State, StreamId),
-                    Withdrawn#h3{streams = maps:remove(StreamId, Streams)}
+                    ok = cancel_response(State, StreamId),
+                    release_stream(withdraw_parked(State, StreamId), StreamId)
             end
     end.
 
@@ -1827,17 +1872,19 @@ withdraw_parked(#h3{awaiting_slot = Awaiting} = State, StreamId) ->
 
 %% A peer STOP_SENDING (RFC 9000 §3.5): it will not read our response. The
 %% QUIC connection already reset our sending side; the request side may
-%% still be sending, so the stream is not dropped but left to discard what
-%% comes (`drop_stream/2` asks the peer to stop and marks it `discarding`),
-%% or its next bytes would be taken for a new request. A dispatched request
+%% still be sending, and the peer is asked to stop (`stop_unanswered/3`).
+%% A dispatched request
 %% is cancelled as for a RESET_STREAM: its worker is told and its reads
 %% fail. Our own unidirectional streams (control, QPACK encoder and
 %% decoder) are all critical: the peer may not stop one (RFC 9114 §6.2.1).
 -spec handle_stop_sending(#h3{}, non_neg_integer()) -> handle_result().
 handle_stop_sending(_State, StreamId) when StreamId rem 4 =:= 3 ->
     {conn_error, ?H3_CLOSED_CRITICAL_STREAM, ~"peer stopped a critical stream"};
+handle_stop_sending(#h3{released = Released} = State, StreamId) when
+    is_map_key(StreamId, Released)
+->
+    State;
 handle_stop_sending(#h3{streams = Streams, worker_pids = WorkerPids} = State, StreamId) ->
-    ok = release_unwritten(State, StreamId),
     case WorkerPids of
         #{StreamId := WorkerPid} ->
             _ = (WorkerPid ! {roadrunner_stream_reset, StreamId, peer}),
@@ -1847,11 +1894,23 @@ handle_stop_sending(#h3{streams = Streams, worker_pids = WorkerPids} = State, St
             %% Not dispatched: a request parked for an in-flight slot leaves
             %% the queue, its answer unwanted (`awaiting_slot` holds a
             %% complete auto-mode one; a manual-mode one keeps its stream).
+            %% With no worker to write to it, the stream is released now; a
+            %% dispatched one is when its worker ends (`release_cancelled/2`).
             State1 = withdraw_parked(State, StreamId),
-            case Streams of
-                #{StreamId := Stream} -> stop_unanswered(State1, StreamId, Stream);
-                #{} -> State1
-            end
+            State2 =
+                case Streams of
+                    #{StreamId := Stream} ->
+                        stop_unanswered(State1, StreamId, Stream);
+                    #{} ->
+                        %% Parked with its request complete, or stopped before
+                        %% any of the request came: what may still come of it
+                        %% will not be read, and a field section among it is
+                        %% not decoded.
+                        ok = stop_sending(State#h3.cfg#h3_cfg.conn, StreamId, ?H3_NO_ERROR),
+                        ok = unread_section_cancelled(State, StreamId),
+                        State1
+                end,
+            release_stream(State2, StreamId)
     end.
 
 %% Cancel a request stream at its worker's deadline
@@ -1892,46 +1951,24 @@ stop_unanswered(#h3{blocked = Blocked} = State, StreamId, #h3_stream{fin = Fin} 
             discard_stream(State, StreamId, Stream)
     end.
 
-%% The QUIC connection reset our side for the STOP_SENDING; a stream no
-%% worker writes to (none dispatched, or it is gone) is released now, a
-%% dispatched one when its worker ends (`release_cancelled/2`).
--spec release_unwritten(#h3{}, non_neg_integer()) -> ok.
-release_unwritten(#h3{cfg = #h3_cfg{conn = Conn}, worker_pids = WorkerPids}, StreamId) ->
-    case WorkerPids of
-        #{StreamId := _} -> ok;
-        #{} -> release_stream(Conn, StreamId)
-    end.
-
 %% Release a request stream to the QUIC connection: this loop writes to it no
 %% more and is done reading it, so the connection drops what the peer still
-%% sends on it and may prune it (giving its stream credit back) once the
-%% peer's side ends. Data the connection handed over before the release is
-%% already in the mailbox, ahead of the call's reply, since both come from the
-%% connection process: it is dropped here too, keeping only the end of the
-%% stream, so none of it can be read as a fresh request on a stream whose
-%% credit is coming back (the peer may send STOP_SENDING and then a request
-%% on the same stream in one packet).
--spec release_stream(pid(), non_neg_integer()) -> ok.
-release_stream(Conn, StreamId) ->
+%% sends on it, tells nothing more of it, and may prune it (giving its stream
+%% credit back) once the peer's side ends. What the connection told of it
+%% before is already in the mailbox and is not looked for there, as finding it
+%% would take a walk through all that is queued: it is dropped as its turn
+%% comes, up to the `stream_released` that ends it. So none of it is read as a
+%% fresh request on a stream whose credit is coming back (the peer may send
+%% STOP_SENDING and then a request on the same stream in one packet).
+-spec release_stream(#h3{}, non_neg_integer()) -> #h3{}.
+release_stream(#h3{cfg = #h3_cfg{conn = Conn}} = State, StreamId) ->
     _ = while_up(fun(C) -> roadrunner_quic:release_stream(C, StreamId) end, Conn),
-    case drop_delivered(Conn, StreamId, false) of
-        true ->
-            _ = self() ! {quic, Conn, {stream_data, StreamId, <<>>, true}},
-            ok;
-        false ->
-            ok
-    end.
-
-%% Drop the `stream_data` of `StreamId` waiting in the mailbox, and say
-%% whether its end was among it.
--spec drop_delivered(pid(), non_neg_integer(), boolean()) -> boolean().
-drop_delivered(Conn, StreamId, Fin0) ->
-    receive
-        {quic, Conn, {stream_data, StreamId, _Data, Fin}} ->
-            drop_delivered(Conn, StreamId, Fin0 orelse Fin)
-    after 0 ->
-        Fin0
-    end.
+    #h3{streams = Streams, cancelled = Cancelled, released = Released} = State,
+    State#h3{
+        streams = maps:remove(StreamId, Streams),
+        cancelled = maps:remove(StreamId, Cancelled),
+        released = Released#{StreamId => []}
+    }.
 
 %% A reader of a stream whose response the peer stopped: its read fails,
 %% but the stream keeps its end of body as it is, so the rest the peer
@@ -1975,21 +2012,13 @@ reading_stopped(#h3{streams = Streams} = State, StreamId) ->
 cancel_response(#h3{cfg = #h3_cfg{conn = Conn}}, StreamId) ->
     reset_stream(Conn, StreamId, ?H3_REQUEST_CANCELLED).
 
-%% `cancel_response/2` for a stream no worker writes to: released to the
-%% QUIC connection at once.
--spec cancel_and_release(#h3{}, non_neg_integer()) -> ok.
-cancel_and_release(#h3{cfg = #h3_cfg{conn = Conn}} = State, StreamId) ->
-    ok = cancel_response(State, StreamId),
-    release_stream(Conn, StreamId).
-
 %% A cancelled stream's worker ended: it writes no more, so the QUIC
 %% connection may drop the stream once the peer's side ends too.
 -spec release_cancelled(#h3{}, non_neg_integer()) -> #h3{}.
-release_cancelled(#h3{cfg = #h3_cfg{conn = Conn}, cancelled = Cancelled} = State, StreamId) when
+release_cancelled(#h3{cancelled = Cancelled} = State, StreamId) when
     is_map_key(StreamId, Cancelled)
 ->
-    ok = release_stream(Conn, StreamId),
-    State#h3{cancelled = maps:remove(StreamId, Cancelled)};
+    release_stream(State, StreamId);
 release_cancelled(State, _StreamId) ->
     State.
 
@@ -2787,13 +2816,10 @@ handle_worker_down(#h3{worker_refs = WorkerRefs, worker_pids = WorkerPids} = Sta
         State#h3.cfg#h3_cfg.slot_cell,
         State#h3.cfg#h3_cfg.overload
     ),
-    State1 = release_cancelled(
-        State#h3{worker_refs = WorkerRefs1, worker_pids = maps:remove(StreamId, WorkerPids)},
-        StreamId
-    ),
+    State1 = State#h3{worker_refs = WorkerRefs1, worker_pids = maps:remove(StreamId, WorkerPids)},
     case Reason of
         normal ->
-            drop_stream(State1, StreamId);
+            release_cancelled(drop_stream(State1, StreamId), StreamId);
         roadrunner_listener_gone ->
             %% It found the listener's routes gone before it ran anything
             %% (`roadrunner_stream_worker:run/7`).
@@ -2805,27 +2831,30 @@ handle_worker_down(#h3{worker_refs = WorkerRefs, worker_pids = WorkerPids} = Sta
     end.
 
 %% Reset a request stream we stop serving, with a QPACK Stream
-%% Cancellation (RFC 9204 §4.4.2): it may hold sections never decoded.
+%% Cancellation (RFC 9204 §4.4.2): it may hold sections never decoded. Both
+%% directions end (RFC 9114 §4.1.1): a client whose request is still coming
+%% is asked to stop, or it would go on with an upload nobody reads. The QUIC
+%% connection knows whether it is, and sends no second STOP_SENDING for the
+%% one `drop_stream/2` may ask for.
 -spec reset_and_drop(#h3{}, non_neg_integer(), non_neg_integer()) -> #h3{}.
 reset_and_drop(
-    #h3{cfg = #h3_cfg{conn = Conn}, worker_pids = WorkerPids} = State0, StreamId, ErrorCode
+    #h3{cfg = #h3_cfg{conn = Conn}, worker_pids = WorkerPids} = State, StreamId, ErrorCode
 ) ->
     ok = reset_stream(Conn, StreamId, ErrorCode),
+    ok = stop_sending(Conn, StreamId, ErrorCode),
+    ok = stream_cancellation(State, StreamId),
+    Dropped = drop_stream(State, StreamId),
     %% Released to the QUIC connection once no worker writes to it: now if
     %% none runs (none ran, or it is gone), else when it ends
     %% (`release_cancelled/2`), so its writes keep failing until then
     %% instead of finding the stream pruned.
-    State =
-        case WorkerPids of
-            #{StreamId := _} ->
-                Cancelled = State0#h3.cancelled,
-                State0#h3{cancelled = Cancelled#{StreamId => []}};
-            #{} ->
-                ok = release_stream(Conn, StreamId),
-                State0
-        end,
-    ok = stream_cancellation(State, StreamId),
-    drop_stream(State, StreamId).
+    case WorkerPids of
+        #{StreamId := _} ->
+            Cancelled = Dropped#h3.cancelled,
+            Dropped#h3{cancelled = Cancelled#{StreamId => []}};
+        #{} ->
+            release_stream(Dropped, StreamId)
+    end.
 
 %% Bump the cumulative throttled counter and emit the throttled telemetry
 %% when a stream is refused at the `max_concurrent_requests` ceiling.
@@ -2863,8 +2892,7 @@ rate_limit_refused(
 %% request caught while the listener stops. Nothing ran: the request is
 %% rejected retry-safe (H3_REQUEST_REJECTED, RFC 9114 §4.1.1) and the
 %% connection winds down as on a drain, since its next requests would find
-%% the same. The control stream is open: a request only arrives once the
-%% connection is established.
+%% the same.
 -spec refuse_gone(#h3{}, non_neg_integer()) -> #h3{}.
 refuse_gone(State, StreamId) ->
     start_drain(
@@ -2915,7 +2943,8 @@ closed_reason(Reason) -> {transport, Reason}.
 %% H3_NO_ERROR), and a `discarding` marker drops what is already in flight
 %% rather than reading it as a new request. A marker stays until the
 %% client's FIN or reset frees it (`handle_request_stream/4`,
-%% `handle_stream_reset/2`), even once the stream's worker is gone. As the
+%% `handle_stream_reset/2`), or the stream's release (`release_stream/2`),
+%% even once the stream's worker is gone. As the
 %% rest of its frames go unread, trailers among them, the encoder gets a
 %% QPACK Stream Cancellation (RFC 9204 §4.4.2). So does a manual-mode
 %% stream whose worker is done while its trailers are blocked; the FIN it
@@ -2953,7 +2982,7 @@ drop_settled(#h3{streams = Streams} = State, StreamId) ->
 -spec discard_stream(#h3{}, non_neg_integer(), #h3_stream{}) -> #h3{}.
 discard_stream(State0, StreamId, Stream) ->
     #h3{cfg = #h3_cfg{conn = Conn}, streams = Streams} = State = settled(State0, StreamId),
-    ok = stop_sending(Conn, StreamId),
+    ok = stop_sending(Conn, StreamId, ?H3_NO_ERROR),
     ok = stream_cancellation(State, StreamId),
     Discarding = Stream#h3_stream{
         frame_state = discarding, buf = <<>>, body = [], reader = undefined

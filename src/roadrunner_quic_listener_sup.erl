@@ -60,9 +60,9 @@
     max_idle_timeout => pos_integer(),
     ip => inet:ip_address(),
     ipv6_v6only => boolean(),
-    %% When a request stream's receive credit is granted back: as its data
-    %% arrives (the default), or as its owner consumes it
-    %% (`roadrunner_quic:consumed/3`), for a reader that pulls the body.
+    %% When a request stream's receive credit is granted back
+    %% (`roadrunner_quic:consumed/3`): as its owner takes each chunk in (the
+    %% default), or as a reader that pulls the body reads it.
     stream_credit => on_receipt | on_read,
     %% Shared by every listener in the pool (see
     %% `roadrunner_quic_listener:accept_gate()`).

@@ -72,13 +72,13 @@ step({send, Size}, Flow, _Initial) ->
     );
 step({recv, Size}, Flow, _Initial) ->
     %% §4.1: an overrun of the advertised limit is rejected, nothing else is.
-    %% What arrives is delivered at once, as in-order data is.
+    %% What arrives is consumed at once.
     Exceeds = Size > roadrunner_quic_flow:recv_window(Flow),
     case roadrunner_quic_flow:on_data_received(Size, Flow) of
         {error, flow_control_error} ->
             ok_if(Exceeds, Flow);
         {ok, Received} ->
-            Flow1 = roadrunner_quic_flow:on_data_delivered(Size, Received),
+            Flow1 = roadrunner_quic_flow:on_data_consumed(Size, Received),
             ok_if(
                 (not Exceeds) andalso
                     roadrunner_quic_flow:bytes_received(Flow1) =:=

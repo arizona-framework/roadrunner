@@ -435,6 +435,45 @@ connection_gone_mid_call_frees_the_slot_test() ->
         end)
     ).
 
+%% With the QPACK decoder stream never opened, what the client sent before
+%% the end is read without it: here a field section that uses the table and a
+%% request reset.
+connection_gone_before_the_decoder_stream_frees_the_slot_test() ->
+    Insert = <<2, 16#3F, 16#E1, 16#1F, 16#41, $x, 1, $y>>,
+    ?assertEqual(
+        {0, normal},
+        loop_ended(fun() ->
+            Loop = answer(peername, {ok, {{127, 0, 0, 1}, 4433}}),
+            Loop ! {quic, self(), {connected, #{}}},
+            Loop = answer(open_uni, {ok, 3}),
+            Loop = answer_send(ok),
+            Loop ! {quic, self(), {stream_data, 6, Insert, false}},
+            Loop ! {quic, self(), {stream_data, 0, hf(<<2, 0, 16#80>>), true}},
+            Loop ! {quic, self(), {stream_data, 4, <<1>>, false}},
+            Loop ! {quic, self(), {stream_reset, 4, 16#10C}},
+            Loop ! {quic, self(), {closed, {peer, 0}}}
+        end)
+    ).
+
+%% With the control stream never opened there is none for the GOAWAY of a
+%% listener that stopped, whose rate-limit store is gone.
+connection_gone_before_the_control_stream_frees_the_slot_test() ->
+    Table = ets:new(?MODULE, [public]),
+    true = ets:delete(Table),
+    RateLimit = #{rate => 1, period => 1, burst => 1, table => Table},
+    ?assertEqual(
+        {0, normal},
+        loop_ended(
+            #{rate_limit => RateLimit, rate_limited_counter => atomics:new(1, [])},
+            fun() ->
+                Loop = answer(peername, {ok, {{127, 0, 0, 1}, 4433}}),
+                Loop ! {quic, self(), {connected, #{}}},
+                Loop ! {quic, self(), {stream_data, 0, hf(req_block(~"/")), true}},
+                Loop ! {quic, self(), {closed, {peer, 0}}}
+            end
+        )
+    ).
+
 %% =============================================================================
 %% `tls_handshake_timeout`
 %% =============================================================================
@@ -505,43 +544,65 @@ answer(Request, Result) ->
 
 answer_send(Result) ->
     receive
-        {quic_send, From, Ref, _StreamId, _IoData, _Fin} -> reply(From, Ref, Result)
+        {quic_call, From, Ref, {queue_data, _StreamId, _IoData}} -> reply(From, Ref, Result)
     end.
 
 reply(From, Ref, Result) ->
     From ! {quic_reply, Ref, Result},
     From.
 
-%% The loop reports each chunk of a client's unidirectional stream consumed
-%% once it has dealt with it, one that carries nothing left out. The client
-%% earns its credit there (the QUIC connection holds it back until then).
+%% The loop reports each chunk of a client's stream consumed once it has
+%% dealt with it, one that carries nothing left out. The client earns its
+%% credit there (the QUIC connection holds it back until then).
 uni_stream_chunks_are_reported_consumed_test() ->
+    %% The encoder stream's type and capacity, half an instruction, nothing.
+    Chunks = [{2, <<2, 16#3F, 16#E1, 16#1F>>}, {2, <<16#41, $x>>}, {2, <<>>}],
+    ?assertEqual([{2, 4}, {2, 2}], consumed(#{}, [{Sid, C, false} || {Sid, C} <- Chunks])).
+
+%% So it does a request stream's, one it refused included, but for the chunk
+%% that ends it. In manual mode the handler's reads give the credit back.
+request_stream_chunks_are_reported_consumed_test() ->
+    Head = hf(req_block(~"/")),
+    Refused = hf(<<0, 0, 16#D1>>),
+    Chunks = [
+        {0, Head, false}, {0, <<0, 1>>, false}, {0, <<"x", 0, 0>>, false}, {0, <<33, 0>>, true}
+    ],
+    Late = [{4, Refused, false}, {4, ~"late", false}],
+    ?assertEqual(
+        [{0, byte_size(Head)}, {0, 2}, {0, 3}, {4, byte_size(Refused)}, {4, 4}],
+        consumed(#{}, Chunks ++ Late)
+    ),
+    ?assertEqual([], consumed(#{body_buffering => manual}, Late)).
+
+%% What the loop reports consumed of `Chunks`, handed to it one by one.
+consumed(Extra, Chunks) ->
     Test = self(),
     Conn = spawn(fun() ->
-        receive
-            {quic_call, From, Ref, peername} ->
-                From ! {quic_reply, Ref, {ok, {{127, 0, 0, 1}, 4433}}},
-                %% The encoder stream's type and capacity, half an
-                %% instruction, nothing, then the peer's close.
-                Chunks = [<<2, 16#3F, 16#E1, 16#1F>>, <<16#41, $x>>, <<>>],
-                [From ! {quic, self(), {stream_data, 2, Chunk, false}} || Chunk <- Chunks],
-                From ! {quic, self(), {closed, {peer, 0}}},
-                Test ! {consumed, consumed_until_down(monitor(process, From))}
-        end
+        Loop = answer(peername, {ok, {{127, 0, 0, 1}, 4433}}),
+        [Loop ! {quic, self(), {stream_data, Sid, C, Fin}} || {Sid, C, Fin} <- Chunks],
+        Loop ! {quic, self(), {closed, {peer, 0}}},
+        Test ! {consumed, consumed_until_down(monitor(process, Loop))}
     end),
-    ProtoOpts = roadrunner_test_proto_opts:new(#{
+    Defaults = #{
         dispatch => {handler, some_mod, fun some_mod:handle/1, undefined},
         listener_name => ?MODULE,
         client_counter => counters:new(1, []),
         max_clients => 1
-    }),
-    {ok, _Loop} = roadrunner_conn_loop_http3:start(Conn, ProtoOpts),
+    },
+    {ok, _Loop} = roadrunner_conn_loop_http3:start(
+        Conn, roadrunner_test_proto_opts:new(maps:merge(Defaults, Extra))
+    ),
     receive
-        {consumed, Reports} -> ?assertEqual([{2, 4}, {2, 2}], Reports)
+        {consumed, Reports} -> Reports
     end.
 
 consumed_until_down(Mon) ->
     receive
-        {quic_consumed, StreamId, Bytes} -> [{StreamId, Bytes} | consumed_until_down(Mon)];
-        {'DOWN', Mon, process, _Loop, _Reason} -> []
+        {quic_consumed, StreamId, Bytes} ->
+            [{StreamId, Bytes} | consumed_until_down(Mon)];
+        {quic_call, From, Ref, _Request} ->
+            From = reply(From, Ref, ok),
+            consumed_until_down(Mon);
+        {'DOWN', Mon, process, _Loop, _Reason} ->
+            []
     end.

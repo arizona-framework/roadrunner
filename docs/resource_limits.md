@@ -481,7 +481,10 @@ request served before the client's SETTINGS arrive has no limit (RFC
 A client is granted more flow-control credit (RFC 9000 §4.1) for the data
 that has arrived in order, not for data that waits behind a gap, so what a
 stream holds out of order stays within its window (256 KB), and what all
-of a connection's streams hold so within the connection's (1 MB). A stream
+of a connection's streams hold so within the connection's (1 MB). What has
+arrived earns its credit once the connection has taken it in, so a client
+that sends many tiny frames faster than they can be read is slowed down to
+those windows instead of filling memory. A stream
 the client resets gives the connection its credit back (§4.5).
 
 Data that arrives ahead of a lost packet waits for it, and each gap left
@@ -493,7 +496,10 @@ touch leave no gap, and a lost packet leaves one in each stream it carried,
 so a client that fills the window with full packets and loses every other
 one leaves about half as many. The handshake's
 own messages may leave up to 64 gaps, within the 64 KB held of them, or the
-connection is closed with `CRYPTO_BUFFER_EXCEEDED` (§7.5). These limits are
+connection is closed with `CRYPTO_BUFFER_EXCEEDED` (§7.5). The server's own
+answers to a client's QPACK instructions wait for the client to grant credit
+for them; one that never does is closed with `INTERNAL_ERROR` once they pass
+64 KB. These limits are
 fixed.
 
 The QPACK dynamic table a client may fill to compress its request

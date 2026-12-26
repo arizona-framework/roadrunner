@@ -31,7 +31,9 @@ events and answers its calls, so every order is the test's own.
     connection_close_gives_the_slots_back/1,
     queued_request_takes_its_slot_once_read/1,
     malformed_trailers_reset_the_stream/1,
-    malformed_trailers_fail_a_read/1
+    malformed_trailers_fail_a_read/1,
+    refused_stream_is_dropped_in_its_turn/1,
+    request_stopped_before_it_came_is_not_served/1
 ]).
 
 -define(REQUEST_REJECTED, 16#010B).
@@ -59,7 +61,9 @@ all() ->
         connection_close_gives_the_slots_back,
         queued_request_takes_its_slot_once_read,
         malformed_trailers_reset_the_stream,
-        malformed_trailers_fail_a_read
+        malformed_trailers_fail_a_read,
+        refused_stream_is_dropped_in_its_turn,
+        request_stopped_before_it_came_is_not_served
     ].
 
 %% =============================================================================
@@ -118,7 +122,9 @@ body_takes_its_slot_before_it_is_read(_Config) ->
     Loop = start_loop(#{max_concurrent_requests => 1, inflight_counter => Inflight}),
     post(Loop, 0, ~"/hold", []),
     post(Loop, 4, ~"/over", []),
-    ?assertEqual([{reset, 4, ?REQUEST_REJECTED}, {release, 4}], steps(2)),
+    ?assertEqual(
+        [{reset, 4, ?REQUEST_REJECTED}, {stop, 4, ?REQUEST_REJECTED}, {release, 4}], steps(3)
+    ),
     ?assertEqual(1, counters:get(Inflight, 1)),
     %% The handler runs on the slot its request already holds.
     data(Loop, 0, ~"x", true),
@@ -150,7 +156,9 @@ refused_request_is_not_asked_for_its_body(_Config) ->
     post(Loop, 0, ~"/slow", [{~"expect", ~"100-continue"}]),
     ?assertEqual([{answer, 0, ~"100"}], steps(1)),
     post(Loop, 4, ~"/over", [{~"expect", ~"100-continue"}]),
-    ?assertEqual([{reset, 4, ?REQUEST_REJECTED}, {release, 4}], steps(2)),
+    ?assertEqual(
+        [{reset, 4, ?REQUEST_REJECTED}, {stop, 4, ?REQUEST_REJECTED}, {release, 4}], steps(3)
+    ),
     stop(Loop).
 
 client_over_its_rate_takes_no_slot(_Config) ->
@@ -253,9 +261,11 @@ request_refused_for_its_headers(_Config) ->
     post(Loop, 4, ~"/slow", [{~"x-large", binary:copy(~"v", 300)}]),
     ?assertEqual([{answer, 4, ~"431"}, {stop, 4, ?NO_ERROR}], steps(2)),
     post(Loop, 8, ~"/slow", [{~"content-length", ~"four"}]),
-    ?assertEqual([{reset, 8, ?MESSAGE_ERROR}, {release, 8}], steps(2)),
+    ?assertEqual([{reset, 8, ?MESSAGE_ERROR}, {stop, 8, ?MESSAGE_ERROR}, {release, 8}], steps(3)),
     post(Loop, 12, ~"/slow", [{~"connection", ~"close"}]),
-    ?assertEqual([{reset, 12, ?MESSAGE_ERROR}, {release, 12}], steps(2)),
+    ?assertEqual(
+        [{reset, 12, ?MESSAGE_ERROR}, {stop, 12, ?MESSAGE_ERROR}, {release, 12}], steps(3)
+    ),
     stop(Loop).
 
 abandoned_body_gives_its_slot_back(_Config) ->
@@ -272,7 +282,7 @@ abandoned_body_gives_its_slot_back(_Config) ->
 
     post(Loop, 4, ~"/slow", []),
     Loop ! {quic, self(), {stop_sending, 4, 7}},
-    ?assertEqual([{release, 4}, {stop, 4, ?NO_ERROR}], steps(2)),
+    ?assertEqual([{stop, 4, ?NO_ERROR}, {release, 4}], steps(2)),
     ?assertEqual(0, counters:get(Inflight, 1)),
 
     post(Loop, 8, ~"/slow", []),
@@ -282,7 +292,9 @@ abandoned_body_gives_its_slot_back(_Config) ->
 
     post(Loop, 12, ~"/slow", [{~"content-length", ~"1"}]),
     data(Loop, 12, ~"four", true),
-    ?assertEqual([{reset, 12, ?MESSAGE_ERROR}, {release, 12}], steps(2)),
+    ?assertEqual(
+        [{reset, 12, ?MESSAGE_ERROR}, {stop, 12, ?MESSAGE_ERROR}, {release, 12}], steps(3)
+    ),
     %% The slot goes back once the stream is dropped, after these calls.
     ok = wait_inflight(Inflight, 0),
     stop(Loop).
@@ -325,7 +337,7 @@ malformed_trailers_reset_the_stream(_Config) ->
     Loop = start_loop(#{max_concurrent_requests => 1, inflight_counter => Inflight}),
     post(Loop, 0, ~"/never", []),
     stream(Loop, 0, trailers(roadrunner_qpack:encode([{~":path", ~"/admin"}])), true),
-    ?assertEqual([{reset, 0, ?MESSAGE_ERROR}, {release, 0}], steps(2)),
+    ?assertEqual([{reset, 0, ?MESSAGE_ERROR}, {stop, 0, ?MESSAGE_ERROR}, {release, 0}], steps(3)),
 
     %% The encoder stream: a 4096-byte table and one entry, `:path: /admin`.
     Entry = <<16#45, ":path", 6, "/admin">>,
@@ -334,7 +346,14 @@ malformed_trailers_reset_the_stream(_Config) ->
     post(Loop, 4, ~"/never", []),
     stream(Loop, 4, trailers(<<2, 0, 16#80>>), true),
     ?assertEqual(
-        [{data, 7}, {reset, 4, ?MESSAGE_ERROR}, {release, 4}, {data, 7}], steps(4)
+        [
+            {data, 7},
+            {reset, 4, ?MESSAGE_ERROR},
+            {stop, 4, ?MESSAGE_ERROR},
+            {data, 7},
+            {release, 4}
+        ],
+        steps(5)
     ),
     ok = wait_inflight(Inflight, 0),
     stop(Loop).
@@ -351,7 +370,12 @@ malformed_trailers_fail_a_read(_Config) ->
             Worker = holding(),
             stream(Loop, StreamId, Trailers, false),
             ?assertEqual(
-                [{reset, StreamId, ?MESSAGE_ERROR}, {stop, StreamId, ?NO_ERROR}], steps(2)
+                [
+                    {reset, StreamId, ?MESSAGE_ERROR},
+                    {stop, StreamId, ?MESSAGE_ERROR},
+                    {stop, StreamId, ?NO_ERROR}
+                ],
+                steps(3)
             ),
             Worker ! release,
             receive
@@ -363,6 +387,56 @@ malformed_trailers_fail_a_read(_Config) ->
         end
      || {StreamId, Trailers} <- [{0, Malformed}, {4, Large}]
     ],
+    stop(Loop).
+
+refused_stream_is_dropped_in_its_turn(_Config) ->
+    %% The client went on sending on a request this side refused. What waits
+    %% in the mailbox is not looked for, which would walk through all that is
+    %% queued once per refusal: it is dropped in its turn, its end and a
+    %% reset included, and never read as a new request.
+    Loop = start_loop(#{}),
+    true = erlang:suspend_process(Loop),
+    Bad = [{~"content-length", ~"four"}],
+    post(Loop, 0, ~"/refused", Bad),
+    post(Loop, 4, ~"/refused", Bad),
+    data(Loop, 0, ~"late", true),
+    Loop ! {quic, self(), {stop_sending, 0, 7}},
+    Loop ! {quic, self(), {stream_reset, 0, 7}},
+    true = erlang:resume_process(Loop),
+    ?assertEqual([{reset, 0, ?MESSAGE_ERROR}, {stop, 0, ?MESSAGE_ERROR}, {release, 0}], steps(3)),
+    receive
+        {quic_call, Loop, Ref, {reset_stream, 4, ?MESSAGE_ERROR}} ->
+            {messages, Queue} = process_info(Loop, messages),
+            ?assertMatch(
+                [
+                    {stream_data, 0, <<_, _/binary>>, true},
+                    {stop_sending, 0, 7},
+                    {stream_reset, 0, 7},
+                    {stream_released, 0}
+                ],
+                [Event || {quic, _, Event} <- Queue]
+            ),
+            Loop ! {quic_reply, Ref, ok}
+    after 5000 -> ct:fail(not_refused)
+    end,
+    ?assertEqual([{stop, 4, ?MESSAGE_ERROR}, {release, 4}], steps(2)),
+    post(Loop, 8, ~"/next", []),
+    data(Loop, 8, ~"x", true),
+    ?assertEqual([{answer, 8, ~"200"}], steps(1)),
+    stop(Loop).
+
+request_stopped_before_it_came_is_not_served(_Config) ->
+    %% The client's STOP_SENDING overtook its request: nobody waits for the
+    %% answer, so the client is asked to stop and no handler runs.
+    Loop = start_loop(#{}),
+    true = erlang:suspend_process(Loop),
+    Loop ! {quic, self(), {stop_sending, 0, 7}},
+    stream(Loop, 0, head(~"/hold", []), true),
+    true = erlang:resume_process(Loop),
+    ?assertEqual([{stop, 0, ?NO_ERROR}, {release, 0}], steps(2)),
+    post(Loop, 4, ~"/next", []),
+    data(Loop, 4, ~"x", true),
+    ?assertEqual([{answer, 4, ~"200"}], steps(1)),
     stop(Loop).
 
 %% =============================================================================
@@ -470,7 +544,10 @@ stream(Loop, StreamId, Bytes, Fin) ->
     ok.
 
 %% The next `N` things the loop or its workers ask of the connection, each
-%% call answered.
+%% call answered. The connection sends no STOP_SENDING for a request that has
+%% ended, nor a second one, so the loop asks whenever one may be due. The
+%% loop never sends as a worker does (`quic_send`), whose answer waits until
+%% the bytes are out: one that did would get none here.
 steps(0) -> [];
 steps(N) -> [step() | steps(N - 1)].
 
@@ -483,10 +560,11 @@ step() ->
         {quic_call, From, Ref, {stop_sending, StreamId, Code}} ->
             replied(From, Ref, ok, {stop, StreamId, Code});
         {quic_call, From, Ref, {release_stream, StreamId}} ->
+            From ! {quic, self(), {stream_released, StreamId}},
             replied(From, Ref, ok, {release, StreamId});
-        {quic_send, From, Ref, StreamId, _Bytes, false} when StreamId rem 4 =:= 3 ->
+        {quic_call, From, Ref, {queue_data, StreamId, _Bytes}} when StreamId rem 4 =:= 3 ->
             replied(From, Ref, ok, {data, StreamId});
-        {quic_send, From, Ref, StreamId, Bytes, false} ->
+        {quic_call, From, Ref, {queue_data, StreamId, Bytes}} ->
             replied(From, Ref, ok, {answer, StreamId, status(Bytes)});
         {quic_send_final, StreamId, Bytes} ->
             {answer, StreamId, status(Bytes)}

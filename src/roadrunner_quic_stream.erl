@@ -33,10 +33,12 @@
 -export([new/0, receive_data/4, reset/2, was_reset/1, gaps/1]).
 -export([
     enqueue/2,
+    unsent/1,
     finish/1,
     next_frame/2,
     stop_sending/1,
     peer_stopped/1,
+    ask_stop/1,
     release/1,
     released/1,
     send_pending/1,
@@ -96,7 +98,9 @@
     %% side was reset, so it may be pruned once its receive side ends.
     released = false :: boolean(),
     %% Whether the peer sent a STOP_SENDING for the stream (`peer_stopped/1`).
-    peer_stopped = false :: boolean()
+    peer_stopped = false :: boolean(),
+    %% Whether the peer was asked to stop sending (`ask_stop/1`).
+    stop_asked = false :: boolean()
 }).
 
 -opaque t() :: #stream{}.
@@ -121,9 +125,13 @@ already-received data).
 """.
 -spec receive_data(non_neg_integer(), binary(), boolean(), t()) ->
     {ok, binary(), boolean(), t()} | {error, final_size_error}.
-receive_data(_Offset, _Data, _Fin, #stream{aborted = true} = Stream) ->
-    %% RESET_STREAM aborted the receive side; ignore any late data.
-    {ok, <<>>, false, Stream};
+receive_data(Offset, Data, Fin, #stream{aborted = true} = Stream) ->
+    %% RESET_STREAM aborted the receive side: late data is ignored, but it is
+    %% held to the final size the reset gave, as after a FIN (RFC 9000 §4.5).
+    case final_size(Offset + byte_size(Data), Fin, Stream) of
+        {error, _} = Error -> Error;
+        {ok, _FinalSize} -> {ok, <<>>, false, Stream}
+    end;
 receive_data(Offset, Data, Fin, #stream{offset = Cursor} = Stream) ->
     End = Offset + byte_size(Data),
     case final_size(End, Fin, Stream) of
@@ -174,6 +182,11 @@ gaps(#stream{gaps = Gaps}) ->
 %% =============================================================================
 %% Send side
 %% =============================================================================
+
+-doc "How many bytes enqueued on the stream have not been sent yet.".
+-spec unsent(t()) -> non_neg_integer().
+unsent(#stream{send_buf = Buf}) ->
+    byte_size(Buf).
 
 -doc "Append outbound bytes to the stream's send buffer.".
 -spec enqueue(iodata(), t()) -> t().
@@ -242,6 +255,19 @@ Note a STOP_SENDING from the peer (RFC 9000 §19.5): `{first, Stream}`, or
 -spec peer_stopped(t()) -> {first, t()} | repeated.
 peer_stopped(#stream{peer_stopped = true}) -> repeated;
 peer_stopped(#stream{} = Stream) -> {first, Stream#stream{peer_stopped = true}}.
+
+-doc """
+Ask the peer to stop sending on the stream: `{send, Stream}` when a
+STOP_SENDING is to go out, or `no_need` when one did already, or the peer's
+side is over, all of it received or reset (RFC 9000 §3.5).
+""".
+-spec ask_stop(t()) -> {send, t()} | no_need.
+ask_stop(#stream{stop_asked = Asked, fin_delivered = Ended, aborted = Aborted}) when
+    Asked; Ended; Aborted
+->
+    no_need;
+ask_stop(#stream{} = Stream) ->
+    {send, Stream#stream{stop_asked = true}}.
 
 -doc "Whether the stream has unsent data or an unsent FIN to send.".
 -spec send_pending(t()) -> boolean().
