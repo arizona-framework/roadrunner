@@ -2962,13 +2962,16 @@ conn_error(State, ErrorCode, Reason) ->
 %% The QUIC connection's own close: the graceful close of a drain once its
 %% last response went out, the close its listener's shutdown made (a stop,
 %% or the end of a drain), the peer's CONNECTION_CLOSE or stateless reset,
-%% the idle timeout, or a local transport failure.
+%% the idle timeout, a client that acknowledged nothing for all of
+%% `send_timeout` (reported as a write that timed out on TCP is), or a local
+%% transport failure.
 -spec closed_reason({peer, non_neg_integer() | stateless_reset} | {local, atom()} | drained) ->
     roadrunner_event_handler:close_reason().
 closed_reason(drained) -> drained;
 closed_reason({local, shutdown}) -> drained;
 closed_reason({peer, _ErrorCode}) -> peer_closed;
 closed_reason({local, idle_timeout}) -> keep_alive_timeout;
+closed_reason({local, send_timeout}) -> {transport, timeout};
 closed_reason(Reason) -> {transport, Reason}.
 
 %% Forget a request stream, unless its client is still sending on it. A

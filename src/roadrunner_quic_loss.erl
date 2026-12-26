@@ -36,6 +36,7 @@
     pto_deadline/1,
     on_pto_expired/1,
     oldest_ack_eliciting/1,
+    unacked_since/1,
     unacked_ack_eliciting/1,
     smoothed_rtt/1,
     rtt_var/1,
@@ -112,6 +113,9 @@
     pto_count = 0 :: non_neg_integer(),
     %% When the last ack-eliciting packet was sent, the PTO's start (§6.2.1).
     last_ack_eliciting_at = undefined :: non_neg_integer() | undefined,
+    %% When the peer last acknowledged an ack-eliciting packet
+    %% (`unacked_since/1`).
+    acked_at = undefined :: non_neg_integer() | undefined,
     %% Congestion-controlled bytes outstanding.
     bytes_in_flight = 0 :: non_neg_integer(),
     %% The congestion-control signal from the most recent on_ack_received or
@@ -250,6 +254,7 @@ on_ack_received(Ack, Now, Loss) ->
                     Loss1#loss.unsolicited - count_unsolicited(Acked) - count_unsolicited(Lost),
                 largest_acked = NewLargest,
                 pto_count = 0,
+                acked_at = acked_at(AckedBytes, Now, Loss1),
                 bytes_in_flight = max(0, Loss1#loss.bytes_in_flight - AckedBytes - LostBytes),
                 cc_signal = #quic_cc_signal{
                     acked_bytes = AckedBytes,
@@ -260,6 +265,10 @@ on_ack_received(Ack, Now, Loss) ->
             },
             {Loss2, datas(Acked), datas(Lost)}
     end.
+
+-spec acked_at(non_neg_integer(), non_neg_integer(), t()) -> non_neg_integer() | undefined.
+acked_at(0, _Now, #loss{acked_at = AckedAt}) -> AckedAt;
+acked_at(_AckedBytes, Now, _Loss) -> Now.
 
 -doc """
 The congestion-control signal from the most recent `on_ack_received/3` or
@@ -456,12 +465,28 @@ such packet is in flight (the same shape as the lost data `detect_lost/2`
 returns).
 """.
 -spec oldest_ack_eliciting(t()) -> [term()].
-oldest_ack_eliciting(#loss{sent = Sent}) ->
-    case
-        lists:search(fun(#sent{ack_eliciting = Eliciting}) -> Eliciting end, queue:to_list(Sent))
-    of
+oldest_ack_eliciting(Loss) ->
+    case oldest_sent(Loss) of
         {value, #sent{data = Data}} -> [Data];
         false -> []
+    end.
+
+-spec oldest_sent(t()) -> {value, #sent{}} | false.
+oldest_sent(#loss{sent = Sent}) ->
+    lists:search(fun(#sent{ack_eliciting = Eliciting}) -> Eliciting end, queue:to_list(Sent)).
+
+-doc """
+Since when the peer has acknowledged nothing of what is in flight, or
+`undefined` with no ack-eliciting packet there: since the oldest of them was
+sent, or since the peer last acknowledged one, whichever came later. An ACK
+of nothing new does not count.
+""".
+-spec unacked_since(t()) -> non_neg_integer() | undefined.
+unacked_since(#loss{acked_at = AckedAt} = Loss) ->
+    case oldest_sent(Loss) of
+        {value, #sent{time_sent = SentAt}} when AckedAt =:= undefined -> SentAt;
+        {value, #sent{time_sent = SentAt}} -> max(SentAt, AckedAt);
+        false -> undefined
     end.
 
 -doc """

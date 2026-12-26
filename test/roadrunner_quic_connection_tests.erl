@@ -410,6 +410,7 @@ config() ->
         crypto:strong_rand_bytes(32),
         crypto:strong_rand_bytes(32),
         on_receipt,
+        infinity,
         infinity
     ),
     {roadrunner_quic_cid_registry:new(), Settings, #{

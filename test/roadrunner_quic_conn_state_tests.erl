@@ -4414,6 +4414,128 @@ stall_timer_after_the_close_test() ->
     {Draining, _} = ?M:handle_call(self(), make_ref(), {close, 0}, ?NOW, State),
     ?assertEqual({Draining, []}, ?M:handle_timeout(?NOW + ?STALL, stall, Draining)).
 
+%% --- a client that acknowledges nothing (`send_timeout`) ---
+
+-define(SEND_TIMEOUT, 1000).
+
+%% One that grants credit for all there is to send, and once the requests of
+%% `Sids` are in acknowledges nothing any more.
+silent(SendTimeout, Sids) ->
+    Client = client(#{send_timeout => SendTimeout}, 100000, 100000, Sids),
+    Client#client{acks = false}.
+
+%% Its PINGs keep the idle timeout away, but nothing says that any of the
+%% response arrives. It is told as the connection closes.
+client_that_acknowledges_nothing_is_dropped_test() ->
+    Ref = make_ref(),
+    {[], Sent} = run_timers(900, write_sync(Ref, 50000, 0, silent(?SEND_TIMEOUT, [0]))),
+    {Heard, Closed} = run_timers(5 * ?SEND_TIMEOUT, packet([ping], 900, Sent)),
+    ?assertEqual([{?SEND_TIMEOUT, {closed, {local, send_timeout}}}], Heard),
+    ?assertEqual([{error, closed}], replies_for(Closed#client.effects, Ref)),
+    ?assertMatch(
+        [{connection_close, transport, 0, _, <<>>}],
+        sent_app_frames(Closed#client.effects, Closed#client.server_secret)
+    ).
+
+%% Acknowledging any of what is in flight starts the wait over, the rest
+%% being on its way for longer. The same word again does not. The limit is
+%% well past three probe timeouts, as word that comes late has the client
+%% taken for one far away.
+acknowledging_starts_the_wait_over_test() ->
+    Limit = 10 * ?SEND_TIMEOUT,
+    Sent = respond(0, 50000, 0, silent(Limit, [0])),
+    Some = largest_app_pn(Sent#client.effects, Sent#client.server_secret) - 5,
+    Ack = [{ack, Some, 0, Some, [], undefined}],
+    {[], Once} = run_timers(900, Sent),
+    {[], Again} = run_timers(1500, packet(Ack, 900, Once)),
+    {Heard, _} = run_timers(2 * Limit, packet(Ack, 1500, Again)),
+    ?assertEqual([{900 + Limit, {closed, {local, send_timeout}}}], Heard).
+
+%% With nothing in flight the client owes no word, however long that is. The
+%% wait starts with the next packet.
+quiet_connection_is_not_dropped_test() ->
+    Client = client(#{send_timeout => ?SEND_TIMEOUT}, 100000, 100000, [0, 4]),
+    {[], Quiet} = run_timers(5 * ?SEND_TIMEOUT, respond(0, 100, 0, Client)),
+    ?assertMatch({idle, _}, armed(Quiet)),
+    Silent = respond(4, 100, 5 * ?SEND_TIMEOUT, Quiet#client{acks = false}),
+    ?assertMatch(
+        {[{6 * ?SEND_TIMEOUT, {closed, {local, send_timeout}}}], _},
+        run_timers(10 * ?SEND_TIMEOUT, Silent)
+    ).
+
+%% With the limit off only the idle timeout ends it.
+client_that_acknowledges_nothing_without_a_limit_test() ->
+    {Heard, _} = run_timers(1000 * ?SEND_TIMEOUT, respond(0, 100, 0, silent(infinity, [0]))),
+    ?assertMatch([{_, {closed, {local, idle_timeout}}}], Heard).
+
+%% However short the limit, the client has the time its word may take.
+limit_is_three_probe_timeouts_at_least_test() ->
+    {pto, At} = armed(respond(0, 100, 0, silent(infinity, [0]))),
+    Limit = 3 * (At - ?NOW),
+    ?assertMatch(
+        {[{Limit, {closed, {local, send_timeout}}}], _},
+        run_timers(?SEND_TIMEOUT, respond(0, 100, 0, silent(1, [0])))
+    ).
+
+%% One that acknowledges late is taken for one far away, but its lateness
+%% stretches the limit to 10 s at most.
+limit_is_stretched_to_ten_seconds_at_most_test() ->
+    Sent = respond(0, 50000, 0, silent(5 * ?SEND_TIMEOUT, [0])),
+    Some = largest_app_pn(Sent#client.effects, Sent#client.server_secret) - 5,
+    {[], Waiting} = run_timers(4900, Sent),
+    Late = packet([{ack, Some, 0, Some, [], undefined}], 4900, Waiting),
+    {Heard, _} = run_timers(30 * ?SEND_TIMEOUT, Late),
+    ?assertEqual([{4900 + 10000, {closed, {local, send_timeout}}}], Heard).
+
+%% A client that comes from a new address before each probe is due holds the
+%% probe timer off, not this one.
+client_that_keeps_moving_is_dropped_test() ->
+    Move = fun(At, Client) ->
+        {[], Client1} = run_timers(At - 1, Client),
+        packet([ping], At, Client1#client{peer = {{127, 0, 0, 1}, 30000 + At}})
+    end,
+    Sent = respond(0, 50000, 0, silent(?SEND_TIMEOUT, [0])),
+    Moving = lists:foldl(Move, Sent, lists:seq(10, 990, 10)),
+    {Heard, _} = run_timers(5 * ?SEND_TIMEOUT, Moving),
+    ?assertEqual([{?SEND_TIMEOUT, {closed, {local, send_timeout}}}], Heard).
+
+%% At an address that is not validated and has been sent all it may be, it is
+%% dropped without a word.
+client_whose_address_is_spent_is_dropped_without_a_word_test() ->
+    Sent = respond(0, 50000, 0, silent(3 * ?SEND_TIMEOUT, [0])),
+    {[], Later} = run_timers(99, Sent),
+    {Heard, Closed} = run_timers(
+        5 * ?SEND_TIMEOUT, packet([ping], 100, Later#client{peer = ?PEER2})
+    ),
+    ?assertEqual([{3 * ?SEND_TIMEOUT, {closed, {local, send_timeout}}}], Heard),
+    ?assertEqual([], sends(Closed#client.effects)).
+
+%% The handshake has a timeout of its own. One that needs a second
+%% ClientHello has nowhere to look yet when this timer comes by.
+handshake_is_left_to_its_own_timeout_test() ->
+    {State, #{scheme := Scheme}} = new_conn(
+        [~"leaf-cert-der"], #{send_timeout => ?SEND_TIMEOUT}
+    ),
+    Hello = ?TC:client_hello_framed(#{
+        scheme => Scheme,
+        key_shares => [],
+        groups => [?GROUP_X25519],
+        client_scid => ?CLIENT_SCID
+    }),
+    {State1, Effects} = ?M:handle_datagram(?NOW, ?PEER, initial_datagram(0, 0, Hello), State),
+    {[], Later} = run_timers(
+        5 * ?SEND_TIMEOUT, #client{state = State1, acks = false, effects = Effects}
+    ),
+    ?assertEqual(handshaking, ?M:phase(Later#client.state)).
+
+%% A closing connection is not given up on again.
+unacked_timer_after_the_close_test() ->
+    #client{state = State} = respond(0, 100, 0, silent(?SEND_TIMEOUT, [0])),
+    {Draining, _} = ?M:handle_call(self(), make_ref(), {close, 0}, ?NOW, State),
+    ?assertEqual(
+        {Draining, []}, ?M:handle_timeout(?NOW + ?SEND_TIMEOUT, unacked, Draining)
+    ).
+
 %% Once the connection is closing the bytes are dropped.
 queued_data_dropped_while_draining_test() ->
     {State, _ClientApSecret, _ServerApSecret} = connect_owned(),
@@ -5778,8 +5900,9 @@ curve(?GROUP_SECP256R1) -> secp256r1.
 new_conn(CertChain) ->
     new_conn(CertChain, #{}).
 
-%% `Extra` adds optional config keys (`stream_credit`, `send_stall`) or
-%% overrides the defaults (`peer_scid`, `transport_params`).
+%% `Extra` adds optional config keys (`stream_credit`, `send_stall`,
+%% `send_timeout`) or overrides the defaults (`peer_scid`,
+%% `transport_params`).
 new_conn(CertChain, Extra) ->
     {Scheme, PrivKey} = ?TC:key_material(),
     {ClientPub, ClientPriv} = ?TC:gen_keypair(),
@@ -5791,7 +5914,8 @@ new_conn(CertChain, Extra) ->
         ?RESET_KEY,
         ?TOKEN_KEY,
         maps:get(stream_credit, Extra, on_receipt),
-        maps:get(send_stall, Extra, infinity)
+        maps:get(send_stall, Extra, infinity),
+        maps:get(send_timeout, Extra, infinity)
     ),
     State = ?M:new(
         Settings,

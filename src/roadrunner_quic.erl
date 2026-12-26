@@ -70,7 +70,7 @@ Returns once the connection has accepted it, the synchronous point that gives
 the stream worker flow-control back-pressure: for a stream worker alone, as
 the wait lasts for as long as the peer grants no credit, or until the
 connection resets the stream for it (`{error, stalled}`,
-`roadrunner_quic_conn_state:settings/8`). The connection's owner writes with
+`roadrunner_quic_conn_state:settings/9`). The connection's owner writes with
 `queue_data/3`.
 """.
 -spec send_data(pid(), non_neg_integer(), iodata(), boolean()) -> ok | {error, term()}.
