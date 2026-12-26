@@ -352,6 +352,86 @@ read_body_chunked_needs_more_recv_test() ->
         read_body(Req, ~"2\r\nhi\r\n", Recv, 1000, {8192, 10240, 100})
     ).
 
+read_body_chunked_large_chunk_in_pieces_test() ->
+    %% A large chunk is handed on as it comes, not parsed again from its
+    %% start for each read: what the parser is given adds up to about the
+    %% bytes on the wire. The chunks after it, and what follows the body, are
+    %% read as ever, wherever the reads cut.
+    Large = binary:copy(~"0123456789abcdef", 6250),
+    Wire = iolist_to_binary([
+        ~"186A0\r\n", Large, ~"\r\n3\r\nxyz\r\n186A0\r\n", Large, ~"\r\n0\r\n\r\nNEXT"
+    ]),
+    [
+        begin
+            {Result, Parsed} = parsed_bytes(fun() ->
+                roadrunner_conn:read_body(
+                    chunked, ~"", pieces(Wire, Size), 1000000, {8192, 10240, 100}
+                )
+            end),
+            {ok, Body, Leftover} = Result,
+            ?assertEqual(<<Large/binary, "xyz", Large/binary>>, iolist_to_binary(Body)),
+            ?assertEqual(prefix, prefix_of(Leftover, ~"NEXT")),
+            ?assert(Parsed < 3 * byte_size(Wire) + 100000)
+        end
+     || Size <- [1, 7, 1000, 70000, byte_size(Wire)]
+    ].
+
+read_body_chunked_large_chunk_cut_short_test() ->
+    %% The client is gone partway through a large chunk.
+    [
+        ?assertEqual(
+            {error, closed},
+            roadrunner_conn:read_body(
+                chunked, Buf, fun() -> {error, closed} end, 1000000, {8192, 10240, 100}
+            )
+        )
+     || Buf <- [~"186A0\r\n", ~"186A0\r\nabc"]
+    ].
+
+%% The bytes handed to the chunk parser, one call after another, while `Fun`
+%% runs.
+parsed_bytes(Fun) ->
+    Self = self(),
+    Pid = spawn_link(fun() ->
+        receive
+            go ->
+                Result = Fun(),
+                Delivered = erlang:trace_delivered(self()),
+                receive
+                    {trace_delivered, _, Delivered} -> Self ! {self(), Result}
+                end
+        end
+    end),
+    Calls = [{roadrunner_http1, F, '_'} || F <- [parse_chunk, parse_chunk_part]],
+    [_ = erlang:trace_pattern(MFA, true, [global]) || MFA <- Calls],
+    1 = erlang:trace(Pid, true, [call]),
+    Pid ! go,
+    Sum = sum_parsed(Pid, 0),
+    [_ = erlang:trace_pattern(MFA, false, [global]) || MFA <- Calls],
+    Sum.
+
+sum_parsed(Pid, Sum) ->
+    receive
+        {trace, Pid, call, {roadrunner_http1, _, [Bin | _]}} ->
+            sum_parsed(Pid, Sum + byte_size(Bin));
+        {Pid, Result} ->
+            {Result, Sum}
+    end.
+
+%% A recv fun that hands out `Bin` in pieces of `Size` bytes.
+pieces(Bin, Size) ->
+    Ref = atomics:new(1, []),
+    fun() ->
+        At = atomics:add_get(Ref, 1, Size) - Size,
+        {ok, binary:copy(binary:part(Bin, At, min(Size, byte_size(Bin) - At)))}
+    end.
+
+prefix_of(Part, Whole) ->
+    case binary:longest_common_prefix([Part, Whole]) of
+        Len when Len =:= byte_size(Part) -> prefix;
+        _ -> {not_a_prefix, Part}
+    end.
+
 read_body_chunked_exceeds_max_test() ->
     Req = req_with_headers([{~"transfer-encoding", ~"chunked"}]),
     NoRecv = fun() -> error(should_not_be_called) end,
