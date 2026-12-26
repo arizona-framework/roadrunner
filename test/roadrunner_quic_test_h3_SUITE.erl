@@ -152,11 +152,12 @@ ephemeral_pool_port_is_not_shared(_Config) ->
      || _ <- lists:seq(1, 1000), {ok, Socket} <- [gen_udp:open(0, [{reuseport, true}])]
     ],
     HeldPorts = sets:from_list([Port || Socket <- Held, {ok, Port} <- [inet:port(Socket)]]),
+    Open = fun(Port) -> gen_udp:open(Port, [{reuseport, true}]) end,
     Shared = [
         Port
      || _ <- lists:seq(1, 300),
-        {ok, Port, Probe} <- [roadrunner_listener:resolve_quic_port(0, 8, #{})],
-        ok =:= gen_udp:close(Probe),
+        {ok, Port, Claim} <- [roadrunner_port_claim:claim(udp, 0, [], Open)],
+        ok =:= gen_udp:close(Claim),
         sets:is_element(Port, HeldPorts)
     ],
     lists:foreach(fun gen_udp:close/1, Held),

@@ -53,6 +53,13 @@ gso_segment_off_outside_linux_test() ->
     ?assertEqual(none, ?M:gso_segment(Socket, #{gso => true}, {win32, nt})),
     ok = gen_udp:close(Socket).
 
+%% On FreeBSD a plain `SO_REUSEPORT` gives one socket every datagram.
+share_option_test() ->
+    ?assertEqual(
+        [reuseport, reuseport_lb, reuseport],
+        [?M:share_option(Os) || Os <- [{unix, linux}, {unix, freebsd}, {unix, darwin}]]
+    ).
+
 gso_segment_off_when_option_refused_test() ->
     %% A closed socket refuses every option, like a kernel without UDP_SEGMENT.
     {ok, Socket} = gen_udp:open(0),

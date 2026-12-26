@@ -528,7 +528,7 @@ table.
 | Limit | Default | Configurable | Purpose |
 |---|---|---|---|
 | `socket_backlog` | 1024 | yes | TCP listen backlog (kernel SYN/accept queue depth) of each listen socket |
-| `num_listen_sockets` | `auto`: one per acceptor on Linux and FreeBSD, one on a TLS listener without `proxy_protocol` and elsewhere | yes | how many listen sockets share the TCP port, so new connections do not queue on one; see [Listen sockets](#listen-sockets) |
+| `num_listen_sockets` | `auto`: one per acceptor on Linux (on FreeBSD with `reuseport`), one on a TLS listener without `proxy_protocol` and elsewhere | yes | how many listen sockets share the TCP port, so new connections do not queue on one; see [Listen sockets](#listen-sockets) |
 | `accept_priority` | `high` | yes | how quickly new connections leave the kernel queue under load (TCP only); see [Accepting connections](#accepting-connections) |
 | `recv_buffer` | 64 KB | yes | the most one read takes: every read on TLS, a plain-TCP connection once a large request body comes in, a large WebSocket frame |
 | `idle_recv_buffer` | 4 KB | yes | the read buffer a plain-TCP connection starts with, and what it holds while it waits for the next request or message |
@@ -888,7 +888,8 @@ That needs a kernel that spreads a port's connections over the sockets
 bound to it: Linux (`SO_REUSEPORT`; with the `socket` backend only from
 OTP 29), and FreeBSD with the default `inet` backend (`SO_REUSEPORT_LB`).
 Elsewhere, and for a Unix domain socket, a listener binds one socket
-whatever the setting.
+whatever the setting. On FreeBSD it also needs `reuseport => true` (see
+below).
 
 The default, `auto`, binds one socket per acceptor (`num_acceptors`),
 except on a TLS listener without `proxy_protocol`, which binds one. OTP
@@ -919,15 +920,21 @@ socket.
 absorbs a burst. When the listener stops, connections still waiting in
 those queues are dropped, as with one socket.
 
-The listener checks that the port is free before it binds, so a
-listener started on a port that something already holds fails with
-`eaddrinuse`. That check only sees sockets bound at start.
-`SO_REUSEPORT` lets any program of the same OS user that sets it join
-the port later and take a share of its connections: HAProxy, Envoy, or
-nginx with `reuseport`, for example. The check and the binding are also
-two steps, so two instances started at the same moment on one host
-(overlapping restarts, or replicas on host networking) can both start
-and split the traffic. On a shared host or with host networking, use
+Sockets that share a port do without the kernel's guard: a second
+server of the same OS user would join them instead of failing with
+`eaddrinuse`. So the listener makes sure at start that it is alone on the
+port, also when two instances start at the same moment. It reads which
+sockets there are from `/proc/self/net`, so on a system without it
+(FreeBSD, some sandboxes) it binds one socket, and a count you set fails
+the start. `reuseport => true` skips the check, for servers that are
+meant to share the port: start a new instance next to the old one, then
+drain the old one. An HTTP/3 listener keeps its port until its last
+connection has ended, so there a new instance starts only once the old
+one has stopped.
+
+A program that sets `SO_REUSEPORT` and binds the port later still joins
+and takes a share of the connections: HAProxy, Envoy, or nginx with
+`reuseport`, for example. On a shared host or with host networking, use
 `num_listen_sockets => 1` or run each program as its own user. A
 container with its own network namespace (Docker bridge networking, a
 Kubernetes pod) is not affected.

@@ -9,10 +9,10 @@
 %% `pool_size + 1` listeners (the `+1` is the primary, matching the dep) all
 %% bind the SAME concrete port with `SO_REUSEPORT`, so the kernel fans inbound
 %% datagrams across them and demux parallelizes across cores. The caller hands
-%% in a concrete port (`roadrunner_listener` pins a free one with a reuseport
-%% probe before calling, because binding port 0 on each listener would hand out
-%% a different ephemeral port); reuseport is enabled only when there is more
-%% than one listener.
+%% in a concrete port (`roadrunner_listener` claims one before calling, because
+%% binding port 0 on each listener would hand out a different ephemeral port);
+%% reuseport is enabled only when there is more than one listener, or when the
+%% caller wants the port shared (`reuseport` in pool_opts).
 %%
 %% The shared registry is created here, so it is owned by this supervisor
 %% process and OUTLIVES any single listener: a crashed listener is restarted
@@ -60,6 +60,8 @@
     max_idle_timeout => pos_integer(),
     ip => inet:ip_address(),
     ipv6_v6only => boolean(),
+    %% Share the port with other servers, even with a single listener.
+    reuseport => boolean(),
     %% When a request stream's receive credit is granted back
     %% (`roadrunner_quic:consumed/3`): as its owner takes each chunk in (the
     %% default), or as a reader that pulls the body reads it.
@@ -145,7 +147,7 @@ init({Port, #{pool_size := PoolSize} = PoolOpts}) ->
             #{} -> roadrunner_quic_cid_registry:new()
         end,
     Count = PoolSize + 1,
-    ReusePort = Count > 1,
+    ReusePort = Count > 1 orelse maps:get(reuseport, PoolOpts, false),
     Specs = [listener_spec(N, Port, PoolOpts, Registry, ReusePort) || N <- lists:seq(1, Count)],
     SupFlags = #{strategy => one_for_one, intensity => 10, period => 5},
     {ok, {SupFlags, Specs}}.

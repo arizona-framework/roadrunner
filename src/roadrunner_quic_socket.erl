@@ -35,7 +35,7 @@
 ]).
 %% Exported for direct unit coverage of the non-Linux and refused-option
 %% branches, which the Linux test host cannot reach through open/2.
--export([gso_segment/3]).
+-export([gso_segment/3, share_option/1]).
 
 -export_type([socket/0, open_opts/0]).
 
@@ -110,7 +110,7 @@ open(Port, Opts) ->
     BaseOpts = [
         binary,
         {active, Active},
-        {reuseport, ReusePort},
+        {share_option(os:type()), ReusePort},
         {recbuf, RecBuf},
         {sndbuf, SndBuf}
     ],
@@ -254,6 +254,14 @@ sockname({gen_udp, Socket, _Segment}) ->
 %% =============================================================================
 %% Internal
 %% =============================================================================
+
+%% The option that spreads a shared port's datagrams over its sockets: on
+%% FreeBSD `SO_REUSEPORT` hands them all to one. Exported for a direct test
+%% of each system.
+-doc false.
+-spec share_option({atom(), atom()}) -> reuseport | reuseport_lb.
+share_option({unix, freebsd}) -> reuseport_lb;
+share_option(_OsType) -> reuseport.
 
 %% Merge the caller's options over the defaults, rejecting unknown keys
 %% and out-of-range values (mirrors the listener-opt validation idiom).
