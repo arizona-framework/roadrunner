@@ -109,6 +109,20 @@ Both drivers' internals (worker model, latency aggregation,
 loader-as-bottleneck conditions) are documented in
 [`docs/bench_internals.md`](docs/bench_internals.md).
 
+**`scripts/cost.escript`** needs no quiet machine and checks two things about
+the server's work:
+
+- `cost.escript growth` sends the same total work as many small inputs and as
+  few large ones, and fails when the large ones cost the server more than
+  twice the CPU time. Add a case when you add a path whose input a client
+  can make large. CI runs it.
+- `cost.escript count` reports the reductions, heap words and garbage
+  collections per request, and the peak memory. `--base DIR` compares with
+  another checkout built the same way. It points to where work was added; a
+  claim about speed still needs a paired A/B.
+
+Both need `rebar3 as test compile`; `make cost` does it all.
+
 ## License
 
 Roadrunner is licensed under the [Apache License Version 2.0](LICENSE.md), for all code.

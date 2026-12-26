@@ -1,0 +1,51 @@
+-module(roadrunner_cost_handler).
+-moduledoc false.
+%% What `scripts/cost.escript` runs on the server's node: a handler with small
+%% fixed answers, so what is measured is the server's own work on the request,
+%% and a sampler of the node's memory.
+
+-export([handle/1, handle_frame/2, unary/2]).
+-export([start_sampler/0, stop_sampler/1]).
+
+handle(#{path := ~"/ws"} = Req) ->
+    {{websocket, ?MODULE, undefined}, Req};
+handle(#{path := ~"/large"} = Req) ->
+    {answer(binary:copy(~"x", 262144)), Req};
+handle(#{path := ~"/json"} = Req) ->
+    {answer(binary:copy(~"{\"id\":1,\"name\":\"abc\"},", 60)), Req};
+handle(#{path := ~"/upload", body := Body} = Req) ->
+    {answer(integer_to_binary(iolist_size(Body))), Req};
+handle(Req) ->
+    {answer(~"hello"), Req}.
+
+%% A WebSocket message is answered with its size.
+handle_frame(#{opcode := Opcode, payload := Payload}, State) when
+    Opcode =:= text; Opcode =:= binary
+->
+    {reply, [{text, integer_to_binary(byte_size(Payload))}], State}.
+
+%% The gRPC method: the request back.
+unary(Message, Stream) ->
+    {ok, Message, Stream}.
+
+answer(Body) ->
+    {200, [{~"content-type", ~"text/plain"}], Body}.
+
+%% Sample the memory of binaries and of the whole node until `stop_sampler/1`,
+%% which returns the highest of each, in bytes.
+start_sampler() ->
+    spawn(fun() -> sample({0, 0}) end).
+
+stop_sampler(Sampler) ->
+    Ref = make_ref(),
+    Sampler ! {stop, self(), Ref},
+    receive
+        {Ref, Peak} -> Peak
+    end.
+
+sample({Binary, Total}) ->
+    Peak = {max(Binary, erlang:memory(binary)), max(Total, erlang:memory(total))},
+    receive
+        {stop, From, Ref} -> From ! {Ref, Peak}
+    after 5 -> sample(Peak)
+    end.

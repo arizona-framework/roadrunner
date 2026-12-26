@@ -1,0 +1,568 @@
+#!/usr/bin/env escript
+%% -*- erlang -*-
+%%! -noshell +S 2
+%%
+%% What the server's work costs, in two checks that need no quiet machine:
+%%
+%%   ./scripts/cost.escript growth [--runs N] [case...]
+%%       Sends the same total work as many small inputs and as few large
+%%       ones, and compares the server's CPU time. Work that grows in step
+%%       with its input costs the large side no more than the small one; a
+%%       case past ?MAX_GROWTH fails the run (exit 1). It sees native work
+%%       too, which the counts below do not.
+%%
+%%   ./scripts/cost.escript count [--runs N] [--base DIR] [case...]
+%%       A fixed number of requests per case: reductions, heap words
+%%       allocated and garbage collections per request, and the peak of the
+%%       binary and total memory. With `--base DIR`, another checkout built
+%%       the same way, both are run in turn and the difference is printed.
+%%
+%% Neither replaces a paired A/B for a claim about speed: counts miss native
+%% and kernel time, and CPU time on a busy machine only shows large factors.
+%%
+%% Requirements: `rebar3 as test compile`. The client is always this
+%% checkout's, whatever server it drives.
+-mode(compile).
+
+%% The large side may cost this many times the small one.
+-define(MAX_GROWTH, 2.0).
+-define(WARM_UP, 128).
+
+main(["growth" | Args]) ->
+    #{runs := Runs, names := Names} = opts(Args, #{runs => 3, names => []}),
+    ok = setup(),
+    Results = [growth(Case, Runs) || Case <- pick(Names, growth_cases())],
+    case [Name || {Name, Growth} <- Results, Growth > ?MAX_GROWTH] of
+        [] ->
+            io:format("~nno cost grows faster than its input~n");
+        Failed ->
+            io:format("~ncost grows faster than its input: ~s~n", [names(Failed)]),
+            halt(1)
+    end;
+main(["count" | Args]) ->
+    #{runs := Runs, names := Names} = Opts = opts(Args, #{runs => 1, names => []}),
+    ok = setup(),
+    Arms = [{base, Dir} || #{base := Dir} <- [Opts]] ++ [{this, project_dir()}],
+    Cases = pick(Names, count_cases()),
+    io:format("~-16s ~-6s ~s~n", [
+        'case',
+        arm,
+        [
+            io_lib:format(" ~12s", [Column])
+         || Column <- ["reductions", "words", "gcs", "peak bin MB", "peak all MB"]
+        ]
+    ]),
+    _ = [count(Case, Arms, Runs) || Case <- Cases],
+    ok;
+main(_) ->
+    io:format("usage: cost.escript growth|count [--runs N] [--base DIR] [case...]~n"),
+    halt(2).
+
+opts(["--runs", N | Rest], Opts) -> opts(Rest, Opts#{runs := list_to_integer(N)});
+opts(["--base", Dir | Rest], Opts) -> opts(Rest, Opts#{base => filename:absname(Dir)});
+opts(Names, Opts) -> Opts#{names := [list_to_atom(Name) || Name <- Names]}.
+
+pick([], Cases) ->
+    Cases;
+pick(Names, Cases) ->
+    case Names -- [element(1, Case) || Case <- Cases] of
+        [] ->
+            [Case || Case <- Cases, lists:member(element(1, Case), Names)];
+        Unknown ->
+            io:format("unknown case: ~s~n", [names(Unknown)]),
+            halt(2)
+    end.
+
+names(Names) -> lists:join(", ", [atom_to_list(Name) || Name <- Names]).
+
+%% ===========================================================================
+%% Growth: {Name, Protocol, ListenerOpts, Small, Large}, each side
+%% {Label, Work}, both the same total work.
+%% ===========================================================================
+
+growth_cases() ->
+    MB = 1048576,
+    [
+        {h1_body, h1, #{}, {"4096 bodies of 64 KB", h1_bodies(4096, 65536)},
+            {"64 bodies of 4 MB", h1_bodies(64, 4 * MB)}},
+        {h1_header_count, h1, #{}, {"8000 requests of 10 fields", h1_fields(8000, 10)},
+            {"1000 requests of 80 fields", h1_fields(1000, 80)}},
+        {h1_head_in_pieces, h1, #{}, {"400 heads of 20 pieces", h1_dripped(400, 20)},
+            {"100 heads of 80 pieces", h1_dripped(100, 80)}},
+        {h1_pipelined, h1, #{}, {"2500 batches of 8", h1_pipelined(2500, 8)},
+            {"40 batches of 500", h1_pipelined(40, 500)}},
+        {h2_body, h2c, #{}, {"2048 bodies of 64 KB", h2_bodies(2048, 65536)},
+            {"64 bodies of 2 MB", h2_bodies(64, 2 * MB)}},
+        {static_depth, h1, static(), {"4000 files 2 levels down", static_gets(4000, 2)},
+            {"500 files 16 levels down", static_gets(500, 16)}},
+        {h1_large_chunk, h1, #{}, {"512 chunks of 64 KB", h1_chunked(512, 65536)},
+            {"8 chunks of 4 MB", h1_chunked(8, 4 * MB)}},
+        {ws_large_frame, h1, #{ws => #{max_frame_size => 8 * MB, max_message_size => 8 * MB}},
+            {"800 frames of 10 KB", ws_frames(800, 10000)},
+            {"1 frame of 8 MB", ws_frames(1, 8000000)}},
+        {h3_large_frame, h3, #{}, {"4 x 5000 single bytes after 1 KB", h3_frames(4, 1000)},
+            {"the same after 200 KB", h3_frames(4, 200000)}},
+        {quic_hello, h3, #{}, {"8000 single bytes after 1 KB", quic_hellos(5, 1000)},
+            {"8000 single bytes after 50 KB", quic_hellos(5, 50000)}}
+    ].
+
+%% The lowest CPU time of the runs: other work on the machine only adds.
+growth({Name, Proto, Opts, {SmallLabel, Small}, {LargeLabel, Large}}, Runs) ->
+    {Server, Port} = start(project_dir(), Proto, Opts),
+    ok = Small(Port),
+    ok = Large(Port),
+    Pairs = [{cpu(Server, Port, Small), cpu(Server, Port, Large)} || _ <- lists:seq(1, Runs)],
+    ok = peer:stop(Server),
+    {Smalls, Larges} = lists:unzip(Pairs),
+    Growth = lists:min(Larges) / max(1, lists:min(Smalls)),
+    io:format("~-18s ~4w ms  ~-30s ~5w ms  ~-30s x~.1f~s~n", [
+        Name,
+        lists:min(Smalls),
+        SmallLabel,
+        lists:min(Larges),
+        LargeLabel,
+        Growth,
+        [" GROWS" || Growth > ?MAX_GROWTH]
+    ]),
+    {Name, Growth}.
+
+cpu(Server, Port, Work) ->
+    {Before, _} = peer:call(Server, erlang, statistics, [runtime]),
+    ok = Work(Port),
+    {After, _} = peer:call(Server, erlang, statistics, [runtime]),
+    After - Before.
+
+%% ===========================================================================
+%% Count: {Name, Protocol, ListenerOpts, Requests, Work(Port, Requests)}
+%% ===========================================================================
+
+count_cases() ->
+    Unary = <<0, 64:32, (x(64))/binary>>,
+    Grpc = [{~"content-type", ~"application/grpc"}, {~"te", ~"trailers"}],
+    [
+        {h1_hello, h1, #{}, 5000, h1_gets(~"/", 1)},
+        {h1_pipelined, h1, #{}, 40000, h1_gets(~"/", 16)},
+        {h1_large, h1, #{}, 1000, h1_gets(~"/large", 1)},
+        {h1_upload_4k, h1, #{}, 5000, fun(Port, N) -> (h1_bodies(N, 4096))(Port) end},
+        {h1_close, h1, #{}, 3000, fun h1_close/2},
+        {h1_gzip, h1, #{middlewares => [roadrunner_compress]}, 5000,
+            h1_gets(~"/json", 1, ~"accept-encoding: gzip\r\n")},
+        {static_4_deep, h1, static(), 5000, fun(Port, N) -> (static_gets(N, 4))(Port) end},
+        {ws_echo, h1, #{}, 5000, fun ws_echo/2},
+        {h2c_hello, h2c, #{}, 5000, requests(h2c, ~"GET", ~"/", [], ~"")},
+        {h2c_32_streams, h2c, #{}, 16000, fun h2_streams/2},
+        {h2c_upload_4k, h2c, #{}, 5000, requests(h2c, ~"POST", ~"/upload", [], x(4096))},
+        {h2_tls_hello, h2, #{}, 5000, requests(h2, ~"GET", ~"/", [], ~"")},
+        {h3_hello, h3, #{}, 4000, requests(h3, ~"GET", ~"/", [], ~"")},
+        {h3_large, h3, #{}, 50, requests(h3, ~"GET", ~"/large", [], ~"")},
+        {h3_upload_4k, h3, #{}, 3000, requests(h3, ~"POST", ~"/upload", [], x(4096))},
+        {grpc_unary, h2c, grpc(), 4000, requests(h2c, ~"POST", ~"/cost.Echo/Unary", Grpc, Unary)}
+    ].
+
+count({Name, Proto, Opts, N, Work}, Arms, Runs) ->
+    Rows = [
+        {Arm, counts(Dir, Proto, Opts, N, Work)}
+     || _ <- lists:seq(1, Runs), {Arm, Dir} <- Arms
+    ],
+    Means = [
+        {Arm, [
+            lists:sum(Values) / Runs
+         || Values <- transpose([Row || {RowArm, Row} <- Rows, RowArm =:= Arm])
+        ]}
+     || {Arm, _Dir} <- Arms
+    ],
+    _ = [print_counts(Name, Arm, Values) || {Arm, Values} <- Means],
+    case Means of
+        [{base, Base}, {this, This}] ->
+            Changes = [(B - A) / max(A, 0.001) * 100 || {A, B} <- lists:zip(Base, This)],
+            io:format("~-16s ~-6s ~s~n", [
+                Name, change, [io_lib:format(" ~12s", [percent(C)]) || C <- Changes]
+            ]);
+        _ ->
+            ok
+    end.
+
+print_counts(Name, Arm, Values) ->
+    io:format("~-16s ~-6s ~s~n", [Name, Arm, [io_lib:format(" ~12.2f", [V]) || V <- Values]]).
+
+percent(Change) when Change >= 0 -> io_lib:format("+~.1f%", [Change]);
+percent(Change) -> io_lib:format("~.1f%", [Change]).
+
+transpose([[] | _]) -> [];
+transpose(Rows) -> [[hd(Row) || Row <- Rows] | transpose([tl(Row) || Row <- Rows])].
+
+counts(Dir, Proto, Opts, N, Work) ->
+    {Server, Port} = start(Dir, Proto, Opts),
+    ok = Work(Port, min(N, max(?WARM_UP, N div 10))),
+    {Gcs0, Words0, _} = peer:call(Server, erlang, statistics, [garbage_collection]),
+    {Reds0, _} = peer:call(Server, erlang, statistics, [exact_reductions]),
+    ok = Work(Port, N),
+    {Reds1, _} = peer:call(Server, erlang, statistics, [exact_reductions]),
+    {Gcs1, Words1, _} = peer:call(Server, erlang, statistics, [garbage_collection]),
+    %% The memory in a pass of its own: the sampler's work would count above.
+    Sampler = peer:call(Server, roadrunner_cost_handler, start_sampler, []),
+    ok = Work(Port, min(N, max(?WARM_UP, N div 4))),
+    {Binary, Total} = peer:call(Server, roadrunner_cost_handler, stop_sampler, [Sampler]),
+    ok = peer:stop(Server),
+    [(Reds1 - Reds0) / N, (Words1 - Words0) / N, (Gcs1 - Gcs0) / N, Binary / 1.0e6, Total / 1.0e6].
+
+%% ===========================================================================
+%% Server: a node of its own, on the code of the checkout in Dir.
+%% ===========================================================================
+
+start(Dir, Proto, Opts) ->
+    %% The handler comes from this checkout: another one may not have it.
+    Paths = lists:append([["-pa", Path] || Path <- ebins(Dir)]) ++ ["-pz", test_dir()],
+    {ok, Server, _Node} = peer:start_link(#{
+        name => peer:random_name(cost),
+        connection => standard_io,
+        wait_boot => 20000,
+        args => ["+S", "1", "+sbwt", "none", "+sbwtdcpu", "none", "+sbwtdio", "none" | Paths]
+    }),
+    {ok, _} = peer:call(Server, application, ensure_all_started, [ssl]),
+    {ok, _} = peer:call(Server, application, ensure_all_started, [roadrunner]),
+    Routes = #{
+        port => 0,
+        max_clients => 100000,
+        routes => [{~"/*path", roadrunner_cost_handler, undefined}]
+    },
+    Listener = maps:merge(maps:merge(Routes, protocol(Proto)), Opts),
+    {ok, _} = peer:call(Server, roadrunner, start_listener, [cost, Listener]),
+    {Server, peer:call(Server, roadrunner_listener, port, [cost])}.
+
+protocol(h1) -> #{};
+protocol(h2c) -> #{protocols => [http2]};
+protocol(h2) -> #{protocols => [http1, http2], tls => tls()};
+protocol(h3) -> #{protocols => [http3], tls => tls()}.
+
+tls() ->
+    Dir = work_dir(),
+    [{certfile, filename:join(Dir, "cert.pem")}, {keyfile, filename:join(Dir, "key.pem")}].
+
+static() ->
+    #{routes => [{~"/files/*path", roadrunner_static, #{dir => list_to_binary(docroot())}}]}.
+
+grpc() ->
+    Rpc = #{function => unary, kind => unary, input => bytes, output => bytes},
+    Service = #{
+        name => ~"cost.Echo", module => roadrunner_cost_handler, rpcs => #{~"Unary" => Rpc}
+    },
+    #{body_buffering => manual, routes => roadrunner_grpc:routes(#{services => [Service]})}.
+
+%% ===========================================================================
+%% Client: one connection, a request at a time unless the case says otherwise,
+%% so the same build does nearly the same work on every run.
+%% ===========================================================================
+
+h1_gets(Path, Depth) -> h1_gets(Path, Depth, ~"").
+
+h1_gets(Path, Depth, Fields) ->
+    Request = [~"GET ", Path, ~" HTTP/1.1\r\nhost: localhost\r\n", Fields, ~"\r\n"],
+    fun(Port, N) -> h1_batches(Port, N div Depth, Depth, Request) end.
+
+static_gets(N, Depth) ->
+    Path = [~"/files/", lists:duplicate(Depth, ~"d/"), ~"f.txt"],
+    fun(Port) -> (h1_gets(Path, 1))(Port, N) end.
+
+h1_bodies(N, Size) ->
+    Head = [
+        ~"POST /upload HTTP/1.1\r\nhost: localhost\r\ncontent-length: ", integer_to_binary(Size)
+    ],
+    fun(Port) -> h1_batches(Port, N, 1, [Head, ~"\r\n\r\n", x(Size)]) end.
+
+h1_pipelined(Batches, Depth) ->
+    fun(Port) -> (h1_gets(~"/", Depth))(Port, Batches * Depth) end.
+
+h1_fields(N, Count) ->
+    fun(Port) -> (h1_gets(~"/", 1, [field(I) || I <- lists:seq(1, Count)]))(Port, N) end.
+
+field(I) -> [~"x-field-", integer_to_binary(I), ~": ", x(40), ~"\r\n"].
+
+h1_batches(Port, Batches, Depth, Request) ->
+    One = iolist_to_binary(Request),
+    Batch = binary:copy(One, Depth),
+    Socket = tcp(Port),
+    ok = gen_tcp:send(Socket, One),
+    Size = response_size(Socket, <<>>),
+    repeat(Batches, fun() ->
+        ok = gen_tcp:send(Socket, Batch),
+        {ok, <<"HTTP/1.1 200", _/binary>>} = gen_tcp:recv(Socket, Size * Depth, 30000)
+    end),
+    gen_tcp:close(Socket).
+
+%% Read one response and return its size, which every later one has too.
+response_size(Socket, Read) ->
+    {ok, Bytes} = gen_tcp:recv(Socket, 0, 30000),
+    Buffer = <<Read/binary, Bytes/binary>>,
+    case binary:split(Buffer, ~"\r\n\r\n") of
+        [<<"HTTP/1.1 200", _/binary>> = Head, Body] ->
+            {match, [Length]} = re:run(Head, "content-length: *([0-9]+)", [
+                caseless, {capture, [1], list}
+            ]),
+            case list_to_integer(Length) - byte_size(Body) of
+                0 -> ok;
+                Left -> {ok, _} = gen_tcp:recv(Socket, Left, 30000)
+            end,
+            byte_size(Head) + 4 + list_to_integer(Length);
+        [_Partial] ->
+            response_size(Socket, Buffer)
+    end.
+
+%% Request heads of Pieces fields, each field sent on its own.
+h1_dripped(N, Pieces) ->
+    fun(Port) ->
+        Socket = tcp(Port),
+        repeat(N, fun() ->
+            ok = gen_tcp:send(Socket, ~"GET / HTTP/1.1\r\nhost: localhost\r\n"),
+            [
+                begin
+                    ok = pause(100),
+                    ok = gen_tcp:send(Socket, field(I))
+                end
+             || I <- lists:seq(1, Pieces)
+            ],
+            ok = gen_tcp:send(Socket, ~"\r\n"),
+            _ = response_size(Socket, <<>>)
+        end),
+        gen_tcp:close(Socket)
+    end.
+
+%% Wait Us microseconds: `timer:sleep/1` cannot wait less than 1 ms.
+pause(Us) ->
+    pause_until(erlang:monotonic_time(microsecond) + Us).
+
+pause_until(End) ->
+    case erlang:monotonic_time(microsecond) >= End of
+        true -> ok;
+        false -> pause_until(End)
+    end.
+
+h1_close(Port, N) ->
+    repeat(N, fun() ->
+        Socket = tcp(Port),
+        ok = gen_tcp:send(
+            Socket, ~"GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+        ),
+        _ = response_size(Socket, <<>>),
+        {error, closed} = gen_tcp:recv(Socket, 0, 30000),
+        gen_tcp:close(Socket)
+    end).
+
+ws_open(Port) ->
+    Socket = tcp(Port),
+    ok = gen_tcp:send(Socket, [
+        ~"GET /ws HTTP/1.1\r\nhost: localhost\r\nupgrade: websocket\r\n",
+        ~"connection: upgrade\r\nsec-websocket-version: 13\r\n",
+        ~"sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    ]),
+    {ok, <<"HTTP/1.1 101", _/binary>>} = gen_tcp:recv(Socket, 0, 30000),
+    Socket.
+
+ws_echo(Port, N) ->
+    Socket = ws_open(Port),
+    %% A final text frame of 64 bytes; a mask of zeros leaves it as it is.
+    Frame = <<16#81, 1:1, 64:7, 0:32, (x(64))/binary>>,
+    repeat(N, fun() ->
+        ok = gen_tcp:send(Socket, Frame),
+        {ok, <<16#81, 2, "64">>} = gen_tcp:recv(Socket, 4, 30000)
+    end),
+    gen_tcp:close(Socket).
+
+h2_bodies(N, Size) ->
+    fun(Port) -> (requests(h2c, ~"POST", ~"/upload", [], x(Size)))(Port, N) end.
+
+requests(Proto, Method, Path, Headers, Body) ->
+    fun(Port, N) ->
+        {ok, Conn} = roadrunner_bench_client:open("127.0.0.1", Port, Proto),
+        Last = fold(N, Conn, fun(Conn0) ->
+            {ok, 200, _, _, Conn1} =
+                roadrunner_bench_client:request(Conn0, Method, Path, Headers, Body),
+            Conn1
+        end),
+        roadrunner_bench_client:close(Last)
+    end.
+
+%% 32 requests at once.
+h2_streams(Port, N) ->
+    {ok, Conn} = roadrunner_bench_client:open("127.0.0.1", Port, h2c),
+    Last = fold(N div 32, Conn, fun(Conn0) ->
+        {ok, Conn1} = roadrunner_bench_client:request_many(Conn0, 32),
+        Conn1
+    end),
+    roadrunner_bench_client:close(Last).
+
+tcp(Port) ->
+    {ok, Socket} = gen_tcp:connect({127, 0, 0, 1}, Port, [
+        binary, {active, false}, {nodelay, true}
+    ]),
+    Socket.
+
+x(Size) -> binary:copy(~"x", Size).
+
+%% N uploads of one chunk of Size bytes each.
+h1_chunked(N, Size) ->
+    Head = ~"POST /upload HTTP/1.1\r\nhost: localhost\r\ntransfer-encoding: chunked\r\n\r\n",
+    Body = [integer_to_binary(Size, 16), ~"\r\n", x(Size), ~"\r\n0\r\n\r\n"],
+    fun(Port) -> h1_batches(Port, N, 1, [Head, Body]) end.
+
+%% N WebSocket text frames of Size bytes each, unmasked in effect by a mask of
+%% zeros. They go out 4000 bytes at a time, a moment apart, so the server reads
+%% a large frame in many pieces.
+ws_frames(N, Size) ->
+    Length =
+        case Size of
+            _ when Size < 65536 -> <<126:7, Size:16>>;
+            _ -> <<127:7, Size:64>>
+        end,
+    Frame = <<16#81, 1:1, Length/bitstring, 0:32, (x(Size))/binary>>,
+    Answer = integer_to_binary(Size),
+    AnswerSize = byte_size(Answer),
+    fun(Port) ->
+        Socket = ws_open(Port),
+        repeat(N, fun() ->
+            ok = send_pieces(Socket, Frame, 4000),
+            {ok, <<16#81, AnswerSize, Answer/binary>>} =
+                gen_tcp:recv(Socket, 2 + AnswerSize, 30000)
+        end),
+        gen_tcp:close(Socket)
+    end.
+
+send_pieces(Socket, Bytes, Size) when byte_size(Bytes) > Size ->
+    <<Piece:Size/binary, Rest/binary>> = Bytes,
+    ok = gen_tcp:send(Socket, Piece),
+    ok = pause(400),
+    send_pieces(Socket, Rest, Size);
+send_pieces(Socket, Bytes, _Size) ->
+    gen_tcp:send(Socket, Bytes).
+
+%% N uploads of one DATA frame each: Held bytes of it at once, then 5000 more
+%% in STREAM frames of one byte, 100 to a packet and a moment apart.
+h3_frames(N, Held) ->
+    Fields = [
+        {~":method", ~"POST"},
+        {~":scheme", ~"https"},
+        {~":authority", ~"localhost"},
+        {~":path", ~"/upload"}
+    ],
+    HeadersSize = iolist_size(
+        roadrunner_quic_h3_frame:encode_headers(roadrunner_qpack:encode(Fields))
+    ),
+    Size = Held + 5000,
+    Frame = iolist_to_binary(roadrunner_quic_h3_frame:encode_data(x(Size))),
+    <<Start:(byte_size(Frame) - 5000)/binary, _Rest/binary>> = Frame,
+    Offset = HeadersSize + byte_size(Start),
+    fun(Port) ->
+        {ok, Conn} = roadrunner_quic_test_h3:connect({127, 0, 0, 1}, Port),
+        repeat(N, fun() ->
+            {ok, Id} = roadrunner_quic_test_h3:open_request(Conn, Fields, false),
+            ok = roadrunner_quic_test_conn:send(Conn, Id, Start, false),
+            [
+                begin
+                    ok = roadrunner_quic_test_conn:send_frames(Conn, [
+                        {stream, Id, Offset + I, ~"x", I =:= 4999}
+                     || I <- lists:seq(First, First + 99)
+                    ]),
+                    ok = pause(600)
+                end
+             || First <- lists:seq(0, 4900, 100)
+            ],
+            Answer = integer_to_binary(Size),
+            {200, _, Answer} = roadrunner_quic_test_h3:collect(Conn, Id)
+        end),
+        roadrunner_quic_test_h3:close(Conn)
+    end.
+
+%% N connections that each send the first bytes of a ClientHello, Held of them
+%% in packets of 1000 and then 8000 more as CRYPTO frames of one byte, 120 to a
+%% packet, and never finish it. Nothing answers, so the packets are spaced out
+%% and the last ones given time.
+quic_hellos(N, Held) ->
+    Hello = <<1, 60000:24, (x(Held + 8000 - 4))/binary>>,
+    Start = [
+        [{crypto, Offset, binary:part(Hello, Offset, 1000)}]
+     || Offset <- lists:seq(0, Held - 1, 1000)
+    ],
+    Rest = [
+        [{crypto, Offset + I, ~"x"} || I <- lists:seq(0, 119), Offset + I < Held + 8000]
+     || Offset <- lists:seq(Held, Held + 7999, 120)
+    ],
+    Packets = lists:enumerate(0, Start ++ Rest),
+    fun(Port) ->
+        {ok, Socket} = gen_udp:open(0, [binary]),
+        repeat(N, fun() ->
+            Dcid = crypto:strong_rand_bytes(8),
+            Scid = crypto:strong_rand_bytes(8),
+            Keys = roadrunner_quic_keys:initial_client(Dcid),
+            [
+                begin
+                    Packet = roadrunner_quic_test_client:seal(
+                        initial, Pn, Keys, Frames, Dcid, Scid
+                    ),
+                    ok = gen_udp:send(Socket, {127, 0, 0, 1}, Port, Packet),
+                    ok = pause(500)
+                end
+             || {Pn, Frames} <- Packets
+            ]
+        end),
+        timer:sleep(100),
+        gen_udp:close(Socket)
+    end.
+
+repeat(0, _Fun) ->
+    ok;
+repeat(N, Fun) ->
+    _ = Fun(),
+    repeat(N - 1, Fun).
+
+fold(0, Acc, _Fun) -> Acc;
+fold(N, Acc, Fun) -> fold(N - 1, Fun(Acc), Fun).
+
+%% ===========================================================================
+%% Set-up
+%% ===========================================================================
+
+setup() ->
+    case ebins(project_dir()) of
+        [] ->
+            io:format("no build found; run 'rebar3 as test compile' first~n"),
+            halt(2);
+        Ebins ->
+            ok = code:add_pathsz([test_dir() | Ebins])
+    end,
+    {ok, _} = application:ensure_all_started(ssl),
+    ok = write_files(static_dir(16)),
+    ok = make_cert(tls()).
+
+%% The files under test, one at every depth.
+write_files(Deepest) ->
+    ok = filelib:ensure_path(Deepest),
+    lists:foreach(
+        fun(Depth) -> ok = file:write_file(filename:join(static_dir(Depth), "f.txt"), x(2048)) end,
+        lists:seq(0, 16)
+    ).
+
+static_dir(Depth) -> filename:join([docroot() | lists:duplicate(Depth, "d")]).
+
+make_cert([{certfile, Cert}, {keyfile, Key}]) ->
+    _ = [
+        os:cmd(
+            "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 "
+            "-subj /CN=localhost -keyout '" ++ Key ++ "' -out '" ++ Cert ++ "'"
+        )
+     || not filelib:is_regular(Cert)
+    ],
+    true = filelib:is_regular(Cert),
+    ok.
+
+ebins(Dir) ->
+    filelib:wildcard(filename:join([Dir, "_build", "test", "lib", "*", "ebin"])).
+
+test_dir() ->
+    filename:join([project_dir(), "_build", "test", "lib", "roadrunner", "test"]).
+
+docroot() -> filename:join(work_dir(), "files").
+
+work_dir() -> filename:join([project_dir(), "_build", "cost"]).
+
+project_dir() ->
+    filename:dirname(filename:dirname(filename:absname(escript:script_name()))).

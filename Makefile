@@ -4,7 +4,7 @@ SHELL := /bin/bash
 
 .PHONY: all help compile test precommit doc fmt fmt-check \
 	xref hank dialyzer eunit ct cover lint \
-	bench bench-quick wrk2 wrk2-quick h2spec h3spec h3interop autobahn redbot \
+	bench bench-quick cost wrk2 wrk2-quick h2spec h3spec h3interop autobahn redbot \
 	clean clean-doc clean-build distclean
 
 all: precommit
@@ -23,6 +23,7 @@ help:
 	@echo ""
 	@echo "  bench         scripts/bench_matrix.sh (full closed-loop matrix)"
 	@echo "  bench-quick   scripts/bench.escript --scenarios hello --duration 5 (smoke)"
+	@echo "  cost          scripts/cost.escript growth + count (what the server's work costs)"
 	@echo "  wrk2          scripts/wrk2_bench.sh (open-loop matrix, ~2-10h)"
 	@echo "  wrk2-quick    scripts/wrk2_bench.sh --quick --scenarios hello"
 	@echo "  h2spec        scripts/h2spec.sh"
@@ -79,6 +80,11 @@ bench:
 
 bench-quick:
 	./scripts/bench.escript --scenarios hello --duration 5 --warmup 1
+
+cost:
+	rebar3 as test compile
+	./scripts/cost.escript growth
+	./scripts/cost.escript count
 
 wrk2:
 	./scripts/wrk2_bench.sh

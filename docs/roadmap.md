@@ -274,24 +274,22 @@ piece of its own:
 **Why deferred:** the client was built for roadrunner's own tests and
 tools; these matter only once it carries production traffic.
 
-### CI performance regression check — medium
+### CI performance regression check — small
 
-**What:** a CI job that catches a performance regression before merge.
-Timing on shared CI runners is too noisy to gate on, so the check counts
-work instead: for each bench scenario, the reductions, words allocated,
-garbage collections and messages or socket sends per request, measured
-on one connection with a fixed number of requests after a warm-up, on
-`+S 1`, with `main` and the pull request built and run in the same job.
-The first step is a stability check (`main` against itself, many times,
-on CI and on a loaded machine); only if the counts stay within about
-0.5% does the job fail a pull request past a small threshold.
+**What:** let the Cost job fail a pull request that adds work per request.
+`scripts/cost.escript count --base DIR` already compares two builds, and on
+one machine the heap words of the same build stayed within 0.4% over
+repeated runs; reductions moved up to 3.4% and garbage collections far
+more, so words are the count to gate on. Left to do: repeat that stability
+check on the CI runners, then build `main` next to the pull request in the
+job and fail past a small threshold on words.
 
-**Why deferred:** counts miss native time (BIFs, NIFs, zlib, crypto, the
-kernel) and scheduling effects such as accept latency, so a local
-two-sided A/B stays the check before a performance-sensitive change
-merges. The CI job is a safety net on top of it.
+**Why deferred:** the threshold needs numbers from the CI runners first.
+Counts also miss native time (BIFs, NIFs, zlib, crypto, the kernel) and
+scheduling effects such as accept latency, so a local two-sided A/B stays
+the check before a performance-sensitive change merges.
 
-**Scope:** medium.
+**Scope:** small.
 
 ### Extend the erlang_quic h3 comparison past the small-response scenarios
 
