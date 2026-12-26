@@ -391,6 +391,51 @@ raises_with_decoded_headers() ->
     ).
 
 %% =============================================================================
+%% The QUIC connection ends under the loop: its `max_clients` slot is freed
+%% =============================================================================
+
+%% A connection its first datagram closed can be gone before the loop asks
+%% for its peer.
+connection_gone_at_start_frees_the_slot_test() ->
+    ?assertEqual({0, normal}, loop_ended(fun() -> ok end)).
+
+%% The connection crashes: no `closed` event comes, only its exit.
+connection_crash_frees_the_slot_test() ->
+    ?assertEqual(
+        {0, {shutdown, crashed}},
+        loop_ended(fun() ->
+            _Loop = answer(peername, {ok, {{127, 0, 0, 1}, 4433}}),
+            exit(crashed)
+        end)
+    ).
+
+%% The connection closes and is gone while the loop has work of its own for
+%% it: opening the control stream, then the QPACK decoder stream.
+connection_gone_mid_call_frees_the_slot_test() ->
+    Peer = {ok, {{127, 0, 0, 1}, 4433}},
+    ?assertEqual(
+        {0, normal},
+        loop_ended(fun() ->
+            Loop = answer(peername, Peer),
+            Loop ! {quic, self(), {connected, #{}}},
+            Loop ! {quic, self(), {closed, {peer, 0}}}
+        end)
+    ),
+    %% Encoder stream: its type, a 4096-byte table, one literal insert.
+    Insert = <<2, 16#3F, 16#E1, 16#1F, 16#41, $x, 1, $y>>,
+    ?assertEqual(
+        {0, normal},
+        loop_ended(fun() ->
+            Loop = answer(peername, Peer),
+            Loop ! {quic, self(), {connected, #{}}},
+            Loop = answer(open_uni, {ok, 3}),
+            Loop = answer_send(ok),
+            Loop ! {quic, self(), {stream_data, 6, Insert, false}},
+            Loop ! {quic, self(), {closed, {peer, 0}}}
+        end)
+    ).
+
+%% =============================================================================
 %% `tls_handshake_timeout`
 %% =============================================================================
 
@@ -399,7 +444,7 @@ raises_with_decoded_headers() ->
 handshake_timeout_closes_the_connection_test() ->
     ?assertEqual(
         {0, normal},
-        loop_ended(1, fun() ->
+        loop_ended(#{tls_handshake_timeout => 1}, fun() ->
             _ = answer(peername, {ok, {{127, 0, 0, 1}, 4433}}),
             _ = answer({close, 16#0100, ~"handshake timeout"}, ok)
         end)
@@ -409,7 +454,7 @@ handshake_timeout_closes_the_connection_test() ->
 handshake_timeout_spares_an_established_connection_test() ->
     ?assertEqual(
         {0, normal},
-        loop_ended(60000, fun() ->
+        loop_ended(#{}, fun() ->
             Loop = answer(peername, {ok, {{127, 0, 0, 1}, 4433}}),
             Loop ! {quic, self(), {connected, #{}}},
             Loop = answer(open_uni, {ok, 3}),
@@ -425,19 +470,30 @@ handshake_timeout_spares_an_established_connection_test() ->
     ).
 
 %% Run the loop over a fake QUIC connection running `Script`, holding one
-%% `max_clients` slot; the slots left and the loop's exit reason.
-loop_ended(HandshakeTimeout, Script) ->
+%% `max_clients` slot; the slots left and the loop's exit reason. `Extra`
+%% sets options over the defaults.
+loop_ended(Script) ->
+    loop_ended(#{}, Script).
+
+loop_ended(Extra, Script) ->
     Counter = counters:new(1, []),
-    ProtoOpts = roadrunner_test_proto_opts:new(#{
+    Defaults = #{
         dispatch => {handler, some_mod, fun some_mod:handle/1, undefined},
         listener_name => ?MODULE,
         client_counter => Counter,
         max_clients => 1,
-        tls_handshake_timeout => HandshakeTimeout
-    }),
-    Conn = spawn(Script),
+        tls_handshake_timeout => 60000
+    },
+    ProtoOpts = roadrunner_test_proto_opts:new(maps:merge(Defaults, Extra)),
+    Conn = spawn(fun() ->
+        receive
+            go -> Script()
+        end
+    end),
     {ok, Loop} = roadrunner_conn_loop_http3:start(Conn, ProtoOpts),
     Mon = monitor(process, Loop),
+    ?assertEqual(1, counters:get(Counter, 1)),
+    Conn ! go,
     receive
         {'DOWN', Mon, process, Loop, Reason} -> {counters:get(Counter, 1), Reason}
     end.

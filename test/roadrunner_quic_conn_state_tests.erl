@@ -397,6 +397,63 @@ packet_for_discarded_space_ignored_test() ->
     ),
     ?assertEqual(connected, ?M:phase(State2)).
 
+frames_after_finished_ignored_test() ->
+    %% A Handshake packet may carry more behind the Finished that confirms the
+    %% handshake: an ACK of the server's flight, or a copy of the Finished.
+    %% The space they are for is gone by then (RFC 9001 §4.9.2), so they act
+    %% on nothing and the handshake completes.
+    #{state1 := State1, client_hs_secret := ClientHsSecret, cf_framed := ClientFinished} = connect(),
+    HsKeys = roadrunner_quic_keys:traffic_keys(aes_128_gcm, ClientHsSecret),
+    Finished = {crypto, 0, ClientFinished},
+    [
+        begin
+            Datagram = ?TC:seal(handshake, 0, HsKeys, [Finished, Behind], ?DCID, ?SCID),
+            {State2, Effects} = ?M:handle_datagram(?NOW, ?PEER, Datagram, with_owner(State1)),
+            ?assertEqual(connected, ?M:phase(State2)),
+            ?assertEqual([{emit, self(), {connected, expected_info()}}], emits(Effects))
+        end
+     || Behind <- [{ack, 0, 0, 0, [], undefined}, Finished]
+    ].
+
+malformed_packet_for_discarded_space_ignored_test() ->
+    %% The Handshake packet discards the Initial space (RFC 9001 §4.9.1), so
+    %% the Initial behind it in the same datagram is ignored whatever it
+    %% holds, here a frame of an unknown type.
+    #{state1 := State1, client_hs_secret := ClientHsSecret} = connect(),
+    HsKeys = roadrunner_quic_keys:traffic_keys(aes_128_gcm, ClientHsSecret),
+    Handshake = ?TC:seal(handshake, 0, HsKeys, [ping], ?DCID, ?SCID),
+    BadInitial = ?TC:seal_raw(
+        initial, 1, roadrunner_quic_keys:initial_client(?DCID), <<16#21, 0:64>>, ?DCID, ?SCID
+    ),
+    {State2, Effects} = ?M:handle_datagram(
+        ?NOW, ?PEER, <<Handshake/binary, BadInitial/binary>>, with_owner(State1)
+    ),
+    ?assertEqual(handshaking, ?M:phase(State2)),
+    ?assertEqual([], emits(Effects)).
+
+close_for_discarded_level_uses_handshake_keys_test() ->
+    %% A close decided at the Initial level once its keys are gone goes out in
+    %% a Handshake packet, which the client can read (RFC 9000 §10.2.3).
+    #{
+        state1 := State1, client_hs_secret := ClientHsSecret, server_hs_secret := ServerHsSecret
+    } = connect(),
+    HsKeys = roadrunner_quic_keys:traffic_keys(aes_128_gcm, ClientHsSecret),
+    Ping = ?TC:seal(handshake, 0, HsKeys, [ping], ?DCID, ?SCID),
+    {State2, _} = ?M:handle_datagram(?NOW, ?PEER, Ping, State1),
+    Closing = ?M:auth_failed(initial, 1 bsl 60, State2),
+    {State3, Effects} = ?M:handle_datagram(?NOW, ?PEER, Ping, Closing),
+    ?assertEqual(closed, ?M:phase(State3)),
+    Code = roadrunner_quic_error:code_int(aead_limit_reached),
+    ?assertEqual(
+        [{connection_close, transport, Code, 0, <<>>}],
+        ?TC:frames(
+            sends(Effects),
+            handshake,
+            #{handshake => roadrunner_quic_keys:traffic_keys(aes_128_gcm, ServerHsSecret)},
+            byte_size(?DCID)
+        )
+    ).
+
 tampered_client_finished_closes_test() ->
     %% A forged Finished fails verification: the connection closes gracefully
     %% with {closed, {local, handshake_failure}} rather than crashing.

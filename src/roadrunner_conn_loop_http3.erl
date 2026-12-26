@@ -401,7 +401,29 @@ start(ConnPid, ProtoOpts) ->
 -doc false.
 -spec init(pid(), roadrunner_conn:proto_opts()) -> ok.
 init(Conn, ProtoOpts0) ->
-    ProtoOpts = roadrunner_conn:with_slot_cell(ProtoOpts0),
+    #proto_opts{listener_name = ListenerName} =
+        ProtoOpts = roadrunner_conn:with_slot_cell(ProtoOpts0),
+    proc_lib:set_label({roadrunner_conn_loop_http3, ListenerName, Conn}),
+    %% The `max_clients` slot was acquired by `start/2` (in the listener
+    %% process); it is released in `terminate/1`.
+    ok = roadrunner_conn:register_for_drain(self(), ProtoOpts),
+    %% Share fate with the QUIC connection process. This loop dying takes the
+    %% connection down through the link; the connection dying without a
+    %% `closed` event reaches the loop as an `'EXIT'` message, so it still
+    %% gives its slots back (`terminate/2`). Only a loop killed outright
+    %% leaves them to slot reconciliation, as an h1 or h2 conn does.
+    _ = process_flag(trap_exit, true),
+    true = link(Conn),
+    %% `remote_addr` is set at connection creation, so peername is
+    %% available from the start (idle / handshaking states). A connection
+    %% whose first datagram closed it can be gone already.
+    case while_up(fun roadrunner_quic:peername/1, Conn) of
+        {ok, Peer} -> run(Conn, Peer, ProtoOpts);
+        {error, closed} -> release_conn(ProtoOpts)
+    end.
+
+-spec run(pid(), {inet:ip_address(), inet:port_number()}, roadrunner_conn:proto_opts()) -> ok.
+run(Conn, Peer, ProtoOpts) ->
     #proto_opts{
         listener_name = ListenerName,
         max_content_length = MaxContentLength,
@@ -416,20 +438,6 @@ init(Conn, ProtoOpts0) ->
         overload = Overload,
         tls_handshake_timeout = HandshakeTimeout
     } = ProtoOpts,
-    proc_lib:set_label({roadrunner_conn_loop_http3, ListenerName, Conn}),
-    %% The `max_clients` slot was acquired by `start/2` (in the listener
-    %% process); it is released in `terminate/1`.
-    ok = roadrunner_conn:register_for_drain(self(), ProtoOpts),
-    %% Share fate with the QUIC connection process: if it dies abnormally
-    %% (without a `closed` event) the loop dies too, rather than hanging.
-    %% The slot then leaks until slot reconciliation reaps it, the same
-    %% bound h1/h2 carry for a `kill`-ed conn, which also reclaims the
-    %% in-flight slots in the loop's cell. The graceful path releases them
-    %% in `terminate/1` on the `closed` event.
-    true = link(Conn),
-    %% `remote_addr` is set at connection creation, so peername is
-    %% available from the start (idle / handshaking states).
-    {ok, Peer} = roadrunner_quic:peername(Conn),
     ConnSpan = roadrunner_event:listener_accept(ListenerName, Peer),
     _ = erlang:start_timer(HandshakeTimeout, self(), tls_handshake),
     loop(#h3{
@@ -486,6 +494,11 @@ loop(#h3{cfg = #h3_cfg{conn = Conn}} = State) ->
             loop(peer_changed(State, Peer));
         {quic, Conn, {closed, Reason}} ->
             terminate(State, closed_reason(Reason));
+        {'EXIT', _From, Reason} ->
+            %% The QUIC connection ended without a `closed` event. The exit
+            %% takes it down too, should the signal be anyone else's.
+            ok = terminate(State, closed_reason({local, connection_down})),
+            exit({shutdown, Reason});
         {'DOWN', MonRef, process, Pid, Reason} ->
             ok = roadrunner_route_keeper:worker_down(Pid),
             loop(handle_worker_down(State, MonRef, Reason));
@@ -542,13 +555,33 @@ conn_info(Conn) ->
         (tls_info) -> while_up(fun roadrunner_quic:tls_info/1, Conn)
     end.
 
--spec while_up(fun((pid()) -> {ok, T} | {error, term()}), pid()) -> {ok, T} | {error, term()}.
-while_up(Query, Conn) ->
+%% Run a call to the QUIC connection that may find it gone. The loop makes
+%% all of its calls through this, with nothing to do about a failure: its
+%% mailbox holds the `closed` event or the `'EXIT'` that ends it.
+-spec while_up(fun((pid()) -> T), pid()) -> T | {error, closed}.
+while_up(Call, Conn) ->
     try
-        Query(Conn)
+        Call(Conn)
     catch
         exit:{quic_conn_down, _} -> {error, closed}
     end.
+
+%% Fire-and-forget writes and aborts on a stream: a connection that is
+%% closing, or gone, has no use for them.
+-spec send_data(pid(), non_neg_integer(), iodata()) -> ok.
+send_data(Conn, StreamId, IoData) ->
+    _ = while_up(fun(C) -> roadrunner_quic:send_data(C, StreamId, IoData, false) end, Conn),
+    ok.
+
+-spec reset_stream(pid(), non_neg_integer(), non_neg_integer()) -> ok.
+reset_stream(Conn, StreamId, ErrorCode) ->
+    _ = while_up(fun(C) -> roadrunner_quic:reset_stream(C, StreamId, ErrorCode) end, Conn),
+    ok.
+
+-spec stop_sending(pid(), non_neg_integer()) -> ok.
+stop_sending(Conn, StreamId) ->
+    _ = while_up(fun(C) -> roadrunner_quic:stop_sending(C, StreamId, ?H3_NO_ERROR) end, Conn),
+    ok.
 
 -spec peer_changed(#h3{}, {inet:ip_address(), inet:port_number()}) -> #h3{}.
 peer_changed(#h3{cfg = #h3_cfg{proto_opts = ProtoOpts}} = State, Peer) ->
@@ -583,11 +616,13 @@ peer_changed(#h3{cfg = #h3_cfg{proto_opts = ProtoOpts}} = State, Peer) ->
 %% server opens, so it is served rather than refused.
 -spec send_control_stream(#h3{}) -> handle_result().
 send_control_stream(#h3{cfg = #h3_cfg{conn = Conn}} = State) ->
-    case roadrunner_quic:open_unidirectional_stream(Conn) of
+    case while_up(fun roadrunner_quic:open_unidirectional_stream/1, Conn) of
         {ok, CtrlStreamId} ->
             send_settings(State, CtrlStreamId);
         {error, stream_limit} ->
-            {conn_error, ?H3_GENERAL_PROTOCOL_ERROR, ~"peer allows no unidirectional stream"}
+            {conn_error, ?H3_GENERAL_PROTOCOL_ERROR, ~"peer allows no unidirectional stream"};
+        {error, closed} ->
+            State
     end.
 
 %% Send the stream-type prefix and SETTINGS on the freshly opened control
@@ -616,7 +651,7 @@ send_settings(
         %% otherwise arbitrary.
         16#1f21 => 0
     }),
-    _ = roadrunner_quic:send_data(Conn, CtrlStreamId, [Prefix, Settings], false),
+    ok = send_data(Conn, CtrlStreamId, [Prefix, Settings]),
     State#h3{control_stream_id = CtrlStreamId}.
 
 %% `tls_handshake_timeout` after the connection began, whatever its client
@@ -695,10 +730,10 @@ start_drain(
     is_integer(CtrlId)
 ->
     GoawayId = LastId + 4,
-    _ = roadrunner_quic:send_data(
-        Conn, CtrlId, roadrunner_quic_h3_frame:encode_goaway(GoawayId), false
+    ok = send_data(Conn, CtrlId, roadrunner_quic_h3_frame:encode_goaway(GoawayId)),
+    _ = while_up(
+        fun(C) -> roadrunner_quic:close_when_done(C, ?H3_NO_ERROR, ~"graceful shutdown") end, Conn
     ),
-    ok = roadrunner_quic:close_when_done(Conn, ?H3_NO_ERROR, ~"graceful shutdown"),
     ok = maps:foreach(
         fun(_StreamId, Pid) ->
             _ = (Pid ! {roadrunner_drain, Deadline}),
@@ -1295,7 +1330,7 @@ send_continue(State, StreamId) ->
     Continue = roadrunner_quic_h3_frame:encode_headers(
         roadrunner_qpack:encode([{~":status", ~"100"}])
     ),
-    _ = roadrunner_quic:send_data(State#h3.cfg#h3_cfg.conn, StreamId, Continue, false),
+    ok = send_data(State#h3.cfg#h3_cfg.conn, StreamId, Continue),
     State.
 
 %% Answer a request refused before dispatch: 413 for a body over its cap,
@@ -1332,7 +1367,7 @@ refuse_request(State0, StreamId, Stream0, Fin, Status, Headers, Body) ->
         true ->
             drop_stream(State, StreamId);
         false ->
-            _ = roadrunner_quic:stop_sending(Conn, StreamId, ?H3_NO_ERROR),
+            ok = stop_sending(Conn, StreamId),
             State#h3{
                 streams = Streams#{
                     StreamId => Stream0#h3_stream{
@@ -1652,13 +1687,15 @@ insert_count_increment(#h3{qpack = Table} = State) ->
 open_decoder_stream(
     #h3{cfg = #h3_cfg{conn = Conn}, decoder_stream_id = undefined} = State, Instruction
 ) ->
-    case roadrunner_quic:open_unidirectional_stream(Conn) of
+    case while_up(fun roadrunner_quic:open_unidirectional_stream/1, Conn) of
         {ok, StreamId} ->
             Prefix = roadrunner_quic_h3_frame:encode_stream_type(qpack_decoder),
-            _ = roadrunner_quic:send_data(Conn, StreamId, [Prefix, Instruction], false),
+            ok = send_data(Conn, StreamId, [Prefix, Instruction]),
             State#h3{decoder_stream_id = StreamId};
         {error, stream_limit} ->
-            {conn_error, ?H3_GENERAL_PROTOCOL_ERROR, ~"peer allows no QPACK decoder stream"}
+            {conn_error, ?H3_GENERAL_PROTOCOL_ERROR, ~"peer allows no QPACK decoder stream"};
+        {error, closed} ->
+            State
     end;
 open_decoder_stream(State, Instruction) ->
     ok = decoder_instruction(State, Instruction),
@@ -1671,8 +1708,7 @@ open_decoder_stream(State, Instruction) ->
 decoder_instruction(#h3{cfg = #h3_cfg{conn = Conn}, decoder_stream_id = StreamId}, Instruction) when
     is_integer(StreamId)
 ->
-    _ = roadrunner_quic:send_data(Conn, StreamId, Instruction, false),
-    ok.
+    send_data(Conn, StreamId, Instruction).
 
 %% A Section Acknowledgment (RFC 9204 §4.4.1) for a field section just
 %% decoded on `StreamId` with a non-zero Required Insert Count `Ric`, which
@@ -1863,7 +1899,7 @@ release_unwritten(#h3{cfg = #h3_cfg{conn = Conn}, worker_pids = WorkerPids}, Str
 %% on the same stream in one packet).
 -spec release_stream(pid(), non_neg_integer()) -> ok.
 release_stream(Conn, StreamId) ->
-    ok = roadrunner_quic:release_stream(Conn, StreamId),
+    _ = while_up(fun(C) -> roadrunner_quic:release_stream(C, StreamId) end, Conn),
     case drop_delivered(Conn, StreamId, false) of
         true ->
             _ = self() ! {quic, Conn, {stream_data, StreamId, <<>>, true}},
@@ -1923,8 +1959,7 @@ reading_stopped(#h3{streams = Streams} = State, StreamId) ->
 %% answered (`discarding` the rest of its body, or gone) has its FIN out.
 -spec cancel_response(#h3{}, non_neg_integer()) -> ok.
 cancel_response(#h3{cfg = #h3_cfg{conn = Conn}}, StreamId) ->
-    _ = roadrunner_quic:reset_stream(Conn, StreamId, ?H3_REQUEST_CANCELLED),
-    ok.
+    reset_stream(Conn, StreamId, ?H3_REQUEST_CANCELLED).
 
 %% `cancel_response/2` for a stream no worker writes to: released to the
 %% QUIC connection at once.
@@ -2761,7 +2796,7 @@ handle_worker_down(#h3{worker_refs = WorkerRefs, worker_pids = WorkerPids} = Sta
 reset_and_drop(
     #h3{cfg = #h3_cfg{conn = Conn}, worker_pids = WorkerPids} = State0, StreamId, ErrorCode
 ) ->
-    _ = roadrunner_quic:reset_stream(Conn, StreamId, ErrorCode),
+    ok = reset_stream(Conn, StreamId, ErrorCode),
     %% Released to the QUIC connection once no worker writes to it: now if
     %% none runs (none ran, or it is gone), else when it ends
     %% (`release_cancelled/2`), so its writes keep failing until then
@@ -2841,7 +2876,7 @@ retry_later(#h3{cfg = #h3_cfg{conn = Conn}} = State, StreamId, Status, RetryAfte
     #h3{}, non_neg_integer(), binary(), roadrunner_event_handler:close_reason()
 ) -> ok.
 close_connection(#h3{cfg = #h3_cfg{conn = Conn}} = State, ErrorCode, Reason, CloseReason) ->
-    _ = roadrunner_quic:close(Conn, ErrorCode, Reason),
+    _ = while_up(fun(C) -> roadrunner_quic:close(C, ErrorCode, Reason) end, Conn),
     terminate(State, CloseReason).
 
 -spec conn_error(#h3{}, non_neg_integer(), binary()) -> ok.
@@ -2904,7 +2939,7 @@ drop_settled(#h3{streams = Streams} = State, StreamId) ->
 -spec discard_stream(#h3{}, non_neg_integer(), #h3_stream{}) -> #h3{}.
 discard_stream(State0, StreamId, Stream) ->
     #h3{cfg = #h3_cfg{conn = Conn}, streams = Streams} = State = settled(State0, StreamId),
-    _ = roadrunner_quic:stop_sending(Conn, StreamId, ?H3_NO_ERROR),
+    ok = stop_sending(Conn, StreamId),
     ok = stream_cancellation(State, StreamId),
     Discarding = Stream#h3_stream{
         frame_state = discarding, buf = <<>>, body = [], reader = undefined
@@ -2918,7 +2953,7 @@ discard_stream(State0, StreamId, Stream) ->
 %% when the worker ends (`roadrunner_conn:hand_off_request_slots/7`).
 %% Releasing it here instead would let a client that drops its connection
 %% and opens another run handlers past `max_concurrent_requests`. A loop
-%% taken down with its QUIC connection never gets here: the slot keeper
+%% killed outright never gets here: the slot keeper
 %% (for a loop that parked a request) or the listener's reaper
 %% (`slot_reconciliation`, with a last pass as the listener stops) empties
 %% its cell instead, and its workers still running stop counting then.
@@ -2944,4 +2979,9 @@ hand_off_slots(#h3{
 terminate(#h3{cfg = #h3_cfg{proto_opts = ProtoOpts, conn_span = ConnSpan}} = State, Reason) ->
     ok = hand_off_slots(State),
     ok = roadrunner_event:listener_conn_close(ConnSpan, 0, Reason),
+    release_conn(ProtoOpts).
+
+%% Leave the drain registry and give back the `max_clients` slot.
+-spec release_conn(roadrunner_conn:proto_opts()) -> ok.
+release_conn(ProtoOpts) ->
     roadrunner_conn:leave(roadrunner_conn:close_opts(ProtoOpts)).

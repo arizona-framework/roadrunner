@@ -1518,6 +1518,13 @@ process_outcome(_Now, {held, _Packet}, State) ->
     %% moves the connection nor is answered there. The client resends its
     %% frames once our acknowledgments show the packet lost.
     State;
+process_outcome(_Now, {frame_error, Level, _Reason}, #state{spaces = Spaces} = State) when
+    not is_map_key(Level, Spaces)
+->
+    %% A packet for a space discarded by an earlier packet of this datagram,
+    %% opened with the keys the datagram began with: ignored like any other
+    %% late packet for it (RFC 9001 §4.9), whatever it holds.
+    State;
 process_outcome(_Now, {frame_error, Level, protocol_violation}, State) ->
     %% A protocol violation the recv pipeline flagged after the packet
     %% authenticated (non-zero reserved bits, RFC 9000 §17.2/§17.3.1, or no
@@ -1808,6 +1815,19 @@ process_frame(
     %% §19.19); one decoded from an Initial/Handshake packet is a protocol
     %% violation.
     connection_fatal(Level, protocol_violation, State);
+process_frame(_Now, Level, {crypto, _, _}, #state{spaces = Spaces} = State) when
+    not is_map_key(Level, Spaces)
+->
+    %% The Finished ahead of this frame in its packet confirmed the handshake
+    %% and discarded the Handshake space (RFC 9001 §4.9.2): what is left for
+    %% the space has nothing to act on.
+    State;
+process_frame(_Now, Level, {ack, _, _, _, _, _}, #state{spaces = Spaces} = State) when
+    not is_map_key(Level, Spaces)
+->
+    %% As for the CRYPTO data above. A client may acknowledge the server's
+    %% flight in the packet of its Finished.
+    State;
 process_frame(_Now, Level, {crypto, Offset, Data}, State) ->
     process_crypto(Level, Offset, Data, State);
 process_frame(Now, Level, {ack, _, _, _, _, _} = Ack, State) ->
@@ -3124,10 +3144,12 @@ connection_fatal(Level, Reason, State) ->
 
 %% The level to send a CONNECTION_CLOSE at: the triggering packet's, except
 %% once the handshake is confirmed, when it MUST be 1-RTT (RFC 9000 §10.2.3);
-%% the Handshake keys are gone by then.
+%% the Handshake keys are gone by then. During the handshake the Initial keys
+%% go first (RFC 9001 §4.9.1), leaving the Handshake ones.
 -spec close_level(level(), t()) -> level().
 close_level(_Level, #state{phase = connected}) -> application;
-close_level(Level, _State) -> Level.
+close_level(Level, #state{spaces = Spaces}) when is_map_key(Level, Spaces) -> Level;
+close_level(_Level, _State) -> handshake.
 
 %% The terminal phase a close moves to (RFC 9000 §10.2): an established
 %% connection lingers in `draining` for 3x PTO so the peer's reordered 1-RTT

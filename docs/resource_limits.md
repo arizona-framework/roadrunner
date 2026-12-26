@@ -644,9 +644,8 @@ default, is the refusal above. `{queue, #{max_queued => N, timeout =>
 Ms}}` parks it until a slot frees, first in, first out, refusing it only
 when the wait runs out or the queue is full. The process that keeps the
 queue runs at high priority, so on a busy server it hands each slot on as
-it frees. A connection taken down by another process (an exit signal,
-such as an HTTP/3 connection's QUIC connection crashing) just as it
-parks a request can leave the count of parked requests one over for the
+it frees. A connection taken down by another process (an exit signal)
+just as it parks a request can leave the count of parked requests one over for the
 rest of the listener's life: later requests then go through the queue
 process even under the ceiling, and the queue holds one fewer each time.
 A close, a crash or an exit at any other point does not.
