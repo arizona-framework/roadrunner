@@ -2378,6 +2378,40 @@ pto_probe_carries_unacked_tail_test() ->
     ?assert(lists:member({stream, 0, 0, ~"tail", true}, Frames)),
     ?assertNot(lists:member(ping, Frames)).
 
+pto_probe_without_data_pings_as_well_test() ->
+    %% A client that has the frame already may not acknowledge a packet that
+    %% only repeats it, as Chrome does not for a NEW_CONNECTION_ID, and every
+    %% probe would hold the same one. A PING in it draws the ACK.
+    {State, Effects, ClientApSecret, ServerApSecret} = connect_owned_effects(#{}, #{}),
+    [{new_connection_id, 1, 0, CID1, _Token}] = new_cids(Effects, ServerApSecret),
+    Largest = largest_app_pn(Effects, ServerApSecret),
+    Retire = app_datagram_to(
+        CID1,
+        [{ack, Largest, 0, Largest, [], undefined}, {retire_connection_id, 0}],
+        0,
+        ClientApSecret
+    ),
+    {State1, Effects1} = ?M:handle_datagram(?NOW, ?PEER, Retire, State),
+    [Issued] = new_cids(Effects1, ServerApSecret),
+    [ProbeAt] = [At || {arm_timer, pto, At} <- Effects1],
+    {State2, Effects2} = ?M:handle_timeout(ProbeAt, pto, State1),
+    ?assertEqual([ping, Issued], sent_app_frames(Effects2, ServerApSecret)),
+    [ProbeAt2] = [At || {arm_timer, pto, At} <- Effects2],
+    {State3, Effects3} = ?M:handle_timeout(ProbeAt2, pto, State2),
+    ?assertEqual([ping, Issued], sent_app_frames(Effects3, ServerApSecret)),
+    %% With the first packet acknowledged the oldest one is a probe, which is
+    %% repeated with the one PING it has.
+    First = largest_app_pn(Effects1, ServerApSecret),
+    {State4, Effects4} = ?M:handle_datagram(
+        ProbeAt2,
+        ?PEER,
+        app_datagram_to(CID1, [{ack, First, 0, First, [], undefined}], 1, ClientApSecret),
+        State3
+    ),
+    [ProbeAt3] = [At || {arm_timer, pto, At} <- Effects4],
+    {_, Effects5} = ?M:handle_timeout(ProbeAt3, pto, State4),
+    ?assertEqual([ping, Issued], sent_app_frames(Effects5, ServerApSecret)).
+
 %% With only data that must not be resent in flight (a PATH_RESPONSE, sent
 %% once, RFC 9000 §13.3), the probe falls back to a PING.
 pto_probe_pings_when_nothing_to_resend_test() ->

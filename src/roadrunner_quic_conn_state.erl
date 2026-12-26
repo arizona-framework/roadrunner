@@ -4374,8 +4374,8 @@ path_timeout(Now, State) ->
 %% send an ack-eliciting probe (RFC 9002 §6.2.4): loss detection only counts
 %% a packet older than one the peer acknowledged, so the last packets of a
 %% flight, if lost, are found only through the ACK a probe draws. The probe
-%% is what was just found lost, else the oldest data still unacknowledged,
-%% else a PING.
+%% is what was just found lost, else what is unacknowledged the longest, with
+%% a PING when no data is among it.
 -spec on_pto(integer(), level(), t()) -> t().
 on_pto(Now, Level, #state{probes = Probes, cc = Cc} = State) ->
     #space{loss = Loss0, pending = Pending} = Space = space(Level, State),
@@ -4401,15 +4401,32 @@ on_pto(Now, Level, #state{probes = Probes, cc = Cc} = State) ->
 %% oldest packet leaves the rest of the flight one backed-off probe timeout
 %% each, which can outlast the idle timeout. The application space sends
 %% the oldest packet's, its later losses left to the ACKs of the data it
-%% keeps sending. A PING only when no such data is in flight.
+%% keeps sending. A PING when no data is among it (`answerable/1`).
 -spec probe(level(), #space{}, t()) -> #space{}.
 probe(Level, #space{pending = [], loss = Loss} = Space, State) ->
-    case retransmittable(probe_data(Level, Loss), State) of
-        [] -> Space#space{pending = [ping]};
-        Resend -> Space#space{pending = Resend}
-    end;
-probe(_Level, Space, _State) ->
-    Space.
+    Space#space{pending = answerable(retransmittable(probe_data(Level, Loss), State))};
+probe(_Level, #space{pending = Pending} = Space, _State) ->
+    Space#space{pending = answerable(Pending)}.
+
+%% A probe is there to draw an ACK, and not every client gives one for a
+%% frame it has already: Chrome sends none for a packet that only repeats a
+%% NEW_CONNECTION_ID, though RFC 9000 §13.2.1 asks for it. When the ACK of
+%% that frame was lost it is the oldest in flight, so every probe would hold
+%% it alone, none would be answered, and the data lost behind it would never
+%% be sent again. A PING always draws one, as data does.
+-spec answerable([roadrunner_quic_frame:frame()]) -> [roadrunner_quic_frame:frame()].
+answerable(Frames) ->
+    case lists:any(fun draws_ack/1, Frames) of
+        true -> Frames;
+        false -> [ping | Frames]
+    end.
+
+%% The frames every client acknowledges, had it them before or not.
+-spec draws_ack(roadrunner_quic_frame:frame()) -> boolean().
+draws_ack(ping) -> true;
+draws_ack({stream, _Sid, _Offset, _Data, _Fin}) -> true;
+draws_ack({crypto, _Offset, _Data}) -> true;
+draws_ack(_Frame) -> false.
 
 -spec probe_data(level(), roadrunner_quic_loss:t()) -> [term()].
 probe_data(application, Loss) -> roadrunner_quic_loss:oldest_ack_eliciting(Loss);
