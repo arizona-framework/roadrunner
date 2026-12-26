@@ -10,9 +10,14 @@
 %% on the stream differs, so each worker implements the two callbacks
 %% below and passes its module in.
 
+-export([log_over_limit/2]).
 -export([run/7]).
 -export([conn_heap_floor/1, heap_floor/3, floor_spawn_opts/1, spawn_opts/2]).
 -export_type([conn_heap_floor/0, floor_spawn_opts/0, heap_floor/0, peer_limit/0, reset_why/0]).
+
+%% The least header limit a client is taken to set in earnest: 8 KB, what
+%% HTTP implementations commonly allow for headers at the least.
+-define(USUAL_LIMIT, 8192).
 
 %% Where a `{send, ...}` fun's worker keeps its reductions as its streamed
 %% body starts, and the most that body may take for the worker to still
@@ -552,6 +557,14 @@ run_send(Worker, Protocol, Conn, StreamId, Handler, Req, Headers, Fun, Span, Hea
             Reason =:= stream_reset; Reason =:= conn_down; element(1, Reason) =:= quic_conn_down
         ->
             exit(Reason);
+        {crashed, exit, Reason, Stack, _Sent} when
+            Reason =:= header_list_too_large; Reason =:= field_section_too_large
+        ->
+            %% Its trailers were over the client's header limit, logged
+            %% where they were checked: the request reports it, and the
+            %% connection resets the stream.
+            ok = roadrunner_event:request_exception(Span, exit, Reason, Stack),
+            exit(Reason);
         {crashed, Class, Reason, Stack, Sent} ->
             ok = roadrunner_event:request_exception(Span, Class, Reason, Stack),
             logger:error(#{
@@ -730,3 +743,13 @@ continue_before(_Response, _Req) ->
 -spec crash_message(h2 | h3) -> string().
 crash_message(h2) -> "roadrunner h2 handler crashed";
 crash_message(h3) -> "roadrunner h3 handler crashed".
+
+%% Report response headers or trailers over the client's own limit. A
+%% client chooses that limit, so with a small one ordinary headers are over
+%% it and each of its requests would write to the log: an error only from
+%% `?USUAL_LIMIT` on, which only a handler sending far too much goes over,
+%% and `debug` below it.
+-doc false.
+-spec log_over_limit(logger:report(), non_neg_integer()) -> ok.
+log_over_limit(Report, Limit) when Limit >= ?USUAL_LIMIT -> logger:error(Report#{limit => Limit});
+log_over_limit(Report, Limit) -> logger:debug(Report#{limit => Limit}).

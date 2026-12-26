@@ -1008,6 +1008,20 @@ encoder_index_cleared_by_oversized_entry_test() ->
     {Iodata, _} = roadrunner_http2_hpack:encode([{~"x-40", ~"v40"}], Enc2),
     ?assertMatch(<<16#40, _/binary>>, iolist_to_binary(Iodata)).
 
+decoder_table_does_not_hold_the_bytes_read_test() ->
+    %% A table entry outlives the block it came in, so it is a copy: a
+    %% slice would keep everything read with it alive.
+    Name = binary:copy(~"n", 100),
+    Value = binary:copy(~"v", 100),
+    Block = <<16#40, (encode_string(0, Name))/binary, (encode_string(0, Value))/binary>>,
+    Size = byte_size(Block),
+    <<Read:Size/binary, _/binary>> = <<Block/binary, (binary:copy(~"x", 100_000))/binary>>,
+    {ok, [{Name, Value}], Ctx} = decode(Read),
+    [{TableName, TableValue}] = dyn(Ctx),
+    ?assertEqual({Name, Value}, {TableName, TableValue}),
+    ?assertEqual(100, binary:referenced_byte_size(TableName)),
+    ?assertEqual(100, binary:referenced_byte_size(TableValue)).
+
 dyn(Ctx) ->
     %% The opaque type makes us peek via element/2 — index 2 of the
     %% record tuple is the dynamic-table tuple (newest first). Convert

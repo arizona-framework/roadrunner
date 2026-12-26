@@ -243,6 +243,7 @@ are advertised to the peer in the initial `SETTINGS` frame.
 | Response waiting for the client's window (`send_stall_timeout`) | 60 s with nothing sent | yes (`infinity` disables) |
 | Connection lifetime (`connection_age`) | none | opt-in |
 | Linger after the closing GOAWAY (`linger_timeout`) | 1 s | yes (`0` disables) |
+| A header block, or a body the listener reads whole, still arriving | 60 s | yes, the longer of `request_timeout` and `keep_alive_timeout` |
 
 A frame whose declared length exceeds the negotiated max frame size is
 rejected on its 9-byte header, before the body is buffered, with
@@ -254,6 +255,17 @@ answers to the requests it already sent: the server replies with a
 GOAWAY naming the last of them and closes once they are done. Streams over
 the concurrency limit are refused with `REFUSED_STREAM`, which a client
 may retry (RFC 9113 §8.7).
+
+A body the listener reads whole (`body_buffering => auto`) has the longer
+of `request_timeout` and `keep_alive_timeout` to arrive, counted from its
+request's headers, so an upload HTTP/1.1 has time for has it here too.
+Past that it is answered `408 Request Timeout` and its stream reset with
+`NO_ERROR`, whatever else the client sends meanwhile; the connection and
+its other streams go on. A header block (HEADERS plus its CONTINUATION
+frames) has as long, and closes the connection with
+`GOAWAY(ENHANCE_YOUR_CALM)` past it, as no other frame can come before it
+ends. In `manual` mode the handler's read has its own deadline
+(`request_timeout`, below).
 
 A stream the client resets is closed for the client, but its handler may
 still be running: it learns of the reset at its next read or write, and
@@ -382,11 +394,14 @@ Response headers are held to the client's own limit: a client that sends
 §6.5.2), counted as name + value + 32 per field, `:status` and the auto
 headers (`date`, `alt-svc`) included. A handler response whose headers
 are over it is answered `500 Internal Server Error` instead, before
-anything is sent, and the error is logged; the request's telemetry and
+anything is sent, and it is logged, as an error when the client's limit
+is 8 KB or more and at `debug` level below that, so a client that
+announces a tiny limit cannot fill the log; the request's telemetry and
 events report the `500`. Trailers over it come after the status is sent,
 so they reset the stream with `INTERNAL_ERROR`, as does a limit too small
 for even the 500 or for one of the server's other answers (`404`, `405`,
-`413`). Each request is held to the limit known when its handler starts:
+`413`). Trailers over it are logged as headers are; a limit too small for
+any answer is not. Each request is held to the limit known when its handler starts:
 a lower limit in a later SETTINGS frame holds for the requests after it
 (the setting is advisory, RFC 9113 §10.5.1). With no limit sent there is
 none. The connection's own short answers (`413`, `431`, `429`, `503`,
@@ -447,7 +462,7 @@ Response headers are held to the client's own limit: a client that sends
 no header section over it (RFC 9114 §4.2.2), counted the same way (name
 + value + 32 per field, `:status` and `date` included). A handler
 response whose headers are over it is answered `500 Internal Server
-Error` instead, before anything is sent, and the error is logged.
+Error` instead, before anything is sent, and it is logged as on HTTP/2.
 Trailers over it come after the status is sent, so they reset the stream
 with `H3_INTERNAL_ERROR`, as does a limit too small for even the 500. A
 request served before the client's SETTINGS arrive has no limit (RFC
@@ -508,7 +523,7 @@ table.
 | `max_concurrent_requests` | `infinity` | yes | concurrent in-flight request cap per listener (HTTP/2 and HTTP/3, every protocol in `shed` mode) |
 | `overload_mode` | `refuse` | yes | what a request over `max_concurrent_requests` gets: refused, queued, or shed with `503` |
 | `max_lingering` | 256 | yes | connections lingering at once after a close the client may still be sending into: a response before the request was read to its end, on HTTP/1.1 the close at `max_keep_alive_requests` or after a handler's closing response with pipelined bytes in hand, on HTTP/2 every GOAWAY, and the end of a WebSocket session; over it the close follows at once (`lingers_skipped` in `roadrunner_listener:info/1`); a fixed count, since a lingering connection whose client keeps sending holds about 150 KB |
-| `request_timeout` | 30 s | yes | header-read timeout on a fresh connection; in `manual` body mode, also how long the body may take to read (on HTTP/2 and HTTP/3 from dispatch, on HTTP/1.1 within the request's read deadline, which is `keep_alive_timeout` for a connection's later requests), which `roadrunner_req:set_body_timeout/2` changes per request; at most `16#FFFFFFFF` ms, as `keep_alive_timeout` and `tls_handshake_timeout` |
+| `request_timeout` | 30 s | yes | header-read timeout on a fresh connection; in `manual` body mode, also how long the body may take to read (on HTTP/2 and HTTP/3 from dispatch, on HTTP/1.1 within the request's read deadline, which is `keep_alive_timeout` for a connection's later requests), which `roadrunner_req:set_body_timeout/2` changes per request; on HTTP/2 with `auto`, the longer of this and `keep_alive_timeout` is how long a body may take to arrive; at most `16#FFFFFFFF` ms, as `keep_alive_timeout` and `tls_handshake_timeout` |
 | `tls_handshake_timeout` | 5 s | yes | how long a TLS handshake may take, on HTTP/3 the QUIC handshake, before the connection closes and gives its `max_clients` slot back |
 | `keep_alive_timeout` | 60 s | yes | idle timeout between requests (on HTTP/2 and HTTP/3, of the whole connection, at least 1 s; on HTTP/2 counted from the end of the last request, whatever else the client sends; an HTTP/2 connection with a handler still at work, or a request waiting for its slot in `queue` overload mode, gets a PING instead, while on HTTP/3 the client waiting on a response keeps the connection open, as RFC 9114 §5.1 expects of it) |
 | `max_keep_alive_requests` | `infinity` | yes | requests an HTTP/1.1 connection serves before it closes |
@@ -583,7 +598,16 @@ those slots stay counted until the listener restarts. Over the
 ceiling, a new HTTP/2 or HTTP/3 stream is refused with `REFUSED_STREAM` /
 `H3_REQUEST_REJECTED` (both retry-safe per RFC 9113 §8.7) before any
 handler runs, and the refusal emits `request_throttled` and
-increments the `throttled` count from `roadrunner_listener:info/1`. HTTP/1
+increments the `throttled` count from `roadrunner_listener:info/1`. An
+HTTP/2 request holds its slot from its headers on, while its body
+arrives, so it is refused before it sends the body (in `queue` mode it
+asks for the slot once the body is in, as on HTTP/3). One client can so
+fill the ceiling with requests it never finishes, until their bodies'
+deadline (60 s by default, see [HTTP/2 framing
+limits](#http2-framing-limits)), and again after it. A `rate_limit` is
+what stops that: each such request is charged at its headers, before it
+takes a slot, and stays charged however it ends. A request no route
+answers gets its 404 or 405 at once and holds no slot for its body. HTTP/1
 is unaffected: it serves one request per connection, so `max_clients`
 already bounds it.
 
@@ -650,7 +674,7 @@ a single **source**, so one peer cannot monopolize the server. It is a
 token bucket keyed on the client IP: `#{rate := N, period => Secs, burst
 => B}` allows `N` requests per `period` seconds (default 1) with a burst
 of `B` (default `N`). A peer over its rate gets `429 Too Many Requests` +
-`Retry-After` before any handler runs, on HTTP/1.1 from the request's
+`Retry-After` before any handler runs, on HTTP/1.1 and HTTP/2 from the request's
 headers alone, before any of its body is read (a real 429 on HTTP/2 and HTTP/3,
 not the retry-safe `REFUSED_STREAM` / `H3_REQUEST_REJECTED`, so clients
 back off instead of retrying at once), emitting the `request_throttled` event with
@@ -891,7 +915,7 @@ What one connection can hold, layer by layer, at the defaults:
 | Read buffer (inet `buffer`) | `idle_recv_buffer` (4 KB) while waiting; 16 KB after a large request head; `recv_buffer` (64 KB) once a large body comes in, and from the start on TLS | `idle_recv_buffer`, `recv_buffer` |
 | TLS read-ahead | 2.4 to 4.8 MB measured, held by the TLS connection process for a client that keeps sending while the connection process is busy, in a handler or in a write the client does not read | `ssl`'s `internal_active_n`, for the whole node; see below |
 | Request head | the header caps: up to `max_header_block` (10 KB) plus the request line | `{http1, #{...}}`, `{http2, #{...}}`, `{http3, #{...}}` |
-| Request body | up to `max_content_length` (10 MB) when the listener reads it whole (`body_buffering => auto`) | `max_content_length`, per-route `max_content_length` |
+| Request body | up to `max_content_length` (10 MB) when the listener reads it whole (`body_buffering => auto`), on HTTP/2 and HTTP/3 for each stream open at once | `max_content_length`, per-route `max_content_length`; `max_concurrent_streams` on HTTP/2, `max_streams_bidi` on HTTP/3 |
 | WebSocket message | an unfinished fragmented message, up to `ws.max_message_size` (1 MB), and a frame still arriving, up to `ws.max_frame_size` (1 MB); `max_concurrent_requests` does not bound them, since an upgrade holds its slot only until the `101` | `ws.max_message_size`, `ws.max_frame_size`, a session's own options; `ws.max_unfinished_bytes` caps the unfinished messages of all connections together |
 | Lingering close | the kernel receive buffer, which a client that keeps sending keeps full, plus the read buffer and what the client pushed since the last collection, and for a WebSocket session its process heap, for up to `linger_timeout` (1 s) | `max_lingering`, `linger_timeout` |
 | Handler | whatever the handler builds from the request: a decoded JSON document, a parsed form, a response | your code, bounded by the caps on its input |
@@ -917,7 +941,8 @@ before the connections it is meant for:
 as a request yet; `max_clients` does.
 
 The body is the largest term by far: `max_clients × max_content_length`,
-16384 bodies of 10 MB at the defaults. Nothing makes every connection
+16384 bodies of 10 MB at the defaults, and on HTTP/2 and HTTP/3 as many
+again for each stream a connection may have open. Nothing makes every connection
 send a full body at once except a client that wants to, so bound it in
 one of two ways: lower `max_content_length` (globally, and raise it only on the
 routes that take uploads), or cap how many requests run at once.
@@ -929,7 +954,11 @@ send:
   the requests in flight across every protocol. A request over the
   ceiling gets a `503` with `Retry-After` before any of its body is
   read, so only that many bodies and handlers hold memory at once,
-  whatever `max_clients` is.
+  whatever `max_clients` is. On HTTP/2 `refuse`, the default mode, bounds
+  the bodies as well. HTTP/3 is the exception, as is HTTP/2 in `queue`
+  mode: with `auto` buffering a request there takes its slot once its body
+  is in, so what bounds the bodies still arriving is the connection's
+  stream limit.
 - `max_lingering` caps the connections lingering after a refusal, a
   close over requests the client may have pipelined, an HTTP/2 GOAWAY or
   the end of a WebSocket session. A flood of oversized heads or bodies

@@ -348,7 +348,9 @@ Optional middleware and timing knobs (durations in milliseconds):
   HTTP/2 and HTTP/3 from dispatch, on HTTP/1.1 within the deadline the
   request's read started with (this timeout for a connection's first
   request, `keep_alive_timeout` after). `roadrunner_req:set_body_timeout/2`
-  changes it per request. Default 30 s, a `t:timeout_ms/0`.
+  changes it per request. With `auto`, an HTTP/2 body has the longer of
+  this and `keep_alive_timeout` to arrive, and is answered `408` past
+  it. Default 30 s, a `t:timeout_ms/0`.
 - `tls_handshake_timeout`: bound on the TLS handshake (TLS listeners
   only). The handshake runs in the connection process, not the
   acceptor, so a slow or silent peer never blocks other connections
@@ -484,7 +486,9 @@ Optional middleware and timing knobs (durations in milliseconds):
   `max_clients`. A handler still running when its connection closes
   keeps counting until it ends. A connection that dies without closing
   (killed, or crashed) has its slots reclaimed by `slot_reconciliation`,
-  and the handlers it leaves running stop counting then. Over-limit
+  and the handlers it leaves running stop counting then. An HTTP/2
+  request counts from its headers on, while its body arrives (in `queue`
+  mode, as on HTTP/3, once its body is in). Over-limit
   streams
   are refused with `REFUSED_STREAM` (h2) / `H3_REQUEST_REJECTED` (h3),
   which RFC 9113 §8.7 marks safe to retry; each refusal emits
@@ -1774,8 +1778,9 @@ Return runtime introspection for a listener:
   closes. HTTP/1.1 counts a request once its head parses. HTTP/2 and
   HTTP/3 count one once its body is in, or at its headers under
   `body_buffering => manual`, so there a request whose body never
-  completes (cut off, or over its cap and answered 413 by the
-  connection) is not counted.
+  completes (cut off, too slow and answered 408, or over its cap and
+  answered 413 by the connection) is not counted. One HTTP/2 refuses for
+  `max_concurrent_requests` before its body counts as it is refused.
 - `rejected` — cumulative count of connections dropped because the
   listener was at its `max_clients` cap when they arrived. A rising
   `rejected` means the cap is the binding limit and should be raised.

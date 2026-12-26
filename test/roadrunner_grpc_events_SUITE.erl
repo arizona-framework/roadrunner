@@ -321,7 +321,7 @@ trailers_over_the_client_limit(Config) ->
         C, 1, <<?SVC/binary, "BigTrailer">>, [], [~"x"]
     ),
     {_, {exception, M, Md}} = ended(),
-    ?assertMatch(#{kind := error, reason := header_list_too_large}, Md),
+    ?assertMatch(#{kind := exit, reason := header_list_too_large}, Md),
     ?assertMatch(#{messages_received := 1, messages_sent := 1}, M).
 
 %% The client resets the call while the method writes, before its

@@ -63,7 +63,7 @@
 %% higher value. Frames whose `length` exceeds the limit fail with
 %% `frame_size_error`.
 
--export([parse/2, encode/1]).
+-export([parse/2, encode/1, encode_field_block/3]).
 
 -export_type([
     frame/0,
@@ -171,8 +171,12 @@
 
 %% Common flag bits used across multiple frame types.
 -define(FLAG_ACK, 16#01).
+-define(FLAG_END_HEADERS, 16#04).
 -define(FLAG_PADDED, 16#08).
 -define(FLAG_PRIORITY, 16#20).
+
+%% The frame size every peer accepts (RFC 9113 §4.2).
+-define(DEFAULT_MAX_FRAME_SIZE, 16384).
 
 %% =============================================================================
 %% parse/2
@@ -428,6 +432,32 @@ encode({window_update, StreamId, Increment}) ->
     frame_io(?TYPE_WINDOW_UPDATE, 0, StreamId, <<0:1, Increment:31>>);
 encode({continuation, StreamId, Flags, HeaderBlock}) ->
     frame_io(?TYPE_CONTINUATION, Flags, StreamId, HeaderBlock).
+
+%% A complete field block (a response head, an interim head, trailers) as a
+%% HEADERS frame, and as many CONTINUATION frames as it takes to keep each
+%% within the 16384 bytes any peer accepts (RFC 9113 §4.2, §4.3): `Flags`'
+%% END_HEADERS then goes on the last one. Send them in one write, as no
+%% other frame may come between them (§6.10).
+-spec encode_field_block(stream_id(), flags(), iodata()) -> iodata().
+encode_field_block(StreamId, Flags, Block) ->
+    case iolist_size(Block) of
+        Size when Size =< ?DEFAULT_MAX_FRAME_SIZE ->
+            [<<Size:24, ?TYPE_HEADERS, Flags, 0:1, StreamId:31>>, Block];
+        _ ->
+            <<First:?DEFAULT_MAX_FRAME_SIZE/binary, Rest/binary>> = iolist_to_binary(Block),
+            [
+                frame_io(?TYPE_HEADERS, Flags band (bnot ?FLAG_END_HEADERS), StreamId, First)
+                | continuations(StreamId, Rest)
+            ]
+    end.
+
+-spec continuations(stream_id(), binary()) -> [iodata()].
+continuations(StreamId, <<Fragment:?DEFAULT_MAX_FRAME_SIZE/binary, Rest/binary>>) when
+    Rest =/= <<>>
+->
+    [frame_io(?TYPE_CONTINUATION, 0, StreamId, Fragment) | continuations(StreamId, Rest)];
+continuations(StreamId, Fragment) ->
+    [frame_io(?TYPE_CONTINUATION, ?FLAG_END_HEADERS, StreamId, Fragment)].
 
 -spec encode_priority(priority()) -> binary().
 encode_priority(#{exclusive := Excl, stream_dependency := Dep, weight := Weight}) ->
