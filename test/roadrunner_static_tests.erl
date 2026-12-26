@@ -718,6 +718,45 @@ a_docroot_spelled_with_dots_is_served_test_() ->
      || Suffix <- [~"/.", ~"/./", ~"/././.", ~"/"]
     ].
 
+the_path_served_is_the_one_joined_test_() ->
+    %% The file is found where `filename:join/1` puts the request's segments
+    %% below the docroot, whichever docroot and however many they are.
+    {setup,
+        fun() ->
+            Tmp = list_to_binary(string:trim(os:cmd("mktemp -d"))),
+            ok = filelib:ensure_dir(filename:join(Tmp, ~"a/b/c/x")),
+            [ok = file:write_file(filename:join(Tmp, F), ~"12") || F <- [~"f", ~"a/f", ~"a/b/c/f"]],
+            Tmp
+        end,
+        fun(Tmp) -> ok = file:del_dir_r(Tmp) end, fun(Tmp) ->
+            Below = tl(filename:split(Tmp)),
+            [
+                {lists:flatten(io_lib:format("~0p", [{Dir, Segments, Policy}])), fun() ->
+                    Req = #{
+                        method => ~"GET",
+                        headers => [],
+                        bindings => #{~"path" => Segments},
+                        state => roadrunner_static:init_route(#{
+                            dir => Dir, symlink_policy => Policy
+                        })
+                    },
+                    Path = filename:join([Dir | Segments]),
+                    ?assertMatch(
+                        {{sendfile, 200, _, {Path, 0, 2}}, _}, roadrunner_static:handle(Req)
+                    )
+                end}
+             || {Dir, Segments} <- [
+                    {Tmp, [~"f"]},
+                    {Tmp, [~"a", ~"f"]},
+                    {Tmp, [~"a", ~"b", ~"c", ~"f"]},
+                    {Tmp, [~".", ~"a", ~".", ~".", ~"f"]},
+                    {~"/", Below ++ [~"a", ~"f"]},
+                    {~"/", [~"." | Below] ++ [~"f"]}
+                ],
+                Policy <- [follow, refuse_escapes]
+            ]
+        end}.
+
 a_file_in_the_root_directory_is_served_test() ->
     %% The docroot `/` has no other `/` to add before a path below it.
     Tmp = string:trim(os:cmd("mktemp -d")),
