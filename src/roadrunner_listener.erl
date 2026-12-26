@@ -55,6 +55,9 @@ reason (a bad route or middleware entry has an error of its own).
 -export([port_sharing/2, checked_sharing/3, num_listen_sockets/3]).
 %% Exported for a direct test of an acceptor that does not end in time.
 -export([await_acceptors/2]).
+%% Exported for a direct test of the backlog on each socket backend, and of
+%% the backend.
+-export([backlog/2, inet_backend/0]).
 
 -export_type([
     opts/0,
@@ -581,6 +584,8 @@ Optional middleware and timing knobs (durations in milliseconds):
   `num_listen_sockets` times this many connections waiting. Default
   1024. Raise it for connection bursts (load tests, health-check
   storms); Linux clamps the effective value at `net.core.somaxconn`.
+  A value above 65535 counts as 65535 on Erlang's default `inet` socket
+  backend, which cannot pass on more.
 - `send_timeout`: how long, in milliseconds, a write may wait for a
   client that takes none of it before the connection closes, or
   `infinity` for no limit. Default `60000` (60 s), the default
@@ -1989,7 +1994,7 @@ start_tcp(Port, Opts, Protocols, ProtoOpts) ->
                     #{} -> default_num_acceptors()
                 end,
             {OsType, _OsVersion} = listen_os(),
-            Sharing0 = port_sharing(OsType, application:get_env(kernel, inet_backend, inet)),
+            Sharing0 = port_sharing(OsType, inet_backend()),
             Wanted = num_listen_sockets(Opts, Sharing0, Acceptors),
             %% Only a listener that shares its port asks whether this OTP
             %% has the `socket` module its port check binds through.
@@ -2839,7 +2844,7 @@ base_listen_opts(Opts, Buffer) ->
         {active, false},
         {reuseaddr, true},
         {packet, raw},
-        {backlog, maps:get(socket_backlog, Opts, ?DEFAULT_SOCKET_BACKLOG)}
+        {backlog, backlog(Opts, inet_backend())}
         | nodelay(
             Opts,
             kernel_recv_buffer(Opts, [{buffer, Buffer} | send_opts(Opts, OsType, OsVersion)])
@@ -2856,6 +2861,26 @@ base_listen_opts(Opts, Buffer) ->
 -spec nodelay(opts(), [Opt]) -> [Opt | {nodelay, true}].
 nodelay(#{ip := {local, _}}, SocketOpts) -> SocketOpts;
 nodelay(_Opts, SocketOpts) -> [{nodelay, true} | SocketOpts].
+
+%% `inet_drv` reads the backlog as 16 bits and would take 65536 for 0, a
+%% listen socket without a queue, so it gets the most it can pass on. The
+%% `socket` backend takes any.
+-doc false.
+-spec backlog(opts(), inet | socket) -> pos_integer().
+backlog(Opts, inet) ->
+    min(maps:get(socket_backlog, Opts, ?DEFAULT_SOCKET_BACKLOG), 65535);
+backlog(Opts, socket) ->
+    maps:get(socket_backlog, Opts, ?DEFAULT_SOCKET_BACKLOG).
+
+%% The backend `gen_tcp` runs on. The `kernel` parameter sets it, where every
+%% value but `socket` means `inet`, as for `gen_tcp` itself.
+-doc false.
+-spec inet_backend() -> inet | socket.
+inet_backend() ->
+    case application:get_env(kernel, inet_backend) of
+        {ok, socket} -> socket;
+        _ -> inet
+    end.
 
 %% `SocketOpts` with the `recbuf` the `kernel_recv_buffer` opt sets, when
 %% set; every accepted socket inherits it from the listen socket. The inet

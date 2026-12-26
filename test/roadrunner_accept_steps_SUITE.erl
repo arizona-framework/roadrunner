@@ -29,6 +29,7 @@ as before.
     ordinary_connections_are_checked_one_in_eight/1,
     late_bytes_count_toward_turns/1,
     refused_bytes_count_toward_turns/1,
+    a_backlog_past_16_bits_keeps_a_queue/1,
     normal_acceptor_takes_no_turns/1,
     full_head_is_read_at_once/1,
     full_head_with_a_large_idle_buffer_is_read_as_is/1,
@@ -77,6 +78,7 @@ groups() ->
             ordinary_connections_are_checked_one_in_eight,
             late_bytes_count_toward_turns,
             refused_bytes_count_toward_turns,
+            a_backlog_past_16_bits_keeps_a_queue,
             normal_acceptor_takes_no_turns
         ]},
         {first_read, [], [
@@ -137,6 +139,7 @@ listener_opts(full_connections_are_taken_in_steps) -> #{};
 listener_opts(ordinary_connections_are_checked_one_in_eight) -> #{};
 listener_opts(late_bytes_count_toward_turns) -> #{};
 listener_opts(refused_bytes_count_toward_turns) -> #{};
+listener_opts(a_backlog_past_16_bits_keeps_a_queue) -> #{socket_backlog => 65536};
 listener_opts(normal_acceptor_takes_no_turns) -> #{accept_priority => normal};
 listener_opts(_Case) -> none.
 
@@ -258,6 +261,14 @@ refused_bytes_count_toward_turns(Config) ->
     %% The same with a head refused within its first read, past
     %% `max_header_count`: the connection counts what is left as it closes.
     counted_later(Config, refused_head()).
+
+a_backlog_past_16_bits_keeps_a_queue(_Config) ->
+    %% Asked of the kernel, which clamps it at `net.core.somaxconn`.
+    [{gen_tcp, LSock}] = element(2, sys:get_state(?MODULE)),
+    {ok, [{raw, ?IPPROTO_TCP, ?TCP_INFO, <<_:28/binary, Most:32/native>>}]} =
+        inet:getopts(LSock, [{raw, ?IPPROTO_TCP, ?TCP_INFO, 32}]),
+    {ok, Clamp} = file:read_file("/proc/sys/net/core/somaxconn"),
+    ?assert(Most >= min(65535, binary_to_integer(string:trim(Clamp)))).
 
 %% A guard, not a regression test: code without the steps passes it too.
 %% It pins that a `normal` acceptor checks no socket and gives no turn.
