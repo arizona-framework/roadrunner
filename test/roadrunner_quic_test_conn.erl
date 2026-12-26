@@ -1293,7 +1293,8 @@ maybe_deliver(Owner, StreamId, Deliverable, FinReached) ->
 %% more than that many bytes (many responses, or a large download) stalls.
 -spec grant_conn_credit(non_neg_integer(), #conn{}) -> #conn{}.
 grant_conn_credit(Size, #conn{conn_flow = Flow0} = Conn) ->
-    {ok, Flow1} = roadrunner_quic_flow:on_data_received(Size, Flow0),
+    {ok, Received} = roadrunner_quic_flow:on_data_received(Size, Flow0),
+    Flow1 = roadrunner_quic_flow:on_data_consumed(Size, Received),
     case roadrunner_quic_flow:should_send_max_data(Flow1) of
         true ->
             {NewMax, Flow2} = roadrunner_quic_flow:grant_max_data(Flow1),
