@@ -453,6 +453,65 @@ read_body_chunked_second_chunk_exceeds_max_test() ->
         )
     ).
 
+read_body_chunked_extensions_count_toward_the_max_test() ->
+    %% Ten bytes of data in chunks of one, the size line of each 101 bytes
+    %% long with its extension. A plain size line does not count, however
+    %% small the chunk: that body fits a cap of its ten bytes.
+    Read = fun(Extension, Max) ->
+        read_body(
+            req_with_headers([{~"transfer-encoding", ~"chunked"}]),
+            one_byte_chunks(10, Extension),
+            fun() -> error(should_not_be_called) end,
+            Max,
+            {8192, 10240, 100}
+        )
+    end,
+    Extension = <<";", (binary:copy(~"e", 99))/binary>>,
+    ?assertMatch({ok, ~"aaaaaaaaaa", ~""}, Read(~"", 10)),
+    ?assertEqual({error, content_length_too_large}, Read(~"", 9)),
+    ?assertMatch({ok, ~"aaaaaaaaaa", ~""}, Read(Extension, 1020)),
+    ?assertEqual({error, content_length_too_large}, Read(Extension, 1019)),
+    ?assertEqual({error, content_length_too_large}, Read(Extension, 500)).
+
+read_body_chunked_extension_of_the_last_chunk_test() ->
+    %% It ends the body, so it does not count: there is no more to come.
+    ?assertEqual(
+        {ok, ~"a", ~"next"},
+        read_body(
+            req_with_headers([{~"transfer-encoding", ~"chunked"}]),
+            ~"1\r\na\r\n0;e=1\r\n\r\nnext",
+            fun() -> error(should_not_be_called) end,
+            1,
+            {8192, 10240, 100}
+        )
+    ).
+
+read_body_chunked_extension_of_a_chunk_in_parts_test() ->
+    %% A chunk over 64 KB is handed on as it arrives: its extension counts
+    %% once, with the part its size line came in.
+    Data = binary:copy(~"a", 70000),
+    Parts = [~"11170;eeeeeeeeeeeeeeeeeeeeeeeee\r\n", binary:part(Data, 0, 40000)],
+    Read = fun(First, Max) ->
+        _ = put(?FUNCTION_NAME, [
+            binary:part(Data, 40000, 30000), ~"\r\n1\r\nb\r\n0\r\n\r\n"
+        ]),
+        Recv = fun() ->
+            [Next | More] = get(?FUNCTION_NAME),
+            _ = put(?FUNCTION_NAME, More),
+            {ok, Next}
+        end,
+        Req = req_with_headers([{~"transfer-encoding", ~"chunked"}]),
+        read_body(Req, iolist_to_binary(First), Recv, Max, {8192, 10240, 100})
+    end,
+    Whole = <<Data/binary, "b">>,
+    %% The size line has 31 bytes.
+    ?assertMatch({ok, Whole, ~""}, Read(Parts, 70032)),
+    ?assertEqual({error, content_length_too_large}, Read(Parts, 70031)).
+
+%% A chunked body of `N` bytes in chunks of one.
+one_byte_chunks(N, Extension) ->
+    <<(binary:copy(<<"1", Extension/binary, "\r\na\r\n">>, N))/binary, "0\r\n\r\n">>.
+
 read_body_chunked_declared_size_over_max_rejected_before_buffering_test() ->
     %% A chunk that DECLARES a huge size but supplies no body bytes is
     %% rejected on its size line, before any recv. `NoRecv` proves the
@@ -2498,6 +2557,59 @@ consume_state_chunked_exceeds_max_test() ->
         {error, content_length_too_large},
         roadrunner_conn:consume_body_reader(State, all)
     ).
+
+consume_state_chunked_extensions_count_toward_the_max_test() ->
+    %% However the handler reads: the body whole, in lengths or by the chunk.
+    Extension = <<";", (binary:copy(~"e", 99))/binary>>,
+    Read = fun(Ext, Max, Mode) ->
+        State = chunked_state(one_byte_chunks(10, Ext), fun() -> error(unused) end),
+        read_all(State#h1_body_reader{max = Max}, Mode, ~"")
+    end,
+    [
+        begin
+            ?assertEqual({ok, ~"aaaaaaaaaa"}, Read(~"", 10, Mode)),
+            ?assertEqual({ok, ~"aaaaaaaaaa"}, Read(Extension, 1020, Mode)),
+            ?assertEqual({error, content_length_too_large}, Read(Extension, 1019, Mode)),
+            ?assertEqual({ok, ~"aaaaaaaaaa"}, Read(Extension, infinity, Mode))
+        end
+     || Mode <- [all, {length, 3}, next_chunk]
+    ].
+
+consume_state_chunked_extension_of_a_chunk_in_parts_test() ->
+    %% The size line of a chunk over 64 KB comes alone, or with some of the
+    %% data: its extension counts once.
+    Line = ~"11170;eeeeeeeeeeeeeeeeeeeeeeeee\r\n",
+    Data = binary:copy(~"a", 70000),
+    Read = fun(First, Max, Mode) ->
+        Have = byte_size(First),
+        _ = put(?FUNCTION_NAME, [
+            <<(binary:part(Data, Have, 70000 - Have))/binary, "\r\n1\r\nb\r\n0\r\n\r\n">>
+        ]),
+        Recv = fun() ->
+            [Next | More] = get(?FUNCTION_NAME),
+            _ = put(?FUNCTION_NAME, More),
+            {ok, Next}
+        end,
+        State = chunked_state(<<Line/binary, First/binary>>, Recv),
+        read_all(State#h1_body_reader{max = Max}, Mode, ~"")
+    end,
+    [
+        begin
+            ?assertEqual({ok, <<Data/binary, "b">>}, Read(First, 70032, Mode)),
+            ?assertEqual({error, content_length_too_large}, Read(First, 70031, Mode))
+        end
+     || First <- [~"", binary:part(Data, 0, 40000)], Mode <- [all, {length, 50000}, next_chunk]
+    ].
+
+read_all(State, Mode, Acc) ->
+    case roadrunner_conn:consume_body_reader(State, Mode) of
+        {more, Data, State2} ->
+            read_all(State2, Mode, <<Acc/binary, (iolist_to_binary(Data))/binary>>);
+        {ok, Data, _State2} ->
+            {ok, <<Acc/binary, (iolist_to_binary(Data))/binary>>};
+        {error, _} = Error ->
+            Error
+    end.
 
 chunked_state(Buf, Recv) ->
     #h1_body_reader{

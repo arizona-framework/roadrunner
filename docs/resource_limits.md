@@ -36,7 +36,8 @@ The body cap is enforced across all three protocols. For HTTP/1.1 it
 covers both `Content-Length` and `Transfer-Encoding: chunked` requests:
 the cap is checked as the body is read (a chunked body on its declared
 size line), so an oversized body is rejected without buffering the whole
-thing. The 413 goes out first and the connection then closes, reading and
+thing. The chunk extensions of a chunked body count toward it too: they are
+not content, but could otherwise make a small body any length on the wire. The 413 goes out first and the connection then closes, reading and
 dropping what the client still sends for up to the `http1` `linger_timeout`
 (1 s by default) or until it closes, so the client reads the 413 rather than
 losing it to a reset. HTTP/2 and HTTP/3 accumulate DATA frames against the same cap; an
@@ -50,7 +51,8 @@ that route answers, and requests no route answers keep the listener's.
 `infinity` sets no cap on a route whose handler reads its body as it
 arrives (`body_buffering => manual`), where the handler decides how much
 it holds; with `auto`, where the listener reads the body whole first, the
-route keeps the listener's cap. A manual read holds only what it asks
+route keeps the listener's cap. Chunk extensions have no limit there
+either. A manual read holds only what it asks
 for: a chunk over 64 KB comes in parts as it arrives, whatever size it
 declares, and a body the handler leaves unread is read and dropped 64 KB
 at a time after the response, within the request's deadline, so an

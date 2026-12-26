@@ -1924,6 +1924,9 @@ read_chunked(Buf, RecvFun, MaxCL, Body, TrailerLimits, Left0) ->
                 {error, _} = E ->
                     E
             end;
+        {extension, Length, Left, Rest} ->
+            %% Not content, but off the limit too: it could be any length.
+            read_chunked(Rest, RecvFun, MaxCL - Length, Body, TrailerLimits, Left);
         {more, _} ->
             case RecvFun() of
                 {ok, More} ->
@@ -2277,6 +2280,11 @@ chunked_collect(
                 buffered = <<>>, bytes_read = NewRead, pending = Data, chunk_left = Left
             },
             chunked_collect(BS2, Want, Acc);
+        {extension, Length, Left, Rest} ->
+            BS2 = BS#h1_body_reader{
+                buffered = Rest, bytes_read = Read + Length, chunk_left = Left
+            },
+            chunked_collect(BS2, Want, Acc);
         {ok, last, _Trailers, Rest} ->
             chunked_collect(BS#h1_body_reader{buffered = Rest, done = true}, Want, Acc);
         {more, _} ->
@@ -2335,6 +2343,10 @@ next_chunk(
             {more, Data, BS#h1_body_reader{
                 buffered = <<>>, bytes_read = NewRead, chunk_left = Left
             }};
+        {extension, Length, Left, Rest} ->
+            next_chunk(BS#h1_body_reader{
+                buffered = Rest, bytes_read = Read + Length, chunk_left = Left
+            });
         {ok, last, _Trailers, Rest} ->
             {ok, <<>>, BS#h1_body_reader{buffered = Rest, done = true}};
         {more, _} ->
