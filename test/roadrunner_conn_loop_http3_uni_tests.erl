@@ -196,13 +196,39 @@ control_h2_reserved_frame_test() ->
         ev({control, <<>>, #h3_control{settings = #{}}}, #{}, <<2, 0>>, false)
     ).
 
-control_oversized_frame_test() ->
-    Oversized = iolist_to_binary([
-        roadrunner_quic_varint:encode(0), roadrunner_quic_varint:encode(16#FFFFFFFF)
-    ]),
+control_frame_too_large_test() ->
+    %% A frame read whole is taken up to 16384 bytes. A longer one is refused
+    %% from its length, before its payload comes, with H3_EXCESSIVE_LOAD. A
+    %% second SETTINGS, and the frames that never belong there, are refused as
+    %% such, however long.
+    Head = fun(Type, Length) -> <<Type, (roadrunner_quic_varint:encode(Length))/binary>> end,
+    First = {control, <<>>, #h3_control{}},
+    After = {control, <<>>, #h3_control{settings = #{}}},
+    [
+        ?assertMatch({conn_error, Code, _}, ev(State, #{}, Head(Type, 16385), false))
+     || {State, Type, Code} <- [
+            {First, 16#04, 16#0107},
+            {First, 16#07, 16#0107},
+            {After, 16#07, 16#0107},
+            {After, 16#0D, 16#0107},
+            {After, 16#03, 16#0107},
+            {After, 16#04, 16#0105},
+            {After, 16#00, 16#0105},
+            {After, 16#01, 16#0105},
+            {After, 16#05, 16#0105}
+        ]
+    ],
+    ?assertMatch(
+        {{control, {settings, 16384, <<>>}, _}, #{}}, ev(First, #{}, Head(16#04, 16384), false)
+    ),
+    %% What h3spec sends, a GOAWAY of a gigabyte as the first frame.
     ?assertMatch(
         {conn_error, 16#0107, _},
-        ev({control, <<>>, #h3_control{settings = #{}}}, #{}, Oversized, false)
+        ev(First, #{}, <<16#07, 16#C0, 0, 0, 0, 16#40, 0, 0, 0>>, false)
+    ),
+    %% One of an unknown type is dropped as it comes, whatever its length.
+    ?assertMatch(
+        {{control, {skipped, 16385}, _}, #{}}, ev(After, #{}, Head(16#21, 16385), false)
     ).
 
 control_truncated_settings_test() ->
@@ -214,11 +240,15 @@ control_truncated_settings_test() ->
 
 control_malformed_goaway_test() ->
     %% A GOAWAY (0x07) with a byte past its id is malformed (§7.1):
-    %% H3_FRAME_ERROR.
-    ?assertMatch(
-        {conn_error, 16#0106, _},
-        ev({control, <<>>, #h3_control{settings = #{}}}, #{}, <<16#07, 2, 0, 0>>, false)
-    ).
+    %% H3_FRAME_ERROR. So is one longer than an id can be, up to the 16384
+    %% bytes a frame may have.
+    [
+        ?assertMatch(
+            {conn_error, 16#0106, _},
+            ev({control, <<>>, #h3_control{settings = #{}}}, #{}, Goaway, false)
+        )
+     || Goaway <- [<<16#07, 2, 0, 0>>, <<16#07, 9>>, <<16#07, 16#80, 0, 16#40, 0>>]
+    ].
 
 control_malformed_push_promise_test() ->
     %% PUSH_PROMISE (0x05) never belongs on the control stream, so even an

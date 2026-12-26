@@ -47,6 +47,8 @@ Add a new property:
     quic_tls_auth_certificate_verify_roundtrips/1,
     quic_stream_reassembles/1,
     quic_stream_reassembles_large_pieces/1,
+    h3_request_reads_the_same_in_any_split/1,
+    h3_control_stream_reads_the_same_in_any_split/1,
     grpc_frame_round_trips/1,
     grpc_status_message_round_trips/1,
     grpc_timeout_parse_never_crashes/1,
@@ -88,6 +90,8 @@ all() ->
         quic_tls_auth_certificate_verify_roundtrips,
         quic_stream_reassembles,
         quic_stream_reassembles_large_pieces,
+        h3_request_reads_the_same_in_any_split,
+        h3_control_stream_reads_the_same_in_any_split,
         grpc_frame_round_trips,
         grpc_status_message_round_trips,
         grpc_timeout_parse_never_crashes,
@@ -278,6 +282,16 @@ quic_stream_reassembles_large_pieces(Config) ->
     ct_property_test:quickcheck(
         roadrunner_quic_stream_props:prop_reassembles_large_pieces_in_any_order(),
         Config
+    ).
+
+h3_request_reads_the_same_in_any_split(Config) ->
+    ct_property_test:quickcheck(
+        roadrunner_h3_frames_props:prop_any_split_of_a_request_reads_the_same(), Config
+    ).
+
+h3_control_stream_reads_the_same_in_any_split(Config) ->
+    ct_property_test:quickcheck(
+        roadrunner_h3_frames_props:prop_any_split_of_the_control_stream_reads_the_same(), Config
     ).
 
 grpc_frame_round_trips(Config) ->

@@ -23,7 +23,8 @@
     collect/2,
     collect_all/2,
     cancel/2,
-    get_peer_settings/1
+    get_peer_settings/1,
+    decode_frame/1
 ]).
 -export([grant_stream_credit/3]).
 
@@ -270,7 +271,7 @@ decode_response(Bytes) ->
 decode_frames(<<>>) ->
     [];
 decode_frames(Bytes) ->
-    {ok, Frame, Rest} = roadrunner_quic_h3_frame:decode(Bytes),
+    {ok, Frame, Rest} = decode_frame(Bytes),
     [Frame | decode_frames(Rest)].
 
 -spec first_headers_block([tuple()]) -> binary().
@@ -286,13 +287,26 @@ status(Headers) ->
     {~":status", Value} = lists:keyfind(~":status", 1, Headers),
     binary_to_integer(Value).
 
+%% The first frame of the bytes a test has collected, whole: `more` until all
+%% of it is there.
+-spec decode_frame(binary()) ->
+    {ok, roadrunner_quic_h3_frame:frame(), Rest :: binary()}
+    | {more, roadrunner_quic_h3_frame:partial()}
+    | {error, term()}.
+decode_frame(Bytes) ->
+    case roadrunner_quic_h3_frame:read(Bytes, <<>>, infinity) of
+        {ok, Frame, Rest, <<>>} -> {ok, Frame, Rest};
+        {ok, _Cut, _Rest, Partial} -> {more, Partial};
+        MoreOrError -> MoreOrError
+    end.
+
 %% The SETTINGS map from a control stream's bytes (its `control` type prefix
 %% then a SETTINGS frame), or `more` when the bytes are not the control stream.
 -spec control_settings(binary()) -> {ok, map()} | more.
 control_settings(Data) ->
     case roadrunner_quic_h3_frame:decode_stream_type(Data) of
         {ok, control, Rest} ->
-            case roadrunner_quic_h3_frame:decode(Rest) of
+            case decode_frame(Rest) of
                 {ok, {settings, Settings}, _} -> {ok, Settings};
                 _ -> more
             end;

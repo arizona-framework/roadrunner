@@ -515,13 +515,12 @@ once; a client that goes past that is closed with
 `QPACK_DECOMPRESSION_FAILED`. A request waiting on its headers holds no
 in-flight slot until they can be read. With `body_buffering => manual`
 what a waiting request holds stays within its stream's flow-control
-window, or, for one waiting on its trailers, two windows and one frame
-of up to 1 MiB of payload. Otherwise it holds at
-most `max_content_length` plus twice `max_header_block` bytes, frame
-headers counted, and past that it is answered `413`, since its route
-(which may allow a larger body) is not known before its headers are
-read. `0` allows no waiting request, and most clients then never use the
-table.
+window, or, for one waiting on its trailers, two windows. Otherwise it
+holds at most `max_content_length` plus twice `max_header_block` bytes,
+frame headers counted, and past that it is answered `413`, since its
+route (which may allow a larger body) is not known before its headers
+are read. `0` allows no waiting request, and most clients then never use
+the table.
 
 ## Connection and slow-client guards
 

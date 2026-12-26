@@ -5,10 +5,10 @@ state machine in `roadrunner_conn_loop_http3` (the live connection
 paths are covered end-to-end by `roadrunner_http3_SUITE`).
 
 The connection-error codes asserted here are RFC 9114 §8.1 values:
-`16#0105` = H3_FRAME_UNEXPECTED, `16#0106` = H3_FRAME_ERROR,
-`16#0107` = H3_EXCESSIVE_LOAD.
+`16#0105` = H3_FRAME_UNEXPECTED, `16#0106` = H3_FRAME_ERROR.
 """.
 -include_lib("eunit/include/eunit.hrl").
+-include("roadrunner_http3_control.hrl").
 
 %% A single-handler listener: no route can raise a stream's body cap.
 -define(HANDLER,
@@ -53,6 +53,7 @@ df(Bin) -> iolist_to_binary(roadrunner_quic_h3_frame:encode_data(Bin)).
 new_request_stream_test() ->
     ?assertEqual(
         #{
+            partial => <<>>,
             buf => <<>>,
             header_block => undefined,
             headers => undefined,
@@ -204,7 +205,7 @@ blocked_headers_test() ->
     {ok, Unblocked} = roadrunner_conn_loop_http3:decode_request_frames(
         Buf, Stream, ?HANDLER, 16384, Two
     ),
-    ?assertMatch(#{header_block := Block, body_len := 4, buf := <<>>}, fields(Unblocked)).
+    ?assertMatch(#{header_block := Block, body_len := 4, partial := <<>>}, fields(Unblocked)).
 
 blocked_trailers_test() ->
     %% Trailers block the same way, the body before them already read.
@@ -233,21 +234,109 @@ unknown_frame_ignored_test() ->
     {ok, Stream} = decode(<<16#21, 0>>, 1000),
     ?assertEqual(expecting_headers, maps:get(frame_state, fields(Stream))).
 
-partial_frame_buffered_test() ->
+partial_frame_kept_test() ->
     {ok, Stream} = decode(<<1>>, 1000),
-    ?assertEqual(<<1>>, maps:get(buf, fields(Stream))).
+    ?assertEqual(<<1>>, maps:get(partial, fields(Stream))).
+
+data_is_taken_as_it_comes_test() ->
+    %% A DATA frame's payload joins the body before the frame is whole, and
+    %% counts against its cap: a longer body is refused as it goes past it,
+    %% however much the frame still has to come.
+    Head = <<(hf(~"blk"))/binary, 0, (roadrunner_quic_varint:encode(100000))/binary>>,
+    {ok, Stream} = decode(<<Head/binary, "abc">>, 5),
+    ?assertMatch(#{body_len := 3, partial := {data, 99997}}, fields(Stream)),
+    {ok, Stream1} = more(~"de", Stream),
+    ?assertMatch(#{body := [[] | ~"abcde"], body_len := 5}, fields(Stream1)),
+    ?assertEqual(too_large, more(~"f", Stream1)).
+
+unknown_frame_is_not_kept_test() ->
+    Head = <<16#21, (roadrunner_quic_varint:encode(100000))/binary>>,
+    {ok, Stream} = decode(<<Head/binary, (binary:copy(~"x", 60000))/binary>>, 1000),
+    ?assertMatch(
+        #{partial := {skipped, 40000}, body := [], frame_state := expecting_headers},
+        fields(Stream)
+    ),
+    {ok, Stream1} = more(<<(binary:copy(~"x", 40000))/binary, (hf(~"blk"))/binary>>, Stream),
+    ?assertMatch(#{partial := <<>>, header_block := ~"blk"}, fields(Stream1)).
+
+%% Read on from what `Stream` holds.
+more(Bytes, Stream) ->
+    roadrunner_conn_loop_http3:decode_request_frames(Bytes, Stream, ?HANDLER).
+
+%% A megabyte in one-byte pieces costs the same per piece however much of its
+%% frame came before, and what is held stays near the bytes. The work is
+%% counted in reductions, which the emulator charges for the bytes a copy
+%% moves (one per KB).
+one_byte_pieces_cost_the_same_all_along_test_() ->
+    Mega = 1000000,
+    Length = roadrunner_quic_varint:encode(Mega),
+    Control = {control, <<>>, #h3_control{settings = #{}}},
+    ProtoOpts = ?HANDLER,
+    Table = roadrunner_qpack_table:new(0),
+    ReadRequest = fun(Bytes, Stream) ->
+        {ok, Stream1} = roadrunner_conn_loop_http3:decode_request_frames(
+            Bytes, Stream, ProtoOpts, Mega, Table
+        ),
+        Stream1
+    end,
+    ReadControl = fun(Bytes, UniState) ->
+        {UniState1, #{}} = roadrunner_conn_loop_http3:uni_event(UniState, #{}, Bytes, false),
+        UniState1
+    end,
+    {ok, Request} = decode(hf(~"blk"), Mega),
+    Held = fun(#{body := [[] | Body]}) -> binary:referenced_byte_size(Body) end,
+    [
+        {Name, fun() ->
+            {First, State1} = cost(Read, Read(<<Type, Length/binary>>, State0), 10000),
+            %% On to 10,001 bytes from its end in pieces as small as a body
+            %% gathers, which leaves what a million of one byte would.
+            State2 = pieces(Read, binary:copy(~"x", 500), State1, (Mega - 20000) div 500 - 1),
+            State3 = Read(binary:copy(~"x", 499), State2),
+            {Last, State4} = cost(Read, State3, 10000),
+            ?assert(Last < 2 * First, {First, Last}),
+            Check(State4)
+        end}
+     || {Name, Type, Read, State0, Check} <- [
+            {"DATA", 16#00, ReadRequest, Request, fun(Stream) ->
+                ?assertMatch(#{partial := {data, 1}, body_len := 999999}, fields(Stream)),
+                ?assert(Held(fields(Stream)) =< 2 * Mega)
+            end},
+            {"an unknown type", 16#21, ReadRequest, Request, fun(Stream) ->
+                ?assertMatch(#{partial := {skipped, 1}, body := []}, fields(Stream))
+            end},
+            {"an unknown type on the control stream", 16#21, ReadControl, Control, fun(UniState) ->
+                ?assertMatch({control, {skipped, 1}, _}, UniState)
+            end},
+            {"HEADERS, held until whole", 16#01, ReadRequest, new(0), fun(Stream) ->
+                #{partial := {headers, 1, Block}} = fields(Stream),
+                ?assertEqual(999999, byte_size(Block)),
+                ?assert(binary:referenced_byte_size(Block) =< 2 * Mega)
+            end}
+        ]
+    ].
+
+%% The reductions `Count` one-byte pieces take, each read on from the state
+%% the one before left, and the state after the last.
+cost(Read, State, Count) ->
+    {reductions, Before} = process_info(self(), reductions),
+    State1 = pieces(Read, ~"x", State, Count),
+    {reductions, After} = process_info(self(), reductions),
+    {After - Before, State1}.
+
+pieces(_Read, _Piece, State, 0) -> State;
+pieces(Read, Piece, State, Count) -> pieces(Read, Piece, Read(Piece, State), Count - 1).
 
 h2_reserved_frame_test() ->
     %% Frame type 0x02 is HTTP/2-reserved → H3_FRAME_UNEXPECTED (§7.2.8).
     ?assertMatch({conn_error, 16#0105, _}, decode(<<2, 0>>, 1000)).
 
-oversized_frame_test() ->
-    %% A frame declaring a length above the size we buffer → our own limit,
-    %% H3_EXCESSIVE_LOAD (§10.5).
-    Oversized = iolist_to_binary([
-        roadrunner_quic_varint:encode(0), roadrunner_quic_varint:encode(16#FFFFFFFF)
-    ]),
-    ?assertMatch({conn_error, 16#0107, _}, decode(Oversized, 1000)).
+data_frame_of_any_length_test() ->
+    %% What a DATA frame says it holds is no limit: the bytes that come are,
+    %% against the body's cap.
+    Length = roadrunner_quic_varint:encode(16#3FFFFFFFFFFFFFFF),
+    {ok, Stream} = decode(<<(hf(~"blk"))/binary, 0, Length/binary, "abc">>, 5),
+    ?assertMatch(#{body_len := 3}, fields(Stream)),
+    ?assertEqual(too_large, more(~"def", Stream)).
 
 malformed_control_frame_test() ->
     %% A control-stream frame type on a request stream is H3_FRAME_UNEXPECTED
@@ -262,11 +351,11 @@ oversized_header_block_test() ->
     ?assertEqual(headers_too_large, decode(hf(binary:copy(<<"x">>, 16385)), 1000000)).
 
 dribbled_header_block_test() ->
-    %% A still-incomplete HEADERS frame already past the cap is rejected
-    %% without buffering the rest (the dribble guard in the `{more}` branch).
+    %% A HEADERS frame past the cap is rejected from its length, before its
+    %% field section comes.
     Frame = hf(binary:copy(<<"x">>, 20000)),
-    Partial = binary:part(Frame, 0, 17000),
-    ?assertEqual(headers_too_large, decode(Partial, 1000000)).
+    ?assertEqual(headers_too_large, decode(binary:part(Frame, 0, 17000), 1000000)),
+    ?assertEqual(headers_too_large, decode(binary:part(Frame, 0, 5), 1000000)).
 
 configured_max_header_block_complete_test() ->
     %% A complete 300-byte HEADERS block (well under the default 16384) is
@@ -277,8 +366,7 @@ configured_max_header_block_complete_test() ->
     ?assertMatch({ok, _}, decode(hf(Block), 1000000, 16384)).
 
 configured_max_header_block_dribbled_test() ->
-    %% The `{more}` dribble guard also honors the configured cap: a partial
-    %% HEADERS frame already past a 200-byte cap is rejected.
+    %% A partial HEADERS frame is held to the configured cap too.
     Frame = hf(binary:copy(<<"x">>, 1000)),
     Partial = binary:part(Frame, 0, 400),
     ?assertEqual(headers_too_large, decode(Partial, 1000000, 200)).
@@ -574,14 +662,111 @@ request_stream_chunks_are_reported_consumed_test() ->
     ),
     ?assertEqual([], consumed(#{body_buffering => manual}, Late)).
 
+%% RFC 9114 §7.1: a request stream that ends inside a frame is a connection
+%% error of type H3_FRAME_ERROR, whatever the frame, so a cut body never
+%% passes for a whole one.
+stream_ending_inside_a_frame_test() ->
+    Head = hf(req_block(~"/")),
+    [
+        ?assertEqual({16#0106, ~"stream ended inside a frame"}, closed_with(#{}, Chunks))
+     || Cut <- [
+            %% Two of a DATA payload's 5 bytes, one of an unknown type's 3,
+            %% trailers with a byte to come, a type with no length.
+            <<0, 5, "ab">>,
+            <<33, 3, 0>>,
+            <<1, 3, 0, 0>>,
+            <<0>>
+        ],
+        Chunks <- [
+            [{0, <<Head/binary, Cut/binary>>, true}],
+            [{0, Head, false}, {0, Cut, false}, {0, <<>>, true}]
+        ]
+    ],
+    %% With its field section waiting on a QPACK insert, once it is read.
+    ?assertEqual(
+        {16#0106, ~"stream ended inside a frame"},
+        closed_with(#{}, [
+            {2, <<2, 16#3F, 16#E1, 16#1F>>, false},
+            {0, <<(hf(<<2, 0, 16#80>>))/binary, 0, 5, "ab">>, true},
+            {2, <<16#41, $x, 1, $y>>, false}
+        ])
+    ).
+
+%% A refused request whose client still sends keeps nothing of what came,
+%% what waits on a QPACK insert included.
+refused_request_holds_nothing_test() ->
+    Connect = roadrunner_qpack:encode([{~":method", ~"CONNECT"}, {~":authority", ~"a:443"}]),
+    Unknown = <<33, (roadrunner_quic_varint:encode(200000))/binary>>,
+    Chunk = iolist_to_binary([
+        hf(Connect), hf(<<2, 0, 16#80>>), Unknown, binary:copy(~"x", 200000)
+    ]),
+    [
+        ?assertMatch({Mode, Held} when Held < 20000, {Mode, held(#{body_buffering => Mode}, Chunk)})
+     || Mode <- [auto, manual]
+    ].
+
+%% The bytes of the binaries the loop holds once it has dealt with `Chunk` of
+%% a request.
+held(Extra, Chunk) ->
+    Test = self(),
+    _ = told_by(Extra, fun(Loop) ->
+        Loop ! {quic, self(), {stream_data, 0, Chunk, false}},
+        ok = settle(Loop),
+        true = erlang:garbage_collect(Loop),
+        {binary, Binaries} = process_info(Loop, binary),
+        Test ! {held, lists:sum([Size || {_Id, Size, _Refs} <- Binaries])}
+    end),
+    receive
+        {held, Held} -> Held
+    end.
+
+%% Wait until the loop has dealt with all it was sent: it answers this, a
+%% read that nobody waits on taken back, in its turn.
+settle(Loop) ->
+    Loop ! {roadrunner_body_withdraw, self(), none},
+    settled().
+
+settled() ->
+    receive
+        {roadrunner_body_withdrawn, none} ->
+            ok;
+        {quic_call, From, Ref, open_uni} ->
+            From = reply(From, Ref, {ok, 3}),
+            settled();
+        {quic_call, From, Ref, _Request} ->
+            From = reply(From, Ref, ok),
+            settled()
+    end.
+
+%% The error the loop closes the connection with over `Chunks`.
+closed_with(Extra, Chunks) ->
+    {close, Code, Reason} = lists:last(calls(Extra, Chunks)),
+    {Code, Reason}.
+
 %% What the loop reports consumed of `Chunks`, handed to it one by one.
 consumed(Extra, Chunks) ->
+    [{StreamId, Bytes} || {consumed, StreamId, Bytes} <- told(Extra, Chunks)].
+
+%% What the loop asks of the QUIC connection over `Chunks`.
+calls(Extra, Chunks) ->
+    [Request || {call, Request} <- told(Extra, Chunks)].
+
+%% All the loop tells the QUIC connection over `Chunks`, handed to it one by
+%% one, until it ends.
+told(Extra, Chunks) ->
+    told_by(Extra, fun(Loop) ->
+        [Loop ! {quic, self(), {stream_data, Sid, C, Fin}} || {Sid, C, Fin} <- Chunks]
+    end).
+
+%% All the loop tells the QUIC connection from the end of `Script` on, which
+%% the connection's process runs on it, until it ends.
+told_by(Extra, Script) ->
     Test = self(),
     Conn = spawn(fun() ->
         Loop = answer(peername, {ok, {{127, 0, 0, 1}, 4433}}),
-        [Loop ! {quic, self(), {stream_data, Sid, C, Fin}} || {Sid, C, Fin} <- Chunks],
+        _ = Script(Loop),
         Loop ! {quic, self(), {closed, {peer, 0}}},
-        Test ! {consumed, consumed_until_down(monitor(process, Loop))}
+        Test ! {told, told_until_down(monitor(process, Loop))}
     end),
     Defaults = #{
         dispatch => {handler, some_mod, fun some_mod:handle/1, undefined},
@@ -593,16 +778,19 @@ consumed(Extra, Chunks) ->
         Conn, roadrunner_test_proto_opts:new(maps:merge(Defaults, Extra))
     ),
     receive
-        {consumed, Reports} -> Reports
+        {told, Told} -> Told
     end.
 
-consumed_until_down(Mon) ->
+told_until_down(Mon) ->
     receive
         {quic_consumed, StreamId, Bytes} ->
-            [{StreamId, Bytes} | consumed_until_down(Mon)];
-        {quic_call, From, Ref, _Request} ->
+            [{consumed, StreamId, Bytes} | told_until_down(Mon)];
+        {quic_call, From, Ref, open_uni} ->
+            From = reply(From, Ref, {ok, 3}),
+            [{call, open_uni} | told_until_down(Mon)];
+        {quic_call, From, Ref, Request} ->
             From = reply(From, Ref, ok),
-            consumed_until_down(Mon);
+            [{call, Request} | told_until_down(Mon)];
         {'DOWN', Mon, process, _Loop, _Reason} ->
             []
     end.

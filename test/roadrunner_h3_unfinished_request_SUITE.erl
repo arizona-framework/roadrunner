@@ -576,7 +576,7 @@ replied(From, Ref, Result, Step) ->
     Step.
 
 status(Bytes) ->
-    {ok, {headers, Block}, _} = roadrunner_quic_h3_frame:decode(iolist_to_binary(Bytes)),
+    {ok, {headers, Block}, _} = roadrunner_quic_test_h3:decode_frame(iolist_to_binary(Bytes)),
     {ok, Fields, 0} = roadrunner_qpack:decode(Block, roadrunner_qpack_table:new(0)),
     proplists:get_value(~":status", Fields).
 

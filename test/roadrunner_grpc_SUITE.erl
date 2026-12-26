@@ -479,7 +479,7 @@ http3_deadline_counts_from_the_headers(Config) ->
     {ok, StreamId} = roadrunner_quic_test_h3:open_request(Conn, Fields, false),
     receive
         {quic_test_stream, Conn, StreamId, Continue, false} ->
-            {ok, {headers, Block}, <<>>} = roadrunner_quic_h3_frame:decode(Continue),
+            {ok, {headers, Block}, <<>>} = roadrunner_quic_test_h3:decode_frame(Continue),
             ?assertEqual({ok, [{~":status", ~"100"}]}, roadrunner_qpack:decode(Block))
     after 5000 -> ct:fail(no_continue)
     end,
@@ -1106,7 +1106,7 @@ h3_message(Conn, StreamId) ->
     h3_message(Conn, StreamId, <<>>).
 
 h3_message(Conn, StreamId, Buf) ->
-    case roadrunner_quic_h3_frame:decode(Buf) of
+    case roadrunner_quic_test_h3:decode_frame(Buf) of
         {ok, {data, Body}, <<>>} ->
             {ok, false, Message, <<>>} = roadrunner_grpc_frame:decode(Body, 1024),
             Message;

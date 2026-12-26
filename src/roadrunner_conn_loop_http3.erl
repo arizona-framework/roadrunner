@@ -153,19 +153,25 @@
 %% fires on genuinely huge header sets; tracks `max_header_block` when set.
 -define(DEFAULT_MAX_FIELD_SECTION_SIZE, (2 * ?MAX_HEADER_BLOCK)).
 
-%% The bytes a manual-mode stream holds unread before a worker waiting on
-%% them gives their QUIC credit back (`reader_waits/3`): a quarter of the
-%% request stream's 256 KiB window (`roadrunner_quic_listener_sup`), whose
-%% credit is refilled once more than a quarter of it is consumed past the
-%% last grant (`roadrunner_quic_flow`). A client that has used all its
-%% credit, with no grant on the way, leaves at least three quarters of the
-%% window held, so a waiting worker always gives it more; with less held
-%% the client has credit left, or a grant on the way, and what it sends
-%% gives the credit back as it arrives (`body_in/3`). A stream blocked on
-%% QPACK inserts is the exception: what arrives while it waits for them is
-%% held apart, its credit coming back once they come (`resume/2`). If the
-%% window, or the share of it `roadrunner_quic_flow` refills at, ever
-%% changes, keep this at most what a client out of credit leaves held.
+%% The largest frame taken whole on the client's control stream: SETTINGS is
+%% a few dozen bytes, and an ID at most 8. A longer one is refused from its
+%% length with H3_EXCESSIVE_LOAD (RFC 9114 §10.5).
+-define(MAX_CONTROL_FRAME, 16384).
+
+%% The bytes a manual-mode stream has unread, those of frames that carry no
+%% body included, before a worker waiting on it gives their QUIC credit
+%% back (`reader_waits/3`): a quarter of the request stream's 256 KiB
+%% window (`roadrunner_quic_listener_sup`), whose credit is refilled once
+%% more than a quarter of it is consumed past the last grant
+%% (`roadrunner_quic_flow`). A client that has used all its credit, with no
+%% grant on the way, leaves at least three quarters of the window held, so
+%% a waiting worker always gives it more; with less held the client has
+%% credit left, or a grant on the way, and what it sends gives the credit
+%% back as it arrives (`body_in/3`). A stream blocked on QPACK inserts is
+%% the exception: what arrives while it waits for them is held apart, its
+%% credit coming back once they come (`resume/2`). If the window, or the
+%% share of it `roadrunner_quic_flow` refills at, ever changes, keep this
+%% at most what a client out of credit leaves held.
 -define(WAITING_RELEASE, 65536).
 
 %% A critical stream role can be claimed at most once per connection.
@@ -174,7 +180,7 @@
 
 %% Per peer-uni-stream state: `pending` while the leading stream-type
 %% varint is still arriving, `control` once it is known to be the peer
-%% control stream (buffering frames + holding its SETTINGS once seen,
+%% control stream (with the frame it is in + its SETTINGS once seen,
 %% `false` before), `qpack_encoder` for the peer's encoder stream (holding
 %% the bytes of an instruction not fully received yet; `uni_event/4` hands the
 %% stream's bytes back this way and `encoder_stream_in/3` applies them),
@@ -184,7 +190,7 @@
 %% read and discard.
 -type uni_state() ::
     {pending, binary()}
-    | {control, binary(), #h3_control{}}
+    | {control, roadrunner_quic_h3_frame:partial(), #h3_control{}}
     | {qpack_encoder, binary()}
     | {qpack_decoder, qpack_continuation()}
     | drain.
@@ -195,8 +201,11 @@
 %% (built by `new_request_stream/1`). A manual-mode one stays while its
 %% worker reads the body.
 -record(h3_stream, {
-    %% Bytes of a frame not complete yet, or, while the stream is blocked,
-    %% everything from the field section it waits on.
+    %% The frame the stream is in (`roadrunner_quic_h3_frame:read/3`),
+    %% `<<>>` between two.
+    partial = <<>> :: roadrunner_quic_h3_frame:partial(),
+    %% While the stream is blocked, everything from the field section it
+    %% waits on.
     buf = <<>> :: binary(),
     header_block = undefined :: undefined | binary(),
     %% The decoded field section, once decoded: as the HEADERS frame
@@ -215,10 +224,8 @@
     %% route that sets no cap.
     body_cap :: roadrunner_router:body_limit(),
     %% RFC 9114 §4.1 request frame sequence: HEADERS, then DATA, then
-    %% optional trailing HEADERS, then nothing; `discarding` once answered
-    %% early, its residual body dropped.
-    frame_state = expecting_headers ::
-        expecting_headers | expecting_data | expecting_done | discarding,
+    %% optional trailing HEADERS, then nothing.
+    frame_state = expecting_headers :: expecting_headers | expecting_data | expecting_done,
     %% Set while the stream waits on QPACK inserts (`block_stream/5`): the
     %% Required Insert Count, whether its FIN came, and the bytes held
     %% since it blocked.
@@ -245,6 +252,11 @@
     %% is left for dispatch is its body, held to `declared`.
     request = undefined :: undefined | roadrunner_req:request()
 }).
+
+%% The request streams still being received, by id. One answered before its
+%% client finished it is `discarding`: what still comes of it is dropped, and
+%% nothing of what came is kept.
+-type streams() :: #{non_neg_integer() => #h3_stream{} | discarding}.
 
 %% What the connection decides once, when its loop starts, and never
 %% changes: the QUIC connection, the listener options it reads per
@@ -303,8 +315,7 @@
     %% Pre-generated `request_id`s (hex), sliced 16 characters at a
     %% time and refilled by `roadrunner_conn:generate_request_id/1`.
     req_id_buffer = <<>> :: binary(),
-    %% StreamId => in-progress request stream.
-    streams = #{} :: #{non_neg_integer() => #h3_stream{}},
+    streams = #{} :: streams(),
     %% Of those, the ones not dispatched yet with more to come: since when
     %% (`erlang:monotonic_time(millisecond)`) the client has had to finish
     %% the part it is sending, its field section and then its body, and
@@ -852,7 +863,7 @@ handle_request_stream(State0, StreamId, Data, Fin) ->
             _ -> new_request_stream(State#h3.cfg#h3_cfg.max_content_length)
         end,
     case Stream0 of
-        #h3_stream{frame_state = discarding} ->
+        discarding ->
             %% The stream was already answered (413). Residual in-flight
             %% body must be ignored — it is continued body on an answered
             %% request, NOT a new header-less request, so it must not trip
@@ -870,15 +881,13 @@ handle_request_stream(State0, StreamId, Data, Fin) ->
             State#h3{streams = Streams#{StreamId := Stream0#h3_stream{fin = Fin}}};
         #h3_stream{blocked = {_, _, _}} ->
             blocked_in(State, StreamId, Stream0, Data, Fin);
-        #h3_stream{buf = Buf0} ->
-            request_frames(
-                State, StreamId, Stream0, <<Buf0/binary, Data/binary>>, byte_size(Data), Fin
-            )
+        #h3_stream{} ->
+            request_frames(State, StreamId, Stream0, Data, byte_size(Data), Fin)
     end.
 
-%% Read a request stream's frames from `Bytes`: what it had buffered, then
-%% the `Received` bytes just in. A stream the encoder stream unblocks comes
-%% back here with everything it held (`resume/2`).
+%% Read a request stream's frames on from `Bytes`, `Received` of them not
+%% counted before. A stream the encoder stream unblocks comes back here with
+%% everything it held (`resume/2`).
 -spec request_frames(
     #h3{}, non_neg_integer(), #h3_stream{}, binary(), non_neg_integer(), boolean()
 ) ->
@@ -912,12 +921,12 @@ request_frames(
         too_large when Stream0#h3_stream.manual ->
             body_over_cap(State, StreamId, Stream0, Fin);
         too_large ->
-            refuse_request(State, StreamId, Stream0, Fin, 413, ~"Payload Too Large");
+            refuse_request(State, StreamId, Fin, 413, ~"Payload Too Large");
         headers_too_large when Stream0#h3_stream.manual ->
             %% Trailers over the cap, the handler at work on its answer.
             malformed_trailers(State, StreamId, Stream0, Fin);
         headers_too_large ->
-            refuse_request(State, StreamId, Stream0, Fin, 431, ~"Request Header Fields Too Large");
+            refuse_request(State, StreamId, Fin, 431, ~"Request Header Fields Too Large");
         {conn_error, _, _} = ConnError ->
             ConnError
     end.
@@ -943,9 +952,9 @@ malformed_trailers(#h3{streams = Streams} = State, StreamId, Stream, Fin) ->
     handle_result().
 blocked_after(#h3{streams = Streams} = State, StreamId, Ric, Fin) ->
     case Streams of
-        #{StreamId := #h3_stream{frame_state = discarding}} when Fin ->
+        #{StreamId := discarding} when Fin ->
             State#h3{streams = maps:remove(StreamId, Streams)};
-        #{StreamId := #h3_stream{frame_state = discarding}} ->
+        #{StreamId := discarding} ->
             State;
         #{StreamId := Stream} ->
             block_stream(State, StreamId, Stream, Ric, Fin);
@@ -1023,7 +1032,7 @@ blocked_bytes(
             case Stream#h3_stream.manual of
                 %% Trailers of a request no route answers, its worker at work.
                 true -> body_over_cap(State1, StreamId, Stream, Fin);
-                false -> refuse_request(State1, StreamId, Stream, Fin, 413, ~"Payload Too Large")
+                false -> refuse_request(State1, StreamId, Fin, 413, ~"Payload Too Large")
             end
     end.
 
@@ -1035,13 +1044,13 @@ not_blocked(State, _StreamId) ->
     State.
 
 %% A stream that is no longer blocked leaves the blocked set and loses its
-%% `blocked` marker.
+%% `blocked` marker, and what it held with it.
 -spec forget_blocked(#h3{}, non_neg_integer()) -> #h3{}.
 forget_blocked(#h3{blocked = Blocked, streams = Streams} = State, StreamId) ->
     #{StreamId := Stream} = Streams,
     State#h3{
         blocked = maps:remove(StreamId, Blocked),
-        streams = Streams#{StreamId := Stream#h3_stream{blocked = undefined}}
+        streams = Streams#{StreamId := Stream#h3_stream{blocked = undefined, buf = <<>>}}
     }.
 
 %% Inserts just arrived: every blocked stream whose Required Insert Count
@@ -1068,11 +1077,17 @@ resume(#h3{streams = Streams} = State, [StreamId | Rest]) ->
 
 %% A request stream's frames from this chunk are applied: a body read by a
 %% manual-mode worker takes them, the stream's FIN dispatches the request,
-%% and otherwise the request waits for the rest of its body.
+%% and otherwise the request waits for the rest of its body. A FIN inside a
+%% frame is a connection error (RFC 9114 §7.1): what came of a cut DATA
+%% frame must never pass for a whole body.
 -spec frames_in(
     #h3{}, non_neg_integer(), #h3_stream{}, #h3_stream{}, non_neg_integer(), boolean()
 ) ->
     handle_result().
+frames_in(_State, _StreamId, _Stream0, #h3_stream{partial = Partial}, _Received, true) when
+    Partial =/= <<>>
+->
+    {conn_error, ?H3_FRAME_ERROR, ~"stream ended inside a frame"};
 frames_in(#h3{streams = Streams} = State, StreamId, Stream0, Stream1, Received, Fin) ->
     %% The stream with this chunk counted, which `await_body/4` stores
     %% again once it decodes the headers.
@@ -1151,8 +1166,7 @@ refuse_late(StreamId, #h3{streams = Streams} = State) ->
             #{StreamId := #h3_stream{blocked = {_Ric, BlockedFin, _Held}}} -> BlockedFin;
             #{StreamId := #h3_stream{}} -> false
         end,
-    #h3{streams = #{StreamId := Stream}} = State1 = not_blocked(State, StreamId),
-    refuse_request(State1, StreamId, Stream, Fin, 408, ~"Request Timeout").
+    refuse_request(not_blocked(State, StreamId), StreamId, Fin, 408, ~"Request Timeout").
 
 %% Take the in-flight slot of a request whose body the loop is about to
 %% buffer, as its headers come in, so `max_concurrent_requests` bounds the
@@ -1189,7 +1203,7 @@ slot_before_body(
                 {shed, RetryAfter} ->
                     ok = count_request(State),
                     ok = throttle_stream(State),
-                    refuse_arriving(State, StreamId, Stream, 503, RetryAfter)
+                    refuse_arriving(State, StreamId, 503, RetryAfter)
             end;
         _Unanswered ->
             ok = count_request(State),
@@ -1232,7 +1246,7 @@ count_request(#h3{cfg = #h3_cfg{proto_opts = #proto_opts{requests_counter = Coun
 await_body(
     State,
     StreamId,
-    #h3_stream{header_block = undefined} = Stream0,
+    #h3_stream{header_block = undefined},
     #h3_stream{header_block = Block, headers = undefined} = Stream1
 ) when
     is_binary(Block)
@@ -1244,16 +1258,16 @@ await_body(
                 headers = Headers, headers_at = erlang:monotonic_time(millisecond)
             },
             State2 = State1#h3{streams = Streams#{StreamId := Decoded}},
-            answer_expectation(State2, StreamId, Stream0, Headers);
+            answer_expectation(State2, StreamId, Headers);
         {conn_error, _, _} = ConnError ->
             ConnError
     end;
 await_body(
-    State, StreamId, #h3_stream{header_block = undefined} = Stream0, #h3_stream{headers = Headers}
+    State, StreamId, #h3_stream{header_block = undefined}, #h3_stream{headers = Headers}
 ) when
     is_list(Headers)
 ->
-    answer_expectation(State, StreamId, Stream0, Headers);
+    answer_expectation(State, StreamId, Headers);
 await_body(State, _StreamId, _Stream0, _Stream1) ->
     State.
 
@@ -1261,14 +1275,11 @@ await_body(State, _StreamId, _Stream0, _Stream1) ->
 %% dispatched now, its worker reading the body, and a 100 Continue it asks
 %% for goes out on the first read. In auto mode the loop buffers the body,
 %% once it has settled everything it can from the headers.
--spec answer_expectation(#h3{}, non_neg_integer(), #h3_stream{}, roadrunner_http:headers()) ->
-    handle_result().
-answer_expectation(
-    #h3{cfg = #h3_cfg{body_buffering = auto}} = State, StreamId, Stream0, Headers
-) ->
-    request_arriving(State, StreamId, Stream0, Headers);
-answer_expectation(State, StreamId, Stream0, Headers) ->
-    case expected(State, StreamId, Stream0, Headers) of
+-spec answer_expectation(#h3{}, non_neg_integer(), roadrunner_http:headers()) -> handle_result().
+answer_expectation(#h3{cfg = #h3_cfg{body_buffering = auto}} = State, StreamId, Headers) ->
+    request_arriving(State, StreamId, Headers);
+answer_expectation(State, StreamId, Headers) ->
+    case expected(State, StreamId, Headers) of
         {refused, State1} -> State1;
         Answer -> dispatch_reading(State, StreamId, Headers, Answer =:= continue)
     end.
@@ -1276,17 +1287,16 @@ answer_expectation(State, StreamId, Stream0, Headers) ->
 %% RFC 9110 §10.1.1: whether the request asks for a 100 Continue, or was
 %% refused for what it declares: a 413 when its `content-length` is already
 %% over its route's body cap, the status the body would earn anyway.
--spec expected(#h3{}, non_neg_integer(), #h3_stream{}, roadrunner_http:headers()) ->
+-spec expected(#h3{}, non_neg_integer(), roadrunner_http:headers()) ->
     none | continue | {refused, #h3{}}.
 expected(
     #h3{cfg = #h3_cfg{proto_opts = ProtoOpts, max_content_length = MaxLen}} = State,
     StreamId,
-    Stream0,
     Headers
 ) ->
     case roadrunner_conn:expect_answer(ProtoOpts, Headers, MaxLen) of
         too_large ->
-            {refused, refuse_request(State, StreamId, Stream0, false, 413, ~"Payload Too Large")};
+            {refused, refuse_request(State, StreamId, false, 413, ~"Payload Too Large")};
         malformed ->
             {refused, reset_and_drop(State, StreamId, ?H3_MESSAGE_ERROR)};
         Answer ->
@@ -1301,20 +1311,16 @@ expected(
 %% the ceiling with uploads it never finishes. Whatever ends it later (a 408,
 %% a reset), it stays charged. The built request waits on the stream for its
 %% body (`dispatch_request/2`).
--spec request_arriving(#h3{}, non_neg_integer(), #h3_stream{}, roadrunner_http:headers()) ->
-    handle_result().
+-spec request_arriving(#h3{}, non_neg_integer(), roadrunner_http:headers()) -> handle_result().
 request_arriving(
     #h3{cfg = #h3_cfg{max_field_section_size = MaxSize}, streams = Streams} = State,
     StreamId,
-    Stream0,
     Headers
 ) ->
     Declared = roadrunner_http:request_content_length(Headers),
     case roadrunner_http:header_list_size(Headers) > MaxSize of
         true ->
-            refuse_request(
-                State, StreamId, Stream0, false, 431, ~"Request Header Fields Too Large"
-            );
+            refuse_request(State, StreamId, false, 431, ~"Request Header Fields Too Large");
         false when Declared =:= error ->
             reset_and_drop(State, StreamId, ?H3_MESSAGE_ERROR);
         false ->
@@ -1329,7 +1335,7 @@ request_arriving(
                     Reason =:= not_implemented; Reason =:= unsupported_expectation
                 ->
                     Status = roadrunner_conn:parse_error_status(Reason),
-                    refuse_request(State1, StreamId, Stream0, false, Status, [], ~"");
+                    refuse_request(State1, StreamId, false, Status, [], ~"");
                 {{error, _}, State1} ->
                     reset_and_drop(State1, StreamId, ?H3_MESSAGE_ERROR)
             end
@@ -1348,23 +1354,23 @@ charge_arriving(
     #{StreamId := Stream} = Streams,
     case roadrunner_conn:rate_limit(RateLimit, Req, ListenerName) of
         allow ->
-            case expected(State, StreamId, Stream, Headers) of
+            case expected(State, StreamId, Headers) of
                 {refused, State1} -> State1;
                 Answer -> slot_before_body(State, StreamId, Stream, Answer =:= continue)
             end;
         {deny, RetryAfter} ->
             ok = count_request(State),
-            refuse_arriving(State, StreamId, Stream, 429, RetryAfter);
+            refuse_arriving(State, StreamId, 429, RetryAfter);
         listener_gone ->
             ok = count_request(State),
             refuse_gone(State, StreamId)
     end.
 
 %% A request refused with its body still to come, to be tried again later.
--spec refuse_arriving(#h3{}, non_neg_integer(), #h3_stream{}, 429 | 503, pos_integer()) -> #h3{}.
-refuse_arriving(State, StreamId, Stream, Status, RetryAfter) ->
+-spec refuse_arriving(#h3{}, non_neg_integer(), 429 | 503, pos_integer()) -> #h3{}.
+refuse_arriving(State, StreamId, Status, RetryAfter) ->
     Headers = [{~"retry-after", integer_to_binary(RetryAfter)}],
-    refuse_request(State, StreamId, Stream, false, Status, Headers, ~"").
+    refuse_request(State, StreamId, false, Status, Headers, ~"").
 
 %% The interim `100 (Continue)`: a HEADERS frame with `:status` alone and
 %% no FIN, the final response following on the same stream, behind it when the
@@ -1380,28 +1386,27 @@ send_continue(State, StreamId) ->
 %% Answer a request refused before dispatch: 413 for a body over its cap,
 %% 431 for an oversized field section, 408 for one that took too long, 503
 %% for one shed before its body, with a QPACK Stream Cancellation (RFC 9204
-%% §4.4.2). A client still sending (no FIN yet)
-%% is asked to stop, and the stream is marked `discarding` so residual body
-%% is dropped rather than mistaken for a new request; its FIN or reset frees
-%% the marker. When the FIN came with this chunk, nothing more arrives on
-%% the stream, so it is dropped now: a marker would never be freed.
+%% §4.4.2). A client still sending (no FIN yet) is asked to stop, and the
+%% stream becomes `discarding`, with nothing kept of what came, so residual
+%% body is dropped rather than mistaken for a new request; its FIN or reset
+%% frees the marker. When the FIN came with this chunk, nothing more arrives
+%% on the stream, so it is dropped now: a marker would never be freed.
 -spec refuse_request(
-    #h3{}, non_neg_integer(), #h3_stream{}, boolean(), roadrunner_http:status(), binary()
+    #h3{}, non_neg_integer(), boolean(), roadrunner_http:status(), binary()
 ) -> #h3{}.
-refuse_request(State, StreamId, Stream0, Fin, Status, Body) ->
+refuse_request(State, StreamId, Fin, Status, Body) ->
     Headers = [{~"content-type", ~"text/plain"}],
-    refuse_request(State, StreamId, Stream0, Fin, Status, Headers, Body).
+    refuse_request(State, StreamId, Fin, Status, Headers, Body).
 
 -spec refuse_request(
     #h3{},
     non_neg_integer(),
-    #h3_stream{},
     boolean(),
     roadrunner_http:status(),
     roadrunner_http:headers(),
     binary()
 ) -> #h3{}.
-refuse_request(State0, StreamId, Stream0, Fin, Status, Headers, Body) ->
+refuse_request(State0, StreamId, Fin, Status, Headers, Body) ->
     #h3{cfg = #h3_cfg{conn = Conn}, streams = Streams} = State = settled(State0, StreamId),
     ok = roadrunner_http3_stream_worker:send_buffered(Conn, StreamId, Status, Headers, Body),
     %% Its field section may never be decoded (a 431's, a 413's on a
@@ -1412,30 +1417,19 @@ refuse_request(State0, StreamId, Stream0, Fin, Status, Headers, Body) ->
             drop_stream(State, StreamId);
         false ->
             ok = stop_sending(Conn, StreamId, ?H3_NO_ERROR),
-            State#h3{
-                streams = Streams#{
-                    StreamId => Stream0#h3_stream{
-                        frame_state = discarding,
-                        buf = <<>>,
-                        body = [],
-                        body_len = 0,
-                        request = undefined
-                    }
-                }
-            }
+            State#h3{streams = Streams#{StreamId => discarding}}
     end.
 
 %% Dispatch a manual-mode request whose body is still to come: its worker
 %% starts now and reads the body as it asks (`handle_body_demand/3`), the
 %% stream's QUIC credit given back with each delivery (`deliver/3`) and,
-%% once `?WAITING_RELEASE` bytes or more are held, as the worker waits on
-%% bytes it cannot read (`reader_waits/3`: a frame still arriving, or
-%% frames that carry no body). A stream so holds at most one window past
-%% what its worker has read, plus one frame (up to 1 MiB of payload) whose
-%% credit came back before it was whole, and a window more while its
-%% trailers wait on QPACK inserts. A 100 Continue the client holds its
-%% body back for (`ContinueOwed`) goes out on the first ask. A malformed
-%% `content-length` is a malformed request.
+%% once it is `?WAITING_RELEASE` bytes or more, as the worker waits on
+%% bytes it cannot read (`reader_waits/3`: frames that carry no body). A
+%% stream so holds at most one window past what its worker has read, plus
+%% the trailers it is still receiving, and a window more while they wait on
+%% QPACK inserts. A 100 Continue the client holds its body back for
+%% (`ContinueOwed`) goes out on the first ask. A malformed `content-length`
+%% is a malformed request.
 -spec dispatch_reading(#h3{}, non_neg_integer(), roadrunner_http:headers(), boolean()) ->
     handle_result().
 dispatch_reading(State, StreamId, Headers, ContinueOwed) ->
@@ -1534,7 +1528,7 @@ body_over_cap(#h3{streams = Streams} = State, StreamId, #h3_stream{reader = Read
     ok = stream_cancellation(State, StreamId),
     ok = roadrunner_conn:send_body_error(Reader, StreamId, content_length_too_large),
     Refused = Stream0#h3_stream{
-        buf = <<>>,
+        partial = <<>>,
         body = [],
         reader = undefined,
         body_error = content_length_too_large,
@@ -1551,9 +1545,6 @@ body_over_cap(#h3{streams = Streams} = State, StreamId, #h3_stream{reader = Read
 -spec handle_body_demand(#h3{}, pid(), non_neg_integer()) -> #h3{}.
 handle_body_demand(#h3{streams = Streams} = State, Worker, StreamId) ->
     case Streams of
-        #{StreamId := #h3_stream{frame_state = discarding}} ->
-            ok = roadrunner_conn:send_body_error(Worker, StreamId, closed),
-            State;
         #{StreamId := #h3_stream{manual = true, body_error = undefined} = Stream} ->
             State1 =
                 case Stream of
@@ -1576,10 +1567,10 @@ handle_body_demand(#h3{streams = Streams} = State, Worker, StreamId) ->
 
 %% A worker asks with nothing to read yet and waits for the next DATA
 %% (`body_in/3`). With `?WAITING_RELEASE` bytes or more held unread, their
-%% QUIC credit goes back now: they are a frame still arriving, which can be
-%% larger than the stream's window, or frames that carry no body, and with
-%% their credit held a client that has used all of it could never send the
-%% DATA the worker waits for.
+%% QUIC credit goes back now: they are frames that carry no body, one of
+%% which can be larger than the stream's window, and with their credit held
+%% a client that has used all of it could never send the DATA the worker
+%% waits for.
 -spec reader_waits(#h3{}, non_neg_integer(), #h3_stream{}) -> #h3{}.
 reader_waits(
     #h3{cfg = #h3_cfg{conn = Conn}, streams = Streams} = State,
@@ -1613,11 +1604,7 @@ withdraw_body_demand(#h3{streams = Streams} = State, Worker, StreamId) ->
 handle_continue(#h3{streams = Streams} = State, Worker, StreamId) ->
     State1 =
         case Streams of
-            #{
-                StreamId := #h3_stream{
-                    continue_owed = true, frame_state = Frames, body_error = undefined
-                } = Stream
-            } when Frames =/= discarding ->
+            #{StreamId := #h3_stream{continue_owed = true, body_error = undefined} = Stream} ->
                 Sent = send_continue(State, StreamId),
                 Sent#h3{streams = Streams#{StreamId := Stream#h3_stream{continue_owed = false}}};
             _ ->
@@ -1645,7 +1632,7 @@ skip_continue(#h3{streams = Streams} = State, StreamId) ->
 -spec reading_reset(#h3{}, non_neg_integer()) -> #h3{}.
 reading_reset(#h3{streams = Streams} = State, StreamId) ->
     case Streams of
-        #{StreamId := #h3_stream{frame_state = discarding}} ->
+        #{StreamId := discarding} ->
             State#h3{streams = maps:remove(StreamId, Streams)};
         #{StreamId := #h3_stream{manual = true, reader = Reader} = Stream} ->
             ok = roadrunner_conn:send_body_error(Reader, StreamId, closed),
@@ -1935,12 +1922,12 @@ cancel_stream(#h3{worker_pids = WorkerPids, cancelled = Cancelled} = State, Stre
 %% blocked on QPACK inserts holds its end in its `blocked` marker, which
 %% `drop_stream/2` reads; any other is still receiving its request, unless
 %% it ended (a manual-mode stream's `fin`): the rest is then discarded.
--spec stop_unanswered(#h3{}, non_neg_integer(), #h3_stream{}) -> #h3{}.
-stop_unanswered(State, _StreamId, #h3_stream{frame_state = discarding}) ->
+-spec stop_unanswered(#h3{}, non_neg_integer(), #h3_stream{} | discarding) -> #h3{}.
+stop_unanswered(State, _StreamId, discarding) ->
     %% Answered already, its body being discarded: the peer was asked to
     %% stop then.
     State;
-stop_unanswered(#h3{blocked = Blocked} = State, StreamId, #h3_stream{fin = Fin} = Stream) ->
+stop_unanswered(#h3{blocked = Blocked} = State, StreamId, #h3_stream{fin = Fin}) ->
     case {is_map_key(StreamId, Blocked), Fin} of
         {true, _} ->
             drop_stream(State, StreamId);
@@ -1948,7 +1935,7 @@ stop_unanswered(#h3{blocked = Blocked} = State, StreamId, #h3_stream{fin = Fin} 
             ok = stream_cancellation(State, StreamId),
             drop_stream(State, StreamId);
         {false, false} ->
-            discard_stream(State, StreamId, Stream)
+            discard_stream(State, StreamId)
     end.
 
 %% Release a request stream to the QUIC connection: this loop writes to it no
@@ -2022,13 +2009,10 @@ release_cancelled(#h3{cancelled = Cancelled} = State, StreamId) when
 release_cancelled(State, _StreamId) ->
     State.
 
-%% RFC 9114 §7.2.8: HTTP/2-reserved frame types → H3_FRAME_UNEXPECTED; a
-%% frame past the size we buffer is our own limit, not a malformed frame
-%% (§10.5) → H3_EXCESSIVE_LOAD; other malformed frames (§7.1) →
-%% H3_FRAME_ERROR.
+%% RFC 9114 §7.2.8: HTTP/2-reserved frame types → H3_FRAME_UNEXPECTED;
+%% malformed frames (§7.1) → H3_FRAME_ERROR.
 -spec frame_error_code(term()) -> non_neg_integer().
 frame_error_code({h2_reserved_frame, _}) -> ?H3_FRAME_UNEXPECTED;
-frame_error_code({frame_error, oversized, _}) -> ?H3_EXCESSIVE_LOAD;
 frame_error_code(_) -> ?H3_FRAME_ERROR.
 
 %% A frame that failed to decode on a request stream. A control-stream frame
@@ -2076,12 +2060,12 @@ request_stream_fields(Stream) ->
     | {malformed_trailers, non_neg_integer()}
     | {conn_error, non_neg_integer(), binary()}.
 
-%% Decode as many complete HTTP/3 frames as the buffer holds, applying
-%% the request frame-sequence rules and folding payloads into the
-%% accumulated request. The undecoded remainder is stashed in `buf` for
-%% the next `stream_data` message. `{ok, Stream, {section_ack, Ric}}` means
-%% trailers that use the QPACK dynamic table were decoded and are owed a
-%% Section Acknowledgment. `{blocked, Ric, Stream}` means a field section
+%% Read a request stream's HTTP/3 frames on from `Bytes`, applying the
+%% request frame-sequence rules and folding payloads into the accumulated
+%% request, DATA as it comes. The frame `Bytes` ends in stays in `partial`
+%% for the next `stream_data` message. `{ok, Stream, {section_ack, Ric}}`
+%% means trailers that use the QPACK dynamic table were decoded and are owed
+%% a Section Acknowledgment. `{blocked, Ric, Stream}` means a field section
 %% needs inserts the table has not received (RFC 9204 §2.2.1): its HEADERS
 %% frame and everything after it are left in `buf`, unread, for when they
 %% have. `Qpack` is the connection's dynamic table, which a field section
@@ -2089,46 +2073,57 @@ request_stream_fields(Stream) ->
 %% 4-arity forms use an empty one.
 -spec decode_request_frames(binary(), #h3_stream{}, roadrunner_conn:proto_opts()) ->
     decode_result().
-decode_request_frames(Buf, Stream, ProtoOpts) ->
-    decode_request_frames(Buf, Stream, ProtoOpts, ?MAX_HEADER_BLOCK).
+decode_request_frames(Bytes, Stream, ProtoOpts) ->
+    decode_request_frames(Bytes, Stream, ProtoOpts, ?MAX_HEADER_BLOCK).
 
 -spec decode_request_frames(binary(), #h3_stream{}, roadrunner_conn:proto_opts(), pos_integer()) ->
     decode_result().
-decode_request_frames(Buf, Stream, ProtoOpts, MaxHdrBlock) ->
-    decode_request_frames(Buf, Stream, ProtoOpts, MaxHdrBlock, roadrunner_qpack_table:new(0)).
+decode_request_frames(Bytes, Stream, ProtoOpts, MaxHdrBlock) ->
+    decode_request_frames(Bytes, Stream, ProtoOpts, MaxHdrBlock, roadrunner_qpack_table:new(0)).
 
 -spec decode_request_frames(
     binary(), #h3_stream{}, roadrunner_conn:proto_opts(), pos_integer(), roadrunner_qpack_table:t()
 ) -> decode_result().
-decode_request_frames(Buf, Stream, ProtoOpts, MaxHdrBlock, Qpack) ->
-    case roadrunner_quic_h3_frame:decode(Buf) of
-        {ok, Frame, Rest} ->
-            case apply_frame(Frame, Stream, ProtoOpts, MaxHdrBlock, Qpack) of
+decode_request_frames(
+    Bytes, #h3_stream{partial = Partial} = Stream, ProtoOpts, MaxHdrBlock, Qpack
+) ->
+    read_request_frames(Bytes, Partial, Stream, ProtoOpts, MaxHdrBlock, Qpack).
+
+-spec read_request_frames(
+    binary(),
+    roadrunner_quic_h3_frame:partial(),
+    #h3_stream{},
+    roadrunner_conn:proto_opts(),
+    pos_integer(),
+    roadrunner_qpack_table:t()
+) -> decode_result().
+read_request_frames(Bytes, Partial, Stream, ProtoOpts, MaxHdrBlock, Qpack) ->
+    case roadrunner_quic_h3_frame:read(Bytes, Partial, MaxHdrBlock) of
+        {ok, Frame, Rest, Partial1} ->
+            case apply_frame(Frame, Stream, ProtoOpts, Qpack) of
                 {ok, Stream1} ->
-                    decode_request_frames(Rest, Stream1, ProtoOpts, MaxHdrBlock, Qpack);
+                    read_request_frames(Rest, Partial1, Stream1, ProtoOpts, MaxHdrBlock, Qpack);
                 {ok, Stream1, SectionAck} ->
                     with_section_ack(
-                        decode_request_frames(Rest, Stream1, ProtoOpts, MaxHdrBlock, Qpack),
+                        read_request_frames(
+                            Rest, Partial1, Stream1, ProtoOpts, MaxHdrBlock, Qpack
+                        ),
                         SectionAck
                     );
                 {blocked, Ric} ->
-                    {blocked, Ric, Stream#h3_stream{buf = Buf}};
+                    {headers, Block} = Frame,
+                    Unread = [roadrunner_quic_h3_frame:encode_headers(Block), Rest],
+                    {blocked, Ric, Stream#h3_stream{
+                        partial = Partial1, buf = iolist_to_binary(Unread)
+                    }};
                 Other ->
                     Other
             end;
-        {more, _} ->
-            %% A still-incomplete HEADERS frame already over the cap is an
-            %% oversized field section: reject now instead of buffering more.
-            %% Once in `expecting_data` the body cap governs the buffer.
-            case Stream of
-                #h3_stream{frame_state = expecting_headers} when byte_size(Buf) > MaxHdrBlock ->
-                    headers_too_large;
-                _ ->
-                    {ok, Stream#h3_stream{buf = Buf}}
-            end;
+        {more, Partial1} ->
+            {ok, Stream#h3_stream{partial = Partial1}};
         {error, Reason} ->
             %% A frame-level decode failure is a connection error per
-            %% RFC 9114 §7.1 (malformed/oversized frame) and §7.2.8
+            %% RFC 9114 §7.1 (malformed frame) and §7.2.8
             %% (HTTP/2-reserved frame type).
             {conn_error, request_frame_error_code(Reason), ~"frame error"}
     end.
@@ -2139,9 +2134,9 @@ decode_request_frames(Buf, Stream, ProtoOpts, MaxHdrBlock, Qpack) ->
 with_section_ack({ok, Stream}, SectionAck) -> {ok, Stream, SectionAck};
 with_section_ack(Other, _SectionAck) -> Other.
 
-%% Apply one decoded frame against the request frame-sequence state
-%% machine (RFC 9114 §4.1). An out-of-sequence or control-stream-only
-%% frame on a request stream is a connection error of type
+%% Apply one frame, or a piece of a DATA one, against the request
+%% frame-sequence state machine (RFC 9114 §4.1). An out-of-sequence or
+%% control-stream-only frame on a request stream is a connection error of type
 %% H3_FRAME_UNEXPECTED (§4.1, §7.2.4); unknown/reserved frames are
 %% ignored (§9). Trailers (a HEADERS after the body) are accepted but
 %% not surfaced by the buffered path. They are decoded all the same, within
@@ -2155,7 +2150,6 @@ with_section_ack(Other, _SectionAck) -> Other.
     roadrunner_quic_h3_frame:frame(),
     #h3_stream{},
     roadrunner_conn:proto_opts(),
-    pos_integer(),
     roadrunner_qpack_table:t()
 ) ->
     {ok, #h3_stream{}}
@@ -2165,18 +2159,15 @@ with_section_ack(Other, _SectionAck) -> Other.
     | headers_too_large
     | {malformed_trailers, non_neg_integer()}
     | {conn_error, non_neg_integer(), binary()}.
-apply_frame(
-    {headers, Block}, #h3_stream{frame_state = FrameState}, _ProtoOpts, MaxHdrBlock, _Qpack
-) when
-    byte_size(Block) > MaxHdrBlock,
-    (FrameState =:= expecting_headers orelse FrameState =:= expecting_data)
+apply_frame({too_large, headers}, #h3_stream{frame_state = FrameState}, _ProtoOpts, _Qpack) when
+    FrameState =:= expecting_headers; FrameState =:= expecting_data
 ->
+    %% Over `max_header_block`: refused from its length, with none of it held.
     headers_too_large;
 apply_frame(
     {headers, <<Eric, _/binary>> = Block},
     #h3_stream{frame_state = expecting_headers} = Stream,
     _ProtoOpts,
-    _MaxHdr,
     Qpack
 ) when Eric =/= 0 ->
     case roadrunner_qpack:blocked(Block, Qpack) of
@@ -2184,19 +2175,11 @@ apply_frame(
         {blocked, _Ric} = Blocked -> Blocked
     end;
 apply_frame(
-    {headers, Block},
-    #h3_stream{frame_state = expecting_headers} = Stream,
-    _ProtoOpts,
-    _MaxHdr,
-    _Qpack
+    {headers, Block}, #h3_stream{frame_state = expecting_headers} = Stream, _ProtoOpts, _Qpack
 ) ->
     {ok, Stream#h3_stream{header_block = Block, frame_state = expecting_data}};
 apply_frame(
-    {headers, Block},
-    #h3_stream{frame_state = expecting_data} = Stream,
-    _ProtoOpts,
-    _MaxHdr,
-    Qpack
+    {headers, Block}, #h3_stream{frame_state = expecting_data} = Stream, _ProtoOpts, Qpack
 ) ->
     case roadrunner_qpack:decode(Block, Qpack) of
         {ok, Trailers, Ric} ->
@@ -2211,15 +2194,13 @@ apply_frame(
         {error, _} ->
             qpack_decompression_failed()
     end;
-apply_frame(
-    {data, <<>>}, #h3_stream{frame_state = expecting_data} = Stream, _ProtoOpts, _MaxHdr, _Qpack
-) ->
-    %% A DATA frame with nothing in it adds nothing to the body: kept, a
-    %% stream of them would grow the body's iolist by a cons per two bytes
-    %% received, with nothing counted against its cap.
+apply_frame({data, <<>>}, #h3_stream{frame_state = expecting_data} = Stream, _ProtoOpts, _Qpack) ->
+    %% A DATA frame with nothing in it, or nothing yet, adds nothing to the
+    %% body: kept, a stream of them would grow the body's iolist by a cons
+    %% per two bytes received, with nothing counted against its cap.
     {ok, Stream};
 apply_frame(
-    {data, Payload}, #h3_stream{frame_state = expecting_data} = Stream, ProtoOpts, _MaxHdr, Qpack
+    {data, Payload}, #h3_stream{frame_state = expecting_data} = Stream, ProtoOpts, Qpack
 ) ->
     #h3_stream{body = Body, body_len = Len, body_cap = Cap} = Stream,
     NewLen = Len + byte_size(Payload),
@@ -2230,9 +2211,9 @@ apply_frame(
             Body1 = roadrunner_http:append_body(Body, Payload),
             {ok, Stream#h3_stream{body = Body1, body_len = NewLen}}
     end;
-apply_frame({unknown, _Type, _Payload}, Stream, _ProtoOpts, _MaxHdrBlock, _Qpack) ->
+apply_frame({unknown, _Type}, Stream, _ProtoOpts, _Qpack) ->
     {ok, Stream};
-apply_frame(_Frame, _Stream, _ProtoOpts, _MaxHdrBlock, _Qpack) ->
+apply_frame(_Frame, _Stream, _ProtoOpts, _Qpack) ->
     %% DATA before HEADERS, a frame after trailers, or a control-stream
     %% frame (SETTINGS / GOAWAY / MAX_PUSH_ID / CANCEL_PUSH / PUSH_PROMISE)
     %% on a request stream — RFC 9114 §4.1 / §7.2: H3_FRAME_UNEXPECTED.
@@ -2316,8 +2297,8 @@ route_body_cap(
 -spec uni_event(uni_state(), critical_set(), binary(), boolean()) -> uni_result().
 uni_event({pending, Buf}, Critical, Data, Fin) ->
     uni_classify(<<Buf/binary, Data/binary>>, Critical, Fin);
-uni_event({control, Buf, Control}, Critical, Data, Fin) ->
-    uni_control(<<Buf/binary, Data/binary>>, Control, Critical, Fin);
+uni_event({control, Partial, Control}, Critical, Data, Fin) ->
+    uni_control(Data, Partial, Control, Critical, Fin);
 uni_event({qpack_encoder, Pending}, Critical, Data, Fin) ->
     qpack_stream_open({qpack_encoder, <<Pending/binary, Data/binary>>}, Critical, Fin);
 uni_event({qpack_decoder, Continuation}, Critical, Data, Fin) ->
@@ -2336,7 +2317,7 @@ uni_classify(Buf, Critical, Fin) ->
                 {error, dup} ->
                     {conn_error, ?H3_STREAM_CREATION_ERROR, ~"duplicate control stream"};
                 {ok, Critical1} ->
-                    uni_control(Rest, #h3_control{}, Critical1, Fin)
+                    uni_control(Rest, <<>>, #h3_control{}, Critical1, Fin)
             end;
         {ok, qpack_encoder, Rest} ->
             uni_qpack(Critical, qpack_encoder, Rest, Fin);
@@ -2413,22 +2394,24 @@ qpack_stream_open(_UniState, _Critical, true) ->
 qpack_stream_open(UniState, Critical, false) ->
     {UniState, Critical}.
 
-%% Validate buffered bytes of the peer control stream against the
-%% control-frame sequence rules, then (if not closed) keep the leftover
-%% partial frame and what the frames set (`#h3_control{}`).
--spec uni_control(binary(), #h3_control{}, critical_set(), boolean()) -> uni_result().
-uni_control(Buf, Control, Critical, Fin) ->
-    case validate_control_frames(Buf, Control) of
+%% Validate the bytes of the peer control stream against the control-frame
+%% sequence rules, then (if not closed) keep the frame they end in and what
+%% the frames set (`#h3_control{}`).
+-spec uni_control(
+    binary(), roadrunner_quic_h3_frame:partial(), #h3_control{}, critical_set(), boolean()
+) -> uni_result().
+uni_control(Bytes, Partial, Control, Critical, Fin) ->
+    case validate_control_frames(Bytes, Partial, Control) of
         {conn_error, _, _} = ConnError ->
             ConnError;
-        {ok, Leftover, Control1} ->
+        {ok, Partial1, Control1} ->
             case Fin of
                 true ->
                     %% RFC 9114 §6.2.1: the control stream is critical and
                     %% MUST NOT be closed.
                     {conn_error, ?H3_CLOSED_CRITICAL_STREAM, ~"peer closed the control stream"};
                 false ->
-                    {{control, Leftover, Control1}, Critical}
+                    {{control, Partial1, Control1}, Critical}
             end
     end.
 
@@ -2447,23 +2430,24 @@ claim(Critical, Role) when is_map_key(Role, Critical) ->
 claim(Critical, Role) ->
     {ok, Critical#{Role => true}}.
 
-%% Decode and validate as many complete control-stream frames as the
-%% buffer holds (RFC 9114 §7.2). SETTINGS MUST be the first frame and
-%% MUST appear only once; request frames (DATA / HEADERS / PUSH_PROMISE)
-%% are forbidden; other frames (GOAWAY / MAX_PUSH_ID / CANCEL_PUSH /
-%% reserved) are allowed, the IDs they carry checked (`control_frame/2`).
-%% The undecoded remainder is returned to be buffered for the next chunk.
--spec validate_control_frames(binary(), #h3_control{}) ->
-    {ok, binary(), #h3_control{}} | {conn_error, non_neg_integer(), binary()}.
-validate_control_frames(Buf, Control) ->
-    case roadrunner_quic_h3_frame:decode(Buf) of
-        {ok, Frame, Rest} ->
+%% Read and validate the control-stream frames on from `Bytes` (RFC 9114
+%% §7.2). SETTINGS MUST be the first frame and MUST appear only once;
+%% request frames (DATA / HEADERS / PUSH_PROMISE) are forbidden; other
+%% frames (GOAWAY / MAX_PUSH_ID / CANCEL_PUSH / reserved) are allowed, the
+%% IDs they carry checked (`control_frame/2`).
+%% The frame `Bytes` ends in is returned, to be read on with the next chunk.
+-spec validate_control_frames(binary(), roadrunner_quic_h3_frame:partial(), #h3_control{}) ->
+    {ok, roadrunner_quic_h3_frame:partial(), #h3_control{}}
+    | {conn_error, non_neg_integer(), binary()}.
+validate_control_frames(Bytes, Partial, Control) ->
+    case roadrunner_quic_h3_frame:read(Bytes, Partial, ?MAX_CONTROL_FRAME) of
+        {ok, Frame, Rest, Partial1} ->
             case control_frame(Frame, Control) of
-                {ok, Control1} -> validate_control_frames(Rest, Control1);
+                {ok, Control1} -> validate_control_frames(Rest, Partial1, Control1);
                 {conn_error, _, _} = ConnError -> ConnError
             end;
-        {more, _} ->
-            {ok, Buf, Control};
+        {more, Partial1} ->
+            {ok, Partial1, Control};
         {error, {frame_error, settings, malformed_varint}} ->
             %% RFC 9114 §7.1: a SETTINGS payload that ends inside an
             %% identifier / value pair → H3_FRAME_ERROR.
@@ -2489,6 +2473,15 @@ validate_control_frames(Buf, Control) ->
     {ok, #h3_control{}} | {conn_error, non_neg_integer(), binary()}.
 control_frame({settings, PeerSettings}, #h3_control{settings = false} = Control) ->
     {ok, Control#h3_control{settings = PeerSettings}};
+control_frame({too_large, Name}, #h3_control{settings = Settings}) when
+    Name =:= settings, Settings =:= false;
+    Name =:= goaway;
+    Name =:= max_push_id;
+    Name =:= cancel_push
+->
+    %% For its size, whatever else is wrong with it: h3spec has it so for a
+    %% GOAWAY of a gigabyte ahead of SETTINGS.
+    {conn_error, ?H3_EXCESSIVE_LOAD, ~"control frame too large"};
 control_frame(_Frame, #h3_control{settings = false}) ->
     %% RFC 9114 §6.2.1: SETTINGS MUST be the first frame on the control
     %% stream — anything before it is H3_MISSING_SETTINGS.
@@ -2517,12 +2510,15 @@ control_frame(Frame, Control) ->
     end.
 
 %% RFC 9114 §7.2: DATA / HEADERS / PUSH_PROMISE belong on request (or
-%% push) streams, never the control stream; everything else (GOAWAY,
-%% MAX_PUSH_ID, CANCEL_PUSH, reserved/grease) is fine after SETTINGS.
+%% push) streams, never the control stream, however long; everything else
+%% (GOAWAY, MAX_PUSH_ID, CANCEL_PUSH, reserved/grease) is fine after
+%% SETTINGS. One too large that is left here is one of the first three, or
+%% a second SETTINGS.
 -spec is_control_allowed(roadrunner_quic_h3_frame:frame()) -> boolean().
 is_control_allowed({data, _}) -> false;
 is_control_allowed({headers, _}) -> false;
 is_control_allowed({push_promise, _, _}) -> false;
+is_control_allowed({too_large, _}) -> false;
 is_control_allowed(_Frame) -> true.
 
 %% Whether a RESET_STREAM on a tracked uni stream is on a critical
@@ -2753,8 +2749,7 @@ dispatch_with_slot(#h3{streams = Streams, arriving = Arriving} = State0, StreamI
 %% A dispatched request leaves the streams map, which only holds requests
 %% still being received; a manual-mode one is still receiving its body for
 %% the worker, so it stays.
--spec dispatched(#{non_neg_integer() => #h3_stream{}}, non_neg_integer()) ->
-    #{non_neg_integer() => #h3_stream{}}.
+-spec dispatched(streams(), non_neg_integer()) -> streams().
 dispatched(Streams, StreamId) ->
     case Streams of
         #{StreamId := #h3_stream{manual = true}} -> Streams;
@@ -2958,36 +2953,33 @@ drop_settled(#h3{blocked = Blocked, streams = Streams} = State, StreamId) when
     is_map_key(StreamId, Blocked)
 ->
     #{StreamId := #h3_stream{blocked = {_Ric, Fin, _Held}}} = Streams,
-    #h3{streams = #{StreamId := Stream} = Streams1} = State1 = forget_blocked(State, StreamId),
+    #h3{streams = Streams1} = State1 = forget_blocked(State, StreamId),
     case Fin of
         true ->
             ok = stream_cancellation(State1, StreamId),
             State1#h3{streams = maps:remove(StreamId, Streams1)};
         false ->
-            discard_stream(State1, StreamId, Stream)
+            discard_stream(State1, StreamId)
     end;
 drop_settled(#h3{streams = Streams} = State, StreamId) ->
     case Streams of
-        #{StreamId := #h3_stream{frame_state = discarding}} ->
+        #{StreamId := discarding} ->
             State;
-        #{StreamId := #h3_stream{manual = true, fin = false} = Stream} ->
-            discard_stream(State, StreamId, Stream);
+        #{StreamId := #h3_stream{manual = true, fin = false}} ->
+            discard_stream(State, StreamId);
         _ ->
             State#h3{streams = maps:remove(StreamId, Streams)}
     end.
 
 %% A request stream whose request side is still sending, though we serve it
-%% no further: ask the peer to stop, and keep the stream to discard what it
-%% still sends, which would otherwise be taken for a new request.
--spec discard_stream(#h3{}, non_neg_integer(), #h3_stream{}) -> #h3{}.
-discard_stream(State0, StreamId, Stream) ->
+%% no further: ask the peer to stop, and keep the stream's id to discard what
+%% it still sends, which would otherwise be taken for a new request.
+-spec discard_stream(#h3{}, non_neg_integer()) -> #h3{}.
+discard_stream(State0, StreamId) ->
     #h3{cfg = #h3_cfg{conn = Conn}, streams = Streams} = State = settled(State0, StreamId),
     ok = stop_sending(Conn, StreamId, ?H3_NO_ERROR),
     ok = stream_cancellation(State, StreamId),
-    Discarding = Stream#h3_stream{
-        frame_state = discarding, buf = <<>>, body = [], reader = undefined
-    },
-    State#h3{streams = Streams#{StreamId := Discarding}}.
+    State#h3{streams = Streams#{StreamId := discarding}}.
 
 %% The in-flight slots the loop still holds as it ends, counted in its
 %% cell: one per worker not yet seen ending (`worker_pids`), plus any grant
