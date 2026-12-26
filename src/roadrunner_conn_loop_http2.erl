@@ -1306,14 +1306,8 @@ finalize_headers(
                     %% RST_STREAM(NO_ERROR) (decode succeeded, so the
                     %% connection is intact), and drop the stream — no worker
                     %% is dispatched until END_STREAM.
-                    Resp = ~"Request Header Fields Too Large",
-                    State2 = encode_and_send_response_atomic(
-                        State1,
-                        StreamId,
-                        431,
-                        [{~"content-type", ~"text/plain"}],
-                        Resp,
-                        byte_size(Resp)
+                    State2 = refuse_request(
+                        State1, StreamId, 431, ~"Request Header Fields Too Large"
                     ),
                     _ = send_rst_stream(State2, StreamId, no_error),
                     frame_loop(remove_stream(State2, StreamId));
@@ -1378,12 +1372,26 @@ send_continue(#loop{hpack_enc = Enc} = State, StreamId) ->
 %% dispatch is at END_STREAM).
 -spec reject_too_large(#loop{}, stream_id()) -> no_return().
 reject_too_large(State, StreamId) ->
-    Resp = ~"Payload Too Large",
-    State1 = encode_and_send_response_atomic(
-        State, StreamId, 413, [{~"content-type", ~"text/plain"}], Resp, byte_size(Resp)
-    ),
+    State1 = refuse_request(State, StreamId, 413, ~"Payload Too Large"),
     _ = send_rst_stream(State1, StreamId, no_error),
     frame_loop(remove_stream(State1, StreamId)).
+
+%% Answer a request the conn refuses by itself, with `Text` as its body when
+%% the client's flow-control windows have room for it, and without a body
+%% when not: DATA past a window is an error of ours (RFC 9113 §6.9.1), and
+%% the stream is reset next, so nothing could wait for the window.
+-spec refuse_request(#loop{}, stream_id(), 413 | 431, binary()) -> #loop{}.
+refuse_request(#loop{streams = Streams} = State, StreamId, Status, Text) ->
+    #{StreamId := Stream} = Streams,
+    Len = byte_size(Text),
+    case window_budget(State, Stream) of
+        Budget when Budget >= Len ->
+            encode_and_send_response_atomic(
+                State, StreamId, Status, [{~"content-type", ~"text/plain"}], Text, Len
+            );
+        _Short ->
+            encode_and_send_headers(State, StreamId, Status, [], true)
+    end.
 
 %% --- DATA ---
 
@@ -1885,7 +1893,7 @@ dispatch_request(
             %% HTTP/1.1, then the stream closed: 501 for a CONNECT (no
             %% tunnels), 417 for an expectation other than `100-continue`.
             Status = roadrunner_conn:parse_error_status(Reason),
-            State1 = encode_and_send_response_atomic(State, StreamId, Status, [], ~"", 0),
+            State1 = encode_and_send_headers(State, StreamId, Status, [], true),
             _ = send_rst_stream(State1, StreamId, no_error),
             frame_loop(remove_stream(State1#loop{req_id_buffer = NewBuf}, StreamId));
         {error, _Reason} ->
@@ -2824,8 +2832,8 @@ rate_limit_refused(
 %% wanted (RFC 9113 §8.1).
 -spec retry_later(#loop{}, stream_id(), 429 | 503, pos_integer()) -> #loop{}.
 retry_later(State, StreamId, Status, RetryAfter) ->
-    State1 = encode_and_send_response_atomic(
-        State, StreamId, Status, [{~"retry-after", integer_to_binary(RetryAfter)}], ~"", 0
+    State1 = encode_and_send_headers(
+        State, StreamId, Status, [{~"retry-after", integer_to_binary(RetryAfter)}], true
     ),
     _ = send_rst_stream(State1, StreamId, no_error),
     State1.

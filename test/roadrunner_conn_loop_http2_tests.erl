@@ -1074,15 +1074,13 @@ connect_answered_501() ->
             )
         )
     ),
-    <<Len:24, 1, _Flags, _:1, 1:31, Block:Len/binary, After/binary>> =
-        iolist_to_binary(expect_send()),
+    %% No body: END_STREAM is on the HEADERS (flags 5, with END_HEADERS).
+    <<Len:24, 1, 16#05, _:1, 1:31, Block:Len/binary>> = iolist_to_binary(expect_send()),
     {ok, Decoded, _} = roadrunner_http2_hpack:decode(
         Block, roadrunner_http2_hpack:new_decoder(4096)
     ),
     ?assertEqual(~"501", proplists:get_value(~":status", Decoded)),
-    %% The empty body closes the stream with an END_STREAM DATA frame (as
-    %% the 429 for a rate-limited stream does), then RST_STREAM(NO_ERROR).
-    ?assertEqual(<<0:24, 0, 1, 0:1, 1:31>>, After),
+    %% Then RST_STREAM(NO_ERROR).
     ?assertMatch(<<4:24, 3, 0, _:1, 1:31, 0:32>>, iolist_to_binary(expect_send())),
     ?assert(is_process_alive(Pid)),
     cleanup(Pid, Ref).

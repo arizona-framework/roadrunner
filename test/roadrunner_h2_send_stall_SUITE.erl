@@ -24,6 +24,8 @@ Drives the conn through the `{fake, Pid}` transport, as
     conn_window_reader_keeps_other_streams/1,
     settings_shrink_moves_wait_to_stream_window/1,
     window_shuffle_does_not_restart_the_wait/1,
+    refusals_do_not_restart_the_wait/1,
+    refusals_stay_within_the_windows/1,
     idle_loop_stream_is_not_reset/1,
     window_opened_in_time_completes/1
 ]).
@@ -47,6 +49,8 @@ all() ->
         conn_window_reader_keeps_other_streams,
         settings_shrink_moves_wait_to_stream_window,
         window_shuffle_does_not_restart_the_wait,
+        refusals_do_not_restart_the_wait,
+        refusals_stay_within_the_windows,
         idle_loop_stream_is_not_reset,
         window_opened_in_time_completes
     ].
@@ -250,6 +254,49 @@ window_shuffle_does_not_restart_the_wait(_Config) ->
     ping_pong(ConnPid),
     cleanup(Pid, Ref).
 
+refusals_do_not_restart_the_wait(_Config) ->
+    %% A response waits for the connection window. A refusal has no body, so
+    %% it sends nothing the window holds back, and the wait goes on: 417 for
+    %% an expectation we do not know, 501 for a CONNECT.
+    {Pid, Ref, ConnPid} = start_conn(#{http2_send_stall_timeout => 300}),
+    handshake(ConnPid, [{?INITIAL_WINDOW_SIZE, 1_000_000}]),
+    request(ConnPid, 1, ~"/large100k"),
+    {65535, false} = data_bytes(1, 65535),
+    1 = erlang:trace(ConnPid, true, ['receive']),
+    ok = spin_past(erlang:monotonic_time(millisecond) + 100),
+    headers(ConnPid, 3, get_fields(~"/") ++ [{~"expect", ~"something"}]),
+    [{headers, 16#05}, {rst_stream, no_error}] = answer(3),
+    headers(ConnPid, 5, [{~":method", ~"CONNECT"}, {~":authority", ~"localhost:1"}]),
+    [{headers, 16#05}, {rst_stream, no_error}] = answer(5),
+    ok = stall_timer_fired(ConnPid),
+    {1, cancel} = expect_rst(),
+    ping_pong(ConnPid),
+    cleanup(Pid, Ref).
+
+refusals_stay_within_the_windows(_Config) ->
+    %% With no window for it, a 413 and a 431 go out without their text (RFC
+    %% 9113 §6.9.1); with room, with it.
+    lists:foreach(
+        fun({Window, Expected}) ->
+            {Pid, Ref, ConnPid} = start_conn(#{
+                max_content_length => 10, http2_max_header_list_size => 200
+            }),
+            handshake(ConnPid, [{?INITIAL_WINDOW_SIZE, Window}]),
+            headers(ConnPid, 1, get_fields(~"/") ++ [{~"x-long", binary:copy(~"x", 200)}]),
+            Expected = answer(1),
+            headers_more(ConnPid, 3, [
+                {~":method", ~"POST"} | tl(get_fields(~"/"))
+            ]),
+            serve_recv(ConnPid, encode_frame({data, 3, 0, binary:copy(~"x", 11)})),
+            Expected = answer(3),
+            cleanup(Pid, Ref)
+        end,
+        [
+            {0, [{headers, 16#05}, {rst_stream, no_error}]},
+            {65535, [{headers, 16#04}, {data, 16#01}, {rst_stream, no_error}]}
+        ]
+    ).
+
 idle_loop_stream_is_not_reset(_Config) ->
     %% An event stream with nothing to send holds nothing back, however
     %% long it waits for its next event: it is not stalled. A stall check
@@ -333,17 +380,43 @@ handshake(ConnPid, Params) ->
     ok.
 
 request(ConnPid, StreamId, Path) ->
-    Enc = roadrunner_http2_hpack:new_encoder(4096),
-    {Hpack, _} = roadrunner_http2_hpack:encode(
-        [
-            {~":method", ~"GET"},
-            {~":scheme", ~"https"},
-            {~":authority", ~"localhost"},
-            {~":path", Path}
-        ],
-        Enc
-    ),
-    serve_recv(ConnPid, encode_frame({headers, StreamId, 16#04 bor 16#01, undefined, Hpack})).
+    headers(ConnPid, StreamId, get_fields(Path)).
+
+get_fields(Path) ->
+    [
+        {~":method", ~"GET"},
+        {~":scheme", ~"https"},
+        {~":authority", ~"localhost"},
+        {~":path", Path}
+    ].
+
+%% A request without a body, and one whose body is still to come.
+headers(ConnPid, StreamId, Fields) ->
+    send_headers(ConnPid, StreamId, 16#04 bor 16#01, Fields).
+
+headers_more(ConnPid, StreamId, Fields) ->
+    send_headers(ConnPid, StreamId, 16#04, Fields).
+
+send_headers(ConnPid, StreamId, Flags, Fields) ->
+    {Hpack, _} = roadrunner_http2_hpack:encode(Fields, roadrunner_http2_hpack:new_encoder(4096)),
+    serve_recv(ConnPid, encode_frame({headers, StreamId, Flags, undefined, Hpack})).
+
+%% The frames the conn sends on `StreamId` up to its RST_STREAM: each type,
+%% with its flags or its error code.
+answer(StreamId) ->
+    answer(StreamId, expect_send()).
+
+answer(StreamId, <<>>) ->
+    answer(StreamId, expect_send());
+answer(StreamId, Bytes) ->
+    {ok, Frame, Rest} = roadrunner_http2_frame:parse(Bytes, 16384),
+    case Frame of
+        {rst_stream, StreamId, Code} -> [{rst_stream, Code}];
+        {headers, StreamId, Flags, _, _} -> [{headers, Flags} | answer(StreamId, Rest)];
+        {data, StreamId, Flags, _, _} -> [{data, Flags} | answer(StreamId, Rest)];
+        %% The connection's credit for the DATA of a refused body.
+        {window_update, 0, _} -> answer(StreamId, Rest)
+    end.
 
 encode_frame(Frame) ->
     iolist_to_binary(roadrunner_http2_frame:encode(Frame)).
