@@ -787,6 +787,18 @@ HTTP/2 listener tunables (under `{http2, ThisMap}` in `protocols`).
   reads in its mailbox (each up to `recv_buffer` bytes on plain TCP),
   so a lower `N` bounds that memory more tightly. Default `16`. Change
   it only if you measure a reason to.
+- `send_stall_timeout`: how long, in milliseconds, a response may wait
+  for the client's flow-control window with nothing sent, or `infinity`
+  for no limit. A client opens its window as it reads (RFC 9113 §5.2);
+  one that opens none leaves the response waiting in the server. A stream
+  whose response has waited this long is reset with
+  `RST_STREAM(CANCEL)`: the rest of its body is dropped, and its handler,
+  if it is still sending, stops as on a client reset. Each DATA frame
+  sent starts the wait over, so a client that keeps reading, however
+  slowly, is never reset for it, nor is a stream with nothing to send
+  (an event stream waiting for its next event), nor one queued behind
+  another that the client reads. Default `60000` (60 s). Raise it, or set
+  `infinity`, for clients that stop reading for longer on purpose.
 """.
 -type http2_opts() :: #{
     conn_window => 1..16#7FFFFFFF,
@@ -795,7 +807,8 @@ HTTP/2 listener tunables (under `{http2, ThisMap}` in `protocols`).
     max_concurrent_streams => 1..16#7FFFFFFF,
     max_header_block => 1..16#7FFFFFFF,
     max_header_list_size => 1..16#7FFFFFFF,
-    active => once | 1..32767
+    active => once | 1..32767,
+    send_stall_timeout => 1..16#FFFFFFFF | infinity
 }.
 
 -doc """
@@ -2306,7 +2319,8 @@ http2_defaults() ->
         %% Placeholder: resolved to `2 * max_header_block` when not set
         %% explicitly (see `resolve_max_header_list_size/2`).
         max_header_list_size => 32768,
-        active => 16
+        active => 16,
+        send_stall_timeout => 60000
     }.
 
 -spec validate_http2_opts(map(), term()) -> http2_opts().
@@ -2317,10 +2331,14 @@ validate_http2_opts(Opts, Raw) ->
             %% `window_refill_threshold` has no default entry: unset,
             %% each window refills at half its own peak.
             case K =:= window_refill_threshold orelse is_map_key(K, Defaults) of
-                false -> error({invalid_listener_opt, protocols, Raw});
+                false ->
+                    error({invalid_listener_opt, protocols, Raw});
                 true when K =:= active -> Acc#{K => validate_http2_active(V, Raw)};
+                true when K =:= send_stall_timeout ->
+                    Acc#{K => validate_send_stall_timeout(V, Raw)};
                 true when is_integer(V), V >= 1, V =< 16#7FFFFFFF -> Acc#{K => V};
-                true -> error({invalid_listener_opt, protocols, Raw})
+                true ->
+                    error({invalid_listener_opt, protocols, Raw})
             end
         end,
         Defaults,
@@ -2338,6 +2356,17 @@ validate_http2_active(once, _Raw) ->
 validate_http2_active(N, _Raw) when is_integer(N), N >= 1, N =< 32767 ->
     N;
 validate_http2_active(_, Raw) ->
+    error({invalid_listener_opt, protocols, Raw}).
+
+%% Milliseconds, or `infinity` for no limit.
+-spec validate_send_stall_timeout(term(), term()) -> 1..16#FFFFFFFF | infinity.
+validate_send_stall_timeout(infinity, _Raw) ->
+    infinity;
+validate_send_stall_timeout(Timeout, _Raw) when
+    is_integer(Timeout), Timeout >= 1, Timeout =< 16#FFFFFFFF
+->
+    Timeout;
+validate_send_stall_timeout(_Timeout, Raw) ->
     error({invalid_listener_opt, protocols, Raw}).
 
 %% MAX_HEADER_LIST_SIZE defaults to 2x the resolved encoded-block cap so
@@ -2364,7 +2393,8 @@ flatten_http2_opts(Entries) ->
                 max_concurrent_streams := MaxStreams,
                 max_header_block := MaxHeaderBlock,
                 max_header_list_size := MaxHeaderListSize,
-                active := Active
+                active := Active,
+                send_stall_timeout := SendStallTimeout
             } = Http2} ->
             Flat = #{
                 http2_conn_window => Conn,
@@ -2372,7 +2402,8 @@ flatten_http2_opts(Entries) ->
                 http2_max_concurrent_streams => MaxStreams,
                 http2_max_header_block => MaxHeaderBlock,
                 http2_max_header_list_size => MaxHeaderListSize,
-                http2_active => Active
+                http2_active => Active,
+                http2_send_stall_timeout => SendStallTimeout
             },
             case Http2 of
                 #{window_refill_threshold := Threshold} ->

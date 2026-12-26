@@ -158,9 +158,10 @@
 %% default.
 -define(DEFAULT_ACTIVE, 16).
 
-%% Request-body cap fallback when proto_opts omits `max_content_length`
-%% (only test harnesses do; the listener always sets it). Matches the
-%% listener default.
+%% Fallbacks when proto_opts omits `http2_send_stall_timeout` or, for the
+%% request-body cap, `max_content_length` (only test harnesses do; the
+%% listener always sets them). They match the listener defaults.
+-define(DEFAULT_SEND_STALL_TIMEOUT, 60000).
 -define(DEFAULT_MAX_CONTENT_LENGTH, 10_485_760).
 
 -define(GOAWAY(LastStreamId, ErrorCode),
@@ -217,6 +218,13 @@
     worker_pid := undefined | pid(),
     worker_ref := undefined | reference(),
     pending_sends := queue:queue(pending_send()),
+    %% What the DATA the stream holds back waits for (`hold_back/4`):
+    %% `{stream, Since}` its own send window, with nothing sent on the
+    %% stream since then (`erlang:monotonic_time(millisecond)`); `conn` the
+    %% connection window, timed by the conn's `conn_stalled_at`;
+    %% `undefined` once DATA goes out (`consume_send_window/4`). Past the
+    %% `send_stall_timeout` the stream is reset (`reset_stalled/1`).
+    stalled := undefined | conn | {stream, integer()},
     %% Set on a stream we are resetting with this code until its field
     %% block, possibly still arriving in CONTINUATION frames, is complete
     %% and decoded for its HPACK side effects (`reset_refused/4`).
@@ -334,6 +342,17 @@
     %% hook) is captured at `enter/6`, so it must be set before connect.
     handshake_timeout = ?HANDSHAKE_TIMEOUT_DEFAULT :: non_neg_integer(),
     idle_timeout = ?IDLE_TIMEOUT_DEFAULT :: non_neg_integer(),
+    %% How long a stream may hold DATA back for its flow-control window
+    %% with nothing sent before it is reset, and the one timer that checks
+    %% it, armed while a stream holds DATA back (`arm_stall_timer/1`). Read
+    %% from proto_opts at `enter/6`.
+    send_stall_timeout = infinity :: pos_integer() | infinity,
+    stall_timer = undefined :: reference() | undefined,
+    %% Since when a stream has held DATA back for the connection window
+    %% with no DATA sent on the connection at all, or `undefined` once some
+    %% goes out: a client that reads one stream keeps the others waiting
+    %% for the connection window from being reset.
+    conn_stalled_at = undefined :: integer() | undefined,
     %% Precomputed `Alt-Svc` value (h3 co-serving), or `undefined`.
     %% Prepended to every response by `roadrunner_http:auto_headers/2`.
     %% Read from proto_opts at `enter/6`.
@@ -470,7 +489,10 @@ enter(Socket, ProtoOpts, ListenerName, Peer, ConnSpan, Buffered) ->
         rate_limit = roadrunner_conn:resolve_rate_limit(ProtoOpts, Peer),
         real_ip = roadrunner_conn:resolve_real_ip(ProtoOpts, Peer),
         handshake_timeout = HandshakeTimeout,
-        idle_timeout = IdleTimeout
+        idle_timeout = IdleTimeout,
+        send_stall_timeout = maps:get(
+            http2_send_stall_timeout, ProtoOpts, ?DEFAULT_SEND_STALL_TIMEOUT
+        )
     },
     handshake(State).
 
@@ -664,7 +686,11 @@ recv_more(
             %% a draining conn was waiting on.
             recv_more(maybe_exit_when_drained(handle_slot(State, StreamId, Outcome)));
         {roadrunner_drain, Deadline} ->
-            recv_more(maybe_exit_when_drained(start_drain(State, Deadline)))
+            recv_more(maybe_exit_when_drained(start_drain(State, Deadline)));
+        {timeout, _TRef, {?MODULE, send_stall}} ->
+            recv_more(
+                maybe_exit_when_drained(reset_stalled(State#loop{stall_timer = undefined}))
+            )
     after recv_timeout(State) ->
         recv_idle_expired(State)
     end.
@@ -1133,7 +1159,8 @@ new_stream(Fragment, EndHeaders, EndStream, SendWindow, RecvWindow, BodyCap) ->
         recv_window => RecvWindow,
         worker_pid => undefined,
         worker_ref => undefined,
-        pending_sends => queue:new()
+        pending_sends => queue:new(),
+        stalled => undefined
     }.
 
 on_continuation(
@@ -2093,6 +2120,7 @@ encode_and_send_response_atomic(
     State#loop{
         hpack_enc = Enc1,
         conn_send_window = ConnW - BodyLen,
+        conn_stalled_at = undefined,
         streams = Streams#{StreamId := Closed},
         live_streams = Live
     }.
@@ -2179,8 +2207,7 @@ send_data_chunks(State, Stream, StreamId, From, Ref, Data, Total, EndStream) ->
     case min(Total, Available) of
         0 ->
             %% Window closed mid-body — queue the remainder.
-            Stream1 = enqueue_pending(Stream, {data, Ref, From, Data, EndStream}),
-            update_stream(State, StreamId, Stream1);
+            hold_back(State, StreamId, Stream, {data, Ref, From, Data, EndStream});
         Total when Total =< ?MAX_FRAME_SIZE ->
             %% Whole body fits the window in a single DATA frame: ship
             %% iodata straight through. The frame encoder accepts iodata
@@ -2224,8 +2251,7 @@ send_data_chunks(State, Stream, StreamId, From, Ref, Data, Total, EndStream) ->
                     %% remainder and defer the ack until a WINDOW_UPDATE
                     %% drains it (unchanged back-pressure contract).
                     #{StreamId := Stream1} = State1#loop.streams,
-                    Stream2 = enqueue_pending(Stream1, {data, Ref, From, Rest, EndStream}),
-                    update_stream(State1, StreamId, Stream2)
+                    hold_back(State1, StreamId, Stream1, {data, Ref, From, Rest, EndStream})
             end
     end.
 
@@ -2255,14 +2281,105 @@ consume_send_window(
     #loop{conn_send_window = ConnW, streams = Streams} = State, StreamId, Stream, N
 ) ->
     #{send_window := SW} = Stream,
-    Stream1 = Stream#{send_window := SW - N},
+    Stream1 = Stream#{send_window := SW - N, stalled := undefined},
     State#loop{
         conn_send_window = ConnW - N,
+        conn_stalled_at = undefined,
         streams = Streams#{StreamId := Stream1}
     }.
 
-enqueue_pending(#{pending_sends := Pending} = Stream, Entry) ->
-    Stream#{pending_sends := queue:in(Entry, Pending)}.
+%% Queue the DATA flow control holds back, as one binary: a handler's
+%% iolist (a JSON encoding, say) can take many times its byte size on the
+%% heap, and it may wait here for as long as the client grants no window.
+%% A stream whose own window is closed waits on its own clock, kept while
+%% it sends nothing; one held by the connection window waits on the
+%% connection's, kept while no DATA goes out on the connection. Either way
+%% the stall timer is armed if it is not already.
+-spec hold_back(#loop{}, stream_id(), map(), pending_send()) -> #loop{}.
+hold_back(
+    #loop{conn_stalled_at = ConnStalledAt} = State,
+    StreamId,
+    #{pending_sends := Pending, send_window := SW, stalled := Stalled} = Stream,
+    {data, Ref, From, Data, EndStream}
+) ->
+    Held = Stream#{
+        pending_sends := queue:in({data, Ref, From, iolist_to_binary(Data), EndStream}, Pending)
+    },
+    case SW > 0 of
+        true ->
+            State1 = State#loop{conn_stalled_at = stalled_since(ConnStalledAt)},
+            arm_stall_timer(update_stream(State1, StreamId, Held#{stalled := conn}));
+        false ->
+            OwnStall = stream_stall(Stalled, ConnStalledAt),
+            arm_stall_timer(update_stream(State, StreamId, Held#{stalled := OwnStall}))
+    end.
+
+-spec stalled_since(integer() | undefined) -> integer().
+stalled_since(undefined) -> erlang:monotonic_time(millisecond);
+stalled_since(StalledAt) -> StalledAt.
+
+%% Since when a stream whose own window is closed has waited: from when it
+%% began to, on the connection window if it waited for that before, so a
+%% client that moves the wait from one window to the other does not start
+%% it over; from now if it was not waiting.
+-spec stream_stall(undefined | conn | {stream, integer()}, integer() | undefined) ->
+    {stream, integer()}.
+stream_stall({stream, _Since} = Stalled, _ConnStalledAt) -> Stalled;
+stream_stall(conn, ConnStalledAt) -> {stream, stalled_since(ConnStalledAt)};
+stream_stall(undefined, _ConnStalledAt) -> {stream, erlang:monotonic_time(millisecond)}.
+
+%% One timer for the conn, armed as a stream starts to hold DATA back
+%% unless one is already: it checks every stream when it fires
+%% (`reset_stalled/1`), and is armed again for the next to run out.
+-spec arm_stall_timer(#loop{}) -> #loop{}.
+arm_stall_timer(#loop{stall_timer = undefined, send_stall_timeout = Timeout} = State) when
+    is_integer(Timeout)
+->
+    State#loop{stall_timer = erlang:start_timer(Timeout, self(), {?MODULE, send_stall})};
+arm_stall_timer(State) ->
+    State.
+
+%% The stall timer fired: reset with CANCEL every stream that has held DATA
+%% back for the whole `send_stall_timeout`, so a client that grants no
+%% window cannot keep responses waiting in the server. Its worker, if one
+%% still waits to send, is told as on a client reset. The timer is armed
+%% again for the first of the other streams still waiting.
+-spec reset_stalled(#loop{}) -> #loop{}.
+reset_stalled(
+    #loop{streams = Streams, send_stall_timeout = Timeout, conn_stalled_at = ConnStalledAt} =
+        State
+) ->
+    Now = erlang:monotonic_time(millisecond),
+    {Expired, Next} = maps:fold(
+        fun
+            (StreamId, #{stalled := {stream, Since}}, Acc) ->
+                stall_left(StreamId, Since + Timeout - Now, Acc);
+            (StreamId, #{stalled := conn}, Acc) when is_integer(ConnStalledAt) ->
+                stall_left(StreamId, ConnStalledAt + Timeout - Now, Acc);
+            (_StreamId, _Stream, Acc) ->
+                Acc
+        end,
+        {[], infinity},
+        Streams
+    ),
+    State1 = lists:foldl(
+        fun(StreamId, Acc) ->
+            _ = send_rst_stream(Acc, StreamId, cancel),
+            reset_stream(Acc, StreamId)
+        end,
+        State,
+        Expired
+    ),
+    case Next of
+        infinity -> State1;
+        Left -> State1#loop{stall_timer = erlang:start_timer(Left, self(), {?MODULE, send_stall})}
+    end.
+
+%% A waiting stream with `Left` ms of its timeout to go: expired at 0.
+-spec stall_left(stream_id(), integer(), {[stream_id()], integer() | infinity}) ->
+    {[stream_id()], integer() | infinity}.
+stall_left(StreamId, Left, {Ids, Min}) when Left =< 0 -> {[StreamId | Ids], Min};
+stall_left(_StreamId, Left, {Ids, Min}) -> {Ids, min(Left, Min)}.
 
 %% Wake the worker blocked on a send once its data is on the wire. A
 %% buffered response's body has no worker waiting (`handle_send_response/6`).
