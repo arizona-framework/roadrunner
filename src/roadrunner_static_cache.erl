@@ -19,25 +19,32 @@
 
 -behaviour(gen_server).
 
+-export_type([key/0]).
 -export([start_link/0, lookup/1, store/7, clear/0]).
 -export([init/1, handle_call/3, handle_cast/2]).
 
 -define(TABLE, roadrunner_static_meta).
 
+%% A file's path, with the docroot and symlink policy of the route it was
+%% found through (`roadrunner_static`).
+-type key() :: {
+    FilePath :: binary(), Root :: binary() | undefined, Policy :: follow | refuse | refuse_escapes
+}.
+
 -spec start_link() -> gen_server:start_ret().
 start_link() ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
 
-%% Read the cached metadata for FilePath if it is still within its TTL.
+%% Read the cached metadata for Key if it is still within its TTL.
 %% An infinity entry is always a hit; an expired entry is dropped (cheap
 %% in ETS) and reported as a miss. The cached value carries the derived
 %% ETag + Last-Modified strings and the precompressed-siblings map, so a
 %% hit skips recomputing them and skips the per-request `.br` / `.gz`
 %% sibling stats.
--spec lookup(file:filename_all()) ->
+-spec lookup(key()) ->
     {ok, non_neg_integer(), integer(), binary(), binary(), roadrunner_static:siblings()} | miss.
-lookup(FilePath) ->
-    case ets:lookup(?TABLE, FilePath) of
+lookup(Key) ->
+    case ets:lookup(?TABLE, Key) of
         [] ->
             miss;
         [{_, {Size, Mtime, ETag, LastMod, Siblings, infinity}}] ->
@@ -47,18 +54,18 @@ lookup(FilePath) ->
                 Now when Now =< ExpiresAt ->
                     {ok, Size, Mtime, ETag, LastMod, Siblings};
                 _ ->
-                    true = ets:delete(?TABLE, FilePath),
+                    true = ets:delete(?TABLE, Key),
                     miss
             end
     end.
 
 %% Store the size, mtime, derived ETag + Last-Modified strings, and the
 %% precompressed-siblings map (the size of each `<file>.br` / `<file>.gz`
-%% sibling on disk, keyed by encoding) for FilePath with a TTL of TtlMs ms
+%% sibling on disk, keyed by encoding) for Key with a TTL of TtlMs ms
 %% from now, or forever when TtlMs is infinity. Concurrent stores for the
-%% same path are last-writer-wins (each insert is atomic per key).
+%% same key are last-writer-wins (each insert is atomic per key).
 -spec store(
-    file:filename_all(),
+    key(),
     non_neg_integer(),
     integer(),
     binary(),
@@ -66,12 +73,12 @@ lookup(FilePath) ->
     roadrunner_static:siblings(),
     pos_integer() | infinity
 ) -> ok.
-store(FilePath, Size, Mtime, ETag, LastMod, Siblings, infinity) ->
-    true = ets:insert(?TABLE, {FilePath, {Size, Mtime, ETag, LastMod, Siblings, infinity}}),
+store(Key, Size, Mtime, ETag, LastMod, Siblings, infinity) ->
+    true = ets:insert(?TABLE, {Key, {Size, Mtime, ETag, LastMod, Siblings, infinity}}),
     ok;
-store(FilePath, Size, Mtime, ETag, LastMod, Siblings, TtlMs) when is_integer(TtlMs), TtlMs > 0 ->
+store(Key, Size, Mtime, ETag, LastMod, Siblings, TtlMs) when is_integer(TtlMs), TtlMs > 0 ->
     ExpiresAt = erlang:monotonic_time(millisecond) + TtlMs,
-    true = ets:insert(?TABLE, {FilePath, {Size, Mtime, ETag, LastMod, Siblings, ExpiresAt}}),
+    true = ets:insert(?TABLE, {Key, {Size, Mtime, ETag, LastMod, Siblings, ExpiresAt}}),
     ok.
 
 %% Drop every cached entry in one call.

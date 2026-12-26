@@ -26,6 +26,9 @@ code path so `code:priv_dir/1` finds its `priv` fixtures.
     file_route_serves_a_precompressed_sibling/1,
     file_route_carries_cache_control_and_mime_types/1,
     file_route_follows_a_symlinked_file/1,
+    links_resolve_in_a_latin1_vm/1,
+    only_get_and_head_are_answered/1,
+    a_segment_holding_a_slash_is_not_found/1,
     file_route_caches_its_metadata/1,
     file_route_answers_404_when_missing/1,
     priv_file_route_serves_its_file/1,
@@ -45,6 +48,9 @@ all() ->
         file_route_serves_a_precompressed_sibling,
         file_route_carries_cache_control_and_mime_types,
         file_route_follows_a_symlinked_file,
+        links_resolve_in_a_latin1_vm,
+        only_get_and_head_are_answered,
+        a_segment_holding_a_slash_is_not_found,
         file_route_caches_its_metadata,
         file_route_answers_404_when_missing,
         priv_file_route_serves_its_file,
@@ -152,12 +158,76 @@ file_route_follows_a_symlinked_file(Config) ->
     Port = start([{~"/link", roadrunner_static, #{file => file(Config, "link.txt")}}]),
     ?assertMatch({200, _, ~"outside the files dir"}, http_get(Port, ~"/link")).
 
+links_resolve_in_a_latin1_vm(Config) ->
+    %% A VM started without a locale reads file names as latin1. A link's
+    %% target is the bytes on disk there too, not their UTF-8 form, which
+    %% may name another file.
+    Dir = list_to_binary(file(Config, "latin1")),
+    ok = filelib:ensure_dir(filename:join(Dir, ~"x")),
+    Name = <<"n", 16#E8>>,
+    ok = file:make_symlink(file(Config, "../outside.txt"), filename:join(Dir, Name)),
+    ok = file:write_file(filename:join(Dir, <<"n", 16#C3, 16#A8>>), ~"another file"),
+    ok = file:make_symlink(Name, filename:join(Dir, ~"escapes")),
+    ok = file:write_file(filename:join(Dir, <<"i", 16#E8>>), ~"inside"),
+    ok = file:make_symlink(<<"i", 16#E8>>, filename:join(Dir, ~"stays")),
+    {ok, Peer, _Node} = peer:start_link(#{
+        connection => standard_io,
+        args => ["+fnl", "-pa", filename:join(code:lib_dir(roadrunner), "ebin")]
+    }),
+    try
+        latin1 = peer:call(Peer, file, native_name_encoding, []),
+        Req = #{
+            method => ~"GET",
+            headers => [],
+            state => peer:call(Peer, roadrunner_static, init_route, [#{dir => Dir}])
+        },
+        Handle = fun(Path) ->
+            {Response, _} = peer:call(Peer, roadrunner_static, handle, [
+                Req#{bindings => #{~"path" => [Path]}}
+            ]),
+            Response
+        end,
+        ?assertMatch({404, _, _}, Handle(~"escapes")),
+        ?assertMatch({sendfile, 200, _, {_, 0, 6}}, Handle(~"stays"))
+    after
+        peer:stop(Peer)
+    end.
+
+only_get_and_head_are_answered(Config) ->
+    %% A file has no other method, so a route limited to `GET` above a
+    %% wider static one is not got around with another.
+    Req = #{headers => [], state => roadrunner_static:init_route(#{dir => file(Config, "")})},
+    Handle = fun(Method) ->
+        {Response, _} = roadrunner_static:handle(Req#{
+            method => Method, bindings => #{~"path" => [~"index.html"]}
+        }),
+        Response
+    end,
+    ?assertMatch({sendfile, 200, _, _}, Handle(~"GET")),
+    ?assertMatch({sendfile, 200, _, _}, Handle(~"HEAD")),
+    [
+        ?assertMatch({405, [{~"allow", ~"GET, HEAD"} | _], ~""}, Handle(Method))
+     || Method <- [~"POST", ~"PUT", ~"DELETE", ~"OPTIONS"]
+    ].
+
+a_segment_holding_a_slash_is_not_found(Config) ->
+    %% `/css%2Fapp.css`: a `/` in a file's name cannot be, and one that
+    %% names a directory spells a path other routes never saw.
+    ok = filelib:ensure_dir(file(Config, "css/x")),
+    ok = file:write_file(file(Config, "css/app.css"), ~"body{}"),
+    Port = start([{~"/*path", roadrunner_static, #{dir => file(Config, "")}}]),
+    ?assertMatch({200, _, ~"body{}"}, http_get(Port, ~"/css/app.css")),
+    ?assertMatch({404, _, _}, http_get(Port, ~"/css%2Fapp.css")),
+    ?assertMatch({404, _, _}, http_get(Port, ~"/css%2f")).
+
 file_route_caches_its_metadata(Config) ->
     File = list_to_binary(file(Config, "index.html")),
     ok = roadrunner_static:cache_clear(),
     Port = start([{~"/", roadrunner_static, #{file => File, cache_ttl_ms => 60000}}]),
     ?assertMatch({200, _, ~"<h1>Index</h1>"}, http_get(Port, ~"/")),
-    ?assertMatch({ok, 14, _, _, _, #{br := _}}, roadrunner_static_cache:lookup(File)),
+    ?assertMatch(
+        {ok, 14, _, _, _, #{br := _}}, roadrunner_static_cache:lookup({File, undefined, follow})
+    ),
     %% Served again from the cached metadata.
     ?assertMatch({200, _, ~"<h1>Index</h1>"}, http_get(Port, ~"/")),
     ok = roadrunner_static:cache_clear().

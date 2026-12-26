@@ -615,6 +615,178 @@ symlink_policy_refuse_test_() ->
         end}.
 
 %% =============================================================================
+%% Every part of the path is held to the policy: directories, targets with
+%% `..`, and precompressed siblings.
+%% =============================================================================
+
+symlink_policy_holds_for_the_whole_path_test_() ->
+    {setup, fun setup_links/0, fun cleanup_links/1, fun({_Tmp, Get}) ->
+        Served = fun(Policy, Path, Body) ->
+            {atom_to_list(Policy) ++ " serves " ++ binary_to_list(Path), fun() ->
+                Reply = Get(Policy, Path),
+                ?assertMatch(<<"HTTP/1.1 200 ", _/binary>>, Reply),
+                ?assertMatch([_, Body], binary:split(Reply, ~"\r\n\r\n"))
+            end}
+        end,
+        Refused = fun(Policy, Path) ->
+            {atom_to_list(Policy) ++ " refuses " ++ binary_to_list(Path), fun() ->
+                ?assertMatch(<<"HTTP/1.1 404 ", _/binary>>, Get(Policy, Path))
+            end}
+        end,
+        [
+            %% A directory link out of the docroot, directly and behind
+            %% another link, and one that stays inside.
+            Refused(refuse_escapes, ~"out/secret.txt"),
+            Refused(refuse_escapes, ~"to_out/secret.txt"),
+            Served(refuse_escapes, ~"in/a.txt", ~"inside"),
+            Served(refuse_escapes, ~"abs_in/a.txt", ~"inside"),
+            Refused(refuse, ~"in/a.txt"),
+            Served(refuse, ~"sub/deep/a.txt", ~"inside"),
+            Served(follow, ~"out/secret.txt", ~"outside"),
+            %% No file there: a missing one, a link to a directory.
+            Refused(follow, ~"missing.txt"),
+            Refused(follow, ~"in"),
+            %% `..` in a target: it may climb, not past the docroot.
+            Served(refuse_escapes, ~"sub/up.txt", ~"top"),
+            Refused(refuse_escapes, ~"sub/up_out.txt"),
+            Refused(refuse_escapes, ~"abs_up_out.txt"),
+            %% A `..` after a directory link climbs from where it led.
+            Served(refuse_escapes, ~"through_link.txt", ~"beside"),
+            %% A `.` segment is no directory of its own.
+            Served(refuse_escapes, ~"sub/./deep/a.txt", ~"inside"),
+            Refused(refuse_escapes, ~"sub/."),
+            Refused(refuse_escapes, ~""),
+            Refused(refuse_escapes, ~"top.txt/more"),
+            %% A `/` at the end of a target makes it a directory.
+            Refused(refuse_escapes, ~"file_as_dir.txt"),
+            Served(refuse_escapes, ~"in_slash/a.txt", ~"inside"),
+            %% A link to the docroot itself, by its two spellings.
+            Served(refuse_escapes, ~"self/top.txt", ~"top"),
+            Served(refuse_escapes, ~"self_slash/top.txt", ~"top"),
+            %% A name that is not UTF-8.
+            Served(refuse_escapes, ~"to_latin1.txt", ~"latin1"),
+            %% A sibling link: the plain file is served in its place.
+            Served(refuse_escapes, ~"top.txt", ~"top"),
+            Served(refuse, ~"top.txt", ~"top"),
+            Served(follow, ~"top.txt", ~"outside"),
+            Served(refuse_escapes, ~"sibling_in.txt", ~"inside"),
+            Served(refuse, ~"sibling_in.txt", ~"plain")
+        ]
+    end}.
+
+a_cached_file_is_not_shared_across_policies_test() ->
+    %% A `follow` route caches what it serves through a directory link; a
+    %% stricter route on the same directory must still refuse it.
+    ok = start_static_cache(),
+    Tmp = string:trim(os:cmd("mktemp -d")),
+    Dir = filename:join(Tmp, "www"),
+    ok = filelib:ensure_dir(filename:join(Dir, "x")),
+    ok = filelib:ensure_dir(filename:join(Tmp, "out/x")),
+    ok = file:write_file(filename:join(Tmp, "out/secret.txt"), ~"outside"),
+    ok = file:make_symlink("../out", filename:join(Dir, "out")),
+    Route = fun(Path, Policy) ->
+        {Path, roadrunner_static, #{dir => Dir, symlink_policy => Policy, cache_ttl_ms => infinity}}
+    end,
+    {ok, _} = roadrunner_listener:start_link(static_test_shared, #{
+        port => 0, routes => [Route(~"/f/*path", follow), Route(~"/r/*path", refuse_escapes)]
+    }),
+    Port = roadrunner_listener:port(static_test_shared),
+    Followed = http_get(Port, ~"/f/out/secret.txt"),
+    Refused = http_get(Port, ~"/r/out/secret.txt"),
+    ok = roadrunner_listener:stop(static_test_shared),
+    ok = stop_static_cache(),
+    ok = file:del_dir_r(Tmp),
+    ?assertMatch([_, ~"outside"], binary:split(Followed, ~"\r\n\r\n")),
+    ?assertMatch(<<"HTTP/1.1 404 ", _/binary>>, Refused).
+
+a_docroot_spelled_with_dots_is_served_test_() ->
+    [
+        {binary_to_list(Suffix), fun() ->
+            Tmp = string:trim(os:cmd("mktemp -d")),
+            ok = file:write_file(filename:join(Tmp, "a.txt"), ~"dotted"),
+            Dir = iolist_to_binary([Tmp, Suffix]),
+            Req = #{
+                method => ~"GET",
+                headers => [],
+                bindings => #{~"path" => [~"a.txt"]},
+                state => roadrunner_static:init_route(#{dir => Dir})
+            },
+            {Response, _} = roadrunner_static:handle(Req),
+            ok = file:del_dir_r(Tmp),
+            ?assertMatch({sendfile, 200, _, {_, 0, 6}}, Response)
+        end}
+     || Suffix <- [~"/.", ~"/./", ~"/././.", ~"/"]
+    ].
+
+a_file_in_the_root_directory_is_served_test() ->
+    %% The docroot `/` has no other `/` to add before a path below it.
+    Tmp = string:trim(os:cmd("mktemp -d")),
+    ok = file:write_file(filename:join(Tmp, "a.txt"), ~"rooted"),
+    {ok, _} = roadrunner_listener:start_link(static_test_root, #{
+        port => 0, routes => [{~"/s/*path", roadrunner_static, #{dir => ~"/"}}]
+    }),
+    Reply = http_get(
+        roadrunner_listener:port(static_test_root), list_to_binary(["/s", Tmp, "/a.txt"])
+    ),
+    ok = roadrunner_listener:stop(static_test_root),
+    ok = file:del_dir_r(Tmp),
+    ?assertMatch([_, ~"rooted"], binary:split(Reply, ~"\r\n\r\n")).
+
+setup_links() ->
+    Tmp = string:trim(os:cmd("mktemp -d")),
+    Dir = filename:join(Tmp, "www"),
+    Out = filename:join(Tmp, "out"),
+    Write = fun(Path, Body) ->
+        ok = filelib:ensure_dir(Path),
+        ok = file:write_file(Path, Body)
+    end,
+    Link = fun(Target, Name) -> ok = file:make_symlink(Target, filename:join(Dir, Name)) end,
+    Write(filename:join(Out, "secret.txt"), ~"outside"),
+    Write(filename:join(Dir, "top.txt"), ~"top"),
+    Write(filename:join(Dir, "sibling_in.txt"), ~"plain"),
+    Write(filename:join(Dir, "sub/beside.txt"), ~"beside"),
+    Write(filename:join(Dir, "sub/deep/a.txt"), ~"inside"),
+    Link(Out, "out"),
+    Link("out", "to_out"),
+    Link("sub/deep", "in"),
+    Link(filename:join(Dir, "sub/deep"), "abs_in"),
+    Link("../top.txt", "sub/up.txt"),
+    Link("../../out/secret.txt", "sub/up_out.txt"),
+    Link(Dir ++ "/../out/secret.txt", "abs_up_out.txt"),
+    Link("in/../beside.txt", "through_link.txt"),
+    Link(filename:join(Out, "secret.txt"), "top.txt.gz"),
+    Link("sub/deep/a.txt", "sibling_in.txt.gz"),
+    Link("top.txt/", "file_as_dir.txt"),
+    Link("sub/deep/", "in_slash"),
+    Link(Dir, "self"),
+    Link(Dir ++ "/", "self_slash"),
+    Write(filename:join(list_to_binary(Dir), <<"l", 16#E8>>), ~"latin1"),
+    Link(<<"l", 16#E8>>, "to_latin1.txt"),
+    Policies = [follow, refuse, refuse_escapes],
+    {ok, _} = roadrunner_listener:start_link(static_test_links, #{
+        port => 0,
+        routes => [
+            {<<"/", (atom_to_binary(P))/binary, "/*path">>, roadrunner_static, #{
+                dir => Dir, symlink_policy => P
+            }}
+         || P <- Policies
+        ]
+    }),
+    Port = roadrunner_listener:port(static_test_links),
+    Get = fun(Policy, Path) ->
+        http_get_with(
+            Port, <<"/", (atom_to_binary(Policy))/binary, "/", Path/binary>>, [
+                {~"accept-encoding", ~"gzip"}
+            ]
+        )
+    end,
+    {Tmp, Get}.
+
+cleanup_links({Tmp, _Get}) ->
+    ok = roadrunner_listener:stop(static_test_links),
+    ok = file:del_dir_r(Tmp).
+
+%% =============================================================================
 %% Content-Type lookup: the built-in table directly, then the `mime_types`
 %% route opt on a dedicated listener.
 %% =============================================================================
@@ -1054,11 +1226,11 @@ cache_populated_after_request_test_() ->
                 %% so the resulting cache key is a binary; match that here.
                 FilePath = filename:join([Dir, ~"cached.txt"]),
                 ok = roadrunner_static:cache_clear(),
-                ?assertEqual(miss, roadrunner_static_cache:lookup(FilePath)),
+                ?assertEqual(miss, roadrunner_static_cache:lookup(route_key(Dir, FilePath))),
                 _Reply = http_get(Port, ~"/static/cached.txt"),
                 ?assertMatch(
                     {ok, _Size, _Mtime, _ETag, _LastMod, _Siblings},
-                    roadrunner_static_cache:lookup(FilePath)
+                    roadrunner_static_cache:lookup(route_key(Dir, FilePath))
                 )
             end},
             {"second request hits the cache and serves the same body", fun() ->
@@ -1155,7 +1327,7 @@ cache_default_off_test_() ->
                 FilePath = filename:join([Dir, ~"hello.html"]),
                 ok = roadrunner_static:cache_clear(),
                 _Reply = http_get(Port, ~"/static/hello.html"),
-                ?assertEqual(miss, roadrunner_static_cache:lookup(FilePath))
+                ?assertEqual(miss, roadrunner_static_cache:lookup(route_key(Dir, FilePath)))
             end}
         end}.
 
@@ -1187,6 +1359,10 @@ cache_helpers_cleanup({Dir}) ->
     ok = stop_static_cache(),
     _ = file:del_dir_r(Dir),
     ok.
+
+%% The cache key of a file a default `dir` route on `Dir` serves.
+route_key(Dir, FilePath) ->
+    {FilePath, list_to_binary([Dir, $/]), refuse_escapes}.
 
 %% The static-meta cache lives in a node-global ETS table owned by
 %% `roadrunner_static_cache`. eunit bypasses the app supervisor, so the
