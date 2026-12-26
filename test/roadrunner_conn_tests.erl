@@ -2891,6 +2891,27 @@ parse_error_status_not_implemented_test() ->
     %% RFC 9110 §15.6.2: a method the server doesn't implement is a 501.
     ?assertEqual(501, roadrunner_conn:parse_error_status(not_implemented)).
 
+head_response_drops_the_content_of_a_204_and_a_304_test_() ->
+    Length = {~"content-length", ~"5"},
+    Other = {~"x-a", ~"b"},
+    [
+        ?_assertEqual(Expected, roadrunner_conn:head_response(Response, ~"GET"))
+     || {Expected, Response} <- [
+            {{204, [Other], ~""}, {204, [Length, Other], ~"stray"}},
+            {{204, [Other], ~""}, {sendfile, 204, [Other, Length], {~"f", 0, 5}}},
+            {{304, [Length], ~""}, {304, [Length], ~"stray"}},
+            {{304, [Length], ~""}, {sendfile, 304, [Length], {~"f", 0, 5}}},
+            {{200, [Length], ~"hello"}, {200, [Length], ~"hello"}}
+        ]
+    ].
+
+head_response_drops_the_content_of_a_head_response_test_() ->
+    Length = {~"content-length", ~"5"},
+    [
+        ?_assertEqual({200, [Length], ~""}, roadrunner_conn:head_response(Response, ~"HEAD"))
+     || Response <- [{200, [Length], ~"hello"}, {sendfile, 200, [Length], {~"f", 0, 5}}]
+    ].
+
 parse_error_status_unsupported_transfer_coding_test() ->
     %% RFC 9112 §6.1: a transfer coding the server doesn't understand SHOULD
     %% be answered 501.

@@ -104,7 +104,8 @@
     response_status/1,
     final_response/3,
     response_kind/1,
-    head_response/2
+    head_response/2,
+    no_content_headers/2
 ]).
 
 -export_type([
@@ -2082,8 +2083,9 @@ response_kind({websocket, _, _}) -> websocket;
 response_kind({Status, _, _}) when is_integer(Status) -> buffered.
 
 %% RFC 9110 §9.3.2: a HEAD response carries the same headers the GET
-%% would but no content. Collapse the body-bearing shapes (buffered,
-%% sendfile) to a header-only response on a HEAD request; the streaming
+%% would but no content, and a 204 and a 304 have none either (§6.4.1).
+%% Collapse the body-bearing shapes (buffered, sendfile) to a header-only
+%% response for those; the streaming
 %% shapes (stream / loop) are left to the handler, matching h1 (which
 %% strips only buffered + sendfile). Used by the h2 / h3 workers, which
 %% otherwise have no method-aware response step — h1 handles HEAD
@@ -2094,8 +2096,21 @@ head_response({sendfile, Status, Headers, _Spec}, ~"HEAD") ->
     {Status, Headers, <<>>};
 head_response({Status, Headers, _Body}, ~"HEAD") when is_integer(Status) ->
     {Status, Headers, <<>>};
+head_response({sendfile, Status, Headers, _Spec}, _Method) when Status =:= 204; Status =:= 304 ->
+    {Status, no_content_headers(Status, Headers), <<>>};
+head_response({Status, Headers, _Body}, _Method) when Status =:= 204; Status =:= 304 ->
+    {Status, no_content_headers(Status, Headers), <<>>};
 head_response(Response, _Method) ->
     Response.
+
+%% RFC 9110 §8.6: a 204 has no `content-length`; a 304 may say what the
+%% 200 would have had.
+-doc false.
+-spec no_content_headers(204 | 304, roadrunner_http:headers()) -> roadrunner_http:headers().
+no_content_headers(204, Headers) ->
+    [Header || {Name, _} = Header <- Headers, Name =/= ~"content-length"];
+no_content_headers(304, Headers) ->
+    Headers.
 
 %% HTTP/1.0 default close. HTTP/1.1 keep-alive unless either side
 %% set Connection: close.
