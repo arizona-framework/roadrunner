@@ -261,25 +261,27 @@ slice_sends(ListenOpts) ->
 
 -spec send_whole(socket(), iodata()) -> ok | {error, term()}.
 send_whole({gen_tcp, S}, Data) ->
-    tcp_send(S, Data);
+    tell_closed(gen_tcp:send(S, Data), {tcp_closed, S});
 send_whole({ssl, S}, Data) ->
-    ssl:send(S, Data).
+    tell_closed(ssl:send(S, Data), {ssl_closed, S}).
 
 %% A send that waited `send_timeout` for its client has closed the socket.
-%% Erlang's `inet` backend tells the owner of a socket in active mode so with
-%% a `tcp_closed` message, its `socket` one tells nobody. Callers that ignore
-%% the result of a send wait for that message, so the process that sends gets
-%% it from here: the connection itself, unless a handler gave its send
-%% function to another process.
--spec tcp_send(gen_tcp:socket(), iodata()) -> ok | {error, term()}.
-tcp_send(S, Data) ->
-    case gen_tcp:send(S, Data) of
-        {error, timeout} = Timeout when not is_port(S) ->
-            self() ! {tcp_closed, S},
-            Timeout;
-        Result ->
-            Result
-    end.
+%% Callers that ignore the result of a send wait for the message a closed
+%% socket in active mode sends, but only Erlang 29 sends it here, and not on
+%% the `socket` backend. So the process that sends gets it from here, unless
+%% it is there already: the connection itself, or another process a handler
+%% gave its send function to.
+-spec tell_closed(ok | {error, term()}, {tcp_closed | ssl_closed, term()}) ->
+    ok | {error, term()}.
+tell_closed({error, timeout} = Timeout, Closed) ->
+    receive
+        Closed -> ok
+    after 0 -> ok
+    end,
+    self() ! Closed,
+    Timeout;
+tell_closed(Result, _Closed) ->
+    Result.
 
 %% Send `Data` a slice at a time. The emulator queues a whole write and
 %% arms `send_timeout` when a later send finds that queue full, disarming

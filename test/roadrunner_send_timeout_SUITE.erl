@@ -247,8 +247,9 @@ socket_options_per_os(_Config) ->
     ).
 
 socket_backend_tells_of_a_timed_out_send(_Config) ->
-    %% That backend closes the socket and tells nobody; a caller that ignores
-    %% the result of a send waits for the message.
+    %% That backend closes the socket and tells nobody, as the `inet` one
+    %% before Erlang 29; a caller that ignores the result of a send waits for
+    %% the message.
     {ok, L} = gen_tcp:listen(0, [
         {inet_backend, socket},
         binary,
@@ -259,15 +260,24 @@ socket_backend_tells_of_a_timed_out_send(_Config) ->
     {ok, Port} = inet:port(L),
     {ok, C} = connect(Port, [{recbuf, 4096}]),
     {ok, S} = gen_tcp:accept(L),
+    %% Nor twice, where the socket has said so already.
+    self() ! {tcp_closed, S},
     ?assertEqual(
         {error, timeout}, roadrunner_transport:send({gen_tcp, S}, binary:copy(~"x", ?SIZE))
     ),
-    receive
-        {tcp_closed, S} -> ok
-    after 0 -> ct:fail(not_told)
-    end,
+    ok = told_once(S),
     ok = gen_tcp:close(C),
     ok = gen_tcp:close(L).
+
+told_once(Sock) ->
+    receive
+        {tcp_closed, Sock} -> ok
+    after 0 -> ct:fail(not_told)
+    end,
+    receive
+        {tcp_closed, Sock} -> ct:fail(told_twice)
+    after 0 -> ok
+    end.
 
 sliced_writes_arrive_whole_on_tcp(_Config) ->
     ok = roadrunner_transport:slice_sends([{send_timeout, 1000}]),
