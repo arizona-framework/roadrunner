@@ -38,7 +38,8 @@ each route's state picks what it does with the body.
     reset_before_reading/1,
     read_times_out/1,
     moved_deadline_ends_the_read/1,
-    body_after_the_answer_is_dropped/1
+    body_after_the_answer_is_dropped/1,
+    held_answer_ends_the_body/1
 ]).
 
 -define(H, roadrunner_manual_body_handler).
@@ -76,7 +77,8 @@ all() ->
         reset_before_reading,
         read_times_out,
         moved_deadline_ends_the_read,
-        body_after_the_answer_is_dropped
+        body_after_the_answer_is_dropped,
+        held_answer_ends_the_body
     ].
 
 init_per_testcase(Case, Config) ->
@@ -120,6 +122,7 @@ routes(TestPid) ->
     [
         {~"/read", ?H, read},
         {~"/reject", ?H, reject},
+        {~"/reject-held", ?H, {reject, TestPid}},
         {~"/has-body", ?H, has_body},
         {~"/pieces", ?H, pieces},
         {~"/chunks", ?H, chunks},
@@ -385,6 +388,33 @@ body_after_the_answer_is_dropped(Config) ->
     ok = go(),
     C4 = send_data(send_headers(C3, 3, ~"/read", [], false), 3, ~"ok", true),
     ?assertMatch({[200], ~"2", end_stream, _}, response(C4, 3)).
+
+held_answer_ends_the_body(Config) ->
+    %% The answer waits for the client's window, its handler gone by then,
+    %% while the body is still coming. Once the answer is out the client is
+    %% asked to stop (RFC 9113 §8.1), and what it still sends, trailers
+    %% included, is ignored and leaves the connection serving.
+    #{sock := Sock} = C0 = open(Config),
+    ok = gen_tcp:send(Sock, roadrunner_http2_frame:encode({settings, 0, [{4, 0}]})),
+    C1 = send_headers(C0, 1, ~"/reject-held", [], false),
+    Worker =
+        receive
+            {rejecting, Pid} -> Pid
+        after 5000 -> ct:fail(no_handler)
+        end,
+    Ref = monitor(process, Worker),
+    receive
+        {'DOWN', Ref, process, Worker, _} -> ok
+    after 5000 -> ct:fail(handler_still_there)
+    end,
+    {_, C2} = ping_sync(C1),
+    ok = gen_tcp:send(Sock, roadrunner_http2_frame:encode({window_update, 1, 10})),
+    {[], ~"no", end_stream, C3} = response(C2, 1),
+    {no_error, C4} = rst(C3, 1),
+    C5 = send_trailers(send_data(C4, 1, ~"late", false), 1),
+    ok = gen_tcp:send(Sock, roadrunner_http2_frame:encode({settings, 0, [{4, 100}]})),
+    C6 = send_data(send_headers(C5, 3, ~"/read", [], false), 3, ~"ok", true),
+    ?assertMatch({[200], ~"2", end_stream, _}, response(C6, 3)).
 
 %% =============================================================================
 %% Helpers
