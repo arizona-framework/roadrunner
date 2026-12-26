@@ -992,7 +992,9 @@ The body is the largest term by far: `max_clients × max_content_length`,
 again for each stream a connection may have open. Nothing makes every connection
 send a full body at once except a client that wants to, so bound it in
 one of two ways: lower `max_content_length` (globally, and raise it only on the
-routes that take uploads), or cap how many requests run at once.
+routes that take uploads), or cap how many requests run at once. On HTTP/3 a
+client that sends little of a body among bytes that carry none (frames of an
+unknown type) can make it take up to 8 times its size in memory.
 
 Three settings bound the total without lowering what a single client may
 send:

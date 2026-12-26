@@ -2085,7 +2085,28 @@ decode_request_frames(Bytes, Stream, ProtoOpts, MaxHdrBlock) ->
 decode_request_frames(
     Bytes, #h3_stream{partial = Partial} = Stream, ProtoOpts, MaxHdrBlock, Qpack
 ) ->
-    read_request_frames(Bytes, Partial, Stream, ProtoOpts, MaxHdrBlock, Qpack).
+    Len = Stream#h3_stream.body_len,
+    case read_request_frames(Bytes, Partial, Stream, ProtoOpts, MaxHdrBlock, Qpack) of
+        {ok, Stream1} -> {ok, own_pieces(Bytes, Len, Stream1)};
+        {ok, Stream1, SectionAck} -> {ok, own_pieces(Bytes, Len, Stream1), SectionAck};
+        {blocked, Ric, Stream1} -> {blocked, Ric, own_pieces(Bytes, Len, Stream1)};
+        Refused -> Refused
+    end.
+
+%% The pieces of a body are views, and keep all of the packet or packets their
+%% chunk `Bytes` is a part of alive. Where what it brought of the body, past
+%% the `Len` bytes there were, is less than an eighth of that, the rest being
+%% frames of an unknown type or not for this stream, they are copied out: a
+%% body so holds at most about 8 times its bytes. Decided for the chunk, not
+%% for each piece: small ones that fill it together waste nothing.
+-spec own_pieces(binary(), non_neg_integer(), #h3_stream{}) -> #h3_stream{}.
+own_pieces(Bytes, Len, #h3_stream{body = Body, body_len = NewLen} = Stream) when NewLen > Len ->
+    case binary:referenced_byte_size(Bytes) > 8 * (NewLen - Len) of
+        true -> Stream#h3_stream{body = roadrunner_http:own_body(Body, NewLen - Len, 8)};
+        false -> Stream
+    end;
+own_pieces(_Bytes, _Len, Stream) ->
+    Stream.
 
 -spec read_request_frames(
     binary(),
@@ -2169,13 +2190,13 @@ apply_frame(
     Qpack
 ) when Eric =/= 0 ->
     case roadrunner_qpack:blocked(Block, Qpack) of
-        ok -> {ok, Stream#h3_stream{header_block = Block, frame_state = expecting_data}};
+        ok -> {ok, headers_in(Block, Stream)};
         {blocked, _Ric} = Blocked -> Blocked
     end;
 apply_frame(
     {headers, Block}, #h3_stream{frame_state = expecting_headers} = Stream, _ProtoOpts, _Qpack
 ) ->
-    {ok, Stream#h3_stream{header_block = Block, frame_state = expecting_data}};
+    {ok, headers_in(Block, Stream)};
 apply_frame(
     {headers, Block}, #h3_stream{frame_state = expecting_data} = Stream, _ProtoOpts, Qpack
 ) ->
@@ -2216,6 +2237,15 @@ apply_frame(_Frame, _Stream, _ProtoOpts, _Qpack) ->
     %% frame (SETTINGS / GOAWAY / MAX_PUSH_ID / CANCEL_PUSH / PUSH_PROMISE)
     %% on a request stream — RFC 9114 §4.1 / §7.2: H3_FRAME_UNEXPECTED.
     {conn_error, ?H3_FRAME_UNEXPECTED, ~"unexpected frame on request stream"}.
+
+%% A request's field section, for its HEADERS frame. It stays, and the fields
+%% decoded from it are views of it, for as long as the body takes to come: a
+%% small one is copied out of the chunk it came in (`roadrunner_bin:own/2`).
+-spec headers_in(binary(), #h3_stream{}) -> #h3_stream{}.
+headers_in(Block, Stream) ->
+    Stream#h3_stream{
+        header_block = roadrunner_bin:own(Block, 8), frame_state = expecting_data
+    }.
 
 %% A DATA payload that takes the body to `NewLen` bytes, past the stream's
 %% cap (the listener's `max_content_length`, at first): the request's route

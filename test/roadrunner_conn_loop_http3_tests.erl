@@ -701,9 +701,65 @@ refused_request_holds_nothing_test() ->
         hf(Connect), hf(<<2, 0, 16#80>>), Unknown, binary:copy(~"x", 200000)
     ]),
     [
-        ?assertMatch({Mode, Held} when Held < 20000, {Mode, held(#{body_buffering => Mode}, Chunk)})
+        ?assertMatch(
+            {Mode, Held} when Held < 20000,
+            {Mode, held(#{body_buffering => Mode}, [{0, Chunk}])}
+        )
      || Mode <- [auto, manual]
     ].
+
+%% A request whose body is still to come keeps its headers, not all that came
+%% with them, whether they were read at once or waited on a QPACK insert.
+waiting_request_holds_its_headers_test() ->
+    Fields = [
+        {~":method", ~"POST"},
+        {~":scheme", ~"https"},
+        {~":authority", ~"x"},
+        {~":path", ~"/"},
+        {~"x-long", binary:copy(~"~", 300)}
+    ],
+    <<_:2/binary, Lines/binary>> = iolist_to_binary(roadrunner_qpack:encode(Fields)),
+    Unknown = <<33, (roadrunner_quic_varint:encode(200000))/binary, 0:(200000 * 8)>>,
+    [
+        ?assertMatch({Case, Held} when Held < 20000, {Case, held(#{}, Chunks)})
+     || {Case, Chunks} <- [
+            {read_at_once, [{0, <<(hf(<<0, 0, Lines/binary>>))/binary, Unknown/binary>>}]},
+            {waited, [
+                {0, <<(hf(<<2, 0, Lines/binary, 16#80>>))/binary, Unknown/binary>>},
+                {2, <<2, 16#3F, 16#E1, 16#1F, 16#41, $x, 1, $y>>}
+            ]}
+        ]
+    ].
+
+%% What a body holds stays near its bytes, however little of what comes is
+%% body: here 600 bytes of every 60 KB, the rest a frame of an unknown type,
+%% or the rest of the packet, which was not for this stream.
+body_among_other_bytes_holds_its_bytes_test() ->
+    Data = df(binary:copy(~"x", 600)),
+    Unknown = <<33, (roadrunner_quic_varint:encode(59000))/binary, 0:(59000 * 8)>>,
+    Packet = <<Data/binary, 0:(59000 * 8)>>,
+    [
+        begin
+            Chunks = [{0, hf(req_block(~"/"))} | [{0, Chunk()} || _ <- lists:seq(1, 50)]],
+            Held = held(#{max_content_length => 100000}, Chunks),
+            ?assert(Held >= 50 * 600, {Case, Held}),
+            ?assert(Held < 2 * 50 * 600, {Case, Held})
+        end
+     || {Case, Chunk} <- [
+            {other_frames, fun() -> <<Data/binary, Unknown/binary>> end},
+            {other_streams, fun() -> binary:part(binary:copy(Packet), 0, byte_size(Data)) end}
+        ]
+    ].
+
+%% Pieces that together are most of what they came in are held as they are,
+%% however small each one is, so an ordinary upload copies nothing.
+body_that_fills_its_chunk_is_not_copied_test() ->
+    Chunk = binary:copy(df(binary:copy(~"x", 1000)), 60),
+    {ok, Stream} = decode(<<(hf(~"blk"))/binary, Chunk/binary>>, 100000),
+    #{body := Body, body_len := 60000} = fields(Stream),
+    Pieces = [Piece || Piece <- lists:flatten(Body)],
+    ?assertEqual(60, length(Pieces)),
+    [?assert(binary:referenced_byte_size(Piece) >= byte_size(Chunk)) || Piece <- Pieces].
 
 %% The encoder stream applies the same a byte at a time: two inserts, each
 %% told to the encoder as its last byte comes, or both at once when it all
@@ -753,12 +809,15 @@ reductions(Extra, Begun, Chunks) ->
         {reductions, Reductions} -> Reductions
     end.
 
-%% The bytes of the binaries the loop holds once it has dealt with `Chunk` of
-%% a request.
-held(Extra, Chunk) ->
+%% The bytes of the binaries the loop holds once it has dealt with `Chunks`,
+%% each with its stream.
+held(Extra, Chunks) ->
     Test = self(),
     _ = told_by(Extra, fun(Loop) ->
-        Loop ! {quic, self(), {stream_data, 0, Chunk, false}},
+        [
+            Loop ! {quic, self(), {stream_data, StreamId, Chunk, false}}
+         || {StreamId, Chunk} <- Chunks
+        ],
         ok = settle(Loop),
         true = erlang:garbage_collect(Loop),
         {binary, Binaries} = process_info(Loop, binary),

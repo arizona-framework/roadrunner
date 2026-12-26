@@ -58,6 +58,7 @@ accessors that operate on it.
     body_length_fits/3,
     append_body/2,
     append_body/3,
+    own_body/3,
     build_request/7
 ]).
 
@@ -83,7 +84,7 @@ accessors that operate on it.
 -define(GATHER_BELOW, 512).
 
 %% The gathered payloads are the tail of the list, which iodata allows.
--dialyzer({no_improper_lists, append_body/2}).
+-dialyzer({no_improper_lists, [append_body/2, own_body/3]}).
 
 -doc "Header fields as `{Name, Value}` pairs, in order. Request names are lowercase.".
 -type headers() :: [{Name :: binary(), Value :: binary()}].
@@ -865,6 +866,18 @@ append_body([Before | Gathered], Payload) when is_binary(Gathered) ->
     [Before | <<Gathered/binary, Payload/binary>>];
 append_body(Body, Payload) ->
     [Body | Payload].
+
+%% A body whose last `Size` bytes are copied out of what they came in, each
+%% payload of them less than one in `Times` of it (`roadrunner_bin:own/2`).
+%% Payloads gathered in one binary are out already.
+-doc false.
+-spec own_body(iolist(), integer(), pos_integer()) -> iolist().
+own_body(Body, Size, _Times) when Size =< 0 ->
+    Body;
+own_body([Body, Payload], Size, Times) ->
+    [own_body(Body, Size - byte_size(Payload), Times), roadrunner_bin:own(Payload, Times)];
+own_body([Body | Gathered], Size, Times) ->
+    [own_body(Body, Size - byte_size(Gathered), Times) | roadrunner_bin:own(Gathered, Times)].
 
 %% The same for a payload of `Size` bytes that may be an iolist.
 -doc false.
