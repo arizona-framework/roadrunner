@@ -47,6 +47,44 @@ trailers_test_() ->
         ]
     ].
 
+started_test_() ->
+    %% The head of a `roadrunner_send:stream/3` response over the limit is
+    %% answered 500 in place of the stream.
+    [
+        {spawn,
+            {lists:concat([Protocol, " ", Case]), fun() ->
+                ?assertEqual({normal, Logged}, run(Protocol, Limit, started(Size))),
+                ?assertEqual(500, sent(Protocol))
+            end}}
+     || Protocol <- [h2, h3],
+        {Case, Limit, Size, Logged} <- [
+            {"stream over a small limit", 500, 1000, []},
+            {"stream over a usual limit", ?USUAL, ?BIG, [error]}
+        ]
+    ].
+
+whole_test_() ->
+    %% A response with trailers sent in one write (`roadrunner_grpc`'s): its
+    %% headers are answered 500, its trailers end the worker, as above, but
+    %% with nothing sent.
+    [
+        {spawn,
+            {lists:concat([Protocol, " ", Case]), fun() ->
+                ?assertEqual({Exit, Logged}, run(Protocol, Limit, whole(Head, Trailer))),
+                ?assertEqual(Sent, sent(Protocol))
+            end}}
+     || Protocol <- [h2, h3],
+        {Case, Limit, Head, Trailer, Exit, Logged, Sent} <- [
+            {"whole within the limit", 500, 10, 10, normal, [], 200},
+            {"whole with headers over a small limit", 500, 1000, 10, normal, [], 500},
+            {"whole with headers over a usual limit", ?USUAL, ?BIG, 10, normal, [error], 500},
+            {"whole with trailers over a small limit", 500, 10, 1000, too_large(Protocol), [],
+                none},
+            {"whole with trailers over a usual limit", ?USUAL, 10, ?BIG, too_large(Protocol),
+                [error], none}
+        ]
+    ].
+
 too_large(h2) -> header_list_too_large;
 too_large(h3) -> field_section_too_large.
 
@@ -56,6 +94,50 @@ buffered(Size) ->
 streamed(Size) ->
     Trailers = [{~"x-big", binary:copy(~"v", Size)}],
     fun(Req) -> {{stream, 200, [], fun(Send) -> Send(~"body", {fin, Trailers}) end}, Req} end.
+
+started(Size) ->
+    fun(Req) ->
+        {
+            {send, [], fun(R) ->
+                {error, _} = roadrunner_send:stream(200, [{~"x-big", binary:copy(~"v", Size)}], R),
+                R
+            end},
+            Req
+        }
+    end.
+
+whole(Head, Trailer) ->
+    Reply =
+        {reply, 200, [{~"x-big", binary:copy(~"v", Head)}], ~"body", [
+            {~"x-big", binary:copy(~"v", Trailer)}
+        ]},
+    fun(Req) ->
+        {
+            {send, [], fun(R) ->
+                _ = roadrunner_send_writer:final(buffered, Reply, R),
+                R
+            end},
+            Req
+        }
+    end.
+
+%% The status of the one write the worker made, whose last frame ends the
+%% stream, or `none`.
+sent(h2) ->
+    receive
+        {h2_send_response, 1, 200, _, ~"body", 4, [{~"x-big", _}]} -> 200;
+        {h2_send_response, 1, Status, _, _, _, []} -> Status
+    after 0 -> none
+    end;
+sent(h3) ->
+    receive
+        {quic_send_final, 1, Frames} ->
+            {ok, {headers, Block}, _} =
+                roadrunner_quic_test_h3:decode_frame(iolist_to_binary(Frames)),
+            {ok, [{~":status", Status} | _]} = roadrunner_qpack:decode(Block),
+            binary_to_integer(Status)
+    after 0 -> none
+    end.
 
 %% Run a worker answering with `Handle` for a client with this `Limit`.
 %% Returns how it exited and the levels it logged at, `debug` left out as

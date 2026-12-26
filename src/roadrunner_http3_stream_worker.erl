@@ -53,7 +53,7 @@
 %% response (e.g. 413) directly, without spawning a worker.
 -export([send_buffered/5]).
 %% `roadrunner_stream_worker` callback.
--export([emit_handler_response/4, send_interim/4, start_stream/5]).
+-export([emit_handler_response/4, send_with_trailers/7, send_interim/4, start_stream/5]).
 
 -behaviour(roadrunner_stream_worker).
 %% Exported for eunit branch coverage of the stop-on-send-error path.
@@ -213,6 +213,38 @@ start_stream(Conn, StreamId, Handler, Status, Headers) ->
             {roadrunner_send_writer:started(Result, Send), Status};
         false ->
             {{error, field_section_too_large}, over_peer_limit(Conn, StreamId, Handler, Fields)}
+    end.
+
+%% A complete response with trailers, for a `{send, ...}` fun that has all of
+%% it at once: one write with the stream's FIN, that nothing waits for, where
+%% its headers, body and trailers each sent on their own take three calls to
+%% the connection. Answered 500 instead when the headers are over the
+%% client's limit; trailers over it end the worker with nothing sent
+%% (`check_trailers/1`).
+-doc false.
+-spec send_with_trailers(
+    pid(),
+    non_neg_integer(),
+    module(),
+    roadrunner_http:status(),
+    roadrunner_http:headers(),
+    iodata(),
+    roadrunner_http:headers()
+) -> roadrunner_http:status().
+send_with_trailers(Conn, StreamId, Handler, Status, Headers, Body, Trailers) ->
+    WireTrailers = roadrunner_http:strip_connection_specific_fields_safe(Trailers),
+    Fields = field_section(Status, Headers),
+    case fits_peer_limit(Fields, get(?PEER_LIMIT_KEY)) of
+        true ->
+            ok = check_trailers(WireTrailers),
+            ok = roadrunner_quic:send_final(Conn, StreamId, [
+                header_frame(Fields),
+                roadrunner_quic_h3_frame:encode_data(Body, iolist_size(Body)),
+                header_frame(WireTrailers)
+            ]),
+            Status;
+        false ->
+            over_peer_limit(Conn, StreamId, Handler, Fields)
     end.
 
 -spec status_headers(roadrunner_handler:response()) ->
@@ -419,7 +451,7 @@ stream_send(Conn, StreamId, Data, {fin, Trailers}) ->
     Stripped = roadrunner_http:strip_connection_specific_fields_safe(Trailers),
     ok = check_trailers(Stripped),
     put(?FIN_KEY, true),
-    TrailersFrame = roadrunner_quic_h3_frame:encode_headers(roadrunner_qpack:encode(Stripped)),
+    TrailersFrame = header_frame(Stripped),
     send_data(
         Conn,
         StreamId,

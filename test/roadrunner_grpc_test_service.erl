@@ -12,6 +12,7 @@
 -export([active_sum/1, active_chat/1, mixed_sum/1, notify/2]).
 -export([read_sum/1, read_watch/2, read_watch_late/2]).
 -export([request/2, rich_fail/2, rich_fail_after/2]).
+-export([hold_reply/2, big/2, sent_and_reply/2]).
 
 name() -> ~"test.Echo".
 
@@ -61,7 +62,10 @@ rpcs() ->
         ~"Notify" => rpc(notify, server_stream),
         ~"Request" => rpc(request, unary),
         ~"RichFail" => rpc(rich_fail, unary),
-        ~"RichFailAfter" => rpc(rich_fail_after, server_stream)
+        ~"RichFailAfter" => rpc(rich_fail_after, server_stream),
+        ~"HoldReply" => rpc(hold_reply, unary),
+        ~"Big" => rpc(big, unary),
+        ~"SentAndReply" => rpc(sent_and_reply, unary)
     }.
 
 rpc(Function, Kind) ->
@@ -242,6 +246,21 @@ hold(_Request, Stream) ->
     receive
         go -> {error, not_found, ~"gone", Stream}
     end.
+
+%% `Hold`, let go with a message.
+hold_reply(_Request, Stream) ->
+    roadrunner_grpc_held ! {held, self()},
+    receive
+        go -> {reply, ~"late", Stream}
+    end.
+
+%% Answers with a message of the asked for number of bytes.
+big(Bytes, Stream) ->
+    {reply, binary:copy(~"x", binary_to_integer(Bytes)), Stream}.
+
+%% Sends a message itself, ahead of the one it returns.
+sent_and_reply(Request, Stream) ->
+    {reply, ~"last", roadrunner_grpc:send(Request, Stream)}.
 
 %% Waits on messages of its own until `cancelled/2` says the call is over.
 watch(_Request, Stream) ->

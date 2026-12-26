@@ -51,6 +51,9 @@ fixture, under both body buffering modes.
     content_type_ignores_case/1,
     invalid_metadata_is_internal/1,
     large_message_across_frames/1,
+    reply_sizes_around_one_write/1,
+    reply_behind_a_sent_message/1,
+    reply_waits_for_the_window/1,
     client_reset_stops_the_writes/1,
     route_cap_lets_a_stream_past_the_listener_cap/1,
     missing_content_type_is_415/1,
@@ -143,6 +146,9 @@ groups() ->
         content_type_ignores_case,
         invalid_metadata_is_internal,
         route_cap_lets_a_stream_past_the_listener_cap,
+        reply_sizes_around_one_write,
+        reply_behind_a_sent_message,
+        reply_waits_for_the_window,
         missing_content_type_is_415,
         space_before_content_type_parameters,
         unsafe_header_is_internal,
@@ -743,6 +749,43 @@ large_message_across_frames(Config) ->
     ?assertEqual(Big, Echo),
     ?assertEqual(~"0", header(~"grpc-status", Trailers)).
 
+%% A message of up to 16,384 bytes with its prefix goes out in one write
+%% with the headers and the status, a larger one on its own: both read the
+%% same.
+reply_sizes_around_one_write(Config) ->
+    lists:foreach(
+        fun(Bytes) ->
+            {Headers, [Reply], Trailers, _} = call(Config, ~"Big", [integer_to_binary(Bytes)]),
+            ?assertEqual(~"200", header(~":status", Headers)),
+            ?assertEqual(~"application/grpc", header(~"content-type", Headers)),
+            ?assertEqual(Bytes, byte_size(Reply)),
+            ?assertEqual(~"0", header(~"grpc-status", Trailers))
+        end,
+        [0, 16_379, 16_380]
+    ).
+
+%% A unary method that sent a message itself: the one it returns follows.
+reply_behind_a_sent_message(Config) ->
+    {_, [~"x", ~"last"], Trailers, _} = call(Config, ~"SentAndReply", [~"x"]),
+    ?assertEqual(~"0", header(~"grpc-status", Trailers)).
+
+%% A client whose window takes a part of a small reply gets the rest, and
+%% the status behind it, once it opens the window.
+reply_waits_for_the_window(Config) ->
+    C0 = roadrunner_grpc_test_client:open(?config(port, Config), [{4, 7}]),
+    C1 = roadrunner_grpc_test_client:start(C0, 1, <<?SVC/binary, "Big">>, []),
+    C2 = roadrunner_grpc_test_client:finish(
+        roadrunner_grpc_test_client:send(C1, 1, frame(~"10")), 1
+    ),
+    {{data, 1, 0, Part, _}, #{sock := Sock} = C3} = skip_to_data(C2),
+    ok = gen_tcp:send(Sock, roadrunner_http2_frame:encode({window_update, 1, 100})),
+    [{data, 1, 0, Rest, _}, {headers, 1, _, Trailers}] = rest_of_stream(C3),
+    ?assertEqual(7, byte_size(Part)),
+    ?assertEqual(
+        [~"xxxxxxxxxx"], roadrunner_grpc_test_client:messages(<<Part/binary, Rest/binary>>)
+    ),
+    ?assertEqual(~"0", header(~"grpc-status", Trailers)).
+
 %% A client that resets its call while the method writes stops the method
 %% on its next write, and the connection goes on serving.
 client_reset_stops_the_writes(Config) ->
@@ -1145,6 +1188,14 @@ next_message(C) ->
     {{data, 1, _, Data, _}, C1} = skip_to_data(C),
     {ok, false, Message, <<>>} = roadrunner_grpc_frame:decode(Data, 1024),
     {Message, C1}.
+
+%% The DATA and HEADERS frames left on stream 1, up to the one that ends it.
+rest_of_stream(C) ->
+    case roadrunner_grpc_test_client:next_frame(C) of
+        {{headers, 1, Flags, _} = Last, _} when Flags band 16#01 =/= 0 -> [Last];
+        {{data, 1, _, _, _} = Frame, C1} -> [Frame | rest_of_stream(C1)];
+        {_Other, C1} -> rest_of_stream(C1)
+    end.
 
 skip_to_data(C) ->
     case roadrunner_grpc_test_client:next_frame(C) of
