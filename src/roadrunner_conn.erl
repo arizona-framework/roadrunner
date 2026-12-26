@@ -64,7 +64,9 @@
     scheme/1,
     conn_info/1,
     make_body_reader/5,
+    own_reader/1,
     latest_reader/1,
+    body_lost/1,
     stream_body_reader/5,
     with_body_reader/5,
     with_arrived_body_reader/3,
@@ -1214,8 +1216,27 @@ make_body_reader(Framing, Buffered, Recv, Max, TrailerLimits) ->
         recv => Recv,
         max => Max,
         trailer_limits => TrailerLimits,
-        chunk_left => 0
+        chunk_left => 0,
+        ledger => new_ledger(Framing),
+        reads => 0
     }.
+
+%% What all copies of a body's reader share: how many reads it has had, `-1`
+%% while one is under way and for good once one failed. A request without a
+%% body needs none.
+-spec new_ledger(none | chunked | {content_length, non_neg_integer()}) ->
+    atomics:atomics_ref() | none.
+new_ledger(none) -> none;
+new_ledger(_Framing) -> atomics:new(1, []).
+
+%% The connection keeps the reader it hands to a handler, and the later ones
+%% its own process reads with (`remember_reader/1`), so the request the
+%% handler gives back decides nothing by itself (`latest_reader/1`).
+-doc false.
+-spec own_reader(roadrunner_req:body_reader()) -> ok.
+own_reader(Reader) ->
+    _ = put(?READER_PDKEY, Reader),
+    ok.
 
 %% The body reader of an HTTP/2 request in manual body mode: its DATA is
 %% delimited by the stream, so the reader pulls what the connection has
@@ -1520,18 +1541,49 @@ drain_reader(BS) ->
         {error, _} = E -> E
     end.
 
-%% The request's body reader as its last read left it, or `BS` when it was
-%% never read: a handler that read its body inside a stream, or handed
-%% back an older request, leaves the connection a copy that does not know
-%% what was read, and draining that copy would wait for bytes already
-%% taken.
+%% The reader that knows where the request's body stands, to drain it from
+%% there: the connection's own when its process did the reading, else the one
+%% in the request the handler gave back (`none` without one), when another
+%% process did. `{error, body_lost}` when neither is up to date: a read
+%% failed, is still under way, or its result was not given back. Bytes were
+%% then taken off the socket that nobody here knows of, and what follows them
+%% must not be taken for the next request.
+%%
+%% The reader is the connection's from here on: the ledger is taken for good,
+%% as by a read that never ends, so a process the handler left with a copy
+%% takes nothing off the socket while the connection drains it, or after.
 -doc false.
--spec latest_reader(roadrunner_req:body_reader()) -> roadrunner_req:body_reader().
-latest_reader(BS) ->
-    case erase(?READER_PDKEY) of
-        undefined -> BS;
-        Latest -> Latest
-    end.
+-spec latest_reader(roadrunner_req:body_reader() | none) ->
+    {ok, roadrunner_req:body_reader()} | {error, body_lost}.
+latest_reader(Returned) ->
+    %% Looked at and taken in one step, so no read can begin in between.
+    Take = fun(Ledger) -> atomics:exchange(Ledger, 1, -1) end,
+    up_to_date(erase(?READER_PDKEY), Returned, Take).
+
+%% Whether `latest_reader/1` would find no reader to drain from now. A read
+%% in another process can still begin before it does.
+-doc false.
+-spec body_lost(roadrunner_req:body_reader() | none) -> boolean().
+body_lost(Returned) ->
+    up_to_date(get(?READER_PDKEY), Returned, fun(Ledger) -> atomics:get(Ledger, 1) end) =:=
+        {error, body_lost}.
+
+-spec up_to_date(
+    roadrunner_req:body_reader() | undefined,
+    roadrunner_req:body_reader() | none,
+    fun((atomics:atomics_ref()) -> integer())
+) ->
+    {ok, roadrunner_req:body_reader()} | {error, body_lost}.
+up_to_date(#{ledger := none} = Own, _Returned, _ReadsOf) ->
+    {ok, Own};
+up_to_date(#{ledger := Ledger, reads := Reads} = Own, Returned, ReadsOf) ->
+    case {ReadsOf(Ledger), Returned} of
+        {Reads, _} -> {ok, Own};
+        {Now, #{ledger := Ledger, reads := Now}} -> {ok, Returned};
+        _ -> {error, body_lost}
+    end;
+up_to_date(undefined, _Returned, _ReadsOf) ->
+    {error, body_lost}.
 
 -doc """
 Consume bytes from a manual-mode `roadrunner_req:body_reader()`. Returns either the
@@ -1549,27 +1601,38 @@ full read).
     {ok, iodata(), roadrunner_req:body_reader()}
     | {more, iodata(), roadrunner_req:body_reader()}
     | {error, term()}.
+consume_body_reader(#{ledger := Ledger, reads := Reads} = BS, Mode) when Ledger =/= none ->
+    case atomics:compare_exchange(Ledger, 1, Reads, -1) of
+        ok ->
+            case consume_reader(BS, Mode) of
+                {error, _} = Error ->
+                    Error;
+                {Tag, Bytes, BS1} ->
+                    BS2 = BS1#{reads := Reads + 1},
+                    ok = atomics:put(Ledger, 1, Reads + 1),
+                    ok = remember_reader(BS2),
+                    {Tag, Bytes, BS2}
+            end;
+        _Now ->
+            %% An older copy: the body was read past it, or a read failed. It
+            %% can give again what it holds, but takes nothing off the socket.
+            consume_reader((maps:remove(continue, BS))#{recv := fun already_read/0}, Mode)
+    end;
 consume_body_reader(BS, Mode) ->
-    remember_reader(consume_reader(BS, Mode)).
+    consume_reader(BS, Mode).
 
-%% The reader as the handler last left it, so the connection drains from
-%% there (`latest_reader/1`) even when the request the handler hands
-%% back, or none at all for a stream, still holds an older copy. One
-%% reader per HTTP/1 connection process at a time; `make_body_reader/5`
-%% clears it for the next request.
--spec remember_reader(
-    {ok, iodata(), roadrunner_req:body_reader()}
-    | {more, iodata(), roadrunner_req:body_reader()}
-    | {error, term()}
-) ->
-    {ok, iodata(), roadrunner_req:body_reader()}
-    | {more, iodata(), roadrunner_req:body_reader()}
-    | {error, term()}.
-remember_reader({error, _} = E) ->
-    E;
-remember_reader({_, _Bytes, BS} = Result) ->
-    _ = put(?READER_PDKEY, BS),
-    Result.
+-spec already_read() -> {error, body_already_read}.
+already_read() ->
+    {error, body_already_read}.
+
+%% In the connection's own process, a read of its current body moves the
+%% reader it keeps (`own_reader/1`).
+-spec remember_reader(roadrunner_req:body_reader()) -> ok.
+remember_reader(#{ledger := Ledger} = BS) ->
+    case get(?READER_PDKEY) of
+        #{ledger := Ledger} -> own_reader(BS);
+        _ -> ok
+    end.
 
 -spec consume_reader(
     roadrunner_req:body_reader(), all | next_chunk | {length, non_neg_integer()}

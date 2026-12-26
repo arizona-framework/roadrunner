@@ -204,6 +204,10 @@ and `done` flips true with the stream's end.
     %% What the chunk a chunked body is partway through still lacks, `0`
     %% between chunks (`roadrunner_http1:parse_chunk_part/4`).
     chunk_left := non_neg_integer(),
+    %% The reads this copy of the reader knows of, and those the body has had,
+    %% which all its copies share (`roadrunner_conn:latest_reader/1`).
+    ledger := atomics:atomics_ref() | none,
+    reads := non_neg_integer(),
     %% Present while a 100 Continue is owed to a client holding its body
     %% back: the transport socket the first read sends it on, the request
     %% deadline and minimum byte rate of the recv that read then starts, and

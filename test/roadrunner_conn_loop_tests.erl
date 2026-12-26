@@ -2029,11 +2029,11 @@ websocket_handler_crash_closes_conn_and_releases_slot_test() ->
     ?assertEqual(0, counters:get(Counter, 1)),
     Sink ! stop.
 
-websocket_close_lingers_over_an_unrequested_body_test() ->
+websocket_session_starts_after_a_body_the_handler_did_not_ask_for_test() ->
     %% Manual body mode, an upgrade request that announced a body and
     %% waits for `100 Continue`: the handler upgrades without asking for
-    %% it, so when the session ends the close path lingers over the body
-    %% the client may still send, then exits normally.
+    %% it, so the conn does, and the session starts after it and ends
+    %% normally.
     Self = self(),
     Tag = make_ref(),
     Sink = spawn_ws_sink(Self, Tag, <<
@@ -2045,13 +2045,13 @@ websocket_close_lingers_over_an_unrequested_body_test() ->
         "Sec-WebSocket-Version: 13\r\n"
         "Content-Length: 5\r\n"
         "Expect: 100-continue\r\n\r\n"
+        "hello"
     >>),
     Counter = counters:new(1, [write_concurrency]),
     ok = counters:add(Counter, 1, 1),
     Opts = (fake_opts(ws_linger))#{
         client_counter := Counter,
         body_buffering := manual,
-        http1_linger_timeout => 0,
         dispatch :=
             {handler, roadrunner_ws_upgrade_handler, fun roadrunner_ws_upgrade_handler:handle/1,
                 undefined}

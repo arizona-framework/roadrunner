@@ -12,7 +12,7 @@
 %% no second process, no ownership transfer, no monitor. When the session
 %% ends — peer close frame, recv error, frame parse error, handler-driven
 %% `{close, _}` or a handler crash — it calls `Finish()`, the conn's own
-%% close path (`roadrunner_conn_loop:ws_finish/4`), which fires
+%% close path (`roadrunner_conn_loop:ws_finish/3`), which fires
 %% `request_stop` and `listener_conn_close`, releases the listener slot
 %% and exits. The whole session runs under one `try` (`guarded/2`), so a
 %% crash, in a handler callback or in the session's handling of what one
@@ -281,6 +281,8 @@
 -define(BUF_SMALL_RUN, '$roadrunner_ws_buf_small_run').
 -define(HEAP_FLOOR_LEFT, '$roadrunner_ws_heap_floor_left').
 
+-type past() :: binary() | fun(() -> {ok, binary()} | rejected).
+
 -doc """
 Answer a WebSocket upgrade and hand back the session to run. Checks the
 handshake and the handler, applies `ws.recv_buffer`, fires
@@ -296,9 +298,11 @@ module cannot serve a session (not loadable, or no `handle_frame/2`:
 500), all sent before any 101 and carrying `connection: close`, so the
 caller just runs its normal close path.
 
-`Buffered` is any bytes the conn already read past the upgrade request
-(a client that pipelines its first frame in the handshake segment).
-They seed the session buffer so the first frame isn't lost.
+`Past` is any bytes the conn already read past the upgrade request (a
+client that pipelines its first frame in the handshake segment). They seed
+the session buffer so the first frame isn't lost. Or a fun that returns them
+as `{ok, Bytes}`, called once nothing refuses the upgrade, or `rejected` when
+the request has no end to start from, that answer already sent.
 """.
 -spec start(
     roadrunner_transport:socket(),
@@ -306,16 +310,16 @@ They seed the session buffer so the first frame isn't lost.
     module(),
     term(),
     roadrunner_ws_handler:upgrade_opts(),
-    binary(),
+    past(),
     roadrunner_conn:proto_opts()
 ) -> {upgrade, run()} | rejected.
-start(Socket, Req, Mod, State, Opts, Buffered, ListenerOpts) ->
+start(Socket, Req, Mod, State, Opts, Past, ListenerOpts) ->
     #{ws_compress := Compress} = ProtoOpts = session_opts(Opts, ListenerOpts),
     Headers = roadrunner_req:headers(Req),
     case roadrunner_ws:handshake_response(Headers, maps:get(headers, Opts, []), Compress) of
         {ok, Status, RespHeaders, _, Negotiated} ->
             UpgradeResp = roadrunner_http1:response(Status, RespHeaders, ~""),
-            upgrade(Socket, Req, Mod, State, UpgradeResp, Negotiated, Buffered, ProtoOpts);
+            upgrade(Socket, Req, Mod, State, UpgradeResp, Negotiated, Past, ProtoOpts);
         {error, unsupported_websocket_version} ->
             _ = send_upgrade_required(Socket),
             rejected;
@@ -391,18 +395,19 @@ send_upgrade_required(Socket) ->
     term(),
     iodata(),
     roadrunner_ws:negotiated(),
-    binary(),
+    past(),
     roadrunner_conn:proto_opts()
 ) -> {upgrade, run()} | rejected.
-upgrade(Socket, Req, Mod, State, UpgradeResp, Negotiated, Buffered, ProtoOpts) ->
+upgrade(Socket, Req, Mod, State, UpgradeResp, Negotiated, Past, ProtoOpts) ->
     %% The handler is checked **before** the 101 goes out, so a module
     %% that cannot serve a session is answered 500 with no upgrade on the
     %% wire.
     case
         code:ensure_loaded(Mod) =:= {module, Mod} andalso
-            erlang:function_exported(Mod, handle_frame, 2)
+            erlang:function_exported(Mod, handle_frame, 2) andalso
+            past_request(Past)
     of
-        true ->
+        {ok, Buffered} ->
             ok = apply_ws_buffer(Socket, ProtoOpts),
             {ListenerName, Peer, RequestId} = ws_context(Req),
             Span = roadrunner_event:ws_upgrade(ListenerName, Peer, RequestId, Mod),
@@ -411,10 +416,16 @@ upgrade(Socket, Req, Mod, State, UpgradeResp, Negotiated, Buffered, ProtoOpts) -
             ),
             Args = {Socket, Mod, State, {ListenerName, Span}, Negotiated, Buffered, ProtoOpts},
             {upgrade, fun(Finish) -> serve(Finish, Args) end};
+        rejected ->
+            rejected;
         false ->
             _ = roadrunner_conn:send_internal_error(Socket),
             rejected
     end.
+
+-spec past_request(past()) -> {ok, binary()} | rejected.
+past_request(Past) when is_function(Past, 0) -> Past();
+past_request(Buffered) -> {ok, Buffered}.
 
 %% Apply the `ws.recv_buffer` listener opt before the 101 goes out,
 %% while the conn still owns the socket: a fixed size for the session's
