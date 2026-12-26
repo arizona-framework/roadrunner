@@ -49,6 +49,7 @@
     recv/3,
     send/2,
     close/1,
+    refuse/1,
     shutdown/2,
     peername/1,
     sockname/1,
@@ -245,6 +246,21 @@ close({fake, Pid}) ->
     ok.
 
 -doc """
+Close a socket from `accept/1` that no connection process gets, because
+the listener is at `max_clients`. `ssl` does not close a TLS connection
+whose handshake has not begun: `close/1` would leave it, with its socket
+and processes, for as long as its owner lives, and the acceptor lives as
+long as the listener. `ssl` does end one whose owner is gone, so it goes
+to a process that ends at once.
+""".
+-spec refuse(socket()) -> ok.
+refuse({ssl, S}) ->
+    _ = ssl:controlling_process(S, spawn(fun() -> ok end)),
+    ok;
+refuse(Socket) ->
+    close(Socket).
+
+-doc """
 Shut the socket down for writing, reading, or both, as `gen_tcp:shutdown/2`
 and `ssl:shutdown/2` do; a socket shut for writing can still be read.
 
@@ -361,6 +377,10 @@ sendfile(Sock, Filename, Offset, Length) ->
 -spec do_sendfile(
     socket(), file:io_device(), non_neg_integer(), non_neg_integer()
 ) -> ok | {error, term()}.
+do_sendfile({gen_tcp, _S}, _File, _Offset, 0) ->
+    %% To `file:sendfile/5` 0 bytes means the rest of the file, which is
+    %% more than none when it grew since it was measured.
+    ok;
 do_sendfile({gen_tcp, S}, File, Offset, Length) ->
     sendfile_result(Length, file:sendfile(File, S, Offset, Length, []));
 do_sendfile({ssl, S}, File, Offset, Length) ->
@@ -414,9 +434,9 @@ sendfile_chunked_loop(SendFun, File, Remaining) ->
         ok ?= SendFun(Data),
         sendfile_chunked_loop(SendFun, File, Remaining - byte_size(Data))
     else
-        %% Length exceeds file size — caller asked for more bytes than the
-        %% file holds. Stop here; the truncated body is on the wire already.
-        eof -> ok;
+        %% The file ends before `Length`: the client was told of more than
+        %% it gets, as on a short kernel sendfile (`sendfile_result/2`).
+        eof -> {error, short_write};
         {error, _} = Err -> Err
     end.
 

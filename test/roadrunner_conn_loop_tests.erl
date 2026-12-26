@@ -798,6 +798,168 @@ middleware_pipeline_runs_when_listener_has_middlewares_test() ->
     ?assertNotEqual(nomatch, binary:match(Sent, Body)),
     Sink ! stop.
 
+stream_crash_closes_the_conn_and_releases_the_slot_test() ->
+    %% A stream fun that raises once its head is out, as one that matches
+    %% `ok = Send(...)` does when the client is gone: the request ends as an
+    %% exception, nothing more is written, and the conn leaves through its
+    %% close path with its slot released.
+    Fun = fun(Send) ->
+        ok = Send(~"part", nofin),
+        error(client_gone)
+    end,
+    {Sent, Events} = writer_ends(roadrunner_stream_handler, Fun, fun(_Conn) -> ok end),
+    ?assertMatch(<<"HTTP/1.1 200", _/binary>>, Sent),
+    ?assertEqual(nomatch, binary:match(Sent, ~"HTTP/1.1 500")),
+    ?assertEqual(nomatch, binary:match(Sent, ~"0\r\n\r\n")),
+    ?assertMatch([{exception, #{kind := error, reason := client_gone}}, {conn_close, _}], Events).
+
+stream_shutdown_exit_ends_the_request_as_a_stop_test() ->
+    %% `{shutdown, _}` is the OTP way to stop on purpose: no exception.
+    Fun = fun(_Send) -> exit({shutdown, done}) end,
+    {_Sent, Events} = writer_ends(roadrunner_stream_handler, Fun, fun(_Conn) -> ok end),
+    ?assertMatch([{stop, #{status := 200}}, {conn_close, _}], Events).
+
+loop_crash_closes_the_conn_and_releases_the_slot_test() ->
+    {_Sent, Events} = writer_ends(
+        roadrunner_crashing_loop_handler, loop, fun(Conn) -> Conn ! boom end
+    ),
+    ?assertMatch([{exception, #{kind := error, reason := boom}}, {conn_close, _}], Events).
+
+loop_terminated_by_sys_ends_the_request_as_a_stop_test() ->
+    {_Sent, Events} = writer_ends(
+        roadrunner_crashing_loop_handler, loop, fun(Conn) -> sys:terminate(Conn, shutdown) end
+    ),
+    ?assertMatch([{stop, #{status := 200}}, {conn_close, _}], Events).
+
+handler_return_that_cannot_be_sent_is_answered_500_test_() ->
+    %% A return that is no response with its request is a crash of the
+    %% handler, as is a header value with a line break. The response queued
+    %% before it still goes out, once and first, then a 500, and the conn
+    %% closes with its slot released.
+    [
+        ?_assertMatch(
+            [<<"HTTP/1.1 200", _/binary>>, <<" 500", _/binary>>],
+            binary:split(
+                crash_answer(
+                    fun
+                        (#{target := ~"/first"} = Req) -> {{200, [], ~"first"}, Req};
+                        (Req) -> Return(Req)
+                    end,
+                    ~"GET /first HTTP/1.1\r\nHost: x\r\n\r\n"
+                ),
+                ~"firstHTTP/1.1",
+                [global]
+            )
+        )
+     || Return <- [
+            fun(_Req) -> not_a_result end,
+            fun(_Req) -> {{200, [], ~"ok"}, not_a_request} end,
+            fun(_Req) -> {{200, [], ~"ok"}, #{}} end,
+            fun(_Req) -> {{send, [], fun(Req) -> Req end}, #{}} end,
+            fun(Req) -> {{not_a, response}, Req} end,
+            fun(Req) -> {{stream, 200, [], not_a_fun}, Req} end,
+            fun(Req) -> {{loop, not_a_status, [], state}, Req} end,
+            fun(Req) -> {{sendfile, 200, [], not_a_file}, Req} end,
+            fun(Req) -> {{websocket, "not_a_module", state}, Req} end,
+            fun(Req) -> {{websocket, roadrunner_ws_lifecycle_handler, state, not_opts}, Req} end,
+            fun(Req) -> {{200, [{~"x-a", ~"b\r\nc: d"}], ~"ok"}, Req} end
+        ]
+    ].
+
+send_fun_that_returns_no_request_closes_the_conn_test() ->
+    %% What went out is unknown, so nothing follows.
+    Handle = fun(Req) -> {{send, [], fun(_) -> not_a_request end}, Req} end,
+    ?assertEqual(~"", crash_answer(Handle, ~"")).
+
+send_fun_that_answers_and_returns_no_request_closes_the_conn_test() ->
+    Fun = fun(Req) ->
+        ok = roadrunner_send:reply(200, [], ~"done", Req),
+        #{}
+    end,
+    Sent = crash_answer(fun(Req) -> {{send, [], Fun}, Req} end, ~""),
+    ?assertMatch(<<"HTTP/1.1 200", _/binary>>, Sent),
+    ?assertEqual(nomatch, binary:match(Sent, ~" 500")).
+
+%% What the client is sent when `Handle` fails on the last request, after the
+%% ones in `Before`. The conn must end normally, its slot released, with one
+%% `request_exception`.
+crash_answer(Handle, Before) ->
+    Self = self(),
+    Tag = make_ref(),
+    attach_telemetry(Tag, [[roadrunner, request, exception]]),
+    Sink = spawn_active_sink_with_send_log(
+        Self, Tag, <<Before/binary, "GET / HTTP/1.1\r\nHost: x\r\n\r\n">>
+    ),
+    Counter = counters:new(1, [write_concurrency]),
+    ok = counters:add(Counter, 1, 1),
+    Opts = (fake_opts(crash_answer))#{
+        client_counter := Counter,
+        dispatch := {handler, roadrunner_hello_handler, Handle, undefined}
+    },
+    {ok, Conn} = roadrunner_conn_loop:start({fake, Sink}, Opts),
+    Ref = monitor(process, Conn),
+    Conn ! shoot,
+    receive
+        {'DOWN', Ref, process, Conn, Reason} -> ?assertEqual(normal, Reason)
+    after 2000 -> error(no_exit)
+    end,
+    ?assertEqual(0, counters:get(Counter, 1)),
+    Sent = iolist_to_binary(collect_sends(Tag, 100)),
+    ?assertMatch({[roadrunner, request, exception], #{kind := error}}, next_event(Tag, 2000)),
+    detach_telemetry(Tag),
+    Sink ! stop,
+    Sent.
+
+%% Run one request answered by a stream (`Fun`) or a loop response, call
+%% `Then` with the conn, and return what it sent and the events it ended
+%% with, once it exited normally with its slot released.
+writer_ends(Handler, Writer, Then) ->
+    Self = self(),
+    Tag = make_ref(),
+    attach_telemetry(Tag, [
+        [roadrunner, request, stop],
+        [roadrunner, request, exception],
+        [roadrunner, listener, conn_close]
+    ]),
+    Sink = spawn_active_sink_with_send_log(Self, Tag, ~"GET / HTTP/1.1\r\nHost: x\r\n\r\n"),
+    Counter = counters:new(1, [write_concurrency]),
+    ok = counters:add(Counter, 1, 1),
+    Handle =
+        case Writer of
+            loop -> fun Handler:handle/1;
+            Fun -> fun(Req) -> {{stream, 200, [], Fun}, Req} end
+        end,
+    Opts = (fake_opts(writer_ends))#{
+        client_counter := Counter,
+        dispatch := {handler, Handler, Handle, undefined}
+    },
+    {ok, Conn} = roadrunner_conn_loop:start({fake, Sink}, Opts),
+    Ref = monitor(process, Conn),
+    Conn ! shoot,
+    %% The head is out, so the writer runs from here on.
+    Head =
+        receive
+            {Tag, sent, Data} -> Data
+        after 2000 -> error(no_head)
+        end,
+    _ = Then(Conn),
+    receive
+        {'DOWN', Ref, process, Conn, Reason} -> ?assertEqual(normal, Reason)
+    after 2000 -> error(no_exit)
+    end,
+    ?assertEqual(0, counters:get(Counter, 1)),
+    Sent = iolist_to_binary([Head | collect_sends(Tag, 100)]),
+    Events = [
+        begin
+            {[roadrunner, _, Name], Meta} = next_event(Tag, 2000),
+            {Name, Meta}
+        end
+     || _ <- [request, conn]
+    ],
+    detach_telemetry(Tag),
+    Sink ! stop,
+    {Sent, Events}.
+
 handler_crash_writes_500_and_fires_request_exception_test() ->
     Self = self(),
     Tag = make_ref(),
@@ -1758,10 +1920,8 @@ sendfile_at_keep_alive_ceiling_signals_close_test() ->
 sendfile_dispatch_closes_socket_on_error_test() ->
     %% Sendfile responses honor keep-alive (per finishing_phase/3), so a
     %% mid-write failure would otherwise leave the conn idling for a
-    %% truncated request the client will never send. dispatch_response/4
-    %% must force-close the socket on `roadrunner_transport:sendfile/4`
-    %% errors so the keep-alive loop sees `closed` on its next recv and
-    %% the conn exits normally.
+    %% truncated request the client will never send. The conn closes
+    %% instead.
     %%
     %% We trigger the error by returning a sendfile response pointing at
     %% a missing path: `roadrunner_transport:sendfile/4` returns

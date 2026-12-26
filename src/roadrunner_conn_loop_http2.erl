@@ -1378,7 +1378,7 @@ on_data(StreamId, Flags, Payload, FlowLen, #loop{streams = Streams} = State) ->
                             body_over_cap(StreamId, Stream, NewLen, EndStream, FlowLen, State);
                         BodyCap ->
                             Stream1 = Stream#{
-                                body := [Body, Payload],
+                                body := roadrunner_http:append_body(Body, Payload),
                                 body_len := NewLen,
                                 body_cap := BodyCap,
                                 end_stream_seen := EndStream,

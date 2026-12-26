@@ -52,6 +52,8 @@ accessors that operate on it.
     request_content_length/1,
     expectation/1,
     body_length_fits/3,
+    append_body/2,
+    append_body/3,
     build_request/7
 ]).
 
@@ -66,6 +68,14 @@ accessors that operate on it.
 -define(SWAR_AT_LEAST(X, N),
     ((((X) bor ?SWAR_BYTES(128)) - ?SWAR_BYTES(N)) band ?SWAR_BYTES(128))
 ).
+
+%% Body payloads shorter than this are gathered (`append_body/2`): a list
+%% cell and a binary of its own take about 100 bytes, which is little next
+%% to a payload this long and many times a short one.
+-define(GATHER_BELOW, 512).
+
+%% The gathered payloads are the tail of the list, which iodata allows.
+-dialyzer({no_improper_lists, append_body/2}).
 
 -type headers() :: [{Name :: binary(), Value :: binary()}].
 -type status() :: 100..599.
@@ -783,6 +793,26 @@ body_length_fits(none, _Len, _Ended) -> true;
 body_length_fits({ok, Declared}, Len, false) -> Len =< Declared;
 body_length_fits({ok, Declared}, Len, true) -> Len =:= Declared;
 body_length_fits(error, _Len, _Ended) -> false.
+
+%% Add a DATA payload to the request body held so far, starting from `[]`.
+%% Small payloads in a row are gathered into one binary, so a body sent in
+%% small frames takes about the memory of its bytes. That binary is the
+%% tail of the list (`[Before | Gathered]`), which tells it from a payload
+%% held as it came (`[Before, Payload]`): only the tail is appended to, so
+%% a small payload after a large one never copies the large one.
+-doc false.
+-spec append_body(iolist(), binary()) -> iolist().
+append_body(Body, Payload) when byte_size(Payload) >= ?GATHER_BELOW -> [Body, Payload];
+append_body([Before | Gathered], Payload) when is_binary(Gathered) ->
+    [Before | <<Gathered/binary, Payload/binary>>];
+append_body(Body, Payload) ->
+    [Body | Payload].
+
+%% The same for a payload of `Size` bytes that may be an iolist.
+-doc false.
+-spec append_body(iolist(), iodata(), non_neg_integer()) -> iolist().
+append_body(Body, Payload, Size) when Size >= ?GATHER_BELOW -> [Body, Payload];
+append_body(Body, Payload, _Size) -> append_body(Body, iolist_to_binary(Payload)).
 
 %% What a request's `Expect` field value asks of the server (RFC 9110
 %% §10.1.1): `continue` for `100-continue`, the only expectation HTTP

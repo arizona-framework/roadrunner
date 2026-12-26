@@ -128,6 +128,5 @@ handle_accepted(Socket, ProtoOpts) ->
             ok = roadrunner_event:listener_conn_rejected(
                 maps:get(listener_name, ProtoOpts, undefined), max_clients
             ),
-            _ = roadrunner_transport:close(Socket),
-            ok
+            roadrunner_transport:refuse(Socket)
     end.
