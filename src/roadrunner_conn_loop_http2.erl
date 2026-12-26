@@ -158,9 +158,10 @@
 %% default.
 -define(DEFAULT_ACTIVE, 16).
 
-%% Request-body cap fallback when proto_opts omits `max_content_length`
-%% (only test harnesses do; the listener always sets it). Matches the
-%% listener default.
+%% Fallbacks when proto_opts omits `http2_send_stall_timeout` or, for the
+%% request-body cap, `max_content_length` (only test harnesses do; the
+%% listener always sets them). They match the listener defaults.
+-define(DEFAULT_SEND_STALL_TIMEOUT, 60000).
 -define(DEFAULT_MAX_CONTENT_LENGTH, 10_485_760).
 
 -define(GOAWAY(LastStreamId, ErrorCode),
@@ -217,6 +218,17 @@
     worker_pid := undefined | pid(),
     worker_ref := undefined | reference(),
     pending_sends := queue:queue(pending_send()),
+    %% What the DATA the stream holds back waits for (`hold_back/4`):
+    %% `{stream, Since}` its own send window, with nothing sent on the
+    %% stream since then (`erlang:monotonic_time(millisecond)`); `conn` the
+    %% connection window, timed by the conn's `conn_stalled_at`;
+    %% `undefined` once DATA goes out (`consume_send_window/4`). Past the
+    %% `send_stall_timeout` the stream is reset (`reset_stalled/1`).
+    stalled := undefined | conn | {stream, integer()},
+    %% When a body the conn buffers (`auto` mode) began to be waited for
+    %% (`erlang:monotonic_time(millisecond)`): past the `arrival_timeout`
+    %% the request is refused (`refuse_unfinished/1`).
+    arriving_since => integer(),
     %% Set on a stream we are resetting with this code until its field
     %% block, possibly still arriving in CONTINUATION frames, is complete
     %% and decoded for its HPACK side effects (`reset_refused/4`).
@@ -307,6 +319,16 @@
     %% client that refills the moment it sees our END_STREAM would otherwise
     %% race that DOWN and eat a spurious REFUSED_STREAM).
     live_streams = 0 :: non_neg_integer(),
+    %% The monitors of workers still running for streams reset while they
+    %% counted toward `max_concurrent_streams` (`reset_stream/2`): the
+    %% stream is closed (RFC 9113 §5.1), but its handler is not done, so
+    %% admission counts it with `live_streams` until its `DOWN`. Without this
+    %% a client could open and reset streams in a loop and run any number of
+    %% handlers at once (the rapid reset attack, CVE-2023-44487).
+    reset_workers = #{} :: #{reference() => []},
+    %% Streams refused while `reset_workers` alone held the whole limit, since
+    %% the last one of those workers ended (`refuse_over_limit/5`).
+    reset_refusals = 0 :: non_neg_integer(),
     %% Cumulative HEADERS+CONTINUATION block cap (CONTINUATION-flood guard).
     %% Read from proto_opts at `enter/6`.
     max_header_block = ?MAX_HEADER_BLOCK :: pos_integer(),
@@ -334,6 +356,22 @@
     %% hook) is captured at `enter/6`, so it must be set before connect.
     handshake_timeout = ?HANDSHAKE_TIMEOUT_DEFAULT :: non_neg_integer(),
     idle_timeout = ?IDLE_TIMEOUT_DEFAULT :: non_neg_integer(),
+    %% How long a stream may hold DATA back for its flow-control window
+    %% with nothing sent before it is reset, and the one timer that checks
+    %% it, armed while a stream holds DATA back (`arm_stall_timer/1`). Read
+    %% from proto_opts at `enter/6`.
+    send_stall_timeout = infinity :: pos_integer() | infinity,
+    stall_timer = undefined :: reference() | undefined,
+    %% Since when a stream has held DATA back for the connection window
+    %% with no DATA sent on the connection at all, or `undefined` once some
+    %% goes out: a client that reads one stream keeps the others waiting
+    %% for the connection window from being reset.
+    conn_stalled_at = undefined :: integer() | undefined,
+    %% How long a request's header block, or a body the conn buffers, may
+    %% take to arrive (`arrival_timeout/1`), and the one timer that checks
+    %% it, armed while either is waited for (`arm_arrival_timer/1`).
+    arrival_timeout = infinity :: pos_integer() | infinity,
+    arrival_timer = undefined :: reference() | undefined,
     %% Precomputed `Alt-Svc` value (h3 co-serving), or `undefined`.
     %% Prepended to every response by `roadrunner_http:auto_headers/2`.
     %% Read from proto_opts at `enter/6`.
@@ -363,12 +401,16 @@
     %% Stream table, keyed by stream id.
     streams = #{} :: #{stream_id() => stream_entry()},
     %% Worker monitor ref → stream id, for DOWN correlation.
-    worker_refs = #{} :: #{reference() => stream_id()},
+    %% With its pid: a worker still running as the conn exits keeps its
+    %% in-flight slot (`roadrunner_conn:hold_request_slots/4`).
+    worker_refs = #{} :: #{reference() => {stream_id(), pid()}},
     %% Set to a stream id while a HEADERS / PUSH_PROMISE block is
     %% still being assembled (no END_HEADERS yet). The next inbound
     %% frame MUST be a CONTINUATION on the same stream — anything
     %% else is a connection error per RFC 9113 §6.10.
     awaiting_continuation = undefined :: undefined | stream_id(),
+    %% When that field block began.
+    block_since = 0 :: integer(),
     %% Peer-advertised SETTINGS_INITIAL_WINDOW_SIZE for stream send
     %% windows. Default per §6.9.2 is 65535. New streams use this
     %% value; existing stream send-windows shift by the delta when
@@ -470,7 +512,11 @@ enter(Socket, ProtoOpts, ListenerName, Peer, ConnSpan, Buffered) ->
         rate_limit = roadrunner_conn:resolve_rate_limit(ProtoOpts, Peer),
         real_ip = roadrunner_conn:resolve_real_ip(ProtoOpts, Peer),
         handshake_timeout = HandshakeTimeout,
-        idle_timeout = IdleTimeout
+        idle_timeout = IdleTimeout,
+        arrival_timeout = arrival_timeout(ProtoOpts),
+        send_stall_timeout = maps:get(
+            http2_send_stall_timeout, ProtoOpts, ?DEFAULT_SEND_STALL_TIMEOUT
+        )
     },
     handshake(State).
 
@@ -510,7 +556,8 @@ handshake(
             false ->
                 State
         end,
-    handshake_phase_preface(State1).
+    Deadline = erlang:monotonic_time(millisecond) + State1#loop.handshake_timeout,
+    handshake_phase_preface(State1, Deadline).
 
 -spec server_settings_frame(pos_integer(), pos_integer()) -> iodata().
 server_settings_frame(MaxStreams, MaxHeaderListSize) ->
@@ -528,20 +575,35 @@ server_settings_frame(MaxStreams, MaxHeaderListSize) ->
 handshake_timeout() ->
     persistent_term:get({?MODULE, handshake_timeout}, ?HANDSHAKE_TIMEOUT_DEFAULT).
 
+%% How long, in milliseconds, a client has to finish a request's header
+%% block, or a body the conn buffers, from when it began: the longer of the
+%% two deadlines HTTP/1.1 reads a request within, `request_timeout` for a
+%% connection's first and `keep_alive_timeout` for the next, so an upload
+%% HTTP/1.1 has time for is not cut short here; at least 1 s.
+-spec arrival_timeout(roadrunner_conn:proto_opts()) -> pos_integer() | infinity.
+arrival_timeout(ProtoOpts) ->
+    %% Without them (tests that build proto_opts directly) there is no limit:
+    %% an atom is more than any number.
+    Request = maps:get(request_timeout, ProtoOpts, infinity),
+    KeepAlive = maps:get(keep_alive_timeout, ProtoOpts, infinity),
+    max(Request, max(KeepAlive, 1000)).
+
 -spec idle_timeout() -> non_neg_integer().
 idle_timeout() ->
     persistent_term:get({?MODULE, idle_timeout}, ?IDLE_TIMEOUT_DEFAULT).
 
--spec handshake_phase_preface(#loop{}) -> no_return().
-handshake_phase_preface(#loop{buffer = <<?PREFACE, Rest/binary>>} = State) ->
-    handshake_phase_settings(State#loop{buffer = Rest});
-handshake_phase_preface(#loop{buffer = <<_:?PREFACE_LEN/binary, _/binary>>} = State) ->
+%% The preface and the client's SETTINGS share one deadline, so a client
+%% that sends them a byte at a time gets no more time for it.
+-spec handshake_phase_preface(#loop{}, integer()) -> no_return().
+handshake_phase_preface(#loop{buffer = <<?PREFACE, Rest/binary>>} = State, Deadline) ->
+    handshake_phase_settings(State#loop{buffer = Rest}, Deadline);
+handshake_phase_preface(#loop{buffer = <<_:?PREFACE_LEN/binary, _/binary>>} = State, _Deadline) ->
     exit_clean(State, {protocol_error, protocol_error});
-handshake_phase_preface(State) ->
-    handshake_recv(State, fun handshake_phase_preface/1).
+handshake_phase_preface(State, Deadline) ->
+    handshake_recv(State, Deadline, fun handshake_phase_preface/2).
 
--spec handshake_phase_settings(#loop{}) -> no_return().
-handshake_phase_settings(#loop{buffer = Buf} = State) ->
+-spec handshake_phase_settings(#loop{}, integer()) -> no_return().
+handshake_phase_settings(#loop{buffer = Buf} = State, Deadline) ->
     case roadrunner_http2_frame:parse(Buf, ?MAX_FRAME_SIZE) of
         {ok, {settings, Flags, Params}, Rest} when (Flags band 1) =:= 0 ->
             %% RFC 9113 §3.4: the connection-preface SETTINGS is a normal
@@ -555,12 +617,13 @@ handshake_phase_settings(#loop{buffer = Buf} = State) ->
         {ok, _, _} ->
             goaway_exit(State, protocol_error);
         {more, _Need} ->
-            handshake_recv(State, fun handshake_phase_settings/1);
+            handshake_recv(State, Deadline, fun handshake_phase_settings/2);
         {error, _} ->
             goaway_exit(State, protocol_error)
     end.
 
--spec handshake_recv(#loop{}, fun((#loop{}) -> no_return())) -> no_return().
+-spec handshake_recv(#loop{}, integer(), fun((#loop{}, integer()) -> no_return())) ->
+    no_return().
 handshake_recv(
     #loop{
         socket = Sock,
@@ -569,17 +632,19 @@ handshake_recv(
         msg_error = MError,
         buffer = Buf
     } = State,
+    Deadline,
     Cont
 ) ->
     _ = roadrunner_transport:setopts(Sock, [{active, once}]),
+    MSock = roadrunner_transport:message_socket(Sock),
     receive
-        {MData, _, Bytes} ->
-            Cont(State#loop{buffer = roadrunner_bin:append(Buf, Bytes)});
-        {MClosed, _} ->
+        {MData, MSock, Bytes} ->
+            Cont(State#loop{buffer = roadrunner_bin:append(Buf, Bytes)}, Deadline);
+        {MClosed, MSock} ->
             exit_clean(State, peer_closed);
-        {MError, _, Reason} ->
+        {MError, MSock, Reason} ->
             exit_clean(State, {transport, Reason})
-    after State#loop.handshake_timeout ->
+    after max(0, Deadline - erlang:monotonic_time(millisecond)) ->
         exit_clean(State, request_timeout)
     end.
 
@@ -623,6 +688,7 @@ arm_and_recv(#loop{socket = Sock, active = N} = State) ->
 -spec recv_more(#loop{}) -> no_return().
 recv_more(
     #loop{
+        socket = Socket,
         msg_data = MData,
         msg_closed = MClosed,
         msg_error = MError,
@@ -630,14 +696,15 @@ recv_more(
         buffer = Buf
     } = State
 ) ->
+    MSock = roadrunner_transport:message_socket(Socket),
     receive
-        {MData, _, Bytes} ->
+        {MData, MSock, Bytes} ->
             frame_loop(State#loop{buffer = roadrunner_bin:append(Buf, Bytes)});
-        {MPassive, _} ->
+        {MPassive, MSock} ->
             arm_and_recv(State#loop{armed = false});
-        {MClosed, _} ->
+        {MClosed, MSock} ->
             exit_clean(State, peer_closed);
-        {MError, _, Reason} ->
+        {MError, MSock, Reason} ->
             _ = send_goaway(State, protocol_error),
             exit_clean(State, {transport, Reason});
         {h2_send_headers, From, Ref, StreamId, Status, Headers, EndStream} ->
@@ -661,7 +728,15 @@ recv_more(
             %% a draining conn was waiting on.
             recv_more(maybe_exit_when_drained(handle_slot(State, StreamId, Outcome)));
         {roadrunner_drain, Deadline} ->
-            recv_more(maybe_exit_when_drained(start_drain(State, Deadline)))
+            recv_more(maybe_exit_when_drained(start_drain(State, Deadline)));
+        {timeout, _TRef, {?MODULE, send_stall}} ->
+            recv_more(
+                maybe_exit_when_drained(reset_stalled(State#loop{stall_timer = undefined}))
+            );
+        {timeout, _TRef, {?MODULE, unfinished_request}} ->
+            recv_more(
+                maybe_exit_when_drained(refuse_unfinished(State#loop{arrival_timer = undefined}))
+            )
     after recv_timeout(State) ->
         recv_idle_expired(State)
     end.
@@ -982,7 +1057,7 @@ on_headers(StreamId, Flags, Priority, Fragment, #loop{streams = Streams} = State
                     State2 =
                         case EndHeaders of
                             true -> State1;
-                            false -> State1#loop{awaiting_continuation = StreamId}
+                            false -> await_continuation(State1, StreamId)
                         end,
                     case EndHeaders of
                         true -> finalize_trailers(StreamId, State2);
@@ -1019,12 +1094,11 @@ on_headers(
     Flags,
     _Priority,
     Fragment,
-    #loop{live_streams = Live, max_concurrent_streams = MaxStreams} = State
+    #loop{live_streams = Live, reset_workers = Reset, max_concurrent_streams = MaxStreams} = State
 ) when
-    Live >= MaxStreams
+    Live + map_size(Reset) >= MaxStreams
 ->
-    %% Over the advertised concurrency limit — refuse the stream.
-    refuse_new_stream(StreamId, Flags, Fragment, refused_stream, State);
+    refuse_over_limit(StreamId, Flags, Fragment, map_size(Reset) >= MaxStreams, State);
 on_headers(StreamId, Flags, _Priority, Fragment, State) ->
     EndHeaders = (Flags band 16#04) =/= 0,
     EndStream = (Flags band 16#01) =/= 0,
@@ -1040,17 +1114,33 @@ on_headers(StreamId, Flags, _Priority, Fragment, State) ->
         streams = (State#loop.streams)#{StreamId => Stream},
         live_streams = State#loop.live_streams + 1,
         last_stream_id = StreamId,
-        peer_stream_id = StreamId,
-        awaiting_continuation =
-            if
-                EndHeaders -> undefined;
-                true -> StreamId
-            end
+        peer_stream_id = StreamId
     },
     if
         EndHeaders -> finalize_headers(StreamId, State1);
-        true -> frame_loop(State1)
+        true -> frame_loop(await_continuation(State1, StreamId))
     end.
+
+%% A stream over the concurrency limit is refused with REFUSED_STREAM, which
+%% the client may retry (RFC 9113 §8.7). When the handlers of reset streams
+%% fill the whole limit on their own (the `true` clauses), nothing the client
+%% opens can be admitted until one of them ends. `max_concurrent_streams`
+%% refusals in that state, with none of them ending in between, mean it
+%% keeps opening streams far beyond the limit: the connection ends with
+%% GOAWAY(ENHANCE_YOUR_CALM), the code for a peer exhausting resources (§7).
+%% A client that still has streams of its own open is only refused.
+-spec refuse_over_limit(stream_id(), non_neg_integer(), binary(), boolean(), #loop{}) ->
+    no_return().
+refuse_over_limit(_StreamId, _Flags, _Fragment, true, #loop{reset_refusals = Refusals} = State) when
+    Refusals >= State#loop.max_concurrent_streams
+->
+    goaway_exit(State, enhance_your_calm);
+refuse_over_limit(StreamId, Flags, Fragment, true, #loop{reset_refusals = Refusals} = State) ->
+    refuse_new_stream(
+        StreamId, Flags, Fragment, refused_stream, State#loop{reset_refusals = Refusals + 1}
+    );
+refuse_over_limit(StreamId, Flags, Fragment, false, State) ->
+    refuse_new_stream(StreamId, Flags, Fragment, refused_stream, State).
 
 %% RFC 9113 §4.3, §6.8: a field block updates the connection's HPACK
 %% state even when we refuse its stream, so the block is decoded (once its
@@ -1086,7 +1176,15 @@ refuse_new_stream(StreamId, Flags, Fragment, Code, State) ->
 refuse_block(StreamId, true, Fragment, Code, State) ->
     reset_refused(StreamId, Fragment, Code, State);
 refuse_block(StreamId, false, _Fragment, _Code, State) ->
-    frame_loop(State#loop{awaiting_continuation = StreamId}).
+    frame_loop(await_continuation(State, StreamId)).
+
+%% The rest of a field block is to come in CONTINUATION frames, and nothing
+%% else before it (RFC 9113 §6.10): time it.
+-spec await_continuation(#loop{}, stream_id()) -> #loop{}.
+await_continuation(State, StreamId) ->
+    arm_arrival_timer(State#loop{
+        awaiting_continuation = StreamId, block_since = erlang:monotonic_time(millisecond)
+    }).
 
 %% Decode a refused stream's complete field block for its HPACK side
 %% effects only, then reset the stream with `Code`.
@@ -1130,7 +1228,8 @@ new_stream(Fragment, EndHeaders, EndStream, SendWindow, RecvWindow, BodyCap) ->
         recv_window => RecvWindow,
         worker_pid => undefined,
         worker_ref => undefined,
-        pending_sends => queue:new()
+        pending_sends => queue:new(),
+        stalled => undefined
     }.
 
 on_continuation(
@@ -1244,14 +1343,8 @@ finalize_headers(
                     %% RST_STREAM(NO_ERROR) (decode succeeded, so the
                     %% connection is intact), and drop the stream — no worker
                     %% is dispatched until END_STREAM.
-                    Resp = ~"Request Header Fields Too Large",
-                    State2 = encode_and_send_response_atomic(
-                        State1,
-                        StreamId,
-                        431,
-                        [{~"content-type", ~"text/plain"}],
-                        Resp,
-                        byte_size(Resp)
+                    State2 = refuse_request(
+                        State1, StreamId, 431, ~"Request Header Fields Too Large"
                     ),
                     _ = send_rst_stream(State2, StreamId, no_error),
                     frame_loop(remove_stream(State2, StreamId));
@@ -1291,16 +1384,86 @@ await_body(StreamId, Headers, #loop{proto_opts = ProtoOpts, max_content_length =
 %% A body expected with `100-continue`, to be asked for.
 -spec body_wanted(stream_id(), #loop{}) -> no_return().
 body_wanted(StreamId, #loop{body_buffering = auto} = State) ->
-    frame_loop(send_continue(State, StreamId));
+    frame_loop(send_continue(body_arriving(State, StreamId), StreamId));
 body_wanted(StreamId, State) ->
     dispatch_reading(StreamId, true, State).
 
 %% A body on its way, the client expecting nothing.
 -spec body_follows(stream_id(), #loop{}) -> no_return().
-body_follows(_StreamId, #loop{body_buffering = auto} = State) ->
-    frame_loop(State);
+body_follows(StreamId, #loop{body_buffering = auto} = State) ->
+    frame_loop(body_arriving(State, StreamId));
 body_follows(StreamId, State) ->
     dispatch_reading(StreamId, false, State).
+
+%% The conn buffers this body from now on: time it.
+-spec body_arriving(#loop{}, stream_id()) -> #loop{}.
+body_arriving(#loop{streams = Streams} = State, StreamId) ->
+    #{StreamId := Stream} = Streams,
+    Since = erlang:monotonic_time(millisecond),
+    arm_arrival_timer(update_stream(State, StreamId, Stream#{arriving_since => Since})).
+
+%% One timer for the conn, armed as it starts to wait for a header block or
+%% a body unless one is already: it checks them all when it fires.
+-spec arm_arrival_timer(#loop{}) -> #loop{}.
+arm_arrival_timer(#loop{arrival_timer = undefined, arrival_timeout = Timeout} = State) when
+    is_integer(Timeout)
+->
+    State#loop{arrival_timer = start_arrival_timer(Timeout)};
+arm_arrival_timer(State) ->
+    State.
+
+-spec start_arrival_timer(non_neg_integer()) -> reference().
+start_arrival_timer(Timeout) ->
+    erlang:start_timer(Timeout, self(), {?MODULE, unfinished_request}).
+
+%% The arrival timer fired. A header block unfinished for the whole
+%% `arrival_timeout` ends the connection with ENHANCE_YOUR_CALM: nothing
+%% else can come before its end, and without it the HPACK state is lost. A
+%% body unfinished for as long is answered 408 and its stream reset, however
+%% busy the client keeps the connection. The timer is armed again for the
+%% first of the others still waited for.
+-spec refuse_unfinished(#loop{}) -> #loop{}.
+refuse_unfinished(
+    #loop{
+        streams = Streams,
+        arrival_timeout = Timeout,
+        awaiting_continuation = Awaiting,
+        block_since = BlockSince
+    } = State
+) ->
+    Now = erlang:monotonic_time(millisecond),
+    BlockLeft =
+        case Awaiting of
+            undefined -> infinity;
+            _ -> BlockSince + Timeout - Now
+        end,
+    case BlockLeft =< 0 of
+        true -> goaway_exit(State, enhance_your_calm);
+        false -> ok
+    end,
+    {Expired, Next} = maps:fold(
+        fun
+            (StreamId, #{arriving_since := Since, end_stream_seen := false}, Acc) ->
+                time_left(StreamId, Since + Timeout - Now, Acc);
+            (_StreamId, _Stream, Acc) ->
+                Acc
+        end,
+        {[], BlockLeft},
+        Streams
+    ),
+    State1 = lists:foldl(
+        fun(StreamId, Acc) ->
+            Acc1 = refuse_request(Acc, StreamId, 408, ~"Request Timeout"),
+            _ = send_rst_stream(Acc1, StreamId, no_error),
+            remove_stream(Acc1, StreamId)
+        end,
+        State,
+        Expired
+    ),
+    case Next of
+        infinity -> State1;
+        Left -> State1#loop{arrival_timer = start_arrival_timer(Left)}
+    end.
 
 %% The interim `100 (Continue)`: a HEADERS frame with `:status` alone and
 %% no END_STREAM, the final response following on the same stream.
@@ -1316,12 +1479,26 @@ send_continue(#loop{hpack_enc = Enc} = State, StreamId) ->
 %% dispatch is at END_STREAM).
 -spec reject_too_large(#loop{}, stream_id()) -> no_return().
 reject_too_large(State, StreamId) ->
-    Resp = ~"Payload Too Large",
-    State1 = encode_and_send_response_atomic(
-        State, StreamId, 413, [{~"content-type", ~"text/plain"}], Resp, byte_size(Resp)
-    ),
+    State1 = refuse_request(State, StreamId, 413, ~"Payload Too Large"),
     _ = send_rst_stream(State1, StreamId, no_error),
     frame_loop(remove_stream(State1, StreamId)).
+
+%% Answer a request the conn refuses by itself, with `Text` as its body when
+%% the client's flow-control windows have room for it, and without a body
+%% when not: DATA past a window is an error of ours (RFC 9113 §6.9.1), and
+%% the stream is reset next, so nothing could wait for the window.
+-spec refuse_request(#loop{}, stream_id(), 408 | 413 | 431, binary()) -> #loop{}.
+refuse_request(#loop{streams = Streams} = State, StreamId, Status, Text) ->
+    #{StreamId := Stream} = Streams,
+    Len = byte_size(Text),
+    case window_budget(State, Stream) of
+        Budget when Budget >= Len ->
+            encode_and_send_response_atomic(
+                State, StreamId, Status, [{~"content-type", ~"text/plain"}], Text, Len
+            );
+        _Short ->
+            encode_and_send_headers(State, StreamId, Status, [], true)
+    end.
 
 %% --- DATA ---
 
@@ -1784,7 +1961,9 @@ dispatch_request(
                             frame_loop(State#loop{
                                 req_id_buffer = NewBuf,
                                 streams = Streams#{StreamId := Stream1},
-                                worker_refs = (State#loop.worker_refs)#{MonRef => StreamId}
+                                worker_refs = (State#loop.worker_refs)#{
+                                    MonRef => {StreamId, WorkerPid}
+                                }
                             });
                         queued ->
                             %% Over the ceiling, but this listener
@@ -1821,7 +2000,7 @@ dispatch_request(
             %% HTTP/1.1, then the stream closed: 501 for a CONNECT (no
             %% tunnels), 417 for an expectation other than `100-continue`.
             Status = roadrunner_conn:parse_error_status(Reason),
-            State1 = encode_and_send_response_atomic(State, StreamId, Status, [], ~"", 0),
+            State1 = encode_and_send_headers(State, StreamId, Status, [], true),
             _ = send_rst_stream(State1, StreamId, no_error),
             frame_loop(remove_stream(State1#loop{req_id_buffer = NewBuf}, StreamId));
         {error, _Reason} ->
@@ -1934,7 +2113,7 @@ handle_send_trailers(State, From, Ref, StreamId, Trailers) ->
 
 handle_worker_down(#loop{worker_refs = Refs} = State, MonRef, Reason) ->
     case Refs of
-        #{MonRef := StreamId} ->
+        #{MonRef := {StreamId, _WorkerPid}} ->
             %% Release the in-flight slot exactly once, tied to removing the
             %% worker ref so a worker is accounted for by its `DOWN` here or
             %% by the conn's clean exit, never both.
@@ -1945,14 +2124,18 @@ handle_worker_down(#loop{worker_refs = Refs} = State, MonRef, Reason) ->
             ),
             Refs1 = maps:remove(MonRef, Refs),
             case Reason of
+                _ when not is_map_key(StreamId, State#loop.streams) ->
+                    %% Its stream was reset while it ran (`reset_stream/2`):
+                    %% nothing is left to answer, and the place it held
+                    %% toward `max_concurrent_streams` is free.
+                    reset_worker_ended(State#loop{worker_refs = Refs1}, MonRef);
                 normal ->
                     finish_stream(State, StreamId, Refs1);
                 stream_reset ->
                     %% The worker wrote to a stream whose response had
                     %% already ended (a stream fun sending after its `fin`):
                     %% `stream_open/2` told it the stream was reset, so it
-                    %% stopped. A reset of ours demonitors first, so it
-                    %% never gets here. The response on the wire is
+                    %% stopped. The response on the wire is
                     %% complete, so the stream ends as for a normal exit,
                     %% never with an RST_STREAM after its END_STREAM (RFC
                     %% 9113 §5.1: no frames on a closed stream).
@@ -1960,6 +2143,18 @@ handle_worker_down(#loop{worker_refs = Refs} = State, MonRef, Reason) ->
                 _ ->
                     abort_stream(State#loop{worker_refs = Refs1}, StreamId, internal_error)
             end;
+        #{} ->
+            State
+    end.
+
+%% A worker whose stream was reset ended. If the stream counted toward
+%% `max_concurrent_streams` when it was reset, the worker held its place
+%% until now (`reset_workers`): give it back.
+-spec reset_worker_ended(#loop{}, reference()) -> #loop{}.
+reset_worker_ended(#loop{reset_workers = Reset} = State, MonRef) ->
+    case Reset of
+        #{MonRef := _} ->
+            State#loop{reset_workers = maps:remove(MonRef, Reset), reset_refusals = 0};
         #{} ->
             State
     end.
@@ -1974,9 +2169,9 @@ handle_worker_down(#loop{worker_refs = Refs} = State, MonRef, Reason) ->
 %% without crashing (a stream fun or loop handler calling `exit(normal)`,
 %% a loop worker stopped by `sys:terminate/2`), so the stream is reset
 %% with INTERNAL_ERROR, as for a crash, instead of left open with the
-%% client waiting for an end that never comes. The stream is always still
-%% there: every path that drops a stream under a live worker demonitors
-%% that worker first (`reset_stream/2`). In manual body mode the response
+%% client waiting for an end that never comes. A stream reset while its
+%% worker ran is gone by then, and `handle_worker_down/3` only gives its
+%% places back. In manual body mode the response
 %% can end before the client's body does (a handler answering without
 %% reading it all); RFC 9113 §8.1 lets the server then ask the client to
 %% stop sending with RST_STREAM(NO_ERROR).
@@ -1984,7 +2179,7 @@ handle_worker_down(#loop{worker_refs = Refs} = State, MonRef, Reason) ->
 %% `Refs` is the worker-ref map without this worker's monitor; the common
 %% end (closed both ways, nothing queued) stores it in the same update
 %% that drops the stream.
--spec finish_stream(#loop{}, stream_id(), #{reference() => stream_id()}) -> #loop{}.
+-spec finish_stream(#loop{}, stream_id(), #{reference() => {stream_id(), pid()}}) -> #loop{}.
 finish_stream(#loop{streams = Streams} = State, StreamId, Refs) ->
     #{StreamId := #{pending_sends := Pending} = Stream} = Streams,
     case {queue:is_empty(Pending), Stream} of
@@ -2090,6 +2285,7 @@ encode_and_send_response_atomic(
     State#loop{
         hpack_enc = Enc1,
         conn_send_window = ConnW - BodyLen,
+        conn_stalled_at = undefined,
         streams = Streams#{StreamId := Closed},
         live_streams = Live
     }.
@@ -2176,8 +2372,7 @@ send_data_chunks(State, Stream, StreamId, From, Ref, Data, Total, EndStream) ->
     case min(Total, Available) of
         0 ->
             %% Window closed mid-body — queue the remainder.
-            Stream1 = enqueue_pending(Stream, {data, Ref, From, Data, EndStream}),
-            update_stream(State, StreamId, Stream1);
+            hold_back(State, StreamId, Stream, {data, Ref, From, Data, EndStream});
         Total when Total =< ?MAX_FRAME_SIZE ->
             %% Whole body fits the window in a single DATA frame: ship
             %% iodata straight through. The frame encoder accepts iodata
@@ -2221,8 +2416,7 @@ send_data_chunks(State, Stream, StreamId, From, Ref, Data, Total, EndStream) ->
                     %% remainder and defer the ack until a WINDOW_UPDATE
                     %% drains it (unchanged back-pressure contract).
                     #{StreamId := Stream1} = State1#loop.streams,
-                    Stream2 = enqueue_pending(Stream1, {data, Ref, From, Rest, EndStream}),
-                    update_stream(State1, StreamId, Stream2)
+                    hold_back(State1, StreamId, Stream1, {data, Ref, From, Rest, EndStream})
             end
     end.
 
@@ -2252,14 +2446,105 @@ consume_send_window(
     #loop{conn_send_window = ConnW, streams = Streams} = State, StreamId, Stream, N
 ) ->
     #{send_window := SW} = Stream,
-    Stream1 = Stream#{send_window := SW - N},
+    Stream1 = Stream#{send_window := SW - N, stalled := undefined},
     State#loop{
         conn_send_window = ConnW - N,
+        conn_stalled_at = undefined,
         streams = Streams#{StreamId := Stream1}
     }.
 
-enqueue_pending(#{pending_sends := Pending} = Stream, Entry) ->
-    Stream#{pending_sends := queue:in(Entry, Pending)}.
+%% Queue the DATA flow control holds back, as one binary: a handler's
+%% iolist (a JSON encoding, say) can take many times its byte size on the
+%% heap, and it may wait here for as long as the client grants no window.
+%% A stream whose own window is closed waits on its own clock, kept while
+%% it sends nothing; one held by the connection window waits on the
+%% connection's, kept while no DATA goes out on the connection. Either way
+%% the stall timer is armed if it is not already.
+-spec hold_back(#loop{}, stream_id(), map(), pending_send()) -> #loop{}.
+hold_back(
+    #loop{conn_stalled_at = ConnStalledAt} = State,
+    StreamId,
+    #{pending_sends := Pending, send_window := SW, stalled := Stalled} = Stream,
+    {data, Ref, From, Data, EndStream}
+) ->
+    Held = Stream#{
+        pending_sends := queue:in({data, Ref, From, iolist_to_binary(Data), EndStream}, Pending)
+    },
+    case SW > 0 of
+        true ->
+            State1 = State#loop{conn_stalled_at = stalled_since(ConnStalledAt)},
+            arm_stall_timer(update_stream(State1, StreamId, Held#{stalled := conn}));
+        false ->
+            OwnStall = stream_stall(Stalled, ConnStalledAt),
+            arm_stall_timer(update_stream(State, StreamId, Held#{stalled := OwnStall}))
+    end.
+
+-spec stalled_since(integer() | undefined) -> integer().
+stalled_since(undefined) -> erlang:monotonic_time(millisecond);
+stalled_since(StalledAt) -> StalledAt.
+
+%% Since when a stream whose own window is closed has waited: from when it
+%% began to, on the connection window if it waited for that before, so a
+%% client that moves the wait from one window to the other does not start
+%% it over; from now if it was not waiting.
+-spec stream_stall(undefined | conn | {stream, integer()}, integer() | undefined) ->
+    {stream, integer()}.
+stream_stall({stream, _Since} = Stalled, _ConnStalledAt) -> Stalled;
+stream_stall(conn, ConnStalledAt) -> {stream, stalled_since(ConnStalledAt)};
+stream_stall(undefined, _ConnStalledAt) -> {stream, erlang:monotonic_time(millisecond)}.
+
+%% One timer for the conn, armed as a stream starts to hold DATA back
+%% unless one is already: it checks every stream when it fires
+%% (`reset_stalled/1`), and is armed again for the next to run out.
+-spec arm_stall_timer(#loop{}) -> #loop{}.
+arm_stall_timer(#loop{stall_timer = undefined, send_stall_timeout = Timeout} = State) when
+    is_integer(Timeout)
+->
+    State#loop{stall_timer = erlang:start_timer(Timeout, self(), {?MODULE, send_stall})};
+arm_stall_timer(State) ->
+    State.
+
+%% The stall timer fired: reset with CANCEL every stream that has held DATA
+%% back for the whole `send_stall_timeout`, so a client that grants no
+%% window cannot keep responses waiting in the server. Its worker, if one
+%% still waits to send, is told as on a client reset. The timer is armed
+%% again for the first of the other streams still waiting.
+-spec reset_stalled(#loop{}) -> #loop{}.
+reset_stalled(
+    #loop{streams = Streams, send_stall_timeout = Timeout, conn_stalled_at = ConnStalledAt} =
+        State
+) ->
+    Now = erlang:monotonic_time(millisecond),
+    {Expired, Next} = maps:fold(
+        fun
+            (StreamId, #{stalled := {stream, Since}}, Acc) ->
+                time_left(StreamId, Since + Timeout - Now, Acc);
+            (StreamId, #{stalled := conn}, Acc) when is_integer(ConnStalledAt) ->
+                time_left(StreamId, ConnStalledAt + Timeout - Now, Acc);
+            (_StreamId, _Stream, Acc) ->
+                Acc
+        end,
+        {[], infinity},
+        Streams
+    ),
+    State1 = lists:foldl(
+        fun(StreamId, Acc) ->
+            _ = send_rst_stream(Acc, StreamId, cancel),
+            reset_stream(Acc, StreamId)
+        end,
+        State,
+        Expired
+    ),
+    case Next of
+        infinity -> State1;
+        Left -> State1#loop{stall_timer = erlang:start_timer(Left, self(), {?MODULE, send_stall})}
+    end.
+
+%% A waiting stream with `Left` ms of its timeout to go: expired at 0.
+-spec time_left(stream_id(), integer(), {[stream_id()], integer() | infinity}) ->
+    {[stream_id()], integer() | infinity}.
+time_left(StreamId, Left, {Ids, Min}) when Left =< 0 -> {[StreamId | Ids], Min};
+time_left(_StreamId, Left, {Ids, Min}) -> {Ids, min(Left, Min)}.
 
 %% Wake the worker blocked on a send once its data is on the wire. A
 %% buffered response's body has no worker waiting (`handle_send_response/6`).
@@ -2357,9 +2642,14 @@ uncount_stream(#loop{streams = Streams, live_streams = Live} = State, StreamId) 
 %% one for a stream-level flow-control error. Tell the worker (if any)
 %% to bail, then drop our stream entry. Pending sends get reset
 %% notifications so workers waiting on `h2_send_ack` unwind, as does a
-%% worker waiting on a manual-mode body read.
-reset_stream(State0, StreamId) ->
-    #loop{streams = Streams, worker_refs = Refs} = State = uncount_stream(State0, StreamId),
+%% worker waiting on a manual-mode body read. A worker still computing
+%% learns of it at its next write or read; until it exits
+%% (`handle_worker_down/3`) it keeps its in-flight slot and counts as a
+%% stream toward `max_concurrent_streams` (`reset_workers`), so work a
+%% client abandons still counts against both limits while it runs.
+reset_stream(#loop{streams = Streams0} = State0, StreamId) ->
+    #{StreamId := #{counted := Counted}} = Streams0,
+    #loop{streams = Streams} = State = uncount_stream(State0, StreamId),
     #{
         StreamId := #{
             pending_sends := Pending,
@@ -2373,32 +2663,26 @@ reset_stream(State0, StreamId) ->
             #{reader := Reader} -> roadrunner_conn:send_body_error(Reader, StreamId, closed);
             _ -> ok
         end,
-    Refs1 =
+    Reset =
         case WorkerRef of
             undefined ->
-                %% RST landed before END_STREAM dispatched a worker.
-                Refs;
+                %% No worker: the reset came before END_STREAM started one,
+                %% or after it handed its whole response over.
+                State#loop.reset_workers;
             MonRef ->
-                _ = (WorkerPid ! {h2_stream_reset, StreamId}),
-                true = demonitor(MonRef, [flush]),
-                %% The worker held an in-flight slot. We demonitor it (so no
-                %% `DOWN` fires) and drop its ref here, so this is the only
-                %% place that can release the slot — `handle_worker_down`
-                %% never runs and `exit_clean` no longer sees the ref.
-                ok = roadrunner_conn:release_request_slot(
-                    State#loop.max_concurrent_requests,
-                    State#loop.inflight_counter,
-                    State#loop.overload
-                ),
-                maps:remove(MonRef, Refs)
+                WorkerPid ! {h2_stream_reset, StreamId},
+                hold_reset_slot(State#loop.reset_workers, MonRef, Counted)
         end,
     withdraw_parked(
-        State#loop{
-            streams = maps:remove(StreamId, Streams),
-            worker_refs = Refs1
-        },
-        StreamId
+        State#loop{streams = maps:remove(StreamId, Streams), reset_workers = Reset}, StreamId
     ).
+
+%% A worker whose stream is reset while it counts toward
+%% `max_concurrent_streams` keeps counting until it ends. One whose stream
+%% had already ended both ways was not counted, and is not now.
+-spec hold_reset_slot(#{reference() => []}, reference(), boolean()) -> #{reference() => []}.
+hold_reset_slot(Reset, MonRef, true) -> Reset#{MonRef => []};
+hold_reset_slot(Reset, _MonRef, false) -> Reset.
 
 %% Called by `handle_worker_down/3` when a worker dies abnormally.
 %% Send RST_STREAM(error_code) to the peer and drop our state.
@@ -2416,7 +2700,7 @@ remove_stream(#loop{worker_refs = Refs} = State, StreamId) ->
     remove_stream(State, StreamId, Refs).
 
 %% Drop a stream and store `Refs` as the worker-ref map in the same update.
--spec remove_stream(#loop{}, stream_id(), #{reference() => stream_id()}) -> #loop{}.
+-spec remove_stream(#loop{}, stream_id(), #{reference() => {stream_id(), pid()}}) -> #loop{}.
 remove_stream(State0, StreamId, Refs) ->
     #loop{streams = Streams} = State = withdraw_parked(uncount_stream(State0, StreamId), StreamId),
     State#loop{streams = maps:remove(StreamId, Streams), worker_refs = Refs}.
@@ -2467,7 +2751,7 @@ spawn_parked(#loop{streams = Streams} = State, StreamId, Req) ->
     {WorkerPid, MonRef} = start_worker(State, StreamId, Req),
     State#loop{
         streams = Streams#{StreamId := Stream#{worker_pid := WorkerPid, worker_ref := MonRef}},
-        worker_refs = (State#loop.worker_refs)#{MonRef => StreamId}
+        worker_refs = (State#loop.worker_refs)#{MonRef => {StreamId, WorkerPid}}
     }.
 
 -spec give_back_slot(#loop{}) -> #loop{}.
@@ -2655,8 +2939,8 @@ rate_limit_refused(
 %% wanted (RFC 9113 §8.1).
 -spec retry_later(#loop{}, stream_id(), 429 | 503, pos_integer()) -> #loop{}.
 retry_later(State, StreamId, Status, RetryAfter) ->
-    State1 = encode_and_send_response_atomic(
-        State, StreamId, Status, [{~"retry-after", integer_to_binary(RetryAfter)}], ~"", 0
+    State1 = encode_and_send_headers(
+        State, StreamId, Status, [{~"retry-after", integer_to_binary(RetryAfter)}], true
     ),
     _ = send_rst_stream(State1, StreamId, no_error),
     State1.
@@ -2682,11 +2966,11 @@ exit_clean(
     Reason
 ) ->
     ok = roadrunner_event:listener_conn_close(ConnSpan, 0, Reason),
-    %% Account for any stream workers still live at teardown (each holds one
-    %% in-flight slot). Workers whose `DOWN` already fired were removed from
-    %% `worker_refs`, so this releases each remaining worker exactly once.
-    ok = roadrunner_conn:release_request_slots(
-        MaxConcReq, InflightCounter, map_size(Refs), Overload
+    %% The stream workers still running keep their in-flight slots until
+    %% they end. Workers whose `DOWN` already came were removed from
+    %% `worker_refs`, so each slot is released exactly once.
+    ok = roadrunner_conn:hold_request_slots(
+        MaxConcReq, InflightCounter, Overload, [Pid || {_StreamId, Pid} <- maps:values(Refs)]
     ),
     ok = roadrunner_conn:unregister_for_drain(ProtoOpts),
     ok = roadrunner_conn:release_slot(ProtoOpts),

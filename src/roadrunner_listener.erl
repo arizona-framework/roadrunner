@@ -25,6 +25,8 @@ All duration and interval values in `opts()` are in milliseconds —
 
 -behaviour(gen_server).
 
+%% Exported for its tests.
+-export([send_opts/2]).
 -export([
     start_link/2,
     stop/1,
@@ -53,6 +55,15 @@ All duration and interval values in `opts()` are in milliseconds —
 %% covers slow real clients.
 -define(DEFAULT_TLS_HANDSHAKE_TIMEOUT, 5000).
 -define(DEFAULT_KEEP_ALIVE_TIMEOUT, 60000).
+%% How long a send may wait for a client that takes nothing: the default
+%% `keep_alive_timeout`, what a quiet client gets between requests.
+-define(DEFAULT_SEND_TIMEOUT, 60000).
+%% The longest `send_timeout`: the kernel's option is a 32-bit number.
+-define(MAX_SEND_TIMEOUT, 16#7FFFFFFF).
+-ifdef(COMMON_TEST).
+%% A test's stand-in for the system a listener runs on (listen_os/0).
+-define(LISTEN_OS_KEY, {?MODULE, listen_os}).
+-endif.
 %% A conn killed outright (`exit(Pid, kill)`, a `max_heap_size` kill) skips
 %% its exit path and leaks a slot and a drain-registry row for the life of
 %% the listener; only the reaper gives them back, so it runs by default.
@@ -339,11 +350,27 @@ Optional middleware and timing knobs (durations in milliseconds):
 - `graceful_drain` — opt out of the per-conn drain registry
   (`true` default; `false` trades drain notification for a little
   less per-conn work on short-lived workloads).
+- `send_timeout` — how long, in milliseconds, a write may wait for a
+  client that takes none of it before the connection closes, or
+  `infinity` for no limit. Default `60000` (60 s). It covers every TCP
+  connection, plain or TLS, and every protocol on it: a response, a file,
+  a streamed chunk, a WebSocket frame. On Linux the kernel enforces it
+  (`TCP_USER_TIMEOUT`): the wait starts over whenever the client takes
+  more, so a client that reads a large response slowly but steadily is
+  not closed. On other systems, on Linux before 5.11 (5.10.11 and 5.4.93
+  in those series) and on a Unix domain socket the emulator enforces it
+  on each write, which goes out in slices of at most 256 KB, so there a
+  client is closed when it takes less than about 256 KB in that time;
+  the emulator does not cover a file sent with `sendfile` (a static file
+  on plain TCP).
 - `proxy_protocol` — `true` reads and strips the PROXY protocol header
   (HAProxy v1 / v2) an L4 balancer prepends, so `roadrunner_req:peer/1`
   is the real client. On TLS listeners the header is read before the
-  handshake. TCP only. Default `false`. Enable it only behind a balancer
-  that always sends the header, or a direct peer can spoof its address.
+  handshake. The whole header must arrive within `request_timeout`
+  (`tls_handshake_timeout` on TLS listeners), and on plain TCP keep up
+  with `min_bytes_per_second`. TCP only. Default `false`. Enable it only
+  behind a balancer that always sends the header, or a direct peer can
+  spoof its address.
 - `real_ip` — the real client IP behind HTTP reverse proxies, read from
   `X-Forwarded-For` (default) or `Forwarded` (`header => forwarded`).
   Set exactly one trust mode: `trusted_proxies => [CIDR]` (for example
@@ -460,6 +487,7 @@ ops-tuning rationale.
     request_timeout => non_neg_integer(),
     tls_handshake_timeout => pos_integer(),
     keep_alive_timeout => non_neg_integer(),
+    send_timeout => pos_integer() | infinity,
     num_acceptors => pos_integer(),
     max_keep_alive_requests => pos_integer(),
     max_clients => pos_integer(),
@@ -472,7 +500,7 @@ ops-tuning rationale.
     %% Local interface to bind. Unset means all interfaces
     %% (`0.0.0.0` / `::`). Set to `{127,0,0,1}` to restrict the
     %% listener to loopback.
-    ip => inet:ip_address(),
+    ip => inet:ip_address() | inet:local_address(),
     recv_buffer => pos_integer(),
     idle_recv_buffer => pos_integer(),
     min_bytes_per_second => non_neg_integer(),
@@ -690,8 +718,11 @@ cookies / tracing metadata); lower them to tighten the attack surface.
   armed while a handler runs, so a handler's mailbox can hold the
   connection's own socket messages (the next pipelined request, a
   close); a handler that receives only what it waits for, as
-  `gen_server:call/2` does, never sees them. Stream, loop and WebSocket
-  responses get a passive socket, as with `once`.
+  `gen_server:call/2` does, never sees them. A handler must not empty its
+  mailbox (`receive _ -> ... end` in a loop): that throws away bytes of
+  the client's, and what comes after them is read as if it were the start
+  of a request. With `once` there are none to lose. Stream, loop and
+  WebSocket responses get a passive socket, as with `once`.
 """.
 -type http1_opts() :: #{
     max_request_line => 1..16#7FFFFFFF,
@@ -756,6 +787,18 @@ HTTP/2 listener tunables (under `{http2, ThisMap}` in `protocols`).
   reads in its mailbox (each up to `recv_buffer` bytes on plain TCP),
   so a lower `N` bounds that memory more tightly. Default `16`. Change
   it only if you measure a reason to.
+- `send_stall_timeout`: how long, in milliseconds, a response may wait
+  for the client's flow-control window with nothing sent, or `infinity`
+  for no limit. A client opens its window as it reads (RFC 9113 §5.2);
+  one that opens none leaves the response waiting in the server. A stream
+  whose response has waited this long is reset with
+  `RST_STREAM(CANCEL)`: the rest of its body is dropped, and its handler,
+  if it is still sending, stops as on a client reset. Each DATA frame
+  sent starts the wait over, so a client that keeps reading, however
+  slowly, is never reset for it, nor is a stream with nothing to send
+  (an event stream waiting for its next event), nor one queued behind
+  another that the client reads. Default `60000` (60 s). Raise it, or set
+  `infinity`, for clients that stop reading for longer on purpose.
 """.
 -type http2_opts() :: #{
     conn_window => 1..16#7FFFFFFF,
@@ -764,7 +807,8 @@ HTTP/2 listener tunables (under `{http2, ThisMap}` in `protocols`).
     max_concurrent_streams => 1..16#7FFFFFFF,
     max_header_block => 1..16#7FFFFFFF,
     max_header_list_size => 1..16#7FFFFFFF,
-    active => once | 1..32767
+    active => once | 1..32767,
+    send_stall_timeout => 1..16#FFFFFFFF | infinity
 }.
 
 -doc """
@@ -1551,7 +1595,9 @@ open_listen_socket(Port, #{tls := _, proxy_protocol := true} = Opts, _Protocols)
     %% before the ClientHello, so the listen socket is plain TCP and the conn
     %% reads the header off the raw stream, then upgrades the socket with the
     %% `tls_upgrade` options carried in proto_opts (`maybe_tls_upgrade/3`).
-    roadrunner_transport:listen(Port, base_listen_opts(Opts, validate_recv_buffer(Opts)));
+    roadrunner_transport:listen(
+        Port, slice_sends(base_listen_opts(Opts, validate_recv_buffer(Opts)))
+    );
 open_listen_socket(Port, #{tls := UserTlsOpts} = Opts, Protocols) ->
     %% TLS path — caller supplies cert/key. ALPN is derived from the
     %% normalized `protocols` list (`http2` → `~"h2"`, `http1` →
@@ -1562,7 +1608,7 @@ open_listen_socket(Port, #{tls := UserTlsOpts} = Opts, Protocols) ->
     %% top so accepted sockets behave like the plain-TCP variant.
     TlsOpts = roadrunner_transport:build_tls_opts(Protocols, UserTlsOpts),
     roadrunner_transport:listen_tls(
-        Port, TlsOpts ++ base_listen_opts(Opts, validate_recv_buffer(Opts))
+        Port, slice_sends(TlsOpts ++ base_listen_opts(Opts, validate_recv_buffer(Opts)))
     );
 open_listen_socket(Port, Opts, _Protocols) ->
     %% Plain TCP. The legacy `inet_drv` backend (gen_tcp default) has
@@ -1576,7 +1622,11 @@ open_listen_socket(Port, Opts, _Protocols) ->
     %%
     %% A plain-TCP socket starts at `idle_recv_buffer` and its connection
     %% grows it to `recv_buffer` for a large request body (`maybe_grow/1`).
-    roadrunner_transport:listen(Port, base_listen_opts(Opts, idle_recv_buffer(Opts))).
+    roadrunner_transport:listen(
+        Port, slice_sends(base_listen_opts(Opts, idle_recv_buffer(Opts)))
+    ).
+
+-type listen_os() :: {{atom(), atom()}, tuple() | string()}.
 
 -spec base_listen_opts(opts(), pos_integer()) -> [gen_tcp:listen_option()].
 base_listen_opts(Opts, Buffer) ->
@@ -1636,6 +1686,7 @@ base_listen_opts(Opts, Buffer) ->
         {nodelay, true},
         {backlog, maps:get(socket_backlog, Opts, ?DEFAULT_SOCKET_BACKLOG)},
         {buffer, Buffer}
+        | send_opts(Opts, listen_os())
     ],
     %% Prepend `{ip, IP}` only when the caller set it, so the default
     %% list (and the default all-interfaces bind) is unchanged. Both
@@ -1646,6 +1697,60 @@ base_listen_opts(Opts, Buffer) ->
         #{ip := IP} -> [{ip, IP} | Base];
         #{} -> Base
     end.
+
+%% The socket options that enforce `send_timeout`, which accepted sockets
+%% inherit. Linux's `TCP_USER_TIMEOUT` (option 18 at the TCP level, 6) where
+%% it does: before 5.11, 5.10.11 and 5.4.93 it does not close a client that
+%% acknowledges data while it reads none (kernel commit 9d9b1ee0b2d1), so a
+%% Linux not known to have the fix gets the emulator's timeout as well. The
+%% emulator's alone elsewhere, and on a Unix domain socket, which has no TCP
+%% options.
+-doc false.
+-spec send_opts(opts(), listen_os()) -> [gen_tcp:option()].
+send_opts(Opts, Os) ->
+    case send_timeout(Opts) of
+        infinity ->
+            [];
+        Timeout ->
+            Kernel = {raw, 6, 18, <<Timeout:32/native>>},
+            Emulator = [{send_timeout, Timeout}, {send_timeout_close, true}],
+            case send_timeout_by(Opts, Os) of
+                kernel -> [Kernel];
+                both -> [Kernel | Emulator];
+                emulator -> Emulator
+            end
+    end.
+
+-spec send_timeout_by(opts(), listen_os()) -> kernel | both | emulator.
+send_timeout_by(#{ip := {local, _}}, _Os) -> emulator;
+send_timeout_by(_Opts, {{unix, linux}, V}) when is_tuple(V), V >= {5, 11, 0} -> kernel;
+send_timeout_by(_Opts, {{unix, linux}, {5, 10, Release}}) when Release >= 11 -> kernel;
+send_timeout_by(_Opts, {{unix, linux}, {5, 4, Release}}) when Release >= 93 -> kernel;
+send_timeout_by(_Opts, {{unix, linux}, _V}) -> both;
+send_timeout_by(_Opts, _Os) -> emulator.
+
+-spec send_timeout(opts()) -> pos_integer() | infinity.
+send_timeout(Opts) ->
+    case maps:get(send_timeout, Opts, ?DEFAULT_SEND_TIMEOUT) of
+        infinity -> infinity;
+        Ms when is_integer(Ms), Ms >= 1, Ms =< ?MAX_SEND_TIMEOUT -> Ms;
+        Other -> error({invalid_listener_opt, send_timeout, Other})
+    end.
+
+%% The system the listener runs on.
+-spec listen_os() -> listen_os().
+-ifdef(COMMON_TEST).
+listen_os() -> persistent_term:get(?LISTEN_OS_KEY, {os:type(), os:version()}).
+-else.
+listen_os() -> {os:type(), os:version()}.
+-endif.
+
+%% Turn on sliced sends when a listener's sockets use the emulator's
+%% `send_timeout` (`roadrunner_transport:slice_sends/1`).
+-spec slice_sends([Opt]) -> [Opt].
+slice_sends(ListenOpts) ->
+    ok = roadrunner_transport:slice_sends(ListenOpts),
+    ListenOpts.
 
 %% One acceptor per online scheduler, at most ?MAX_DEFAULT_NUM_ACCEPTORS.
 %% Every acceptor waits on the one listen socket, so acceptors beyond the
@@ -2214,7 +2319,8 @@ http2_defaults() ->
         %% Placeholder: resolved to `2 * max_header_block` when not set
         %% explicitly (see `resolve_max_header_list_size/2`).
         max_header_list_size => 32768,
-        active => 16
+        active => 16,
+        send_stall_timeout => 60000
     }.
 
 -spec validate_http2_opts(map(), term()) -> http2_opts().
@@ -2225,10 +2331,14 @@ validate_http2_opts(Opts, Raw) ->
             %% `window_refill_threshold` has no default entry: unset,
             %% each window refills at half its own peak.
             case K =:= window_refill_threshold orelse is_map_key(K, Defaults) of
-                false -> error({invalid_listener_opt, protocols, Raw});
+                false ->
+                    error({invalid_listener_opt, protocols, Raw});
                 true when K =:= active -> Acc#{K => validate_http2_active(V, Raw)};
+                true when K =:= send_stall_timeout ->
+                    Acc#{K => validate_send_stall_timeout(V, Raw)};
                 true when is_integer(V), V >= 1, V =< 16#7FFFFFFF -> Acc#{K => V};
-                true -> error({invalid_listener_opt, protocols, Raw})
+                true ->
+                    error({invalid_listener_opt, protocols, Raw})
             end
         end,
         Defaults,
@@ -2246,6 +2356,17 @@ validate_http2_active(once, _Raw) ->
 validate_http2_active(N, _Raw) when is_integer(N), N >= 1, N =< 32767 ->
     N;
 validate_http2_active(_, Raw) ->
+    error({invalid_listener_opt, protocols, Raw}).
+
+%% Milliseconds, or `infinity` for no limit.
+-spec validate_send_stall_timeout(term(), term()) -> 1..16#FFFFFFFF | infinity.
+validate_send_stall_timeout(infinity, _Raw) ->
+    infinity;
+validate_send_stall_timeout(Timeout, _Raw) when
+    is_integer(Timeout), Timeout >= 1, Timeout =< 16#FFFFFFFF
+->
+    Timeout;
+validate_send_stall_timeout(_Timeout, Raw) ->
     error({invalid_listener_opt, protocols, Raw}).
 
 %% MAX_HEADER_LIST_SIZE defaults to 2x the resolved encoded-block cap so
@@ -2272,7 +2393,8 @@ flatten_http2_opts(Entries) ->
                 max_concurrent_streams := MaxStreams,
                 max_header_block := MaxHeaderBlock,
                 max_header_list_size := MaxHeaderListSize,
-                active := Active
+                active := Active,
+                send_stall_timeout := SendStallTimeout
             } = Http2} ->
             Flat = #{
                 http2_conn_window => Conn,
@@ -2280,7 +2402,8 @@ flatten_http2_opts(Entries) ->
                 http2_max_concurrent_streams => MaxStreams,
                 http2_max_header_block => MaxHeaderBlock,
                 http2_max_header_list_size => MaxHeaderListSize,
-                http2_active => Active
+                http2_active => Active,
+                http2_send_stall_timeout => SendStallTimeout
             },
             case Http2 of
                 #{window_refill_threshold := Threshold} ->

@@ -1074,15 +1074,13 @@ connect_answered_501() ->
             )
         )
     ),
-    <<Len:24, 1, _Flags, _:1, 1:31, Block:Len/binary, After/binary>> =
-        iolist_to_binary(expect_send()),
+    %% No body: END_STREAM is on the HEADERS (flags 5, with END_HEADERS).
+    <<Len:24, 1, 16#05, _:1, 1:31, Block:Len/binary>> = iolist_to_binary(expect_send()),
     {ok, Decoded, _} = roadrunner_http2_hpack:decode(
         Block, roadrunner_http2_hpack:new_decoder(4096)
     ),
     ?assertEqual(~"501", proplists:get_value(~":status", Decoded)),
-    %% The empty body closes the stream with an END_STREAM DATA frame (as
-    %% the 429 for a rate-limited stream does), then RST_STREAM(NO_ERROR).
-    ?assertEqual(<<0:24, 0, 1, 0:1, 1:31>>, After),
+    %% Then RST_STREAM(NO_ERROR).
     ?assertMatch(<<4:24, 3, 0, _:1, 1:31, 0:32>>, iolist_to_binary(expect_send())),
     ?assert(is_process_alive(Pid)),
     cleanup(Pid, Ref).
@@ -2037,7 +2035,7 @@ handshake_closed_during_partial_preface() ->
     _ = expect_send(),
     Half = binary:part(?PREFACE, 0, 12),
     serve_recv(ConnPid, Half),
-    ConnPid ! {roadrunner_fake_closed, {fake, self()}},
+    ConnPid ! {roadrunner_fake_closed, fake},
     expect_close(),
     receive
         {'DOWN', Ref, process, Pid, normal} -> ok
@@ -2051,7 +2049,7 @@ handshake_error_during_partial_preface() ->
     _ = expect_send(),
     Half = binary:part(?PREFACE, 0, 12),
     serve_recv(ConnPid, Half),
-    ConnPid ! {roadrunner_fake_error, {fake, self()}, eaddrnotavail},
+    ConnPid ! {roadrunner_fake_error, fake, eaddrnotavail},
     expect_close(),
     receive
         {'DOWN', Ref, process, Pid, normal} -> ok
@@ -2206,7 +2204,7 @@ post_request(ConnPid, StreamId, Chunks) ->
         )
      || {I, Chunk} <- lists:enumerate(Chunks)
     ],
-    ConnPid ! {roadrunner_fake_data, {fake, self()}, iolist_to_binary([Headers | Data])},
+    ConnPid ! {roadrunner_fake_data, fake, iolist_to_binary([Headers | Data])},
     _ = expect_send(),
     _ = drain_send(50),
     ok.
@@ -2230,7 +2228,7 @@ active_n_rearms_only_on_passive() ->
     %% The second ack went out after the loop had passed the first
     %% read's re-arm point, so a re-arm would already be here.
     ?assertEqual(none, take_setopts(ConnPid)),
-    ConnPid ! {roadrunner_fake_passive, {fake, self()}},
+    ConnPid ! {roadrunner_fake_passive, fake},
     ?assertEqual([{active, 16}], expect_setopts(ConnPid)),
     cleanup(Pid, Ref).
 
@@ -2848,11 +2846,10 @@ over_inflight_ceiling_refused_and_throttled() ->
     end.
 
 reset_stream_releases_inflight_slot() ->
-    %% A peer RST_STREAM for a dispatched stream must release the in-flight
-    %% slot the worker held. `reset_stream/2` demonitors the worker (so no
-    %% `DOWN` fires) and drops the worker ref, so without an explicit release
-    %% on that path the slot leaks: the gauge would never return to 0 and a
-    %% later request would be wrongly refused.
+    %% A peer RST_STREAM for a dispatched stream releases the in-flight slot
+    %% its worker held once the worker ends: this one stops when it is told.
+    %% Without the release the gauge would never return to 0 and a later
+    %% request would be wrongly refused.
     {ok, _} = roadrunner_test_event_handler:start(),
     drain_mailbox(),
     Inflight = counters:new(1, [write_concurrency]),
@@ -2875,8 +2872,8 @@ reset_stream_releases_inflight_slot() ->
         _ = wait_for_register(roadrunner_h2_loop_test, 1000),
         _ = drain_send(50),
         ?assertEqual(1, counters:get(Inflight, 1)),
-        %% Peer cancels stream 1. `reset_stream/2` tears the worker down
-        %% and must free the slot.
+        %% Peer cancels stream 1: its worker is told, stops, and its `DOWN`
+        %% frees the slot.
         Rst = iolist_to_binary(roadrunner_http2_frame:encode({rst_stream, 1, cancel})),
         serve_recv(ConnPid, Rst),
         ok = wait_inflight(Inflight, 0, 50),
@@ -5033,7 +5030,7 @@ runtime_transport_error_triggers_goaway() ->
     %% Drain the setopts (active-once arm) before delivering the
     %% error so the conn is parked in `recv_more/1`.
     timer:sleep(20),
-    ConnPid ! {roadrunner_fake_error, {fake, self()}, etimedout},
+    ConnPid ! {roadrunner_fake_error, fake, etimedout},
     Goaway = expect_send(),
     ?assertMatch(<<0, 0, 8, 7, _/binary>>, Goaway),
     expect_close(),
@@ -5054,7 +5051,7 @@ idle_timeout_emits_goaway() ->
     serve_recv(ConnPid, ?PREFACE),
     serve_recv(ConnPid, ?EMPTY_SETTINGS_FRAME),
     _ = expect_send(),
-    ConnPid ! {roadrunner_fake_closed, {fake, self()}},
+    ConnPid ! {roadrunner_fake_closed, fake},
     expect_close(),
     receive
         {'DOWN', Ref, process, Pid, normal} -> ok
@@ -5156,7 +5153,7 @@ serve_recv(ConnPid, Data) ->
     %% we don't care about it here but draining keeps the mailbox
     %% from filling up across long tests.
     drain_setopts(),
-    ConnPid ! {roadrunner_fake_data, {fake, self()}, iolist_to_binary([Data])},
+    ConnPid ! {roadrunner_fake_data, fake, iolist_to_binary([Data])},
     ok.
 
 expect_setopts(ConnPid) ->
@@ -5182,7 +5179,7 @@ take_setopts(ConnPid) ->
 %% wait for its ACK, so a test can watch the arms around a read.
 ping_roundtrip(ConnPid, N) ->
     Ping = iolist_to_binary(roadrunner_http2_frame:encode({ping, 0, <<N:64>>})),
-    ConnPid ! {roadrunner_fake_data, {fake, self()}, Ping},
+    ConnPid ! {roadrunner_fake_data, fake, Ping},
     ?assertMatch(<<_:24, 6, 1, 0:32, N:64>>, expect_send()),
     ok.
 

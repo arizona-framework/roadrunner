@@ -150,11 +150,9 @@ request-read time and consumed by framework code to skip
 per-request header re-lowercasing on the dispatch hot path.
 """.
 -type cached_decisions() :: #{
-    is_chunked := boolean(),
-    has_transfer_encoding := boolean(),
+    framing := roadrunner_http1:framing(),
     expectation := none | continue | unsupported,
     connection_lower := binary(),
-    content_length := none | {ok, non_neg_integer()} | {error, bad_content_length},
     has_host := boolean() | multiple | invalid,
     has_content_type := boolean() | multiple
 }.
@@ -201,12 +199,31 @@ and `done` flips true with the stream's end.
     %% Trailer-header limits `{max_header_line, max_header_block,
     %% max_header_count}` threaded to `roadrunner_http1:parse_chunk/2`.
     trailer_limits := {pos_integer(), pos_integer(), pos_integer()},
+    %% What the chunk a chunked body is partway through still lacks, `0`
+    %% between chunks (`roadrunner_http1:parse_chunk_part/4`).
+    chunk_left := non_neg_integer(),
+    %% The reads this copy of the reader knows of, and those the body has had,
+    %% which all its copies share (`roadrunner_conn:latest_reader/1`).
+    ledger := atomics:atomics_ref() | none,
+    reads := non_neg_integer(),
+    %% The request's deadline (`erlang:monotonic_time(millisecond)`), which
+    %% ends the connection's drain of what the handler left unread, and
+    %% `until`, the same, once that drain has begun
+    %% (`roadrunner_conn:drain_reader/1`).
+    deadline => integer(),
+    until => integer(),
     %% Present while a 100 Continue is owed to a client holding its body
     %% back: the transport socket the first read sends it on, the request
-    %% deadline and minimum byte rate of the recv that read then starts, and
-    %% the flag that has it sent once, by that read or by a streaming
-    %% response starting first.
-    continue => {term(), integer(), non_neg_integer(), atomics:atomics_ref()}
+    %% deadline and minimum byte rate of the recv that read then starts, the
+    %% flag that has it sent once, by that read or by a streaming response
+    %% starting first, and who may read the body.
+    continue => {
+        term(),
+        integer(),
+        non_neg_integer(),
+        atomics:atomics_ref(),
+        roadrunner_conn:body_source()
+    }
 }.
 
 -export([

@@ -39,6 +39,7 @@
     cancel_slot_wait/2,
     release_request_slot/3,
     release_request_slots/4,
+    hold_request_slots/4,
     consume_body_reader/2,
     register_for_drain/2,
     unregister_for_drain/1
@@ -51,6 +52,8 @@
 %% machinery directly through these functions.
 -export([
     make_recv/3,
+    body_source/0,
+    until/2,
     armed/1,
     disarmed/0,
     drain_check_interval_ms/0,
@@ -64,7 +67,9 @@
     scheme/1,
     conn_info/1,
     make_body_reader/5,
+    own_reader/1,
     latest_reader/1,
+    body_lost/1,
     stream_body_reader/5,
     with_body_reader/5,
     with_arrived_body_reader/3,
@@ -101,10 +106,12 @@
     response_status/1,
     final_response/3,
     response_kind/1,
-    head_response/2
+    head_response/2,
+    no_content_headers/2
 ]).
 
 -export_type([
+    body_source/0,
     proto_opts/0,
     close_opts/0,
     dispatch/0,
@@ -710,7 +717,8 @@ notify_release(_NeverParks) ->
 Release `N` in-flight slots at once. Used by the conn clean-exit path to
 account for stream workers still live at teardown (each held one slot), so
 their slots are not leaked until the listener restarts. `N = 0` and
-`infinity` are no-ops.
+`infinity` are no-ops. An HTTP/2 connection leaves its running workers'
+slots to `hold_request_slots/4` instead.
 """.
 -spec release_request_slots(
     infinity | pos_integer(), counters:counters_ref() | undefined, non_neg_integer(), overload()
@@ -722,6 +730,42 @@ release_request_slots(infinity, _Counter, _N, _Overload) ->
 release_request_slots(_Max, Counter, N, Overload) ->
     ok = counters:sub(Counter, 1, N),
     notify_release(Overload).
+
+-doc """
+Keep the in-flight slots of `Workers`, the stream workers still running as
+their connection closes, until each of them ends. Workers are monitored, not
+linked, so they outlive the connection: releasing their slots with it would
+let a client that drops and reopens connections run handlers past
+`max_concurrent_requests`. A process of its own waits for them, for as long
+as the last one runs. Nothing to do without workers or a ceiling.
+""".
+-spec hold_request_slots(
+    infinity | pos_integer(), counters:counters_ref() | undefined, overload(), [pid()]
+) -> ok.
+hold_request_slots(infinity, _Counter, _Overload, _Workers) ->
+    ok;
+hold_request_slots(_Max, _Counter, _Overload, []) ->
+    ok;
+hold_request_slots(Max, Counter, Overload, Workers) ->
+    _ = proc_lib:spawn(fun() ->
+        proc_lib:set_label(roadrunner_slot_holder),
+        lists:foreach(fun(Worker) -> monitor(process, Worker) end, Workers),
+        release_as_they_end(length(Workers), Max, Counter, Overload)
+    end),
+    ok.
+
+%% One slot back per worker that ends, until none of `Left` is left.
+-spec release_as_they_end(
+    non_neg_integer(), pos_integer(), counters:counters_ref(), overload()
+) -> ok.
+release_as_they_end(0, _Max, _Counter, _Overload) ->
+    ok;
+release_as_they_end(Left, Max, Counter, Overload) ->
+    receive
+        {'DOWN', _Ref, process, _Worker, _Reason} ->
+            ok = release_request_slot(Max, Counter, Overload),
+            release_as_they_end(Left - 1, Max, Counter, Overload)
+    end.
 
 -doc false.
 -spec refine_conn_label(
@@ -845,9 +889,63 @@ disarmed() ->
 -spec make_recv(roadrunner_transport:socket(), integer(), non_neg_integer()) ->
     fun(() -> {ok, binary()} | {error, request_timeout | slow_client | drained | term()}).
 make_recv(Socket, Deadline, MinRate) ->
+    make_recv(body_source(), Socket, Deadline, MinRate).
+
+%% `make_recv/3` for a read that may start in another process than the
+%% connection's (`body_source/0`).
+-spec make_recv(body_source(), roadrunner_transport:socket(), integer(), non_neg_integer()) ->
+    fun(
+        () -> {ok, binary()} | {error, not_owner | request_timeout | slow_client | drained | term()}
+    ).
+make_recv(Source, Socket, Deadline, MinRate) ->
     Start = erlang:monotonic_time(millisecond),
     _ = erase(?RECV_BYTES_PDKEY),
-    fun() -> recv_body_chunk(Socket, Deadline, MinRate, Start) end.
+    fun() ->
+        case reads_from(Source) of
+            connection -> recv_body_chunk(Socket, Deadline, MinRate, Start);
+            socket -> recv_body_passive(Socket, Deadline, MinRate, Start);
+            nowhere -> {error, not_owner}
+        end
+    end.
+
+%% Who may read this body off the socket: the connection's process, and how
+%% it reads. An armed socket leaves the body in the connection's mailbox,
+%% which another process cannot see: the socket would give that one the bytes
+%% behind those, and the connection would take the ones left for the next
+%% request. So such a read is refused, which leaves the body unaccounted
+%% for, and the connection closes.
+-type body_source() :: {pid(), pos_integer() | queued | undefined}.
+
+-doc false.
+-spec body_source() -> body_source().
+body_source() ->
+    {self(), get(?ACTIVE_PDKEY)}.
+
+-spec reads_from(body_source()) -> connection | socket | nowhere.
+reads_from({Conn, _Mode}) when Conn =:= self() -> connection;
+reads_from({_Conn, undefined}) -> socket;
+reads_from({_Conn, _Mode}) -> nowhere.
+
+%% `Recv` for the connection's own reading of a body, which ends at
+%% `Deadline` though more bytes wait: a read with no time left still returns
+%% those, so a client that sends faster than its body is read would hold the
+%% connection past it. A handler that reads its body itself gets them: it may
+%% take its time over each piece of an upload whose client was fast.
+-doc false.
+-spec until(integer(), fun(() -> {ok, binary()} | {error, term()})) ->
+    fun(() -> {ok, binary()} | {error, term()}).
+until(Deadline, Recv) ->
+    fun() ->
+        case erlang:monotonic_time(millisecond) >= Deadline of
+            false ->
+                Recv();
+            true ->
+                case drain_pending() of
+                    drain -> {error, drained};
+                    ok -> {error, request_timeout}
+                end
+        end
+    end.
 
 %% One drain-aware body read, kept out of the closure so a
 %% chunk-timeout tick can recurse without rebuilding it.
@@ -885,8 +983,9 @@ recv_body_chunk(Socket, Deadline, MinRate, Start) ->
     {ok, binary()} | {error, request_timeout | slow_client | drained | term()}.
 recv_body_queued(Socket, Deadline, MinRate, Start) ->
     {DataTag, _ClosedTag, _ErrorTag} = roadrunner_transport:messages(Socket),
+    Sock = roadrunner_transport:message_socket(Socket),
     receive
-        {DataTag, _Sock, Data} ->
+        {DataTag, Sock, Data} ->
             rate_checked(Data, erlang:monotonic_time(millisecond) - Start, MinRate)
     after 0 ->
         recv_body_passive(Socket, Deadline, MinRate, Start)
@@ -926,19 +1025,20 @@ recv_body_passive(Socket, Deadline, MinRate, Start) ->
     {ok, binary()} | {error, request_timeout | slow_client | drained | term()}.
 recv_body_active(Socket, Deadline, MinRate, Start, N) ->
     {DataTag, ClosedTag, ErrorTag} = roadrunner_transport:messages(Socket),
+    Sock = roadrunner_transport:message_socket(Socket),
     PassiveTag = roadrunner_transport:passive_message(Socket),
     Remaining = max(0, Deadline - erlang:monotonic_time(millisecond)),
     receive
-        {DataTag, _Sock, Data} ->
+        {DataTag, Sock, Data} ->
             rate_checked(Data, erlang:monotonic_time(millisecond) - Start, MinRate);
-        {PassiveTag, _Sock} ->
+        {PassiveTag, Sock} ->
             case roadrunner_transport:setopts(Socket, [{active, N}]) of
                 ok -> recv_body_active(Socket, Deadline, MinRate, Start, N);
                 {error, _} = E -> E
             end;
-        {ClosedTag, _Sock} ->
+        {ClosedTag, Sock} ->
             {error, closed};
-        {ErrorTag, _Sock, Reason} ->
+        {ErrorTag, Sock, Reason} ->
             {error, Reason};
         {roadrunner_drain, _DrainDeadline} ->
             {error, drained}
@@ -1144,9 +1244,7 @@ allow_header_value(Allowed) ->
 %% answers it without coming here.
 -doc false.
 -spec read_body(
-    chunked
-    | {content_length, non_neg_integer()}
-    | {error, bad_content_length | bad_transfer_encoding},
+    roadrunner_http1:framing(),
     binary(),
     fun(() -> {ok, binary()} | {error, term()}),
     non_neg_integer(),
@@ -1159,7 +1257,7 @@ allow_header_value(Allowed) ->
         | bad_transfer_encoding
         | term()}.
 read_body(chunked, Buffered, RecvFun, MaxCL, TrailerLimits) ->
-    read_chunked(Buffered, RecvFun, MaxCL, <<>>, TrailerLimits);
+    read_chunked(Buffered, RecvFun, MaxCL, <<>>, TrailerLimits, 0);
 read_body({content_length, N}, _Buffered, _RecvFun, MaxCL, _TrailerLimits) when N > MaxCL ->
     {error, content_length_too_large};
 read_body({content_length, N}, Buffered, RecvFun, _MaxCL, _TrailerLimits) ->
@@ -1197,7 +1295,7 @@ expects_continue(Req) ->
 
 -doc false.
 -spec make_body_reader(
-    none | chunked | {content_length, non_neg_integer()},
+    roadrunner_http1:body_framing(),
     binary(),
     fun(() -> {ok, binary()} | {error, term()}),
     non_neg_integer(),
@@ -1213,8 +1311,28 @@ make_body_reader(Framing, Buffered, Recv, Max, TrailerLimits) ->
         done => false,
         recv => Recv,
         max => Max,
-        trailer_limits => TrailerLimits
+        trailer_limits => TrailerLimits,
+        chunk_left => 0,
+        ledger => new_ledger(Framing),
+        reads => 0
     }.
+
+%% What all copies of a body's reader share: how many reads it has had, `-1`
+%% while one is under way and for good once one failed. A request without a
+%% body needs none.
+-spec new_ledger(none | chunked | {content_length, non_neg_integer()}) ->
+    atomics:atomics_ref() | none.
+new_ledger(none) -> none;
+new_ledger(_Framing) -> atomics:new(1, []).
+
+%% The connection keeps the reader it hands to a handler, and the later ones
+%% its own process reads with (`remember_reader/1`), so the request the
+%% handler gives back decides nothing by itself (`latest_reader/1`).
+-doc false.
+-spec own_reader(roadrunner_req:body_reader()) -> ok.
+own_reader(Reader) ->
+    _ = put(?READER_PDKEY, Reader),
+    ok.
 
 %% The body reader of an HTTP/2 request in manual body mode: its DATA is
 %% delimited by the stream, so the reader pulls what the connection has
@@ -1284,7 +1402,7 @@ with_body_reader(Req, StreamId, Timeout, Max, ContinueOwed) ->
 %% a body no handler reads is never asked for.
 -doc false.
 -spec continue_before_stream(roadrunner_req:request()) -> ok.
-continue_before_stream(#{body_reader := #{continue := {Socket, _Deadline, _MinRate, Owed}}}) ->
+continue_before_stream(#{body_reader := #{continue := {Socket, _Deadline, _MinRate, Owed, _}}}) ->
     send_continue_once(Owed, Socket);
 continue_before_stream(#{body_reader := #{continue := {Conn, StreamId}}}) ->
     MRef = monitor(process, Conn),
@@ -1305,7 +1423,7 @@ continue_before_stream(_Req) ->
 %% HTTP/3 the connection is told, ahead of the reads it orders after it.
 -doc false.
 -spec skip_continue(roadrunner_req:request()) -> ok.
-skip_continue(#{body_reader := #{continue := {_Socket, _Deadline, _MinRate, Owed}}}) ->
+skip_continue(#{body_reader := #{continue := {_Socket, _Deadline, _MinRate, Owed, _}}}) ->
     atomics:put(Owed, 1, 1);
 skip_continue(#{body_reader := #{continue := {Conn, StreamId}}}) ->
     _ = Conn ! {roadrunner_skip_continue, StreamId},
@@ -1366,43 +1484,34 @@ stream_recv(Conn, StreamId, Deadline) ->
 
 -doc false.
 -spec body_framing(roadrunner_req:request()) ->
-    none
-    | chunked
-    | {content_length, non_neg_integer()}
-    | {error, bad_content_length | bad_transfer_encoding}.
-body_framing(#{cached_decisions := #{is_chunked := true}}) ->
-    chunked;
-body_framing(#{cached_decisions := #{has_transfer_encoding := true}}) ->
-    %% Non-chunked Transfer-Encoding (e.g. `gzip`). Rejected per
-    %% RFC 9112 §6.1 — we only support identity and chunked.
-    {error, bad_transfer_encoding};
-body_framing(#{cached_decisions := #{content_length := CL}}) ->
-    %% No Transfer-Encoding header. `parse_request/1`'s `check_framing/1`
-    %% already rejected TE+CL combos and inconsistent multi-CL, so the
-    %% cached Content-Length is the body framing.
-    case CL of
-        none -> none;
-        {ok, N} -> {content_length, N};
-        {error, _} = Err -> Err
-    end;
-body_framing(Req) ->
-    %% Manually-built request maps without cached_decisions — full path.
-    case roadrunner_req:header_normalized(~"transfer-encoding", Req) of
-        undefined ->
-            case content_length(Req) of
-                none -> none;
-                {ok, N} -> {content_length, N};
-                {error, _} = Err -> Err
-            end;
-        Value ->
-            %% RFC 9110 §10.1.4: transfer-coding names are
-            %% case-insensitive. Accept `chunked`, `Chunked`,
-            %% `CHUNKED` etc. (clients in the wild send all variants).
-            case roadrunner_bin:ascii_lowercase(Value) of
-                ~"chunked" -> chunked;
-                _ -> {error, bad_transfer_encoding}
-            end
-    end.
+    roadrunner_http1:framing().
+body_framing(#{cached_decisions := #{framing := Framing}} = Req) ->
+    version_framing(Framing, Req);
+body_framing(#{headers := Headers} = Req) ->
+    %% Manually-built request maps without cached_decisions: compute them
+    %% so both paths frame the body by the same rules.
+    #{framing := Framing} = roadrunner_http1:compute_cached_decisions(Headers),
+    version_framing(Framing, Req).
+
+%% RFC 9112 §6.1: an HTTP/1.0 message with Transfer-Encoding MUST be
+%% treated as if its framing is faulty and the connection closed after it.
+%% An HTTP/1.0 peer may not know chunked at all, and a proxy on its path may
+%% frame the body by Content-Length or by close instead, so its length
+%% cannot be determined reliably: answer it as RFC 9112 §6.3 answers a
+%% request whose length is unreliable, 400 and close, rather than read a
+%% body the hops may disagree on. That includes a list ending in chunked
+%% after an unsupported coding, which HTTP/1.1 answers 501. Any other
+%% Transfer-Encoding is already a 400 on every version.
+-spec version_framing(
+    roadrunner_http1:framing(),
+    roadrunner_req:request()
+) ->
+    roadrunner_http1:framing().
+version_framing(chunked, #{version := {1, 1}}) -> chunked;
+version_framing({error, unsupported_transfer_coding} = Err, #{version := {1, 1}}) -> Err;
+version_framing(chunked, _Req) -> {error, bad_transfer_encoding};
+version_framing({error, unsupported_transfer_coding}, _Req) -> {error, bad_transfer_encoding};
+version_framing(Framing, _Req) -> Framing.
 
 -spec read_body_until(
     non_neg_integer(),
@@ -1414,39 +1523,25 @@ read_body_until(N, Buffered, _RecvFun) when byte_size(Buffered) >= N ->
     <<Body:N/binary, Leftover/binary>> = Buffered,
     {ok, Body, Leftover};
 read_body_until(N, Buffered, RecvFun) ->
-    %% Body recursion: each level reads one recv-chunk and prepends it
-    %% to the iolist returned from below on the way out. The auto-path
-    %% body field is `iodata()` so handlers that only need
+    %% The auto-path body field is `iodata()` so handlers that only need
     %% `iolist_size/1` or want to forward the body via `gen_tcp:send/2`
     %% never pay the flatten cost. Handlers requiring a flat binary
     %% (e.g. pattern matching, `roadrunner_qs:parse/1`) call
     %% `iolist_to_binary/1` themselves.
-    case read_body_until_io(N - byte_size(Buffered), RecvFun) of
-        {ok, MoreIo, Leftover} ->
-            {ok, [Buffered | MoreIo], Leftover};
-        {error, _} = E ->
-            E
-    end.
+    gather(N - byte_size(Buffered), RecvFun, roadrunner_http:append_body([], Buffered)).
 
--spec read_body_until_io(
-    non_neg_integer(),
-    fun(() -> {ok, binary()} | {error, term()})
-) ->
-    {ok, iolist(), binary()} | {error, term()}.
-read_body_until_io(N, RecvFun) ->
+%% The next `Need` bytes off the wire, behind the body so far, and what came
+%% past them. Small pieces are gathered (`roadrunner_http:append_body/2`), so a
+%% body that comes a few bytes at a time takes about the memory of its bytes.
+-spec gather(pos_integer(), fun(() -> {ok, binary()} | {error, term()}), iolist()) ->
+    {ok, iolist(), Leftover :: binary()} | {error, term()}.
+gather(Need, RecvFun, Body) ->
     case RecvFun() of
+        {ok, Data} when byte_size(Data) >= Need ->
+            <<Piece:Need/binary, Leftover/binary>> = Data,
+            {ok, roadrunner_http:append_body(Body, Piece), Leftover};
         {ok, Data} ->
-            DataSz = byte_size(Data),
-            if
-                DataSz >= N ->
-                    <<Chunk:N/binary, Leftover/binary>> = Data,
-                    {ok, [Chunk], Leftover};
-                true ->
-                    case read_body_until_io(N - DataSz, RecvFun) of
-                        {ok, More, Leftover} -> {ok, [Data | More], Leftover};
-                        {error, _} = E -> E
-                    end
-            end;
+            gather(Need - byte_size(Data), RecvFun, roadrunner_http:append_body(Body, Data));
         {error, _} = E ->
             E
     end.
@@ -1454,21 +1549,24 @@ read_body_until_io(N, RecvFun) ->
 %% Read chunks until the size-0 last-chunk, concatenating decoded data
 %% into the result. Caps the accumulated body at MaxCL — a malicious
 %% client cannot stream unbounded chunked bytes past the configured
-%% limit. Body recursion: each call returns the body of the remaining
-%% chunks, the current call prepends its own data on the way out.
+%% limit. `Left` is what a large chunk still lacks: its data goes to the
+%% body as it arrives, so a chunk costs the same in whatever pieces it
+%% comes. Kept in the buffer until it is whole, it would be parsed, and so
+%% copied, once per read.
 -spec read_chunked(
     binary(),
     fun(() -> {ok, binary()} | {error, term()}),
     non_neg_integer(),
     binary(),
-    {pos_integer(), pos_integer(), pos_integer()}
+    {pos_integer(), pos_integer(), pos_integer()},
+    non_neg_integer()
 ) ->
     {ok, binary(), binary()} | {error, content_length_too_large | term()}.
-read_chunked(Buf, RecvFun, MaxCL, Body, TrailerLimits) ->
-    %% `parse_chunk/3` rejects a declared chunk size over the remaining
-    %% budget on its size line, so an oversized chunk can't buffer past
-    %% the cap before this loop sees it.
-    case roadrunner_http1:parse_chunk(Buf, TrailerLimits, MaxCL - byte_size(Body)) of
+read_chunked(Buf, RecvFun, MaxCL, Body, TrailerLimits, Left0) ->
+    %% `parse_chunk_part/4` rejects a declared chunk size over the
+    %% remaining budget on its size line, so an oversized chunk can't
+    %% buffer past the cap before this loop sees it.
+    case roadrunner_http1:parse_chunk_part(Buf, TrailerLimits, MaxCL - byte_size(Body), Left0) of
         {ok, last, _Trailers, Leftover} ->
             %% Bytes after the size-0 last-chunk + trailer block are
             %% pipelined-next-request leftover; thread them up so the
@@ -1479,12 +1577,21 @@ read_chunked(Buf, RecvFun, MaxCL, Body, TrailerLimits) ->
             %% `<<Data/binary, More/binary>>` on the way back up a body
             %% recursion copied the tail at every level, O(n^2) in the
             %% chunk count (64 x 1 KB chunks: 85 us against 14 us).
-            read_chunked(Rest, RecvFun, MaxCL, <<Body/binary, Data/binary>>, TrailerLimits);
+            read_chunked(Rest, RecvFun, MaxCL, <<Body/binary, Data/binary>>, TrailerLimits, 0);
+        {part, Data, Left} ->
+            case RecvFun() of
+                {ok, More} ->
+                    read_chunked(
+                        More, RecvFun, MaxCL, <<Body/binary, Data/binary>>, TrailerLimits, Left
+                    );
+                {error, _} = E ->
+                    E
+            end;
         {more, _} ->
             case RecvFun() of
                 {ok, More} ->
                     read_chunked(
-                        roadrunner_bin:append(Buf, More), RecvFun, MaxCL, Body, TrailerLimits
+                        roadrunner_bin:append(Buf, More), RecvFun, MaxCL, Body, TrailerLimits, Left0
                     );
                 {error, _} = E ->
                     E
@@ -1501,24 +1608,55 @@ read_chunked(Buf, RecvFun, MaxCL, Body, TrailerLimits) ->
 %% close path, which keeps the reader but not the request, drains it too.
 -doc false.
 -spec drain_reader(roadrunner_req:body_reader()) -> {ok, binary()} | {error, term()}.
-drain_reader(BS) ->
-    case consume_reader(BS, all) of
+drain_reader(#{deadline := Deadline, recv := Recv} = BS) ->
+    case consume_reader(BS#{until => Deadline, recv := until(Deadline, Recv)}, all) of
         {ok, _Bytes, #{buffered := Leftover}} -> {ok, Leftover};
         {error, _} = E -> E
     end.
 
-%% The request's body reader as its last read left it, or `BS` when it was
-%% never read: a handler that read its body inside a stream, or handed
-%% back an older request, leaves the connection a copy that does not know
-%% what was read, and draining that copy would wait for bytes already
-%% taken.
+%% The reader that knows where the request's body stands, to drain it from
+%% there: the connection's own when its process did the reading, else the one
+%% in the request the handler gave back (`none` without one), when another
+%% process did. `{error, body_lost}` when neither is up to date: a read
+%% failed, is still under way, or its result was not given back. Bytes were
+%% then taken off the socket that nobody here knows of, and what follows them
+%% must not be taken for the next request.
+%%
+%% The reader is the connection's from here on: the ledger is taken for good,
+%% as by a read that never ends, so a process the handler left with a copy
+%% takes nothing off the socket while the connection drains it, or after.
 -doc false.
--spec latest_reader(roadrunner_req:body_reader()) -> roadrunner_req:body_reader().
-latest_reader(BS) ->
-    case erase(?READER_PDKEY) of
-        undefined -> BS;
-        Latest -> Latest
-    end.
+-spec latest_reader(roadrunner_req:body_reader() | none) ->
+    {ok, roadrunner_req:body_reader()} | {error, body_lost}.
+latest_reader(Returned) ->
+    %% Looked at and taken in one step, so no read can begin in between.
+    Take = fun(Ledger) -> atomics:exchange(Ledger, 1, -1) end,
+    up_to_date(erase(?READER_PDKEY), Returned, Take).
+
+%% Whether `latest_reader/1` would find no reader to drain from now. A read
+%% in another process can still begin before it does.
+-doc false.
+-spec body_lost(roadrunner_req:body_reader() | none) -> boolean().
+body_lost(Returned) ->
+    up_to_date(get(?READER_PDKEY), Returned, fun(Ledger) -> atomics:get(Ledger, 1) end) =:=
+        {error, body_lost}.
+
+-spec up_to_date(
+    roadrunner_req:body_reader() | undefined,
+    roadrunner_req:body_reader() | none,
+    fun((atomics:atomics_ref()) -> integer())
+) ->
+    {ok, roadrunner_req:body_reader()} | {error, body_lost}.
+up_to_date(#{ledger := none} = Own, _Returned, _ReadsOf) ->
+    {ok, Own};
+up_to_date(#{ledger := Ledger, reads := Reads} = Own, Returned, ReadsOf) ->
+    case {ReadsOf(Ledger), Returned} of
+        {Reads, _} -> {ok, Own};
+        {Now, #{ledger := Ledger, reads := Now}} -> {ok, Returned};
+        _ -> {error, body_lost}
+    end;
+up_to_date(undefined, _Returned, _ReadsOf) ->
+    {error, body_lost}.
 
 -doc """
 Consume bytes from a manual-mode `roadrunner_req:body_reader()`. Returns either the
@@ -1536,27 +1674,38 @@ full read).
     {ok, iodata(), roadrunner_req:body_reader()}
     | {more, iodata(), roadrunner_req:body_reader()}
     | {error, term()}.
+consume_body_reader(#{ledger := Ledger, reads := Reads} = BS, Mode) when Ledger =/= none ->
+    case atomics:compare_exchange(Ledger, 1, Reads, -1) of
+        ok ->
+            case consume_reader(BS, Mode) of
+                {error, _} = Error ->
+                    Error;
+                {Tag, Bytes, BS1} ->
+                    BS2 = BS1#{reads := Reads + 1},
+                    ok = atomics:put(Ledger, 1, Reads + 1),
+                    ok = remember_reader(BS2),
+                    {Tag, Bytes, BS2}
+            end;
+        _Now ->
+            %% An older copy: the body was read past it, or a read failed. It
+            %% can give again what it holds, but takes nothing off the socket.
+            consume_reader((maps:remove(continue, BS))#{recv := fun already_read/0}, Mode)
+    end;
 consume_body_reader(BS, Mode) ->
-    remember_reader(consume_reader(BS, Mode)).
+    consume_reader(BS, Mode).
 
-%% The reader as the handler last left it, so the connection drains from
-%% there (`latest_reader/1`) even when the request the handler hands
-%% back, or none at all for a stream, still holds an older copy. One
-%% reader per HTTP/1 connection process at a time; `make_body_reader/5`
-%% clears it for the next request.
--spec remember_reader(
-    {ok, iodata(), roadrunner_req:body_reader()}
-    | {more, iodata(), roadrunner_req:body_reader()}
-    | {error, term()}
-) ->
-    {ok, iodata(), roadrunner_req:body_reader()}
-    | {more, iodata(), roadrunner_req:body_reader()}
-    | {error, term()}.
-remember_reader({error, _} = E) ->
-    E;
-remember_reader({_, _Bytes, BS} = Result) ->
-    _ = put(?READER_PDKEY, BS),
-    Result.
+-spec already_read() -> {error, body_already_read}.
+already_read() ->
+    {error, body_already_read}.
+
+%% In the connection's own process, a read of its current body moves the
+%% reader it keeps (`own_reader/1`).
+-spec remember_reader(roadrunner_req:body_reader()) -> ok.
+remember_reader(#{ledger := Ledger} = BS) ->
+    case get(?READER_PDKEY) of
+        #{ledger := Ledger} -> own_reader(BS);
+        _ -> ok
+    end.
 
 -spec consume_reader(
     roadrunner_req:body_reader(), all | next_chunk | {length, non_neg_integer()}
@@ -1564,14 +1713,24 @@ remember_reader({_, _Bytes, BS} = Result) ->
     {ok, iodata(), roadrunner_req:body_reader()}
     | {more, iodata(), roadrunner_req:body_reader()}
     | {error, term()}.
-consume_reader(#{continue := {Socket, Deadline, MinRate, Owed}} = BS, Mode) ->
+consume_reader(#{continue := {Socket, Deadline, MinRate, Owed, Source}} = BS, Mode) ->
     %% The client is holding its body back for a 100 Continue the conn left
     %% to this first read (`roadrunner_conn_loop:read_body/8`): send it,
     %% then read with a recv whose slow-client rate window starts now, as the
-    %% client can only start sending now.
-    ok = send_continue_once(Owed, Socket),
-    Recv = make_recv(Socket, Deadline, MinRate),
-    consume_reader(maps:remove(continue, BS#{recv := Recv}), Mode);
+    %% client can only start sending now. Not for a read that is refused.
+    case reads_from(Source) of
+        nowhere ->
+            {error, not_owner};
+        _ ->
+            ok = send_continue_once(Owed, Socket),
+            Recv0 = make_recv(Source, Socket, Deadline, MinRate),
+            Recv =
+                case BS of
+                    #{until := Until} -> until(Until, Recv0);
+                    _ -> Recv0
+                end,
+            consume_reader(maps:remove(continue, BS#{recv := Recv}), Mode)
+    end;
 consume_reader(#{framing := stream} = BS, all) ->
     stream_collect(BS, infinity, [], 0);
 consume_reader(#{framing := stream} = BS, {length, N}) ->
@@ -1739,15 +1898,27 @@ chunked_collect(
         recv := Recv,
         max := Max,
         bytes_read := Read,
-        trailer_limits := TrailerLimits
+        trailer_limits := TrailerLimits,
+        chunk_left := Left0
     } = BS,
     Want,
     Acc
 ) ->
-    case roadrunner_http1:parse_chunk(Buf, TrailerLimits, Max - Read) of
+    case roadrunner_http1:parse_chunk_part(Buf, TrailerLimits, Max - Read, Left0) of
         {ok, Data, Rest} ->
             NewRead = Read + byte_size(Data),
-            BS2 = BS#{buffered := Rest, bytes_read := NewRead, pending := Data},
+            BS2 = BS#{buffered := Rest, bytes_read := NewRead, pending := Data, chunk_left := 0},
+            chunked_collect(BS2, Want, Acc);
+        {part, <<>>, Left} ->
+            case Recv() of
+                {ok, More} ->
+                    chunked_collect(BS#{buffered := More, chunk_left := Left}, Want, Acc);
+                {error, _} = E ->
+                    E
+            end;
+        {part, Data, Left} ->
+            NewRead = Read + byte_size(Data),
+            BS2 = BS#{buffered := <<>>, bytes_read := NewRead, pending := Data, chunk_left := Left},
             chunked_collect(BS2, Want, Acc);
         {ok, last, _Trailers, Rest} ->
             chunked_collect(BS#{buffered := Rest, done := true}, Want, Acc);
@@ -1770,29 +1941,54 @@ chunked_collect(
     {ok, binary(), roadrunner_req:body_reader()}
     | {more, binary(), roadrunner_req:body_reader()}
     | {error, term()}.
-next_chunk(#{pending := Pending} = BS) when byte_size(Pending) > 0 ->
+next_chunk(#{pending := Pending, chunk_left := 0} = BS) when byte_size(Pending) > 0 ->
     {more, Pending, BS#{pending := <<>>}};
 next_chunk(#{done := true} = BS) ->
     {ok, <<>>, BS};
-next_chunk(
+next_chunk(#{pending := Pending} = BS) ->
+    whole_chunk(BS#{pending := <<>>}, Pending).
+
+%% The rest of the chunk begun, or the next one, added to what `Chunk` holds
+%% of it. A large one is gathered as it arrives, not parsed again from its
+%% start for each read.
+-spec whole_chunk(roadrunner_req:body_reader(), binary()) ->
+    {ok, binary(), roadrunner_req:body_reader()}
+    | {more, binary(), roadrunner_req:body_reader()}
+    | {error, term()}.
+whole_chunk(
     #{
         buffered := Buf,
         recv := Recv,
         max := Max,
         bytes_read := Read,
-        trailer_limits := TrailerLimits
-    } = BS
+        trailer_limits := TrailerLimits,
+        chunk_left := Left0
+    } = BS,
+    Chunk
 ) ->
-    case roadrunner_http1:parse_chunk(Buf, TrailerLimits, Max - Read) of
+    case roadrunner_http1:parse_chunk_part(Buf, TrailerLimits, Max - Read, Left0) of
         {ok, Data, Rest} ->
             NewRead = Read + byte_size(Data),
-            {more, Data, BS#{buffered := Rest, bytes_read := NewRead}};
+            {more, roadrunner_bin:append(Chunk, Data), BS#{
+                buffered := Rest, bytes_read := NewRead, chunk_left := 0
+            }};
+        {part, Data, Left} ->
+            case Recv() of
+                {ok, More} ->
+                    NewRead = Read + byte_size(Data),
+                    whole_chunk(
+                        BS#{buffered := More, bytes_read := NewRead, chunk_left := Left},
+                        <<Chunk/binary, Data/binary>>
+                    );
+                {error, _} = E ->
+                    E
+            end;
         {ok, last, _Trailers, Rest} ->
             {ok, <<>>, BS#{buffered := Rest, done := true}};
         {more, _} ->
             case Recv() of
                 {ok, More} ->
-                    next_chunk(BS#{buffered := roadrunner_bin:append(Buf, More)});
+                    whole_chunk(BS#{buffered := roadrunner_bin:append(Buf, More)}, Chunk);
                 {error, _} = E ->
                     E
             end;
@@ -1806,56 +2002,10 @@ fill_n(N, Buf, _Recv) when byte_size(Buf) >= N ->
     <<Bytes:N/binary, Rest/binary>> = Buf,
     {ok, Bytes, Rest};
 fill_n(N, Buf, Recv) ->
-    %% Body recursion that conses each recv chunk onto the iolist on
-    %% the way OUT. The iolist propagates through `consume_body_reader`
-    %% to the caller unflattened so callers that only need
-    %% `iolist_size/1` (or want to forward via `gen_tcp:send/2`) avoid
-    %% an O(total-body) copy.
-    Need = N - byte_size(Buf),
-    case fill_iolist(Need, Recv) of
-        {ok, Iolist, Leftover} ->
-            {ok, [Buf | Iolist], Leftover};
-        {error, _} = E ->
-            E
-    end.
-
-%% Always called with `Need >= 1` from `fill_n/3` (the
-%% `byte_size(Buf) >= N` clause handles the Need = 0 case before
-%% we get here). When `MoreSize == Need` exactly, the
-%% `MoreSize >= Need` branch returns directly — we never recurse
-%% with Need = 0, so no base clause is needed.
--spec fill_iolist(pos_integer(), fun(() -> {ok, binary()} | {error, term()})) ->
-    {ok, iolist(), binary()} | {error, term()}.
-fill_iolist(Need, Recv) ->
-    case Recv() of
-        {ok, More} ->
-            MoreSize = byte_size(More),
-            if
-                MoreSize >= Need ->
-                    <<Take:Need/binary, Leftover/binary>> = More,
-                    {ok, [Take], Leftover};
-                true ->
-                    case fill_iolist(Need - MoreSize, Recv) of
-                        {ok, Rest, Leftover} -> {ok, [More | Rest], Leftover};
-                        {error, _} = E -> E
-                    end
-            end;
-        {error, _} = E ->
-            E
-    end.
-
--spec content_length(roadrunner_req:request()) ->
-    none | {ok, non_neg_integer()} | {error, bad_content_length}.
-content_length(Req) ->
-    case roadrunner_req:header_normalized(~"content-length", Req) of
-        undefined ->
-            none;
-        Bin ->
-            case roadrunner_bin:digits_to_integer(Bin) of
-                {ok, _} = Ok -> Ok;
-                error -> {error, bad_content_length}
-            end
-    end.
+    %% The iolist propagates through `consume_body_reader` to the caller
+    %% unflattened so callers that only need `iolist_size/1` (or want to
+    %% forward via `gen_tcp:send/2`) avoid an O(total-body) copy.
+    gather(N - byte_size(Buf), Recv, roadrunner_http:append_body([], Buf)).
 
 -doc false.
 -spec parse_loop(binary(), fun(() -> {ok, binary()} | {error, term()})) ->
@@ -1941,8 +2091,9 @@ response_kind({websocket, _, _}) -> websocket;
 response_kind({Status, _, _}) when is_integer(Status) -> buffered.
 
 %% RFC 9110 §9.3.2: a HEAD response carries the same headers the GET
-%% would but no content. Collapse the body-bearing shapes (buffered,
-%% sendfile) to a header-only response on a HEAD request; the streaming
+%% would but no content, and a 204 and a 304 have none either (§6.4.1).
+%% Collapse the body-bearing shapes (buffered, sendfile) to a header-only
+%% response for those; the streaming
 %% shapes (stream / loop) are left to the handler, matching h1 (which
 %% strips only buffered + sendfile). Used by the h2 / h3 workers, which
 %% otherwise have no method-aware response step — h1 handles HEAD
@@ -1953,8 +2104,21 @@ head_response({sendfile, Status, Headers, _Spec}, ~"HEAD") ->
     {Status, Headers, <<>>};
 head_response({Status, Headers, _Body}, ~"HEAD") when is_integer(Status) ->
     {Status, Headers, <<>>};
+head_response({sendfile, Status, Headers, _Spec}, _Method) when Status =:= 204; Status =:= 304 ->
+    {Status, no_content_headers(Status, Headers), <<>>};
+head_response({Status, Headers, _Body}, _Method) when Status =:= 204; Status =:= 304 ->
+    {Status, no_content_headers(Status, Headers), <<>>};
 head_response(Response, _Method) ->
     Response.
+
+%% RFC 9110 §8.6: a 204 has no `content-length`; a 304 may say what the
+%% 200 would have had.
+-doc false.
+-spec no_content_headers(204 | 304, roadrunner_http:headers()) -> roadrunner_http:headers().
+no_content_headers(204, Headers) ->
+    [Header || {Name, _} = Header <- Headers, Name =/= ~"content-length"];
+no_content_headers(304, Headers) ->
+    Headers.
 
 %% HTTP/1.0 default close. HTTP/1.1 keep-alive unless either side
 %% set Connection: close.
@@ -2092,6 +2256,7 @@ send_status(Socket, Status) ->
 -spec parse_error_status(atom()) -> roadrunner_http:status().
 parse_error_status(request_line_too_long) -> 414;
 parse_error_status(not_implemented) -> 501;
+parse_error_status(unsupported_transfer_coding) -> 501;
 parse_error_status(unsupported_expectation) -> 417;
 parse_error_status(header_too_long) -> 431;
 parse_error_status(header_block_too_long) -> 431;

@@ -16,7 +16,8 @@ so a kept-alive connection can find where it ends.
     head_gets_the_get_length/1,
     own_content_length_is_kept/1,
     chunked_response_is_left_alone/1,
-    no_content_gets_no_content_length/1
+    no_content_gets_no_content_length/1,
+    statuses_without_content_drop_a_body/1
 ]).
 
 suite() ->
@@ -29,7 +30,8 @@ all() ->
         head_gets_the_get_length,
         own_content_length_is_kept,
         chunked_response_is_left_alone,
-        no_content_gets_no_content_length
+        no_content_gets_no_content_length,
+        statuses_without_content_drop_a_body
     ].
 
 init_per_suite(Config) ->
@@ -90,6 +92,26 @@ no_content_gets_no_content_length(Config) ->
     {204, Headers, <<>>} = recv_head(Sock),
     ?assertNot(is_map_key(~"content-length", Headers)),
     ?assertMatch({200, _, ~"hello"}, get(Sock, ~"/binary")).
+
+statuses_without_content_drop_a_body(Config) ->
+    %% RFC 9110 §6.4.1: a 204 and a 304 have no content, so a client reads
+    %% whatever follows their head as the next response.
+    Sock = ?config(sock, Config),
+    [
+        begin
+            ok = gen_tcp:send(Sock, [~"GET ", Prefix, Path, ~" HTTP/1.1\r\nHost: x\r\n\r\n"]),
+            {Status, Headers, <<>>} = recv_head(Sock),
+            ?assertNot(is_map_key(~"content-length", Headers)),
+            ?assertMatch({200, _, ~"hello"}, get(Sock, ~"/binary"))
+        end
+     || Prefix <- [~"", ~"/send"],
+        {Path, Status} <- [
+            {~"/no-content-body", 204},
+            {~"/not-modified-body", 304},
+            {~"/no-content-file", 204},
+            {~"/not-modified-file", 304}
+        ]
+    ].
 
 %% --- helpers ---
 

@@ -354,7 +354,7 @@ blocked_send_recv_error_exits_clean(_Config) ->
     %% While stalled mid-response, the transport raises an error.
     %% The server should send GOAWAY and exit cleanly.
     {Pid, Ref, ConnPid} = setup_blocked_send(),
-    ConnPid ! {roadrunner_fake_error, {fake, self()}, closed},
+    ConnPid ! {roadrunner_fake_error, fake, closed},
     expect_send_type(7),
     expect_close(),
     wait_down(Pid, Ref).
@@ -374,7 +374,7 @@ blocked_send_peer_closes_exits_clean(_Config) ->
     %% Peer half-closes during a stalled send — `recv_more_during_send`
     %% takes the `{MClosed, _}` arm and exits without GOAWAY.
     {Pid, Ref, ConnPid} = setup_blocked_send(),
-    ConnPid ! {roadrunner_fake_closed, {fake, self()}},
+    ConnPid ! {roadrunner_fake_closed, fake},
     expect_close(),
     wait_down(Pid, Ref).
 
@@ -700,7 +700,7 @@ drain_until_n_bytes_loop(Got, Target) ->
 %% old recv-request/reply pattern no longer fires.
 serve_recv(ConnPid, Data) ->
     drain_setopts(),
-    ConnPid ! {roadrunner_fake_data, {fake, self()}, iolist_to_binary([Data])},
+    ConnPid ! {roadrunner_fake_data, fake, iolist_to_binary([Data])},
     ok.
 
 drain_setopts() ->

@@ -41,6 +41,72 @@ body_framing_no_content_length_test() ->
     %% body for it (any buffered bytes are the pipelined next request).
     ?assertEqual(none, roadrunner_conn:body_framing(req_with_headers([]))).
 
+body_framing_combines_transfer_encoding_lines_test_() ->
+    %% A request map built without `cached_decisions` frames by the same
+    %% rules: every Transfer-Encoding line counts, not just the first.
+    [
+        ?_assertEqual(Want, roadrunner_conn:body_framing(req_with_headers(Headers)))
+     || {Headers, Want} <- [
+            {[{~"transfer-encoding", ~"chunked"}], chunked},
+            {
+                [{~"transfer-encoding", ~"chunked"}, {~"transfer-encoding", ~"gzip"}],
+                {error, bad_transfer_encoding}
+            },
+            {
+                [{~"transfer-encoding", ~"chunked"}, {~"transfer-encoding", ~"chunked"}],
+                {error, bad_transfer_encoding}
+            },
+            {[{~"content-length", ~"3"}], {content_length, 3}},
+            {[{~"content-length", ~"x"}], {error, bad_content_length}}
+        ]
+    ].
+
+body_framing_http10_transfer_encoding_test_() ->
+    %% RFC 9112 §6.1: an HTTP/1.0 request with Transfer-Encoding has faulty
+    %% framing (400), `chunked` included, and so has one ending in chunked
+    %% after an unsupported coding, which HTTP/1.1 answers 501. Without one
+    %% it frames as before.
+    [
+        ?_assertEqual(Want, roadrunner_conn:body_framing(Req))
+     || {Req, Want} <- [
+            {req_v10([{~"transfer-encoding", ~"chunked"}]), {error, bad_transfer_encoding}},
+            {req_v10([{~"transfer-encoding", ~"gzip"}]), {error, bad_transfer_encoding}},
+            {req_v10([{~"transfer-encoding", ~"gzip, chunked"}]), {error, bad_transfer_encoding}},
+            {
+                req_with_headers([{~"transfer-encoding", ~"gzip, chunked"}]),
+                {error, unsupported_transfer_coding}
+            },
+            {req_v10([{~"content-length", ~"3"}]), {content_length, 3}},
+            {req_v10([]), none}
+        ]
+    ].
+
+body_with_a_length_in_tiny_pieces_takes_its_size_test_() ->
+    %% A byte per read, whether the connection reads the whole body or a
+    %% handler asks for it: it is held as bytes, not as a term for each.
+    {spawn, fun() ->
+        Size = 20000,
+        Body = binary:copy(~"0123456789", Size div 10),
+        Recv = fun(_Deadline) ->
+            At = get(at),
+            _ = put(at, At + 1),
+            {ok, binary:part(Body, At, 1)}
+        end,
+        _ = put(at, 1),
+        {ok, Whole, ~""} = roadrunner_conn:read_body(
+            {content_length, Size}, ~"0", fun() -> Recv(infinity) end, Size, {100, 100, 10}
+        ),
+        ?assertEqual(Body, iolist_to_binary(Whole)),
+        ?assert(erts_debug:flat_size(Whole) < 100),
+        _ = put(at, 1),
+        Reader = roadrunner_conn:make_body_reader(
+            {content_length, Size}, ~"0", fun() -> Recv(infinity) end, Size, {100, 100, 10}
+        ),
+        {ok, Read, _} = roadrunner_conn:consume_body_reader(Reader, all),
+        ?assertEqual(Body, iolist_to_binary(Read)),
+        ?assert(erts_debug:flat_size(Read) < 100)
+    end}.
+
 read_body_cl_within_buffer_test() ->
     Req = req_with_headers([{~"content-length", ~"5"}]),
     NoRecv = fun() -> error(should_not_be_called) end,
@@ -258,6 +324,86 @@ read_body_chunked_needs_more_recv_test() ->
         {ok, ~"hi", <<>>},
         read_body(Req, ~"2\r\nhi\r\n", Recv, 1000, {8192, 10240, 100})
     ).
+
+read_body_chunked_large_chunk_in_pieces_test() ->
+    %% A large chunk is handed on as it comes, not parsed again from its
+    %% start for each read: what the parser is given adds up to about the
+    %% bytes on the wire. The chunks after it, and what follows the body, are
+    %% read as ever, wherever the reads cut.
+    Large = binary:copy(~"0123456789abcdef", 6250),
+    Wire = iolist_to_binary([
+        ~"186A0\r\n", Large, ~"\r\n3\r\nxyz\r\n186A0\r\n", Large, ~"\r\n0\r\n\r\nNEXT"
+    ]),
+    [
+        begin
+            {Result, Parsed} = parsed_bytes(fun() ->
+                roadrunner_conn:read_body(
+                    chunked, ~"", pieces(Wire, Size), 1000000, {8192, 10240, 100}
+                )
+            end),
+            {ok, Body, Leftover} = Result,
+            ?assertEqual(<<Large/binary, "xyz", Large/binary>>, iolist_to_binary(Body)),
+            ?assertEqual(prefix, prefix_of(Leftover, ~"NEXT")),
+            ?assert(Parsed < 3 * byte_size(Wire) + 100000)
+        end
+     || Size <- [1, 7, 1000, 70000, byte_size(Wire)]
+    ].
+
+read_body_chunked_large_chunk_cut_short_test() ->
+    %% The client is gone partway through a large chunk.
+    [
+        ?assertEqual(
+            {error, closed},
+            roadrunner_conn:read_body(
+                chunked, Buf, fun() -> {error, closed} end, 1000000, {8192, 10240, 100}
+            )
+        )
+     || Buf <- [~"186A0\r\n", ~"186A0\r\nabc"]
+    ].
+
+%% The bytes handed to the chunk parser, one call after another, while `Fun`
+%% runs.
+parsed_bytes(Fun) ->
+    Self = self(),
+    Pid = spawn_link(fun() ->
+        receive
+            go ->
+                Result = Fun(),
+                Delivered = erlang:trace_delivered(self()),
+                receive
+                    {trace_delivered, _, Delivered} -> Self ! {self(), Result}
+                end
+        end
+    end),
+    Calls = [{roadrunner_http1, F, '_'} || F <- [parse_chunk, parse_chunk_part]],
+    [_ = erlang:trace_pattern(MFA, true, [global]) || MFA <- Calls],
+    1 = erlang:trace(Pid, true, [call]),
+    Pid ! go,
+    Sum = sum_parsed(Pid, 0),
+    [_ = erlang:trace_pattern(MFA, false, [global]) || MFA <- Calls],
+    Sum.
+
+sum_parsed(Pid, Sum) ->
+    receive
+        {trace, Pid, call, {roadrunner_http1, _, [Bin | _]}} ->
+            sum_parsed(Pid, Sum + byte_size(Bin));
+        {Pid, Result} ->
+            {Result, Sum}
+    end.
+
+%% A recv fun that hands out `Bin` in pieces of `Size` bytes.
+pieces(Bin, Size) ->
+    Ref = atomics:new(1, []),
+    fun() ->
+        At = atomics:add_get(Ref, 1, Size) - Size,
+        {ok, binary:copy(binary:part(Bin, At, min(Size, byte_size(Bin) - At)))}
+    end.
+
+prefix_of(Part, Whole) ->
+    case binary:longest_common_prefix([Part, Whole]) of
+        Len when Len =:= byte_size(Part) -> prefix;
+        _ -> {not_a_prefix, Part}
+    end.
 
 read_body_chunked_exceeds_max_test() ->
     Req = req_with_headers([{~"transfer-encoding", ~"chunked"}]),
@@ -1654,8 +1800,8 @@ make_recv_armed_reads_socket_messages_test_() ->
         {spawn, fun() ->
             Recv = Armed(Far(), 0),
             self() ! {push, ~"for the handler"},
-            self() ! {roadrunner_fake_passive, x},
-            self() ! {roadrunner_fake_data, x, ~"body"},
+            self() ! {roadrunner_fake_passive, fake},
+            self() ! {roadrunner_fake_data, fake, ~"body"},
             ?assertEqual({ok, ~"body"}, Recv()),
             ?assertEqual(
                 [{active, 4}],
@@ -1674,12 +1820,12 @@ make_recv_armed_reads_socket_messages_test_() ->
         end},
         {spawn, fun() ->
             Recv = Armed(Far(), 0),
-            self() ! {roadrunner_fake_closed, x},
+            self() ! {roadrunner_fake_closed, fake},
             ?assertEqual({error, closed}, Recv())
         end},
         {spawn, fun() ->
             Recv = Armed(Far(), 0),
-            self() ! {roadrunner_fake_error, x, econnreset},
+            self() ! {roadrunner_fake_error, fake, econnreset},
             ?assertEqual({error, econnreset}, Recv())
         end},
         {spawn, fun() ->
@@ -1700,10 +1846,63 @@ make_recv_armed_reads_socket_messages_test_() ->
             end,
             ok = roadrunner_conn:armed(4),
             Recv = roadrunner_conn:make_recv({fake, Dead}, Far(), 0),
-            self() ! {roadrunner_fake_passive, x},
+            self() ! {roadrunner_fake_passive, fake},
             ?assertEqual({error, einval}, Recv())
         end}
     ].
+
+%% Past its deadline the connection's own read of a body fails though more
+%% bytes wait: a client that sends faster than its body is read is cut off
+%% too. A drain that is pending still comes first. A handler's own read gets
+%% what waits.
+body_read_past_its_deadline_test_() ->
+    {spawn, fun() ->
+        {Conn, _Client} = sent(~"more of the body"),
+        Past = erlang:monotonic_time(millisecond),
+        Own = roadrunner_conn:make_recv({gen_tcp, Conn}, Past, 0),
+        Recv = roadrunner_conn:until(Past, Own),
+        ?assertEqual({error, request_timeout}, Recv()),
+        self() ! {roadrunner_drain, infinity},
+        ?assertEqual({error, drained}, Recv()),
+        ?assertEqual({ok, ~"more of the body"}, Own()),
+        ?assertEqual({ok, x}, (roadrunner_conn:until(Past + 60_000, fun() -> {ok, x} end))())
+    end}.
+
+%% So is the drain of a body the handler left unread, asked for with a 100
+%% Continue or not, while what came with the head needs no read.
+drain_past_its_deadline_test_() ->
+    {spawn, fun() ->
+        {Conn, _Client} = sent(~"more of the body"),
+        Past = erlang:monotonic_time(millisecond),
+        Socket = {gen_tcp, Conn},
+        Reader = fun(Length) ->
+            (roadrunner_conn:make_body_reader(
+                {content_length, Length},
+                ~"body",
+                roadrunner_conn:make_recv(Socket, Past, 0),
+                1000,
+                {8192, 10240, 100}
+            ))#{
+                deadline => Past
+            }
+        end,
+        ?assertEqual({ok, ~""}, roadrunner_conn:drain_reader(Reader(4))),
+        ?assertEqual({error, request_timeout}, roadrunner_conn:drain_reader(Reader(20))),
+        Owed = {Socket, Past, 0, atomics:new(1, []), roadrunner_conn:body_source()},
+        ?assertEqual(
+            {error, request_timeout},
+            roadrunner_conn:drain_reader((Reader(20))#{continue => Owed})
+        )
+    end}.
+
+%% A server-side socket whose client has sent `Bytes`.
+sent(Bytes) ->
+    {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}]),
+    {ok, Port} = inet:port(Listen),
+    {ok, Client} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary]),
+    {ok, Conn} = gen_tcp:accept(Listen, 5000),
+    ok = gen_tcp:send(Client, Bytes),
+    {Conn, Client}.
 
 %% Disarmed with reads still queued (`disarmed/0`): those come first, in
 %% order, then the socket. Its own process: it drives its own mailbox.
@@ -1714,8 +1913,8 @@ make_recv_disarmed_reads_queued_then_socket_test_() ->
         Recv = roadrunner_conn:make_recv(
             {fake, Sink}, erlang:monotonic_time(millisecond) + 5000, 0
         ),
-        self() ! {roadrunner_fake_data, x, ~"first"},
-        self() ! {roadrunner_fake_data, x, ~"second"},
+        self() ! {roadrunner_fake_data, fake, ~"first"},
+        self() ! {roadrunner_fake_data, fake, ~"second"},
         ?assertEqual({ok, ~"first"}, Recv()),
         ?assertEqual({ok, ~"second"}, Recv()),
         ?assertEqual({ok, ~"third"}, Recv()),
@@ -1898,6 +2097,56 @@ assert_gathered(Size, Bytes) ->
     ?assertEqual(binary:copy(~"a", Size), iolist_to_binary(Bytes)),
     ?assert(erts_debug:flat_size(Bytes) < 100).
 
+consume_state_large_chunk_in_pieces_test() ->
+    %% As for a body read before the handler runs: a large chunk is not
+    %% parsed again from its start for each read. A read of the next chunk
+    %% still returns the whole of it, one a length-bounded read began
+    %% included.
+    Large = binary:copy(~"0123456789abcdef", 6250),
+    Wire = iolist_to_binary([
+        ~"186A0\r\n", Large, ~"\r\n3\r\nxyz\r\n186A0\r\n", Large, ~"\r\n0\r\n\r\n"
+    ]),
+    Whole = <<Large/binary, "xyz", Large/binary>>,
+    <<First:10/binary, Rest/binary>> = Large,
+    [
+        begin
+            State = (chunked_state(~"", pieces(Wire, Size)))#{max := 1000000},
+            {Read, Parsed} = parsed_bytes(fun() -> read_with(Modes, State) end),
+            ?assertEqual(Expected, Read),
+            ?assert(Parsed < 3 * byte_size(Wire) + 100000)
+        end
+     || Size <- [1, 1000, 70000, byte_size(Wire)],
+        {Modes, Expected} <- [
+            {[all], [{ok, Whole}]},
+            {[{length, 100001}, all], [
+                {more, <<Large/binary, "x">>}, {ok, <<"yz", Large/binary>>}
+            ]},
+            {[next_chunk, next_chunk, next_chunk, next_chunk], [
+                {more, Large}, {more, ~"xyz"}, {more, Large}, {ok, ~""}
+            ]}
+        ]
+    ],
+    Begun = (chunked_state(~"", pieces(Wire, 1000)))#{max := 1000000},
+    ?assertEqual([{more, First}, {more, Rest}], read_with([{length, 10}, next_chunk], Begun)).
+
+consume_state_large_chunk_cut_short_test() ->
+    %% The client is gone partway through a large chunk.
+    [
+        ?assertEqual(
+            {error, closed},
+            roadrunner_conn:consume_body_reader(
+                (chunked_state(Buf, fun() -> {error, closed} end))#{max := 1000000}, Mode
+            )
+        )
+     || Buf <- [~"186A0\r\n", ~"186A0\r\nabc"], Mode <- [all, next_chunk]
+    ].
+
+read_with([], _State) ->
+    [];
+read_with([Mode | Modes], State) ->
+    {Tag, Bytes, State1} = roadrunner_conn:consume_body_reader(State, Mode),
+    [{Tag, iolist_to_binary(Bytes)} | read_with(Modes, State1)].
+
 consume_state_chunked_error_propagates_test() ->
     State = chunked_state(~"xyz\r\nhello\r\n", fun() -> error(unused) end),
     ?assertEqual({error, bad_chunk_size}, roadrunner_conn:consume_body_reader(State, all)).
@@ -2056,6 +2305,7 @@ consume_state_next_chunk_for_content_length_drains_fully_test() ->
         buffered => ~"hello",
         bytes_read => 0,
         pending => <<>>,
+        chunk_left => 0,
         done => false,
         recv => fun() -> error(unused) end,
         max => 1000,
@@ -2085,6 +2335,7 @@ chunked_state(Buf, Recv) ->
         buffered => Buf,
         bytes_read => 0,
         pending => <<>>,
+        chunk_left => 0,
         done => false,
         recv => Recv,
         max => 1000,
@@ -2663,6 +2914,32 @@ parse_error_status_request_line_too_long_test() ->
 parse_error_status_not_implemented_test() ->
     %% RFC 9110 §15.6.2: a method the server doesn't implement is a 501.
     ?assertEqual(501, roadrunner_conn:parse_error_status(not_implemented)).
+
+head_response_drops_the_content_of_a_204_and_a_304_test_() ->
+    Length = {~"content-length", ~"5"},
+    Other = {~"x-a", ~"b"},
+    [
+        ?_assertEqual(Expected, roadrunner_conn:head_response(Response, ~"GET"))
+     || {Expected, Response} <- [
+            {{204, [Other], ~""}, {204, [Length, Other], ~"stray"}},
+            {{204, [Other], ~""}, {sendfile, 204, [Other, Length], {~"f", 0, 5}}},
+            {{304, [Length], ~""}, {304, [Length], ~"stray"}},
+            {{304, [Length], ~""}, {sendfile, 304, [Length], {~"f", 0, 5}}},
+            {{200, [Length], ~"hello"}, {200, [Length], ~"hello"}}
+        ]
+    ].
+
+head_response_drops_the_content_of_a_head_response_test_() ->
+    Length = {~"content-length", ~"5"},
+    [
+        ?_assertEqual({200, [Length], ~""}, roadrunner_conn:head_response(Response, ~"HEAD"))
+     || Response <- [{200, [Length], ~"hello"}, {sendfile, 200, [Length], {~"f", 0, 5}}]
+    ].
+
+parse_error_status_unsupported_transfer_coding_test() ->
+    %% RFC 9112 §6.1: a transfer coding the server doesn't understand SHOULD
+    %% be answered 501.
+    ?assertEqual(501, roadrunner_conn:parse_error_status(unsupported_transfer_coding)).
 
 parse_error_status_header_too_long_test() ->
     ?assertEqual(431, roadrunner_conn:parse_error_status(header_too_long)).

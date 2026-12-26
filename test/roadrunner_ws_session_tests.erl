@@ -201,12 +201,15 @@ adaptive_buffer_stops_at_its_cap_test() ->
     %% A frame with a 64-bit length, larger than the cap (the listener's
     %% `recv_buffer`): the buffer grows to the cap and no further, and a
     %% second partial read of it does not ask again. A frame whose length
-    %% is not buffered yet (one byte) leaves the buffer as it is.
+    %% is not buffered yet (one byte) leaves the buffer as it is, at its base
+    %% or, behind the large frame, at its cap.
     Frame = frame64(binary, binary:copy(~"x", 70000)),
-    <<One:1/binary, Head:99/binary, Mid:30000/binary, Tail/binary>> = Frame,
+    <<One:1/binary, Head:99/binary, Mid:30000/binary, Last/binary>> = Frame,
+    <<Next:1/binary, Close/binary>> = iolist_to_binary(frame(close, <<1000:16>>)),
+    Tail = <<Last/binary, Next/binary>>,
     Arms = adaptive_arms(
         (ws_proto_opts())#{ws_buffer := {adaptive, 8192, 16384}},
-        [{recv, One}, {recv, Head}, {recv, Mid}, {recv, Tail}, {recv, frame(close, <<1000:16>>)}]
+        [{recv, One}, {recv, Head}, {recv, Mid}, {recv, Tail}, {recv, Close}]
     ),
     ?assertEqual(
         [
@@ -412,7 +415,7 @@ ws_hibernate_after_parks_idle_session_and_wakes_on_frame_test() ->
     Pid ! socket_ready,
     %% Idle past the window — parked without any handler cooperation.
     ?assert(is_hibernating(Pid, 1000)),
-    Pid ! {roadrunner_fake_data, undefined, frame(text, ~"hi")},
+    Pid ! {roadrunner_fake_data, fake, frame(text, ~"hi")},
     Sent = iolist_to_binary(collect_sends(Tag, 200)),
     ?assertNotEqual(nomatch, binary:match(Sent, ~"hi")),
     %% ...and it parks again after the next idle window.
@@ -2555,6 +2558,133 @@ surrogate_pair_in_utf8_closes_immediately_test() ->
     ?assertEqual(<<16#88, 2, 1007:16>>, Sent),
     Sink ! stop.
 
+large_frames_in_pieces_test_() ->
+    %% However the reads cut them, frames give the same messages, and the
+    %% bytes looked at add up to about those on the wire: a frame begun is
+    %% not matched again from its start for each read.
+    Text = binary:copy(<<"caf", 16#C3, 16#A9, " latte ">>, 6000),
+    <<T1:30001/binary, T2/binary>> = Text,
+    Binary = binary:copy(<<16#FE, 0, 1>>, 20000),
+    Wire = iolist_to_binary([
+        frame16(text, binary:part(Text, 0, 44000)),
+        fragment16(16#01, T1),
+        fragment16(16#80, T2),
+        frame16(binary, Binary),
+        frame(text, ~"end")
+    ]),
+    Echoed = [
+        {16#81, binary:part(Text, 0, 44000)}, {16#81, Text}, {16#82, Binary}, {16#81, ~"end"}
+    ],
+    [
+        {timeout, 30, fun() ->
+            {Sent, Looked} = echoed_in_pieces(Wire, Size),
+            ?assertEqual(Echoed, Sent),
+            ?assert(Looked > 0),
+            ?assert(Looked < 4 * byte_size(Wire))
+        end}
+     || Size <- [101, 1000, 30000, byte_size(Wire)]
+    ].
+
+large_frame_in_pieces_with_active_n_test() ->
+    %% A session that reads with `{active, N}` is not armed per read: the
+    %% pieces come on their own.
+    Text = binary:copy(<<"caf", 16#C3, 16#A9, " ">>, 5000),
+    Tag = make_ref(),
+    Sink = spawn_active_sink(self(), Tag, []),
+    {ok, Pid} = start_echo_session(Sink, (ws_proto_opts())#{ws_active => 100}),
+    Pid ! socket_ready,
+    [Pid ! {roadrunner_fake_data, fake, P} || P <- cut(frame16(text, Text), 1000)],
+    ?assertEqual([{16#81, Text}], echoes(iolist_to_binary(collect_sends(Tag, 200)))),
+    Sink ! stop,
+    ok = stop_ws_session(Pid).
+
+invalid_utf8_in_a_piece_of_a_large_frame_closes_at_once_test() ->
+    %% The frame is far from complete when the byte comes.
+    <<Head:5000/binary, _/binary>> = frame16(
+        text, <<(binary:copy(~"a", 3000))/binary, 16#FE, (binary:copy(~"a", 37000))/binary>>
+    ),
+    Tag = make_ref(),
+    Sink = spawn_active_sink(self(), Tag, [{recv, P} || P <- cut(Head, 700)]),
+    {ok, Pid} = start_echo_session(Sink),
+    Ref = monitor(process, Pid),
+    Pid ! socket_ready,
+    receive
+        {'DOWN', Ref, process, Pid, normal} -> ok
+    after 1000 -> error(no_close)
+    end,
+    ?assertEqual(<<16#88, 2, 1007:16>>, iolist_to_binary(collect_sends(Tag, 100))),
+    Sink ! stop.
+
+%% What an echo session answers `Wire` delivered in pieces of `Size` bytes,
+%% and how many bytes its frame parser was shown.
+echoed_in_pieces(Wire, Size) ->
+    Tag = make_ref(),
+    Close = frame(close, <<1000:16>>),
+    Sink = spawn_active_sink(
+        self(), Tag, [{recv, P} || P <- cut(Wire, Size)] ++ [{recv, Close}]
+    ),
+    {ok, Pid} = start_echo_session(Sink),
+    Calls = [{roadrunner_ws, F, '_'} || F <- [match_data_frame, peek_frame_header]],
+    [_ = erlang:trace_pattern(MFA, true, [global]) || MFA <- Calls],
+    %% Added up in a process of its own, as this one is sent the sink's
+    %% events.
+    {Tracer, Ref} = spawn_monitor(fun() -> exit({looked, looked_at(monitor(process, Pid), 0)}) end),
+    1 = erlang:trace(Pid, true, [call, {tracer, Tracer}]),
+    Pid ! socket_ready,
+    Looked =
+        receive
+            {'DOWN', Ref, process, Tracer, {looked, Sum}} -> Sum
+        end,
+    [_ = erlang:trace_pattern(MFA, false, [global]) || MFA <- Calls],
+    Sent = echoes(iolist_to_binary(collect_sends(Tag, 100))),
+    Sink ! stop,
+    {lists:droplast(Sent), Looked}.
+
+looked_at(Ref, Sum) ->
+    receive
+        {trace, _Pid, call, {roadrunner_ws, _, [Buf | _]}} -> looked_at(Ref, Sum + byte_size(Buf));
+        {'DOWN', Ref, process, _, normal} -> Sum
+    after 20000 -> exit(session_did_not_end)
+    end.
+
+start_echo_session(Sink) ->
+    start_echo_session(Sink, ws_proto_opts()).
+
+start_echo_session(Sink, ProtoOpts) ->
+    start_ws_session(
+        roadrunner_ws_session,
+        {
+            {fake, Sink},
+            roadrunner_autobahn_handler,
+            no_state,
+            ws_ctx(),
+            none,
+            <<>>,
+            ProtoOpts
+        },
+        []
+    ).
+
+cut(Bin, Size) when byte_size(Bin) > Size ->
+    <<Piece:Size/binary, Rest/binary>> = Bin,
+    [Piece | cut(Rest, Size)];
+cut(Bin, _Size) ->
+    [Bin].
+
+echoes(<<Op, 127, Len:64, Payload:Len/binary, Rest/binary>>) ->
+    [{Op, Payload} | echoes(Rest)];
+echoes(<<Op, 126, Len:16, Payload:Len/binary, Rest/binary>>) ->
+    [{Op, Payload} | echoes(Rest)];
+echoes(<<Op, Len, Payload:Len/binary, Rest/binary>>) ->
+    [{Op, Payload} | echoes(Rest)];
+echoes(<<>>) ->
+    [].
+
+%% A masked frame of 126..65535 bytes with `First` as its first byte.
+fragment16(First, Payload) ->
+    Masked = mask(Payload, <<1, 2, 3, 4>>),
+    <<First, (16#80 bor 126), (byte_size(Payload)):16, 1, 2, 3, 4, Masked/binary>>.
+
 invalid_utf8_mid_fragment_closes_immediately_test() ->
     %% Multi-fragment text message; second fragment introduces an
     %% invalid UTF-8 byte. Close 1007 immediately on the second
@@ -2902,7 +3032,7 @@ scripted_events_sink_loop(Logger, Tag, Script) ->
             Logger ! {evt, Tag, {setopts, Opts}},
             case {lists:keymember(active, 1, Opts), Script} of
                 {true, [{recv, Bytes} | Rest]} ->
-                    ConnPid ! {roadrunner_fake_data, self(), Bytes},
+                    ConnPid ! {roadrunner_fake_data, fake, Bytes},
                     scripted_events_sink_loop(Logger, Tag, Rest);
                 _ ->
                     scripted_events_sink_loop(Logger, Tag, Script)
@@ -3184,13 +3314,13 @@ active_sink_loop(Logger, Tag, Script) ->
         {roadrunner_fake_setopts, ConnPid, _Opts} ->
             case Script of
                 [{recv, Bytes} | Rest] ->
-                    ConnPid ! {roadrunner_fake_data, self(), Bytes},
+                    ConnPid ! {roadrunner_fake_data, fake, Bytes},
                     active_sink_loop(Logger, Tag, Rest);
                 [{error, closed} | Rest] ->
-                    ConnPid ! {roadrunner_fake_closed, self()},
+                    ConnPid ! {roadrunner_fake_closed, fake},
                     active_sink_loop(Logger, Tag, Rest);
                 [{error, Reason} | Rest] ->
-                    ConnPid ! {roadrunner_fake_error, self(), Reason},
+                    ConnPid ! {roadrunner_fake_error, fake, Reason},
                     active_sink_loop(Logger, Tag, Rest);
                 [] ->
                     %% No more script — leave the session armed and
@@ -3680,7 +3810,7 @@ passive_rearm_on_a_closed_socket_ends_session_test() ->
     receive
         {'DOWN', SinkRef, process, Sink, _} -> ok
     end,
-    Pid ! {roadrunner_fake_passive, Sink},
+    Pid ! {roadrunner_fake_passive, fake},
     ok = await_normal_down(Ref, Pid).
 
 sys_terminate_ends_session_through_finish_test() ->

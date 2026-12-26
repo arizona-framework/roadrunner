@@ -443,6 +443,11 @@ request_slot(_ProtoOpts) ->
 %% ClientHello, and bytes read past the header cannot be handed back to `ssl`,
 %% so the header is read exactly and `Leftover` is always empty. On plain TCP
 %% whatever arrived with the header is kept as the start of the first request.
+%%
+%% The whole header shares one deadline, so a peer that dribbles it out a
+%% byte at a time cannot hold the connection past that budget by restarting
+%% a per-read timeout. On plain TCP the reads also count toward
+%% `min_bytes_per_second`, like the request head that follows.
 -spec proxy_protocol_stage(
     roadrunner_transport:socket(),
     roadrunner_conn:proto_opts(),
@@ -457,13 +462,20 @@ proxy_protocol_stage(
     %% it, so it shares the handshake bound rather than `request_timeout`:
     %% a peer that connects and sends nothing holds its slot no longer here
     %% than on a TLS listener without the PROXY protocol.
-    case read_proxy_header_exact(Socket, Timeout) of
+    case read_proxy_header_exact(Socket, erlang:monotonic_time(millisecond) + Timeout) of
         {ok, Peer, <<>>} -> {ok, Peer, <<>>};
         {local, <<>>} -> {ok, OsPeer, <<>>};
         {error, Reason} -> {close, Reason}
     end;
-proxy_protocol_stage(Socket, #{proxy_protocol := true} = ProtoOpts, OsPeer) ->
-    read_proxy_header(Socket, ProtoOpts, OsPeer, <<>>).
+proxy_protocol_stage(
+    Socket,
+    #{proxy_protocol := true, request_timeout := Timeout, min_bytes_per_second := MinRate},
+    OsPeer
+) ->
+    %% On plain TCP the header arrives in the bytes that start the first
+    %% request, so it gets the budget that request's head gets.
+    Deadline = erlang:monotonic_time(millisecond) + Timeout,
+    read_proxy_header(Socket, Deadline, MinRate, OsPeer, 0, <<>>).
 
 %% A v1 header (CRLF included) never exceeds 107 bytes (HAProxy spec §2.1).
 -define(PROXY_V1_MAX, 107).
@@ -478,28 +490,28 @@ proxy_protocol_stage(Socket, #{proxy_protocol := true} = ProtoOpts, OsPeer) ->
 %% first six bytes of its signature); a v2 prefix then declares the length of
 %% the rest, while a v1 line is read in one call with the socket in `line`
 %% packet mode, bounded at the spec's 107 bytes.
--spec read_proxy_header_exact(roadrunner_transport:socket(), timeout()) ->
+-spec read_proxy_header_exact(roadrunner_transport:socket(), integer()) ->
     {ok, {inet:ip_address(), inet:port_number()}, binary()}
     | {local, binary()}
     | more
     | {error, term()}.
-read_proxy_header_exact(Socket, Timeout) ->
+read_proxy_header_exact(Socket, Deadline) ->
     maybe
-        {ok, Head} ?= roadrunner_transport:recv(Socket, 6, Timeout),
-        {ok, Header} ?= read_proxy_header_rest(Head, Socket, Timeout),
+        {ok, Head} ?= roadrunner_transport:recv(Socket, 6, time_left(Deadline)),
+        {ok, Header} ?= read_proxy_header_rest(Head, Socket, Deadline),
         roadrunner_proxy_protocol:parse(Header)
     end.
 
--spec read_proxy_header_rest(binary(), roadrunner_transport:socket(), timeout()) ->
+-spec read_proxy_header_rest(binary(), roadrunner_transport:socket(), integer()) ->
     {ok, binary()} | {error, term()}.
-read_proxy_header_rest(~"PROXY ", Socket, Timeout) ->
-    read_proxy_v1_line(Socket, Timeout);
-read_proxy_header_rest(Head, Socket, Timeout) ->
+read_proxy_header_rest(~"PROXY ", Socket, Deadline) ->
+    read_proxy_v1_line(Socket, time_left(Deadline));
+read_proxy_header_rest(Head, Socket, Deadline) ->
     maybe
-        {ok, Rest} ?= roadrunner_transport:recv(Socket, 10, Timeout),
+        {ok, Rest} ?= roadrunner_transport:recv(Socket, 10, time_left(Deadline)),
         Prefix = <<Head/binary, Rest/binary>>,
         {ok, Len} ?= roadrunner_proxy_protocol:v2_body_length(Prefix),
-        {ok, Body} ?= recv_exact(Socket, Len, Timeout),
+        {ok, Body} ?= recv_exact(Socket, Len, time_left(Deadline)),
         {ok, <<Prefix/binary, Body/binary>>}
     end.
 
@@ -539,28 +551,59 @@ read_proxy_v1_line(Socket, Timeout) ->
 %% Plain TCP: the socket is passive at this phase, so read synchronously,
 %% accumulating until `roadrunner_proxy_protocol:parse/1` decides. The parser
 %% bounds the header size (v1 107 bytes, v2 by its declared length), so `Acc`
-%% cannot grow without bound, and each recv carries the per-request timeout
-%% against a dribbling sender. Over-reading is fine here: leftover bytes are
-%% the start of the first request and are threaded into its parse.
+%% cannot grow without bound. Every read waits only for what is left of the
+%% header's `Deadline`, and the bytes so far must keep up with `MinRate`
+%% (`roadrunner_conn:rate_ok/3`, with its grace) from `Start`, the arrival of
+%% the first byte, as the request head's bytes do. Over-reading is fine here:
+%% leftover bytes are the start of the first request and are threaded into
+%% its parse.
 -spec read_proxy_header(
     roadrunner_transport:socket(),
-    roadrunner_conn:proto_opts(),
+    integer(),
+    non_neg_integer(),
     {inet:ip_address(), inet:port_number()} | undefined,
+    integer(),
     binary()
 ) -> {ok, {inet:ip_address(), inet:port_number()} | undefined, binary()} | {close, term()}.
-read_proxy_header(Socket, #{request_timeout := Timeout} = ProtoOpts, OsPeer, Acc) ->
-    case roadrunner_transport:recv(Socket, 0, Timeout) of
+read_proxy_header(Socket, Deadline, MinRate, OsPeer, Start, Acc) ->
+    case roadrunner_transport:recv(Socket, 0, time_left(Deadline)) of
         {ok, Bytes} ->
+            Now = erlang:monotonic_time(millisecond),
+            Start1 =
+                case Acc of
+                    <<>> -> Now;
+                    _ -> Start
+                end,
             Buf = <<Acc/binary, Bytes/binary>>,
-            case roadrunner_proxy_protocol:parse(Buf) of
-                {ok, Peer, Rest} -> {ok, Peer, Rest};
-                {local, Rest} -> {ok, OsPeer, Rest};
-                more -> read_proxy_header(Socket, ProtoOpts, OsPeer, Buf);
-                {error, Reason} -> {close, Reason}
+            case roadrunner_conn:rate_ok(Now - Start1, byte_size(Buf), MinRate) of
+                true -> parsed_proxy_header(Socket, Deadline, MinRate, OsPeer, Start1, Buf);
+                false -> {close, slow_client}
             end;
         {error, Reason} ->
             {close, Reason}
     end.
+
+-spec parsed_proxy_header(
+    roadrunner_transport:socket(),
+    integer(),
+    non_neg_integer(),
+    {inet:ip_address(), inet:port_number()} | undefined,
+    integer(),
+    binary()
+) -> {ok, {inet:ip_address(), inet:port_number()} | undefined, binary()} | {close, term()}.
+parsed_proxy_header(Socket, Deadline, MinRate, OsPeer, Start, Buf) ->
+    case roadrunner_proxy_protocol:parse(Buf) of
+        {ok, Peer, Rest} -> {ok, Peer, Rest};
+        {local, Rest} -> {ok, OsPeer, Rest};
+        more -> read_proxy_header(Socket, Deadline, MinRate, OsPeer, Start, Buf);
+        {error, Reason} -> {close, Reason}
+    end.
+
+%% Milliseconds left before `Deadline`, none once it has passed (a zero
+%% timeout still returns bytes already buffered).
+-spec time_left(integer()) -> non_neg_integer().
+time_left(Deadline) ->
+    max(0, Deadline - erlang:monotonic_time(millisecond)).
 
 %% True iff the TLS handshake negotiated `h2`. Plain TCP and TLS
 %% sessions where the client picked `http/1.1` (or sent no ALPN)
@@ -670,12 +713,18 @@ recv_request_bytes(S0, Deadline) ->
 %% receive's own `after` clause: no `send_after` / `cancel_timer` pair per
 %% request, which is what kept the passive path cheap.
 -spec recv_idle(#loop_state{}, integer()) -> no_return().
-recv_idle(#loop_state{socket = Socket, buffered = Buf} = S, Deadline) ->
+recv_idle(S, Deadline) ->
     arm_active_once(S),
+    wait_idle(S, Deadline).
+
+%% The wait itself, on a socket armed already (`arm_active_once/1`).
+-spec wait_idle(#loop_state{}, integer()) -> no_return().
+wait_idle(#loop_state{socket = Socket, buffered = Buf} = S, Deadline) ->
     {DataTag, ClosedTag, ErrorTag} = roadrunner_transport:messages(Socket),
+    Sock = roadrunner_transport:message_socket(Socket),
     Remaining = max(0, Deadline - erlang:monotonic_time(millisecond)),
     receive
-        {DataTag, _Sock, Bytes} ->
+        {DataTag, Sock, Bytes} ->
             %% Anchor the anti-slowloris window at this first byte rather
             %% than at phase entry, so the idle keep-alive gap that just
             %% ended is not counted as slow transmission. No rate check
@@ -690,14 +739,14 @@ recv_idle(#loop_state{socket = Socket, buffered = Buf} = S, Deadline) ->
                 },
                 Deadline
             );
-        {ClosedTag, _Sock} ->
+        {ClosedTag, Sock} ->
             exit_normal(S, peer_closed);
-        {ErrorTag, _Sock, Reason} ->
+        {ErrorTag, Sock, Reason} ->
             exit_normal(S, {transport, Reason});
         {roadrunner_drain, _DrainDeadline} ->
             exit_normal(S, drained);
         _Stray ->
-            recv_idle(S, Deadline)
+            wait_idle(S, Deadline)
     after Remaining ->
         timeout_response(S),
         exit_normal(S, timeout_reason(S))
@@ -833,11 +882,12 @@ recv_active(
     HibernateAfter
 ) ->
     {DataTag, ClosedTag, ErrorTag} = roadrunner_transport:messages(Socket),
+    Sock = roadrunner_transport:message_socket(Socket),
     PassiveTag = roadrunner_transport:passive_message(Socket),
     Active = active_count(S#loop_state.recv_mode),
     Remaining = max(0, Deadline - erlang:monotonic_time(millisecond)),
     receive
-        {DataTag, _Sock, Bytes} ->
+        {DataTag, Sock, Bytes} ->
             Now = erlang:monotonic_time(millisecond),
             %% Anchor the slowloris window at the first byte of the
             %% request (`PhaseBytes =:= 0`), not at phase entry, so an
@@ -862,18 +912,17 @@ recv_active(
                 false ->
                     exit_normal(S, slow_client)
             end;
-        {ClosedTag, _Sock} ->
+        {ClosedTag, Sock} ->
             exit_normal(S, peer_closed);
-        {ErrorTag, _Sock, Reason} ->
+        {ErrorTag, Sock, Reason} ->
             exit_normal(S, {transport, Reason});
-        {PassiveTag, _Sock} when Active =/= once ->
+        {PassiveTag, Sock} when Active =/= once ->
             %% Only an `{active, N}` socket goes passive.
             ok = arm_active_n(S, Active),
             recv_active(S, Deadline, HibernateAfter);
         {roadrunner_drain, _Deadline} ->
             exit_normal(S, drained);
         _Stray ->
-            ok = rearm_after_stray(S, Active),
             recv_active(S, Deadline, HibernateAfter)
     after min(HibernateAfter, Remaining) ->
         case Remaining =< HibernateAfter of
@@ -892,13 +941,14 @@ recv_active(
     end.
 
 %% Hibernate continuation. Drops the deadline timer armed before
-%% hibernating, then re-enters `recv_request_bytes/2` so the next
-%% iteration picks up wherever the recv shape demands. If the timer is
-%% what woke the conn, its message is consumed here and the deadline,
-%% now in the past, times the conn out on the next receive.
+%% hibernating, then goes on with the wait it left, on a socket that is
+%% armed still or whose message is what woke the conn
+%% (`arm_active_once/1`). If the timer is what woke it, its message is
+%% consumed here and the deadline, now in the past, times the conn out on
+%% the next receive.
 -doc false.
 -spec recv_request_bytes_hib(#loop_state{}, integer(), reference()) -> no_return().
-recv_request_bytes_hib(S, Deadline, TRef) ->
+recv_request_bytes_hib(#loop_state{recv_mode = {_Mode, HibernateAfter}} = S, Deadline, TRef) ->
     case erlang:cancel_timer(TRef) of
         false ->
             %% Already fired: its message is queued or on its way, and
@@ -909,7 +959,7 @@ recv_request_bytes_hib(S, Deadline, TRef) ->
         _Left ->
             ok
     end,
-    recv_request_bytes(S, Deadline).
+    recv_active(S, Deadline, HibernateAfter).
 
 %% Slowloris on first request → 408. Idle keep-alive timeout →
 %% silent close (peer wasn't waiting on bytes).
@@ -1050,10 +1100,7 @@ release_request_slot(S) ->
     #loop_state{},
     429 | 503,
     pos_integer(),
-    none
-    | chunked
-    | {content_length, non_neg_integer()}
-    | {error, bad_content_length | bad_transfer_encoding}
+    roadrunner_http1:framing()
 ) -> no_return().
 refuse_retry_later(#loop_state{socket = Socket} = S, Status, RetryAfter, Framing) ->
     S1 = flush_out(S),
@@ -1072,7 +1119,9 @@ route_and_read(#loop_state{body_buffering = BodyMode, dispatch = Dispatch} = S, 
         {manual, {error, FramingReason}} ->
             S2 = flush_out(S),
             ok = rejection(S2, FramingReason),
-            _ = roadrunner_conn:send_bad_request(S2#loop_state.socket),
+            _ = roadrunner_conn:send_status(
+                S2#loop_state.socket, roadrunner_conn:parse_error_status(FramingReason)
+            ),
             exit_lingering(S2, rejected);
         {_, Framing} ->
             MaxCL = roadrunner_conn:body_cap(Resolved, S#loop_state.max_content_length),
@@ -1124,10 +1173,7 @@ head_grown(Head, Max) -> {Head, Max}.
 
 -spec grow_buffer(
     #loop_state{},
-    none
-    | chunked
-    | {content_length, non_neg_integer()}
-    | {error, bad_content_length | bad_transfer_encoding}
+    roadrunner_http1:framing()
 ) -> #loop_state{}.
 grow_buffer(#loop_state{grow_buffer = undefined} = S, _Framing) ->
     S;
@@ -1141,10 +1187,7 @@ grow_buffer(#loop_state{grow_buffer = {Idle, Max}, buffered = Buffered} = S, Fra
     end.
 
 -spec large_body(
-    none
-    | chunked
-    | {content_length, non_neg_integer()}
-    | {error, bad_content_length | bad_transfer_encoding},
+    roadrunner_http1:framing(),
     non_neg_integer(),
     pos_integer()
 ) -> boolean().
@@ -1218,10 +1261,7 @@ reset_heap_floor(S) ->
 -spec expect_answer(
     #loop_state{},
     roadrunner_req:request(),
-    none
-    | chunked
-    | {content_length, non_neg_integer()}
-    | {error, bad_content_length | bad_transfer_encoding},
+    roadrunner_http1:framing(),
     non_neg_integer()
 ) -> continue | too_large | none.
 expect_answer(#loop_state{buffered = ~""}, Req, Framing, MaxCL) ->
@@ -1255,10 +1295,7 @@ expect_answer(_S, _Req, _Framing, _MaxCL) ->
     continue | none,
     #loop_state{},
     roadrunner_req:request(),
-    none
-    | chunked
-    | {content_length, non_neg_integer()}
-    | {error, bad_content_length | bad_transfer_encoding},
+    roadrunner_http1:framing(),
     non_neg_integer(),
     roadrunner_conn:resolved(),
     integer()
@@ -1272,16 +1309,20 @@ read_body(
 read_body(auto, none, S, Req, Framing, MaxCL, Resolved, Deadline) ->
     read_auto_body(S, Req, Framing, MaxCL, Resolved, Deadline);
 read_body(manual, Answer, S, Req, Framing, MaxCL, Resolved, Deadline) ->
-    BodyState = roadrunner_conn:make_body_reader(
+    BodyState0 = roadrunner_conn:make_body_reader(
         Framing, S#loop_state.buffered, body_recv(S, Deadline), MaxCL, trailer_limits(S)
     ),
+    BodyState = BodyState0#{deadline => Deadline},
     case Answer of
         continue ->
             #loop_state{socket = Socket, min_rate = MinRate} = S,
             Owed = atomics:new(1, []),
-            Reader = BodyState#{continue => {Socket, Deadline, MinRate, Owed}},
+            Source = roadrunner_conn:body_source(),
+            Reader = BodyState#{continue => {Socket, Deadline, MinRate, Owed, Source}},
+            ok = roadrunner_conn:own_reader(Reader),
             dispatch_phase(flush_out(S), Req#{body_reader => Reader}, Resolved);
         none ->
+            ok = roadrunner_conn:own_reader(BodyState),
             dispatch_phase(S, Req#{body_reader => BodyState}, Resolved)
     end.
 
@@ -1291,9 +1332,7 @@ read_body(manual, Answer, S, Req, Framing, MaxCL, Resolved, Deadline) ->
 -spec read_auto_body(
     #loop_state{},
     roadrunner_req:request(),
-    chunked
-    | {content_length, non_neg_integer()}
-    | {error, bad_content_length | bad_transfer_encoding},
+    roadrunner_http1:framing(),
     non_neg_integer(),
     roadrunner_conn:resolved(),
     integer()
@@ -1301,7 +1340,7 @@ read_body(manual, Answer, S, Req, Framing, MaxCL, Resolved, Deadline) ->
 read_auto_body(
     #loop_state{socket = Socket, buffered = Buffered} = S, Req, Framing, MaxCL, Resolved, Deadline
 ) ->
-    Recv = body_recv(S, Deadline),
+    Recv = roadrunner_conn:until(Deadline, body_recv(S, Deadline)),
     case roadrunner_conn:read_body(Framing, Buffered, Recv, MaxCL, trailer_limits(S)) of
         {ok, Body, Leftover} ->
             %% Leftover is bytes past the body — feed it
@@ -1391,11 +1430,11 @@ run_pipeline(#loop_state{requests_served = Served} = S0, Handler, Req, Pipeline)
                 {ws_upgrade, Run, S3} ->
                     %% The 101 is out: the WebSocket session now runs in
                     %% this process until it ends and calls the close path
-                    %% `ws_finish/4` builds. `request_stop` fires there, so
+                    %% `ws_finish/3` builds. `request_stop` fires there, so
                     %% its timing (response writer finished) matches the
                     %% other writer-owned shapes.
                     Run(
-                        ws_finish(release_request_slot(reset_heap_floor(S3)), Req2, Span, Response)
+                        ws_finish(release_request_slot(reset_heap_floor(S3)), Span, Response)
                     );
                 {cut, S3} ->
                     %% The file could not be sent to its end (it is shorter
@@ -1569,10 +1608,10 @@ send_phase(S0, Handler, Req, Headers, Fun, Span) ->
     %% Queued pipelined responses go out ahead of anything the fun sends.
     #loop_state{socket = Socket} = S = flush_out(S0),
     case run_sender(Handler, Fun, Headers, Req, send_emit(S, Handler)) of
-        {done, {websocket, _Status, {session, Upgrade, Run}}, Req2} ->
+        {done, {websocket, _Status, {session, Upgrade, Run}}, _Req2} ->
             %% The fun answered with an upgrade: run the session here, as
             %% for a returned one; `request_stop` fires when it ends.
-            Run(ws_finish(release_request_slot(reset_heap_floor(S)), Req2, Span, Upgrade));
+            Run(ws_finish(release_request_slot(reset_heap_floor(S)), Span, Upgrade));
         {done, {Kind, Status, SentHeaders}, Req2} ->
             ok = roadrunner_event:request_stop(Span, Status, Kind),
             send_finish(S, Req2, Kind, SentHeaders);
@@ -1624,7 +1663,7 @@ send_emit(#loop_state{socket = Socket, alt_svc = AltSvc} = S, Handler) ->
             ok = roadrunner_conn:skip_continue(Req),
             Headers = with_close_if_closing(S, Req, Headers0),
             Resp = roadrunner_http1:response(
-                Status, framed(Status, Headers, Body), reply_body(Method, Body), AltSvc
+                Status, framed(Status, Headers, Body), reply_body(Method, Status, Body), AltSvc
             ),
             Result = roadrunner_event:response_send(
                 roadrunner_transport:send(Socket, Resp), buffered_response
@@ -1677,10 +1716,12 @@ send_interim(Socket, Status, Headers, AltSvc, _Req) ->
         interim_response
     ).
 
-%% RFC 9110 §9.3.2: a HEAD response carries no content.
--spec reply_body(binary(), iodata()) -> iodata().
-reply_body(~"HEAD", _Body) -> ~"";
-reply_body(_Method, Body) -> Body.
+%% A response to HEAD (RFC 9110 §9.3.2), a 204 and a 304 (§6.4.1) carry no
+%% content.
+-spec reply_body(binary(), roadrunner_http:status(), iodata()) -> iodata().
+reply_body(~"HEAD", _Status, _Body) -> ~"";
+reply_body(_Method, Status, _Body) when Status =:= 204; Status =:= 304 -> ~"";
+reply_body(_Method, _Status, Body) -> Body.
 
 %% RFC 9112 §9.6: a server that will not reuse the connection MUST signal it on
 %% the final response. The per-request keep-alive decision already reaches the
@@ -1709,7 +1750,8 @@ ensure_close_signaled(_S, _Req, Response) ->
 %% the handler answered without asking for a body the client holds back
 %% for a 100 Continue (`read_body/8`; RFC 9110 §10.1.1 asks a server
 %% answering before the body to say whether it closes), or the request
-%% declared a manual-mode body over its cap, which is never read, so the
+%% declared a manual-mode body over its cap, which is never read, or whose
+%% read failed or is unaccounted for (`roadrunner_conn:body_lost/1`), so the
 %% connection cannot go on past it. In the common case the
 %% response has no `connection` header, so the prepend is the only token; if a
 %% handler set one explicitly, `close` is the first token on the wire and takes
@@ -1727,10 +1769,25 @@ with_close_if_closing(
 ) when N > Max ->
     with_close(Req, Headers);
 with_close_if_closing(
+    #loop_state{body_buffering = manual} = S, #{body_reader := #{framing := none}} = Req, Headers
+) ->
+    %% No body to lose: the common bodyless request skips the lookup below.
+    with_close_at_ceiling(S, Req, Headers);
+with_close_if_closing(#loop_state{body_buffering = manual} = S, Req, Headers) ->
+    case roadrunner_conn:body_lost(maps:get(body_reader, Req, none)) of
+        true -> with_close(Req, Headers);
+        false -> with_close_at_ceiling(S, Req, Headers)
+    end;
+with_close_if_closing(S, Req, Headers) ->
+    with_close_at_ceiling(S, Req, Headers).
+
+-spec with_close_at_ceiling(#loop_state{}, roadrunner_req:request(), roadrunner_http:headers()) ->
+    roadrunner_http:headers().
+with_close_at_ceiling(
     #loop_state{requests_served = Served, max_keep_alive_requests = Max}, Req, Headers
 ) when Served >= Max ->
     with_close(Req, Headers);
-with_close_if_closing(_S, _Req, Headers) ->
+with_close_at_ceiling(_S, _Req, Headers) ->
     Headers.
 
 -spec with_close(roadrunner_req:request(), roadrunner_http:headers()) ->
@@ -1846,6 +1903,8 @@ dispatch_response(
     case roadrunner_req:method(Req) of
         ~"HEAD" ->
             S;
+        _ when Status =:= 204; Status =:= 304 ->
+            S;
         _ ->
             SendResult = roadrunner_transport:sendfile(Socket, Filename, Offset, Length),
             _ = roadrunner_event:response_send(SendResult, sendfile_body),
@@ -1868,6 +1927,12 @@ dispatch_response(
 ->
     Resp = roadrunner_http1:response(Status, framed(Status, Headers0, Body), ~"", AltSvc),
     queue_response(S, Resp);
+dispatch_response(S, Handler, Req, {Status, Headers, Body}) when
+    (Status =:= 204 orelse Status =:= 304), Body =/= ~""
+->
+    %% Neither carries content (RFC 9110 §6.4.1): the client would read the
+    %% body as the start of the next response.
+    dispatch_response(S, Handler, Req, {Status, Headers, ~""});
 dispatch_response(
     #loop_state{alt_svc = AltSvc} = S,
     _Handler,
@@ -1883,12 +1948,13 @@ dispatch_response(
 %% `transfer-encoding` has no end an HTTP/1.1 client can find on a
 %% kept-alive connection (RFC 9112 §6.3), so it gets a `content-length`
 %% from its body. For HEAD that is the length the GET would send (RFC
-%% 9110 §8.6). 1xx, 204, and 304 carry no body and are left as they are
-%% (RFC 9110 §8.6 forbids `content-length` on a 204).
+%% 9110 §8.6). A 204 and a 304 carry no body and get none, and a 204
+%% loses the handler's (RFC 9110 §8.6). A 1xx never comes here
+%% (`roadrunner_conn:final_response/3`).
 -spec framed(roadrunner_http:status(), roadrunner_http:headers(), iodata()) ->
     roadrunner_http:headers().
-framed(Status, Headers, _Body) when Status < 200; Status =:= 204; Status =:= 304 ->
-    Headers;
+framed(Status, Headers, _Body) when Status =:= 204; Status =:= 304 ->
+    roadrunner_conn:no_content_headers(Status, Headers);
 framed(_Status, Headers, Body) ->
     case has_framing(Headers) of
         true -> Headers;
@@ -1913,18 +1979,44 @@ dispatch_websocket(S0, Req, Mod, State, Opts) ->
     %% reject) on the wire. The session arms the socket itself, so it
     %% starts from a passive one, with what was already read in
     %% `Buffered`.
-    #loop_state{socket = Socket, buffered = Buffered, proto_opts = ProtoOpts} =
-        S = flush_out(disarm(S0)),
+    #loop_state{socket = Socket, proto_opts = ProtoOpts} = S = flush_out(disarm(S0)),
     %% `start/7` returns right after the 101 with the session to run in
     %% this process (`Run`). A rejected upgrade (400/426/500 already sent,
     %% `connection: close`) falls through to the normal websocket
     %% finishing path.
-    case roadrunner_ws_session:start(Socket, Req, Mod, State, Opts, Buffered, ProtoOpts) of
+    %% The bytes past the request are asked for once the upgrade is certain,
+    %% so a refused one never waits for a body.
+    Past = fun() -> past_request(S, Req) end,
+    case roadrunner_ws_session:start(Socket, Req, Mod, State, Opts, Past, ProtoOpts) of
         %% The flushed state rides along so the caller never re-flushes
         %% the already-written batch from a stale pre-flush state.
         {upgrade, Run} -> {ws_upgrade, Run, S};
         rejected -> S
     end.
+
+%% The bytes read past the upgrade request, the client's first frames. The
+%% session begins once the request is complete (RFC 9110 §7.8), so in manual
+%% mode its body is taken to the end first: left there, it would be read as
+%% frames. One that cannot be, over its cap, cut short or malformed, leaves
+%% no place for a session to start from, and is answered as in auto mode.
+-spec past_request(#loop_state{}, roadrunner_req:request()) -> {ok, binary()} | rejected.
+past_request(#loop_state{body_buffering = manual, socket = Socket}, Req) ->
+    %% A body the client holds back for a 100 Continue is asked for.
+    case drain_asking(roadrunner_conn:latest_reader(maps:get(body_reader, Req, none))) of
+        {ok, _} = Past ->
+            Past;
+        {error, content_length_too_large} ->
+            _ = roadrunner_conn:send_payload_too_large(Socket),
+            rejected;
+        {error, request_timeout} ->
+            _ = roadrunner_conn:send_request_timeout(Socket),
+            rejected;
+        {error, _} ->
+            _ = roadrunner_conn:send_bad_request(Socket),
+            rejected
+    end;
+past_request(#loop_state{buffered = Buffered}, _Req) ->
+    {ok, Buffered}.
 
 %% --- finishing phase ---
 %%
@@ -1956,7 +2048,7 @@ finishing_phase(S, Req, _Response) ->
 %% or, when it cannot be, lingering over.
 -spec writer_finish(#loop_state{}, roadrunner_req:request()) -> no_return().
 writer_finish(S, Req) ->
-    case drain_body_if_manual(Req) of
+    case drain_body_if_manual(S, Req) of
         {ok, _Leftover} -> exit_normal(S, normal);
         {error, _} -> exit_lingering(S, normal)
     end.
@@ -1978,9 +2070,10 @@ buffered_finish(S0, Req, Headers) ->
         case Req of
             #{body_reader := #{framing := none}} -> S0;
             #{body_reader := _} -> flush_out(S0);
+            _ when S0#loop_state.body_buffering =:= manual -> flush_out(S0);
             _ -> S0
         end,
-    case drain_body_if_manual(Req) of
+    case drain_body_if_manual(S, Req) of
         {ok, ManualLeftover} ->
             case roadrunner_conn:keep_alive_decision(Req, Headers) of
                 close ->
@@ -1990,7 +2083,7 @@ buffered_finish(S0, Req, Headers) ->
                     %% — both land here, and both close the connection.
                     exit_normal(S, normal);
                 keep_alive ->
-                    Leftover = pipelined_leftover(Req, S, ManualLeftover),
+                    Leftover = pipelined_leftover(S, ManualLeftover),
                     S1 = release_request_slot(S),
                     read_request_phase(S1#loop_state{
                         phase = keep_alive,
@@ -2005,8 +2098,8 @@ buffered_finish(S0, Req, Headers) ->
     end.
 
 %% The close path a WebSocket session runs in this process once it ends:
-%% the websocket finishing path (`request_stop`, any unread manual-mode
-%% body drained or lingered over, then the connection's own exit). The
+%% the websocket finishing path (`request_stop`, then the connection's own
+%% exit; the request's body ended before the session began). The
 %% upgrade's in-flight slot is already back: a session is a connection,
 %% which `max_clients` bounds, and an exit signal that kills it would
 %% skip this path and leave a held slot taken for good. It captures only
@@ -2017,7 +2110,6 @@ buffered_finish(S0, Req, Headers) ->
 %% copy them again.
 -spec ws_finish(
     #loop_state{},
-    roadrunner_req:request(),
     roadrunner_event_handler:span(),
     roadrunner_handler:response()
 ) -> roadrunner_ws_session:finish().
@@ -2028,60 +2120,56 @@ ws_finish(
         conn_span = ConnSpan,
         requests_served = Served
     },
-    Req,
     Span,
     Response
 ) ->
     Close = roadrunner_conn:close_opts(ProtoOpts),
-    Linger = maps:get(http1_linger_timeout, ProtoOpts, 1000),
     Status = roadrunner_conn:response_status(Response),
     Kind = roadrunner_conn:response_kind(Response),
-    Reader = maps:get(body_reader, Req, none),
     fun() ->
         ok = roadrunner_event:request_stop(Span, Status, Kind),
-        case drain_reader(Reader) of
-            {ok, _Leftover} -> ok;
-            {error, _} -> ok = roadrunner_conn:linger(Socket, Linger)
-        end,
         exit_clean(Socket, Close, ConnSpan, Served, normal)
     end.
 
-%% Manual-mode body_reader owns its post-body leftover (returned by
-%% `drain_reader/1`). Auto-mode stashes the leftover in the loop state's
+%% A manual-mode body's reader owns its post-body leftover (returned by
+%% `drain_manual/1`). Auto-mode stashes the leftover in the loop state's
 %% `buffered` field — set by `read_auto_body/4` from the body read, or
 %% left as is by `read_body_phase/3` for a request with no body.
--spec pipelined_leftover(roadrunner_req:request(), #loop_state{}, binary()) -> binary().
-pipelined_leftover(Req, _S, ManualLeftover) when is_map_key(body_reader, Req) ->
+-spec pipelined_leftover(#loop_state{}, binary()) -> binary().
+pipelined_leftover(#loop_state{body_buffering = manual}, ManualLeftover) ->
     ManualLeftover;
-pipelined_leftover(_Req, #loop_state{buffered = Buf}, _ManualLeftover) ->
+pipelined_leftover(#loop_state{buffered = Buf}, _ManualLeftover) ->
     Buf.
 
 %% In auto-mode the body has already been fully read by
-%% `read_body_phase` — the request map has no `body_reader` key, so
-%% there is nothing to drain. Manual-mode (where the handler may have
-%% left bytes unread) drains the body_reader (`drain_reader/1`).
--spec drain_body_if_manual(roadrunner_req:request()) ->
+%% `read_body_phase`, so there is nothing to drain. In manual-mode the
+%% handler may have left bytes unread.
+-spec drain_body_if_manual(#loop_state{}, roadrunner_req:request()) ->
     {ok, binary()} | {error, term()}.
-drain_body_if_manual(#{body_reader := Reader}) ->
-    drain_reader(Reader);
-drain_body_if_manual(_Req) ->
+drain_body_if_manual(#loop_state{body_buffering = manual}, Req) ->
+    drain_manual(Req);
+drain_body_if_manual(_S, _Req) ->
     {ok, <<>>}.
 
-%% Drain a manual-mode body reader; `none` is a request without one.
--spec drain_reader(roadrunner_req:body_reader() | none) -> {ok, binary()} | {error, term()}.
-drain_reader(none) ->
-    {ok, <<>>};
-drain_reader(Reader) ->
-    drain_latest(roadrunner_conn:latest_reader(Reader)).
+%% Read a manual-mode body to its end from where it stands
+%% (`roadrunner_conn:latest_reader/1`), and return what follows it.
+-spec drain_manual(roadrunner_req:request()) -> {ok, binary()} | {error, term()}.
+drain_manual(Req) ->
+    case roadrunner_conn:latest_reader(maps:get(body_reader, Req, none)) of
+        {ok, #{continue := _}} ->
+            %% The handler answered without asking for the body
+            %% (`read_body/8`): no 100 went out and the client is holding the
+            %% body back, so there is nothing to drain, and the connection
+            %% closes.
+            {error, body_not_requested};
+        Latest ->
+            drain_asking(Latest)
+    end.
 
--spec drain_latest(roadrunner_req:body_reader()) -> {ok, binary()} | {error, term()}.
-drain_latest(#{continue := _}) ->
-    %% The handler answered without asking for the body (`read_body/8`):
-    %% no 100 went out and the client is holding the body back, so there is
-    %% nothing to drain, and the connection closes.
-    {error, body_not_requested};
-drain_latest(Reader) ->
-    roadrunner_conn:drain_reader(Reader).
+-spec drain_asking({ok, roadrunner_req:body_reader()} | {error, body_lost}) ->
+    {ok, binary()} | {error, term()}.
+drain_asking({ok, Reader}) -> roadrunner_conn:drain_reader(Reader);
+drain_asking({error, _} = Error) -> Error.
 
 %% 413 + close for a body over its cap, after any queued pipelined
 %% responses, lingering over the body the client may be sending.
@@ -2135,13 +2223,15 @@ disarm(#loop_state{recv_mode = Mode} = S) ->
 passive(#loop_state{socket = Socket} = S) ->
     _ = roadrunner_transport:setopts(Socket, [{active, false}]),
     ok = roadrunner_conn:disarmed(),
-    ok = drop_passive(roadrunner_transport:passive_message(Socket)),
+    ok = drop_passive(
+        roadrunner_transport:passive_message(Socket), roadrunner_transport:message_socket(Socket)
+    ),
     S#loop_state{recv_mode = once}.
 
--spec drop_passive(atom()) -> ok.
-drop_passive(PassiveTag) ->
+-spec drop_passive(atom(), term()) -> ok.
+drop_passive(PassiveTag, Sock) ->
     receive
-        {PassiveTag, _Sock} -> drop_passive(PassiveTag)
+        {PassiveTag, Sock} -> drop_passive(PassiveTag, Sock)
     after 0 ->
         ok
     end.
@@ -2155,14 +2245,10 @@ arm_active_n(#loop_state{socket = Socket} = S, N) ->
         {error, Reason} -> exit_normal(S, transport_reason(Reason))
     end.
 
-%% A stray message did not use up an `{active, once}` arm, but arming
-%% again is how the hibernating `once` path has always resumed; an
-%% `{active, N}` socket is still armed, and arming it again would add
-%% `N` more unread reads.
--spec rearm_after_stray(#loop_state{}, once | 1..32767) -> ok.
-rearm_after_stray(S, once) -> arm_active_once(S);
-rearm_after_stray(_S, _N) -> ok.
-
+%% Arm `{active, once}`, only when the message of the last arm was taken:
+%% the arm lasts until a message uses it up, however the process that waits
+%% for it is woken. Armed again with that message in the mailbox, the socket
+%% would leave a second one there, for reads off the socket to miss.
 -spec arm_active_once(#loop_state{}) -> ok.
 arm_active_once(#loop_state{socket = Socket} = S) ->
     %% On socket failure (peer RST during the gap, kernel-side close)
