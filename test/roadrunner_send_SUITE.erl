@@ -898,7 +898,7 @@ h3_response(Conn, StreamId, Acc) ->
 h3_frames(<<>>, Statuses, Final, Body, End) ->
     {lists:reverse(Statuses), Final, Body, End};
 h3_frames(Bytes, Statuses, Final, Body, End) ->
-    case roadrunner_quic_h3_frame:decode(Bytes) of
+    case roadrunner_quic_test_h3:decode_frame(Bytes) of
         {ok, {headers, Block}, Rest} ->
             {ok, Fields} = roadrunner_qpack:decode(Block),
             case lists:keyfind(~":status", 1, Fields) of

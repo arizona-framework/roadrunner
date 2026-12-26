@@ -16,6 +16,7 @@ picks what it does with the body.
     reads_a_body_that_came_whole_in_pieces/1,
     body_that_came_whole_over_the_cap_gets_413/1,
     reads_data_as_it_arrives/1,
+    reads_data_before_its_frame_is_whole/1,
     reads_nothing_without_a_body/1,
     has_body_before_reading/1,
     trailers_end_the_body/1,
@@ -70,6 +71,7 @@ all() ->
         reads_a_body_that_came_whole_in_pieces,
         body_that_came_whole_over_the_cap_gets_413,
         reads_data_as_it_arrives,
+        reads_data_before_its_frame_is_whole,
         reads_nothing_without_a_body,
         has_body_before_reading,
         trailers_end_the_body,
@@ -164,6 +166,7 @@ routes(TestPid) ->
         {~"/read", ?H, read},
         {~"/has-body", ?H, has_body},
         {~"/pieces", ?H, pieces},
+        {~"/echo-pieces", ?H, echo_pieces},
         {~"/reject", ?H, reject},
         #{path => ~"/gated", handler => ?H, state => {gated, ?GATED}, max_content_length => 500000},
         {~"/gated-small", ?H, {gated, ?GATED}},
@@ -218,6 +221,16 @@ reads_data_as_it_arrives(Config) ->
     ok = roadrunner_quic_test_h3:send_data(Conn, StreamId, ~"hello", false),
     ok = roadrunner_quic_test_h3:send_data(Conn, StreamId, ~"world", true),
     ?assertMatch({200, _, ~"10"}, roadrunner_quic_test_h3:collect(Conn, StreamId)).
+
+reads_data_before_its_frame_is_whole(Config) ->
+    %% Half of a DATA frame's payload reaches the handler, which sends it
+    %% back before the other half comes.
+    Conn = ?config(conn, Config),
+    StreamId = open(Conn, ~"/echo-pieces", []),
+    ok = roadrunner_quic_test_conn:send(Conn, StreamId, <<0, 10, "hello">>, false),
+    Answer = answered(Conn, StreamId, ~"hello", <<>>),
+    ok = roadrunner_quic_test_conn:send(Conn, StreamId, ~"world", true),
+    _ = answered(Conn, StreamId, ~"helloworld", Answer).
 
 reads_nothing_without_a_body(Config) ->
     Conn = ?config(conn, Config),
@@ -667,7 +680,7 @@ post(Conn, Path, Body) ->
 interim_100(Conn, StreamId) ->
     receive
         {quic_test_stream, Conn, StreamId, Bytes, false} ->
-            {ok, {headers, Block}, <<>>} = roadrunner_quic_h3_frame:decode(Bytes),
+            {ok, {headers, Block}, <<>>} = roadrunner_quic_test_h3:decode_frame(Bytes),
             {ok, [{~":status", ~"100"}]} = roadrunner_qpack:decode(Block),
             ok
     after 5000 -> ct:fail(no_interim_100)
@@ -687,10 +700,31 @@ stream_bytes(Conn, StreamId, Acc) ->
     after 5000 -> ct:fail(stream_not_ended)
     end.
 
+%% The bytes of `StreamId`'s answer, on from `Acc`, read until its body so
+%% far is `Expected`.
+answered(Conn, StreamId, Expected, Acc) ->
+    receive
+        {quic_test_stream, Conn, StreamId, Bytes, _Fin} ->
+            Acc1 = <<Acc/binary, Bytes/binary>>,
+            case body(Acc1) of
+                Expected -> Acc1;
+                _ -> answered(Conn, StreamId, Expected, Acc1)
+            end
+    after 5000 -> ct:fail({not_answered, Expected, Acc})
+    end.
+
+%% The DATA of the whole frames in `Bytes`.
+body(Bytes) ->
+    case roadrunner_quic_test_h3:decode_frame(Bytes) of
+        {ok, {data, Data}, Rest} -> <<Data/binary, (body(Rest))/binary>>;
+        {ok, {headers, _Block}, Rest} -> body(Rest);
+        {more, _} -> <<>>
+    end.
+
 frames(<<>>, Statuses, Body) ->
     {lists:reverse(Statuses), Body};
 frames(Bytes, Statuses, Body) ->
-    case roadrunner_quic_h3_frame:decode(Bytes) of
+    case roadrunner_quic_test_h3:decode_frame(Bytes) of
         {ok, {headers, Block}, Rest} ->
             {ok, Fields} = roadrunner_qpack:decode(Block),
             {_, Status} = lists:keyfind(~":status", 1, Fields),

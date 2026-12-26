@@ -9,12 +9,12 @@
 %% frame-sequence rules (SETTINGS first, DATA-after-HEADERS, control vs
 %% request streams) — `roadrunner_conn_loop_http3` owns those.
 %%
-%% The result shapes match what that loop already consumes so the codec
-%% can be swapped in with no caller change: `decode/1` yields
-%% `{ok, frame(), Rest} | {more, Need} | {error, Reason}`, where a
-%% `{settings, map()}` frame carries a map, an unknown/grease type is
-%% surfaced as `{unknown, Type, Payload}` (RFC 9114 §9), and the two
-%% load-bearing error reasons are `{frame_error, settings, _}` (mapped
+%% `read/3` reads a stream's frames as its bytes come, in chunks of any
+%% size, each byte once: what a chunk leaves unfinished goes on as a
+%% `partial()`, never as bytes to read again. A DATA payload is handed out
+%% as it comes and an unknown one dropped, so only a frame that has to be
+%% whole to be read is held, up to the size its caller allows. The error
+%% reasons the loop tells apart are `{frame_error, settings, _}` (mapped
 %% to H3_SETTINGS_ERROR upstream) and `{h2_reserved_frame, Type}` (the
 %% HTTP/2-only types reserved by RFC 9114 §7.2.8).
 %%
@@ -28,11 +28,11 @@
     encode_settings/1,
     encode_goaway/1,
     encode_stream_type/1,
-    decode/1,
+    read/3,
     decode_stream_type/1
 ]).
 
--export_type([frame/0]).
+-export_type([frame/0, partial/0]).
 
 %% RFC 9114 §7.2 frame types.
 -define(FRAME_DATA, 16#00).
@@ -56,26 +56,45 @@
 -define(SETTINGS_QPACK_BLOCKED_STREAMS, 16#07).
 -define(SETTINGS_ENABLE_CONNECT_PROTOCOL, 16#08).
 
-%% RFC 9114 §7.1: bound a frame payload before allocating, so a peer
-%% cannot force unbounded buffering with a pathological Length varint.
--define(MAX_FRAME_SIZE, 16#100000).
+%% The frames read whole: a payload that means nothing in part.
+-type whole() ::
+    headers | cancel_push | settings | push_promise | goaway | max_push_id.
 
+%% A DATA frame is one `data` or more, each a piece of its payload. An
+%% unknown frame, and one longer than its caller takes whole, come from
+%% their type and length alone.
 -type frame() ::
-    {data, binary()}
+    {data, Piece :: binary()}
     | {headers, binary()}
     | {cancel_push, non_neg_integer()}
     | {settings, map()}
     | {push_promise, non_neg_integer(), binary()}
     | {goaway, non_neg_integer()}
     | {max_push_id, non_neg_integer()}
-    | {unknown, non_neg_integer(), binary()}.
+    | {too_large, whole()}
+    | {unknown, Type :: non_neg_integer()}.
+
+%% The frame a stream is in, kept from one chunk to the next:
+%%
+%% - a binary up to its payload: the bytes of its type and length so far,
+%%   none (`<<>>`) between two frames;
+%% - `{data, Left}`, and `{skipped, Left}` for a payload that is dropped,
+%%   with the payload bytes still to come;
+%% - `{Name, Left, Held}` for a frame read whole, with those held as well.
+%%   Nothing reads them before the last one is in: the emulator adds to a
+%%   binary in place only while nothing has matched on it, and copies all of
+%%   it otherwise.
+-type partial() ::
+    binary()
+    | {data | skipped, Left :: non_neg_integer()}
+    | {whole(), Left :: non_neg_integer(), Held :: binary()}.
 
 -type stream_type() ::
     control | qpack_encoder | qpack_decoder | push | {unknown, non_neg_integer()}.
 
--type decode_result() ::
-    {ok, frame(), Rest :: binary()}
-    | {more, Need :: pos_integer()}
+-type read_result() ::
+    {ok, frame(), Rest :: binary(), partial()}
+    | {more, partial()}
     | {error, term()}.
 
 %% =============================================================================
@@ -150,81 +169,130 @@ encode_settings_pairs([{Key, Value} | Rest]) ->
 %% =============================================================================
 
 -doc """
-Decode the leading HTTP/3 frame from `Bin`.
+Read the next frame of a stream from `Bin`, the bytes that came after
+`Partial` was returned (`<<>>` before the first ones).
 
-- `{ok, Frame, Rest}` — a complete frame; `Rest` is the buffer after it.
-- `{more, Need}` — the type/length varints or the payload are not all
-  buffered yet; at least `Need` more bytes are required.
-- `{error, Reason}` — an oversized frame, a malformed payload, or an
-  HTTP/2-reserved frame type (RFC 9114 §7.1 / §7.2.8). `Reason` is a
-  term the caller maps to an HTTP/3 connection error code.
+- `{ok, Frame, Rest, Partial1}`: a frame, or a piece of a DATA one, with
+  `Rest` still to be read with `Partial1`.
+- `{more, Partial1}`: `Bin` is read to its end, and the bytes to come are to
+  be read with `Partial1`, which is `<<>>` when they start a new frame.
+- `{error, Reason}`: a malformed payload, or an HTTP/2-reserved frame type
+  (RFC 9114 §7.1 / §7.2.8). `Reason` is a term the caller maps to an HTTP/3
+  connection error code.
+
+A frame read whole whose payload is over `Max` bytes is `{too_large, Name}`
+as soon as its length is in, its payload then dropped as it comes.
 """.
--spec decode(binary()) -> decode_result().
-decode(Bin) ->
-    %% A failed `?=` (an incomplete type/length varint) returns its own
-    %% `{more, Need}` straight out of the block, so no `else` is needed.
+-spec read(binary(), partial(), Max :: non_neg_integer() | infinity) -> read_result().
+read(<<>>, {data, _Left} = Partial, _Max) ->
+    {more, Partial};
+read(Bin, {data, Left}, _Max) ->
+    data(Bin, Left);
+read(Bin, {skipped, Left}, Max) ->
+    case Bin of
+        <<_:Left/binary, Rest/binary>> -> read(Rest, <<>>, Max);
+        _ -> {more, {skipped, Left - byte_size(Bin)}}
+    end;
+read(Bin, {Name, Left, Held}, _Max) ->
+    case Bin of
+        <<Last:Left/binary, Rest/binary>> ->
+            whole(Name, roadrunner_bin:append(Held, Last), Rest);
+        _ ->
+            {more, {Name, Left - byte_size(Bin), <<Held/binary, Bin/binary>>}}
+    end;
+read(Bin, Start, Max) ->
+    %% `Start` is a type and length not all in, 15 bytes at most.
+    Head = roadrunner_bin:append(Start, Bin),
     maybe
-        {ok, Type, AfterType} ?= roadrunner_quic_varint:decode(Bin),
-        {ok, Length, AfterLength} ?= roadrunner_quic_varint:decode(AfterType),
-        decode_with_payload(Type, Length, AfterLength)
+        {ok, Type, AfterType} ?= roadrunner_quic_varint:decode(Head),
+        {ok, Length, Payload} ?= roadrunner_quic_varint:decode(AfterType),
+        payload_begins(name(Type), Length, Payload, Max)
+    else
+        {more, _} -> {more, Head}
     end.
 
--spec decode_with_payload(non_neg_integer(), non_neg_integer(), binary()) -> decode_result().
-decode_with_payload(_Type, Length, _Bin) when Length > ?MAX_FRAME_SIZE ->
-    %% RFC 9114 §7.1: reject before allocating the payload buffer.
-    {error, {frame_error, oversized, Length}};
-decode_with_payload(Type, Length, Bin) when byte_size(Bin) >= Length ->
-    <<Payload:Length/binary, Rest/binary>> = Bin,
-    case decode_frame_payload(Type, Payload) of
-        {error, _} = Error -> Error;
-        Frame -> {ok, Frame, Rest}
-    end;
-decode_with_payload(_Type, Length, Bin) ->
-    {more, Length - byte_size(Bin)}.
+%% A frame's type and length are in, `Bin` starting with its payload.
+-spec payload_begins(
+    data | whole() | {h2_reserved | unknown, non_neg_integer()},
+    non_neg_integer(),
+    binary(),
+    non_neg_integer() | infinity
+) -> read_result().
+payload_begins({h2_reserved, Type}, _Length, _Bin, _Max) ->
+    %% RFC 9114 §7.2.8: the frame types HTTP/2 uses are reserved in HTTP/3 and
+    %% receiving one is a connection error of type H3_FRAME_UNEXPECTED.
+    {error, {h2_reserved_frame, Type}};
+payload_begins({unknown, _Type} = Unknown, Length, Bin, _Max) ->
+    {ok, Unknown, Bin, {skipped, Length}};
+payload_begins(data, Length, Bin, _Max) ->
+    data(Bin, Length);
+payload_begins(Name, Length, Bin, Max) when Length > Max ->
+    {ok, {too_large, Name}, Bin, {skipped, Length}};
+payload_begins(Name, Length, _Bin, _Max) when
+    Length > 8, (Name =:= goaway orelse Name =:= max_push_id orelse Name =:= cancel_push)
+->
+    %% An ID takes 8 bytes at most: more of them follow it (RFC 9114 §7.1).
+    {error, {frame_error, Name, extra_data}};
+payload_begins(Name, Length, Bin, Max) ->
+    read(Bin, {Name, Length, <<>>}, Max).
 
--spec decode_frame_payload(non_neg_integer(), binary()) -> frame() | {error, term()}.
-decode_frame_payload(?FRAME_DATA, Payload) ->
-    {data, Payload};
-decode_frame_payload(?FRAME_HEADERS, Payload) ->
+%% What has come of a DATA payload with `Left` bytes to come, as one piece.
+%% The first is handed out even with nothing in it, so the caller learns of
+%% the frame as it begins.
+-spec data(binary(), non_neg_integer()) -> read_result().
+data(Bin, Left) ->
+    case Bin of
+        <<Piece:Left/binary, Rest/binary>> -> {ok, {data, Piece}, Rest, <<>>};
+        _ -> {ok, {data, Bin}, <<>>, {data, Left - byte_size(Bin)}}
+    end.
+
+-spec name(non_neg_integer()) -> data | whole() | {h2_reserved | unknown, non_neg_integer()}.
+name(?FRAME_DATA) ->
+    data;
+name(?FRAME_HEADERS) ->
+    headers;
+name(?FRAME_CANCEL_PUSH) ->
+    cancel_push;
+name(?FRAME_SETTINGS) ->
+    settings;
+name(?FRAME_PUSH_PROMISE) ->
+    push_promise;
+name(?FRAME_GOAWAY) ->
+    goaway;
+name(?FRAME_MAX_PUSH_ID) ->
+    max_push_id;
+name(Type) when Type =:= 16#02; Type =:= 16#06; Type =:= 16#08; Type =:= 16#09 ->
+    {h2_reserved, Type};
+%% Unknown / grease type (0x1f*N + 0x21), for the caller to ignore (RFC
+%% 9114 §9).
+name(Type) ->
+    {unknown, Type}.
+
+-spec whole(whole(), binary(), binary()) -> read_result().
+whole(Name, Payload, Rest) ->
+    case decode_payload(Name, Payload) of
+        {error, _} = Error -> Error;
+        Frame -> {ok, Frame, Rest, <<>>}
+    end.
+
+-spec decode_payload(whole(), binary()) -> frame() | {error, term()}.
+decode_payload(headers, Payload) ->
     {headers, Payload};
-decode_frame_payload(?FRAME_SETTINGS, Payload) ->
+decode_payload(settings, Payload) ->
     case decode_settings_pairs(Payload, #{}) of
         {ok, Settings} -> {settings, Settings};
         {error, Reason} -> {error, {frame_error, settings, Reason}}
     end;
-decode_frame_payload(?FRAME_GOAWAY, Payload) ->
-    decode_single_id(goaway, Payload, fun(Id) -> {goaway, Id} end);
-decode_frame_payload(?FRAME_MAX_PUSH_ID, Payload) ->
-    decode_single_id(max_push_id, Payload, fun(Id) -> {max_push_id, Id} end);
-decode_frame_payload(?FRAME_CANCEL_PUSH, Payload) ->
-    decode_single_id(cancel_push, Payload, fun(Id) -> {cancel_push, Id} end);
-decode_frame_payload(?FRAME_PUSH_PROMISE, Payload) ->
+decode_payload(push_promise, Payload) ->
     case roadrunner_quic_varint:decode(Payload) of
         {ok, PushId, HeaderBlock} -> {push_promise, PushId, HeaderBlock};
         {more, _} -> {error, {frame_error, push_promise, malformed_varint}}
     end;
-%% RFC 9114 §7.2.8: the frame types HTTP/2 uses are reserved in HTTP/3 and
-%% receiving one is a connection error of type H3_FRAME_UNEXPECTED.
-decode_frame_payload(16#02, _Payload) ->
-    {error, {h2_reserved_frame, 16#02}};
-decode_frame_payload(16#06, _Payload) ->
-    {error, {h2_reserved_frame, 16#06}};
-decode_frame_payload(16#08, _Payload) ->
-    {error, {h2_reserved_frame, 16#08}};
-decode_frame_payload(16#09, _Payload) ->
-    {error, {h2_reserved_frame, 16#09}};
-decode_frame_payload(Type, Payload) ->
-    %% Unknown / grease type (0x1f*N + 0x21) — surfaced so the caller can
-    %% ignore it per RFC 9114 §9.
-    {unknown, Type, Payload}.
-
-%% A frame whose payload is exactly one varint id (GOAWAY / MAX_PUSH_ID /
-%% CANCEL_PUSH); trailing bytes after it are malformed.
--spec decode_single_id(atom(), binary(), fun((non_neg_integer()) -> frame())) ->
-    frame() | {error, term()}.
-decode_single_id(Name, Payload, Build) ->
+decode_payload(Name, Payload) ->
+    %% GOAWAY / MAX_PUSH_ID / CANCEL_PUSH: exactly one varint id; trailing
+    %% bytes after it are malformed.
     case roadrunner_quic_varint:decode(Payload) of
-        {ok, Id, <<>>} -> Build(Id);
+        {ok, Id, <<>>} -> {Name, Id};
         {ok, _Id, _Extra} -> {error, {frame_error, Name, extra_data}};
         {more, _} -> {error, {frame_error, Name, malformed_varint}}
     end.

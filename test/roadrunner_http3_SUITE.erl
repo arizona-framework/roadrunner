@@ -116,7 +116,7 @@ process with its own listener, mirroring `roadrunner_http2_*_SUITE`.
     data_before_headers/1,
     request_with_trailers/1,
     malformed_frame/1,
-    oversized_frame/1,
+    large_post_in_one_frame/1,
     qpack_decompression_failed/1,
     qpack_decompression_failed_before_body/1,
     extra_data_after_413/1,
@@ -253,7 +253,7 @@ all() ->
         data_before_headers,
         request_with_trailers,
         malformed_frame,
-        oversized_frame,
+        large_post_in_one_frame,
         qpack_decompression_failed,
         qpack_decompression_failed_before_body,
         extra_data_after_413,
@@ -1116,7 +1116,7 @@ expect_continue_gets_interim_100(Config) ->
         ),
         receive
             {quic_test_stream, Conn, StreamId, Interim, false} ->
-                {ok, {headers, Block}, <<>>} = roadrunner_quic_h3_frame:decode(Interim),
+                {ok, {headers, Block}, <<>>} = roadrunner_quic_test_h3:decode_frame(Interim),
                 ?assertEqual({ok, [{~":status", ~"100"}]}, roadrunner_qpack:decode(Block))
         after 5000 -> ct:fail(no_interim_response)
         end,
@@ -1124,7 +1124,7 @@ expect_continue_gets_interim_100(Config) ->
             Conn, StreamId, roadrunner_quic_h3_frame:encode_data(~"abc", 3), true
         ),
         {fin, Bytes} = ll_collect_until_end(Conn, StreamId, <<>>),
-        {ok, {headers, Final}, _} = roadrunner_quic_h3_frame:decode(Bytes),
+        {ok, {headers, Final}, _} = roadrunner_quic_test_h3:decode_frame(Bytes),
         ?assertMatch({ok, [{~":status", ~"200"} | _]}, roadrunner_qpack:decode(Final))
     after
         ll_close(Conn)
@@ -1173,7 +1173,7 @@ expect_continue_without_length_gets_interim_100(Config) ->
         ),
         receive
             {quic_test_stream, Conn, StreamId, Interim, false} ->
-                {ok, {headers, Block}, <<>>} = roadrunner_quic_h3_frame:decode(Interim),
+                {ok, {headers, Block}, <<>>} = roadrunner_quic_test_h3:decode_frame(Interim),
                 ?assertEqual({ok, [{~":status", ~"100"}]}, roadrunner_qpack:decode(Block))
         after 5000 -> ct:fail(no_interim_response)
         end,
@@ -1181,7 +1181,7 @@ expect_continue_without_length_gets_interim_100(Config) ->
             Conn, StreamId, roadrunner_quic_h3_frame:encode_data(~"abc", 3), true
         ),
         {fin, Bytes} = ll_collect_until_end(Conn, StreamId, <<>>),
-        {ok, {headers, Final}, _} = roadrunner_quic_h3_frame:decode(Bytes),
+        {ok, {headers, Final}, _} = roadrunner_quic_test_h3:decode_frame(Bytes),
         ?assertMatch({ok, [{~":status", ~"200"} | _]}, roadrunner_qpack:decode(Final))
     after
         ll_close(Conn)
@@ -1252,9 +1252,9 @@ route_body_cap_raises(_Config) ->
                 Raw, StreamId, roadrunner_quic_h3_frame:encode_data(~"12345", 5), true
             ),
             {fin, Bytes} = ll_collect_until_end(Raw, StreamId, <<>>),
-            {ok, {headers, Final}, Rest} = roadrunner_quic_h3_frame:decode(Bytes),
+            {ok, {headers, Final}, Rest} = roadrunner_quic_test_h3:decode_frame(Bytes),
             ?assertMatch({ok, [{~":status", ~"200"} | _]}, roadrunner_qpack:decode(Final)),
-            ?assertMatch({ok, {data, ~"25"}, _}, roadrunner_quic_h3_frame:decode(Rest)),
+            ?assertMatch({ok, {data, ~"25"}, _}, roadrunner_quic_test_h3:decode_frame(Rest)),
             %% The same with the end of the request in the chunk too.
             Whole = roadrunner_quic_test_conn:open_bidi(Raw),
             ok = roadrunner_quic_test_conn:send(
@@ -1269,9 +1269,11 @@ route_body_cap_raises(_Config) ->
                 true
             ),
             {fin, WholeBytes} = ll_collect_until_end(Raw, Whole, <<>>),
-            {ok, {headers, WholeFinal}, WholeRest} = roadrunner_quic_h3_frame:decode(WholeBytes),
+            {ok, {headers, WholeFinal}, WholeRest} = roadrunner_quic_test_h3:decode_frame(
+                WholeBytes
+            ),
             ?assertMatch({ok, [{~":status", ~"200"} | _]}, roadrunner_qpack:decode(WholeFinal)),
-            ?assertMatch({ok, {data, ~"20"}, _}, roadrunner_quic_h3_frame:decode(WholeRest))
+            ?assertMatch({ok, {data, ~"20"}, _}, roadrunner_quic_test_h3:decode_frame(WholeRest))
         after
             ll_close(Raw)
         end
@@ -1306,7 +1308,7 @@ route_body_cap_expect_continue(_Config) ->
         ),
         receive
             {quic_test_stream, Conn, Within, Interim, false} ->
-                {ok, {headers, Block}, <<>>} = roadrunner_quic_h3_frame:decode(Interim),
+                {ok, {headers, Block}, <<>>} = roadrunner_quic_test_h3:decode_frame(Interim),
                 ?assertEqual({ok, [{~":status", ~"100"}]}, roadrunner_qpack:decode(Block))
         after 5000 -> ct:fail(no_interim_response)
         end,
@@ -1314,14 +1316,14 @@ route_body_cap_expect_continue(_Config) ->
             Conn, Within, roadrunner_quic_h3_frame:encode_data(binary:copy(~"x", 20), 20), true
         ),
         {fin, Bytes} = ll_collect_until_end(Conn, Within, <<>>),
-        {ok, {headers, Final}, _} = roadrunner_quic_h3_frame:decode(Bytes),
+        {ok, {headers, Final}, _} = roadrunner_quic_test_h3:decode_frame(Bytes),
         ?assertMatch({ok, [{~":status", ~"200"} | _]}, roadrunner_qpack:decode(Final)),
         Over = roadrunner_quic_test_conn:open_bidi(Conn),
         ok = roadrunner_quic_test_conn:send(
             Conn, Over, route_expect_headers(~"/small", ~"3"), false
         ),
         {fin, Refused} = ll_collect_until_end(Conn, Over, <<>>),
-        {ok, {headers, Refusal}, _} = roadrunner_quic_h3_frame:decode(Refused),
+        {ok, {headers, Refusal}, _} = roadrunner_quic_test_h3:decode_frame(Refused),
         ?assertMatch({ok, [{~":status", ~"413"} | _]}, roadrunner_qpack:decode(Refusal))
     after
         ll_close(Conn),
@@ -1539,7 +1541,7 @@ raw_h3_response_status(Conn, StreamId, Acc) ->
     receive
         {quic_test_stream, Conn, StreamId, Bin, _Fin} ->
             Buf = <<Acc/binary, Bin/binary>>,
-            case roadrunner_quic_h3_frame:decode(Buf) of
+            case roadrunner_quic_test_h3:decode_frame(Buf) of
                 {ok, {headers, Block}, _Rest} ->
                     {ok, Hdrs} = roadrunner_qpack:decode(Block),
                     binary_to_integer(proplists:get_value(~":status", Hdrs));
@@ -2329,16 +2331,14 @@ malformed_frame(Config) ->
     _ = ll_send(Conn, <<2, 0>>, true),
     ll_await_closed(Conn).
 
-oversized_frame(Config) ->
-    %% A frame declaring a length above the size we buffer is a connection
-    %% error (RFC 9114 §10.5, H3_EXCESSIVE_LOAD).
-    Conn = ll_connect(?config(port, Config)),
-    Oversized = iolist_to_binary([
-        roadrunner_quic_varint:encode(0), roadrunner_quic_varint:encode(16#FFFFFFFF)
-    ]),
-    StreamId = roadrunner_quic_test_conn:open_bidi(Conn),
-    ok = roadrunner_quic_test_conn:send(Conn, StreamId, Oversized, false),
-    ll_await_closed(Conn).
+large_post_in_one_frame(Config) ->
+    %% Some clients send a body of a known length as one DATA frame, however
+    %% long: only `max_content_length` limits it.
+    Conn = connect(?config(port, Config), #{stream_window => 2_000_000}),
+    Payload = binary:copy(~"abcdefgh", 150_000),
+    {200, _Headers, Body} = post(Conn, ~"/echo", Payload),
+    ?assertEqual(Payload, Body),
+    close(Conn).
 
 qpack_decompression_failed(Config) ->
     %% A HEADERS frame whose field block can't be QPACK-decoded is a
@@ -3110,11 +3110,11 @@ ll_collect(Conn, StreamId, Acc) ->
     end.
 
 ll_decode(Bytes) ->
-    {ok, {headers, Block}, Rest} = roadrunner_quic_h3_frame:decode(Bytes),
+    {ok, {headers, Block}, Rest} = roadrunner_quic_test_h3:decode_frame(Bytes),
     {ok, RespHeaders} = roadrunner_qpack:decode(Block),
     Status = binary_to_integer(proplists:get_value(~":status", RespHeaders)),
     Body =
-        case roadrunner_quic_h3_frame:decode(Rest) of
+        case roadrunner_quic_test_h3:decode_frame(Rest) of
             {ok, {data, Data}, _} -> Data;
             _ -> <<>>
         end,
@@ -3138,7 +3138,7 @@ await_goaway(Conn, Acc) ->
     end.
 
 find_goaway(Frames) ->
-    case roadrunner_quic_h3_frame:decode(Frames) of
+    case roadrunner_quic_test_h3:decode_frame(Frames) of
         {ok, {goaway, Id}, _Rest} -> {ok, Id};
         {ok, _Frame, Rest} -> find_goaway(Rest);
         {more, _Need} -> more

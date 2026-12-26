@@ -715,7 +715,7 @@ collect(Conn, StreamId, Acc) ->
 frames(<<>>) ->
     [];
 frames(Bytes) ->
-    {ok, Frame, Rest} = roadrunner_quic_h3_frame:decode(Bytes),
+    {ok, Frame, Rest} = roadrunner_quic_test_h3:decode_frame(Bytes),
     [Frame | frames(Rest)].
 
 %% Read exactly `Expected` off the server's decoder stream.
