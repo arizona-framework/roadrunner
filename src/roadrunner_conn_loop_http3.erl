@@ -786,10 +786,14 @@ note_request_id(State, _StreamId) ->
 handle_stream_data(State, StreamId, Data, Fin) ->
     case StreamId rem 4 of
         %% Client-initiated bidirectional stream — an HTTP/3 request.
-        0 -> handle_request_stream(State, StreamId, Data, Fin);
+        0 ->
+            handle_request_stream(State, StreamId, Data, Fin);
         %% Client-initiated unidirectional (control / QPACK / push /
         %% unknown) — demultiplexed by stream type (RFC 9114 §6.2).
-        2 -> handle_uni_stream(State, StreamId, Data, Fin)
+        2 ->
+            Result = handle_uni_stream(State, StreamId, Data, Fin),
+            ok = uni_consumed(State, StreamId, byte_size(Data)),
+            Result
         %% Server-initiated ids (1, 3) only carry data this side writes,
         %% so inbound `stream_data` for one cannot occur.
     end.
@@ -1635,6 +1639,16 @@ handle_uni_stream(#h3{uni = Uni, critical = Critical} = State, StreamId, Data, F
         {UniState1, Critical1} ->
             State#h3{uni = Uni#{StreamId => UniState1}, critical = Critical1}
     end.
+
+%% A chunk of a peer-initiated unidirectional stream is dealt with, whatever
+%% came of it: its QUIC credit goes back only now, so a client whose QPACK
+%% instructions or control frames take this loop longer than they take to
+%% send is held to one window ahead of it, not to what the mailbox can hold.
+-spec uni_consumed(#h3{}, non_neg_integer(), non_neg_integer()) -> ok.
+uni_consumed(_State, _StreamId, 0) ->
+    ok;
+uni_consumed(#h3{cfg = #h3_cfg{conn = Conn}}, StreamId, Bytes) ->
+    roadrunner_quic:consumed(Conn, StreamId, Bytes).
 
 %% The client's SETTINGS_MAX_FIELD_SECTION_SIZE, `infinity` when it sent
 %% none (RFC 9114 §7.2.4.1) or its SETTINGS have not arrived yet.

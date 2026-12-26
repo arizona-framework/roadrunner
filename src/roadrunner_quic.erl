@@ -106,10 +106,10 @@ stop_sending(Conn, StreamId, ErrorCode) ->
     call(Conn, {stop_sending, StreamId, ErrorCode}).
 
 -doc """
-Report `Bytes` of a request stream consumed, on a connection whose request
-streams grant their credit as the owner consumes it (`stream_credit =>
-on_read`): the connection grants the peer more once enough of the stream's
-window is consumed.
+Report `Bytes` consumed of a stream that grants its credit as the owner
+consumes it: a client's unidirectional stream, or a request stream on a
+connection with `stream_credit => on_read`. The connection grants the peer
+more once enough of the stream's window is consumed.
 Asynchronous, so the reader never waits on it.
 """.
 -spec consumed(pid(), non_neg_integer(), non_neg_integer()) -> ok.

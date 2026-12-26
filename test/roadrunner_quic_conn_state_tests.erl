@@ -2960,6 +2960,27 @@ reset_stream_returns_connection_credit_test() ->
 
 %% A final size past the credit the client was given breaks flow control as
 %% the data would have (RFC 9000 §4.5).
+repeated_abort_frames_reach_the_owner_once_test() ->
+    %% The peer may repeat a RESET_STREAM or a STOP_SENDING, which are small:
+    %% the owner hears of each once, whether the copies share a packet or not,
+    %% and whether our side of the stream is still sending or has its FIN out.
+    {State0, ClientApSecret, _ServerApSecret} = connect_owned(),
+    {State, _} = ?M:handle_send(self(), make_ref(), 0, ~"done", true, ?NOW, State0),
+    Aborts = [{reset_stream, 4, 7, 0}, {stop_sending, 0, 8}, {stop_sending, 4, 9}],
+    Twenty = lists:append(lists:duplicate(20, Aborts)),
+    {State1, Effects} = ?M:handle_datagram(
+        ?NOW, ?PEER, app_datagram(Twenty, 0, ClientApSecret), State
+    ),
+    ?assertEqual(
+        [{stream_opened, 4}, {stream_reset, 4, 7}, {stop_sending, 0, 8}, {stop_sending, 4, 9}],
+        [Event || {emit, _Owner, Event} <- Effects]
+    ),
+    {State2, Again} = ?M:handle_datagram(
+        ?NOW, ?PEER, app_datagram(Aborts, 1, ClientApSecret), State1
+    ),
+    ?assertEqual(connected, ?M:phase(State2)),
+    ?assertEqual([], emits(Again)).
+
 reset_stream_final_size_over_credit_closes_test() ->
     {State, ClientApSecret, _} = connect_owned(),
     Reset = [{reset_stream, 0, 0, ?STREAM_RECV_WINDOW + 1}],
@@ -3081,6 +3102,49 @@ held_stream_credit_granted_on_consumption_test() ->
             sent_app_frames(Granted, ServerApSecret)
         )
     ).
+
+%% A client's unidirectional stream earns no credit at either level until its
+%% owner consumes the data, whatever `stream_credit` says, so an owner that
+%% falls behind holds the client to one window. A request stream beside it
+%% keeps earning the connection's on receipt, its own bytes only.
+uni_stream_credit_granted_on_consumption_test() ->
+    {State, ClientApSecret, ServerApSecret} = connect_owned(),
+    Uni = app_datagram([{stream, 2, 0, binary:copy(~"i", 600), false}], 0, ClientApSecret),
+    {State1, Effects1} = ?M:handle_datagram(?NOW, ?PEER, Uni, State),
+    ?assertEqual([], grants(Effects1, ServerApSecret)),
+    Body = app_datagram([{stream, 0, 0, binary:copy(~"b", 600), false}], 1, ClientApSecret),
+    {State2, Effects2} = ?M:handle_datagram(?NOW, ?PEER, Body, State1),
+    ?assertEqual(
+        [{max_data, 600 + ?CONN_RECV_WINDOW}, {max_stream_data, 0, 600 + ?STREAM_RECV_WINDOW}],
+        lists:sort(grants(Effects2, ServerApSecret))
+    ),
+    {_State3, Granted} = ?M:handle_consumed(2, 600, ?NOW, State2),
+    ?assertEqual(
+        [{max_data, 1200 + ?CONN_RECV_WINDOW}, {max_stream_data, 2, 600 + ?STREAM_RECV_WINDOW}],
+        lists:sort(grants(Granted, ServerApSecret))
+    ).
+
+%% What a unidirectional stream brought counts for the connection when it is
+%% consumed after the stream ended, so its window is never lost.
+ended_uni_stream_returns_connection_credit_test() ->
+    {State, ClientApSecret, ServerApSecret} = connect_owned(),
+    Uni = app_datagram([{stream, 2, 0, binary:copy(~"i", 600), true}], 0, ClientApSecret),
+    {State1, Effects} = ?M:handle_datagram(?NOW, ?PEER, Uni, State),
+    ?assertEqual([], grants(Effects, ServerApSecret)),
+    {_State2, Granted} = ?M:handle_consumed(2, 600, ?NOW, State1),
+    ?assertEqual(
+        [600 + ?CONN_RECV_WINDOW], [Max || {max_data, Max} <- grants(Granted, ServerApSecret)]
+    ).
+
+%% A closing connection grants nothing for what its owner still consumes.
+consumed_while_draining_sends_nothing_test() ->
+    {State, ClientApSecret, _ServerApSecret} = connect_owned(),
+    Frames = [
+        {stream, 2, 0, binary:copy(~"i", 600), false}, {connection_close, transport, 0, 0, <<>>}
+    ],
+    {State1, _} = ?M:handle_datagram(?NOW, ?PEER, app_datagram(Frames, 0, ClientApSecret), State),
+    ?assertEqual(draining, ?M:phase(State1)),
+    ?assertEqual({State1, []}, ?M:handle_consumed(2, 600, ?NOW, State1)).
 
 %% Bytes consumed on a stream already gone grant nothing.
 consumed_on_unknown_stream_test() ->

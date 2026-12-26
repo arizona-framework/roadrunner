@@ -30,12 +30,13 @@
 %% FIN bookkeeping. The loop holds one of these per stream id, alongside
 %% the per-stream flow window.
 
--export([new/0, receive_data/4, reset/2, gaps/1]).
+-export([new/0, receive_data/4, reset/2, was_reset/1, gaps/1]).
 -export([
     enqueue/2,
     finish/1,
     next_frame/2,
     stop_sending/1,
+    peer_stopped/1,
     release/1,
     released/1,
     send_pending/1,
@@ -93,7 +94,9 @@
     send_stopped = false :: boolean(),
     %% Set by release/1: the owner will write no more on a stream whose send
     %% side was reset, so it may be pruned once its receive side ends.
-    released = false :: boolean()
+    released = false :: boolean(),
+    %% Whether the peer sent a STOP_SENDING for the stream (`peer_stopped/1`).
+    peer_stopped = false :: boolean()
 }).
 
 -opaque t() :: #stream{}.
@@ -218,6 +221,11 @@ next_frame(MaxBytes, #stream{send_buf = Buf, send_offset = Offset, send_fin = Se
             }}
     end.
 
+-doc "Whether the peer reset the stream (`reset/2`).".
+-spec was_reset(t()) -> boolean().
+was_reset(#stream{aborted = Aborted}) ->
+    Aborted.
+
 -doc """
 Stop sending on a received STOP_SENDING (RFC 9000 §3.5): discard the
 unsent buffer and cancel any pending FIN, so `next_frame/2` produces
@@ -226,6 +234,14 @@ nothing more. The loop sends a RESET_STREAM separately.
 -spec stop_sending(t()) -> t().
 stop_sending(#stream{} = Stream) ->
     Stream#stream{send_buf = <<>>, send_fin = false, send_stopped = true}.
+
+-doc """
+Note a STOP_SENDING from the peer (RFC 9000 §19.5): `{first, Stream}`, or
+`repeated` when one came before, which asks for nothing new.
+""".
+-spec peer_stopped(t()) -> {first, t()} | repeated.
+peer_stopped(#stream{peer_stopped = true}) -> repeated;
+peer_stopped(#stream{} = Stream) -> {first, Stream#stream{peer_stopped = true}}.
 
 -doc "Whether the stream has unsent data or an unsent FIN to send.".
 -spec send_pending(t()) -> boolean().

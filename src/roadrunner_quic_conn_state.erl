@@ -284,7 +284,9 @@
     %% window past what the owner reports consumed. Connection-level credit
     %% is always granted as data arrives in order, so one slow reader never
     %% stalls the connection's other streams. Data past a gap earns none at
-    %% either level until the gap is filled.
+    %% either level until the gap is filled. Whatever this is, a client's
+    %% unidirectional stream earns credit at both levels only as the owner
+    %% consumes it (`conn_delivered/3`).
     stream_credit = on_receipt :: on_receipt | on_read
 }).
 
@@ -1212,21 +1214,37 @@ handle_call(From, Ref, {shutdown, _ErrorCode}, _Now, State) ->
     {State, [{reply, From, Ref, ok}]}.
 
 -doc """
-The owner consumed `Bytes` of a request stream whose credit it holds
-(`stream_credit => on_read`): count them, and once enough of the stream's
-window is consumed grant the peer a fresh MAX_STREAM_DATA and flush it. A
-stream already gone (ended, pruned, reset) has no credit left to grant.
+The owner consumed `Bytes` of a stream whose credit it holds, a request
+stream under `stream_credit => on_read` or a client's unidirectional stream:
+count them, and once enough of the stream's window is consumed grant the peer
+a fresh MAX_STREAM_DATA and flush it. A request stream already gone (ended,
+pruned, reset) has no credit left to grant. Those of a unidirectional stream
+count for the connection's window too, ended or not, and may earn a MAX_DATA.
 """.
 -spec handle_consumed(non_neg_integer(), non_neg_integer(), integer(), t()) -> {t(), [effect()]}.
-handle_consumed(Sid, Bytes, Now, #state{streams = Streams} = State) ->
-    case Streams of
-        #{Sid := {Stream, Flow}} ->
-            Consumed = roadrunner_quic_flow:on_data_consumed(Bytes, Flow),
-            {Flow1, State1} = grant_stream_credit(Sid, Consumed, State),
-            send_pass(Now, put_stream(Sid, Stream, Flow1, State1));
-        #{} ->
-            {State, []}
-    end.
+handle_consumed(_Sid, _Bytes, _Now, #state{phase = Phase} = State) when Phase =/= connected ->
+    %% The connection is closing: it grants nothing more, and sends nothing.
+    {State, []};
+handle_consumed(Sid, Bytes, Now, #state{conn_flow = ConnFlow} = State) when Sid rem 4 =:= 2 ->
+    {ConnFlow1, State1} = grant_conn_credit(
+        roadrunner_quic_flow:on_data_consumed(Bytes, ConnFlow), State
+    ),
+    send_pass(Now, stream_consumed(Sid, Bytes, State1#state{conn_flow = ConnFlow1}));
+handle_consumed(Sid, Bytes, Now, #state{streams = Streams} = State) when
+    is_map_key(Sid, Streams)
+->
+    send_pass(Now, stream_consumed(Sid, Bytes, State));
+handle_consumed(_Sid, _Bytes, _Now, State) ->
+    {State, []}.
+
+%% A stream still held: a request stream was looked up, and a client's
+%% unidirectional one, with no send side to finish, is never pruned.
+-spec stream_consumed(non_neg_integer(), non_neg_integer(), t()) -> t().
+stream_consumed(Sid, Bytes, #state{streams = Streams} = State) ->
+    #{Sid := {Stream, Flow}} = Streams,
+    Consumed = roadrunner_quic_flow:on_data_consumed(Bytes, Flow),
+    {Flow1, State1} = grant_stream_credit(Sid, Consumed, State),
+    put_stream(Sid, Stream, Flow1, State1).
 
 %% The owner closes the connection (RFC 9000 §10.2.2): send one application
 %% CONNECTION_CLOSE (0x1d, carrying the h3 error code and reason phrase) at the
@@ -2983,8 +3001,7 @@ process_stream(Sid, Offset, Data, Fin, State) ->
                     roadrunner_quic_stream:receive_data(Offset, Data, Fin, Stream0),
                 {ok, State2} ?= count_gaps(Sid, Stream0, Stream1, State1),
                 {ConnFlow2, State3} = grant_conn_credit(
-                    roadrunner_quic_flow:on_data_delivered(byte_size(Deliverable), ConnFlow1),
-                    State2
+                    conn_delivered(Sid, byte_size(Deliverable), ConnFlow1), State2
                 ),
                 {StreamFlow2, State4} = grant_stream_credit(
                     Sid,
@@ -2997,6 +3014,18 @@ process_stream(Sid, Offset, Data, Fin, State) ->
                 {error, Reason} -> connection_fatal(application, Reason, State)
             end
     end.
+
+%% The connection's credit for bytes delivered in order: at once for a request
+%% stream's, so a slow reader of one never stalls the others, and for a
+%% client's unidirectional stream only as the owner consumes them
+%% (`handle_consumed/4`). A QPACK instruction of one byte can be more work than
+%% the packet around it, so an owner that falls behind has to slow the client
+%% down rather than let its mailbox grow. The owner never waits on anything of
+%% the client's to consume these, so they cannot hold the window for good.
+-spec conn_delivered(non_neg_integer(), non_neg_integer(), roadrunner_quic_flow:t()) ->
+    roadrunner_quic_flow:t().
+conn_delivered(Sid, _Size, ConnFlow) when Sid rem 4 =:= 2 -> ConnFlow;
+conn_delivered(_Sid, Size, ConnFlow) -> roadrunner_quic_flow:on_data_delivered(Size, ConnFlow).
 
 %% Count the gaps a frame opened or filled. Each one held is work for every
 %% later frame below it, so past the limits (`max_gaps/1`) the connection
@@ -3087,7 +3116,12 @@ process_reset_stream(Sid, ErrorCode, FinalSize, State) ->
                     roadrunner_quic_flow:on_data_delivered(Undelivered, ConnFlow1), State2
                 ),
                 State4 = put_stream(Sid, Stream1, Flow1, State3#state{conn_flow = ConnFlow2}),
-                emit({stream_reset, Sid, ErrorCode}, State4)
+                case roadrunner_quic_stream:was_reset(Stream0) of
+                    %% A repeated RESET_STREAM, checked against the first one's
+                    %% final size like it: the owner knows already.
+                    true -> State4;
+                    false -> emit({stream_reset, Sid, ErrorCode}, State4)
+                end
             else
                 {error, Reason} -> connection_fatal(application, Reason, State)
             end
@@ -3103,17 +3137,23 @@ process_reset_stream(Sid, ErrorCode, FinalSize, State) ->
 %% is surfaced to the owner, as `{stop_sending, _, _}`, so a response
 %% worker stops rather than buffering more onto a stopped stream; unlike a
 %% RESET_STREAM the request side may still be sending. A frame for a stream
-%% we hold no send state for is ignored, like a late RESET_STREAM.
+%% we hold no send state for is ignored, like a late RESET_STREAM, and a
+%% repeated one is no news to the owner.
 -spec process_stop_sending(non_neg_integer(), non_neg_integer(), t()) -> t().
 process_stop_sending(Sid, ErrorCode, #state{streams = Streams} = State) ->
     case Streams of
-        #{Sid := {Stream, Flow}} ->
-            State1 =
-                case roadrunner_quic_stream:send_ended(Stream) of
-                    true -> State;
-                    false -> reset_send_side(Sid, ErrorCode, Stream, Flow, State)
-                end,
-            emit({stop_sending, Sid, ErrorCode}, State1);
+        #{Sid := {Stream0, Flow}} ->
+            case roadrunner_quic_stream:peer_stopped(Stream0) of
+                {first, Stream} ->
+                    State1 =
+                        case roadrunner_quic_stream:send_ended(Stream) of
+                            true -> put_stream(Sid, Stream, Flow, State);
+                            false -> reset_send_side(Sid, ErrorCode, Stream, Flow, State)
+                        end,
+                    emit({stop_sending, Sid, ErrorCode}, State1);
+                repeated ->
+                    State
+            end;
         #{} ->
             State
     end.
@@ -3301,16 +3341,19 @@ open_stream(
     Flow = roadrunner_quic_flow:new(
         stream_recv_window(Sid, TP), peer_stream_send_window(Sid, PeerParams)
     ),
-    {ok, Stream, request_flow(Sid, Credit, Flow),
+    {ok, Stream, receive_flow(Sid, Credit, Flow),
         emit({stream_opened, Sid}, bump_opened(Sid, State))}.
 
-%% A client request stream (bidirectional) under `stream_credit => on_read`
-%% grants its credit as the owner consumes its data.
--spec request_flow(non_neg_integer(), on_receipt | on_read, roadrunner_quic_flow:t()) ->
+%% A client request stream (bidirectional) under `stream_credit => on_read`,
+%% and any client's unidirectional stream (`conn_delivered/3`), grants its
+%% credit as the owner consumes its data.
+-spec receive_flow(non_neg_integer(), on_receipt | on_read, roadrunner_quic_flow:t()) ->
     roadrunner_quic_flow:t().
-request_flow(Sid, on_read, Flow) when Sid rem 4 =:= 0 ->
+receive_flow(Sid, on_read, Flow) when Sid rem 4 =:= 0 ->
     roadrunner_quic_flow:hold(Flow);
-request_flow(_Sid, _Credit, Flow) ->
+receive_flow(Sid, _Credit, Flow) when Sid rem 4 =:= 2 ->
+    roadrunner_quic_flow:hold(Flow);
+receive_flow(_Sid, _Credit, Flow) ->
     Flow.
 
 %% The send window for a stream the server writes to: the limit the client

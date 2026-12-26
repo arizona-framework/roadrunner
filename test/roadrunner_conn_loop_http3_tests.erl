@@ -511,3 +511,37 @@ answer_send(Result) ->
 reply(From, Ref, Result) ->
     From ! {quic_reply, Ref, Result},
     From.
+
+%% The loop reports each chunk of a client's unidirectional stream consumed
+%% once it has dealt with it, one that carries nothing left out. The client
+%% earns its credit there (the QUIC connection holds it back until then).
+uni_stream_chunks_are_reported_consumed_test() ->
+    Test = self(),
+    Conn = spawn(fun() ->
+        receive
+            {quic_call, From, Ref, peername} ->
+                From ! {quic_reply, Ref, {ok, {{127, 0, 0, 1}, 4433}}},
+                %% The encoder stream's type and capacity, half an
+                %% instruction, nothing, then the peer's close.
+                Chunks = [<<2, 16#3F, 16#E1, 16#1F>>, <<16#41, $x>>, <<>>],
+                [From ! {quic, self(), {stream_data, 2, Chunk, false}} || Chunk <- Chunks],
+                From ! {quic, self(), {closed, {peer, 0}}},
+                Test ! {consumed, consumed_until_down(monitor(process, From))}
+        end
+    end),
+    ProtoOpts = roadrunner_test_proto_opts:new(#{
+        dispatch => {handler, some_mod, fun some_mod:handle/1, undefined},
+        listener_name => ?MODULE,
+        client_counter => counters:new(1, []),
+        max_clients => 1
+    }),
+    {ok, _Loop} = roadrunner_conn_loop_http3:start(Conn, ProtoOpts),
+    receive
+        {consumed, Reports} -> ?assertEqual([{2, 4}, {2, 2}], Reports)
+    end.
+
+consumed_until_down(Mon) ->
+    receive
+        {quic_consumed, StreamId, Bytes} -> [{StreamId, Bytes} | consumed_until_down(Mon)];
+        {'DOWN', Mon, process, _Loop, _Reason} -> []
+    end.
