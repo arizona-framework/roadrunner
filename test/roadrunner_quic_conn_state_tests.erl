@@ -672,6 +672,65 @@ crypto_within_buffer_limit_held_test() ->
     ?assertEqual(handshaking, ?M:phase(State1)),
     ?assertEqual([], emits(Effects)).
 
+crypto_message_in_pieces_is_not_parsed_per_piece_test() ->
+    %% A handshake message of 60,000 bytes, all but the last of them, in
+    %% pieces of 10: what the decoder is shown stays far under what looking
+    %% at the message again for each piece would come to (180 MB).
+    {State0, _Ctx} = new_conn([~"leaf-cert-der"]),
+    Message = <<1, 60000:24, 0:(59999 * 8)>>,
+    Shown = decoder_shown(fun() -> feed_crypto(Message, 10, 0, 0, with_owner(State0)) end),
+    ?assert(Shown < 10 * byte_size(Message)).
+
+client_hello_byte_by_byte_is_answered_test() ->
+    {State0, #{client_priv := ClientPriv} = Ctx} = new_conn([~"leaf-cert-der"]),
+    {_Datagram, ClientHello} = client_hello_datagram(Ctx),
+    <<First:(byte_size(ClientHello) - 1)/binary, Last/binary>> = ClientHello,
+    {State1, PN} = feed_crypto(First, 1, 0, 0, State0),
+    ?assertEqual(handshaking, ?M:phase(State1)),
+    {State2, Effects} = ?M:handle_datagram(
+        ?NOW, ?PEER, initial_crypto(PN, [{crypto, byte_size(First), Last}]), State1
+    ),
+    #{state2 := State3} = finish_handshake(State2, Effects, [ClientHello], ClientPriv),
+    ?assertEqual(connected, ?M:phase(State3)).
+
+%% `Bytes` in CRYPTO frames of `Size` bytes, 100 of them a datagram.
+feed_crypto(<<>>, _Size, _Offset, PN, State) ->
+    {State, PN};
+feed_crypto(Bytes, Size, Offset, PN, State0) ->
+    {Now, Rest} = split_binary(Bytes, min(100 * Size, byte_size(Bytes))),
+    Frames = [
+        {crypto, Offset + At, binary:part(Now, At, min(Size, byte_size(Now) - At))}
+     || At <- lists:seq(0, byte_size(Now) - 1, Size)
+    ],
+    {State, _Effects} = ?M:handle_datagram(?NOW, ?PEER, initial_crypto(PN, Frames), State0),
+    ?assertEqual(handshaking, ?M:phase(State)),
+    feed_crypto(Rest, Size, Offset + byte_size(Now), PN + 1, State).
+
+%% The bytes the handshake decoder is shown, one call after another, while
+%% `Fun` runs.
+decoder_shown(Fun) ->
+    {Pid, Ref} = spawn_monitor(fun() ->
+        receive
+            go -> Fun()
+        end
+    end),
+    MFA = {roadrunner_quic_tls_handshake, decode, 1},
+    1 = erlang:trace_pattern(MFA, true, [global]),
+    1 = erlang:trace(Pid, true, [call]),
+    Pid ! go,
+    Shown = sum_shown(Ref, 0),
+    1 = erlang:trace_pattern(MFA, false, [global]),
+    Shown.
+
+sum_shown(Ref, Sum) ->
+    receive
+        {trace, _Pid, call, {_, decode, [Bin]}} ->
+            sum_shown(Ref, Sum + byte_size(Bin));
+        {'DOWN', Ref, process, _, Reason} ->
+            ?assertEqual(normal, Reason),
+            Sum
+    end.
+
 %% One-byte CRYPTO pieces at every other offset, sent as Initial packets.
 %% Up to 64 gaps are held; the frame that opens one more closes with
 %% CRYPTO_BUFFER_EXCEEDED (RFC 9000 §7.5), before any key is agreed.
