@@ -129,8 +129,8 @@ loop_monitors_the_conn_test_() ->
 push_from_conn_down_disconnect_returns_error_test_() ->
     {spawn, fun() ->
         {FakeConn, Worker} = spawn_loop_with_state({report_pushes, self()}),
-        ok = wait_until_looping(Worker),
         WorkerMon = monitor(process, Worker),
+        ok = wait_until_looping(Worker),
         exit(FakeConn, kill),
         ?assertEqual({{roadrunner_disconnect, conn_down}, {error, closed}}, recv_push()),
         ?assertEqual(normal, recv_down(WorkerMon))
@@ -140,8 +140,8 @@ push_from_conn_down_disconnect_returns_error_test_() ->
 empty_push_from_conn_down_disconnect_is_ok_test_() ->
     {spawn, fun() ->
         {FakeConn, Worker} = spawn_loop_with_state({report_empty_pushes, self()}),
-        ok = wait_until_looping(Worker),
         WorkerMon = monitor(process, Worker),
+        ok = wait_until_looping(Worker),
         exit(FakeConn, kill),
         ?assertEqual({{roadrunner_disconnect, conn_down}, ok}, recv_push()),
         ?assertEqual(normal, recv_down(WorkerMon))
@@ -158,8 +158,8 @@ stop_after_failed_push_ends_normally_test_() ->
                 FakeConn, 1, 200, [], {?MODULE, {stop_on_error, Self}}
             )
         end),
-        ok = wait_until_looping(Worker),
         WorkerMon = monitor(process, Worker),
+        ok = wait_until_looping(Worker),
         Worker ! go,
         ?assertEqual({go, {error, closed}}, recv_push()),
         ?assertEqual(normal, recv_down(WorkerMon))
@@ -177,8 +177,8 @@ push_to_gone_conn_returns_error_test_() ->
                 FakeConn, 1, 200, [], {?MODULE, {report_pushes, Self}}
             )
         end),
-        ok = wait_until_looping(Worker),
         WorkerMon = monitor(process, Worker),
+        ok = wait_until_looping(Worker),
         Worker ! go,
         ?assertEqual({go, {error, closed}}, recv_push()),
         ?assertEqual({{roadrunner_disconnect, conn_down}, {error, closed}}, recv_push()),
@@ -223,7 +223,9 @@ spawn_loop_with_state(State) ->
 %% `info_loop`. `sys:get_state/1` is answered only from the loop, so it
 %% returns only after the worker is past its headers
 %% (`roadrunner_http2_worker_sync:send_headers/5`) — without this a
-%% disconnect message could be intercepted by the sync receive.
+%% disconnect message could be intercepted by the sync receive. A monitor
+%% set before this call is in place once it returns, so the worker cannot
+%% end ahead of it when another process's death ends it.
 wait_until_looping(Worker) ->
     _ = sys:get_state(Worker, 1000),
     ok.

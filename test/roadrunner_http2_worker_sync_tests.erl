@@ -50,14 +50,13 @@ stream_reset_exits_worker_test() ->
 conn_death_exits_worker_test() ->
     Parent = self(),
     Conn = spawn(fun() -> timer:sleep(infinity) end),
-    Worker = spawn(fun() ->
+    {Worker, WorkerRef} = spawn_monitor(fun() ->
         _ = roadrunner_http2_worker_sync:monitor_conn(Conn),
         Parent ! {ready, self()},
         %% The SendFun never triggers an ack: the conn is a black hole,
         %% so only its death can release the sync.
         _ = roadrunner_http2_worker_sync:sync(Conn, fun(_Ref) -> ok end)
     end),
-    WorkerRef = monitor(process, Worker),
     receive
         {ready, Worker} -> ok
     after 1000 -> error(worker_not_ready)
