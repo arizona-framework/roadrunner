@@ -1473,39 +1473,25 @@ read_body_until(N, Buffered, _RecvFun) when byte_size(Buffered) >= N ->
     <<Body:N/binary, Leftover/binary>> = Buffered,
     {ok, Body, Leftover};
 read_body_until(N, Buffered, RecvFun) ->
-    %% Body recursion: each level reads one recv-chunk and prepends it
-    %% to the iolist returned from below on the way out. The auto-path
-    %% body field is `iodata()` so handlers that only need
+    %% The auto-path body field is `iodata()` so handlers that only need
     %% `iolist_size/1` or want to forward the body via `gen_tcp:send/2`
     %% never pay the flatten cost. Handlers requiring a flat binary
     %% (e.g. pattern matching, `roadrunner_qs:parse/1`) call
     %% `iolist_to_binary/1` themselves.
-    case read_body_until_io(N - byte_size(Buffered), RecvFun) of
-        {ok, MoreIo, Leftover} ->
-            {ok, [Buffered | MoreIo], Leftover};
-        {error, _} = E ->
-            E
-    end.
+    gather(N - byte_size(Buffered), RecvFun, roadrunner_http:append_body([], Buffered)).
 
--spec read_body_until_io(
-    non_neg_integer(),
-    fun(() -> {ok, binary()} | {error, term()})
-) ->
-    {ok, iolist(), binary()} | {error, term()}.
-read_body_until_io(N, RecvFun) ->
+%% The next `Need` bytes off the wire, behind the body so far, and what came
+%% past them. Small pieces are gathered (`roadrunner_http:append_body/2`), so a
+%% body that comes a few bytes at a time takes about the memory of its bytes.
+-spec gather(pos_integer(), fun(() -> {ok, binary()} | {error, term()}), iolist()) ->
+    {ok, iolist(), Leftover :: binary()} | {error, term()}.
+gather(Need, RecvFun, Body) ->
     case RecvFun() of
+        {ok, Data} when byte_size(Data) >= Need ->
+            <<Piece:Need/binary, Leftover/binary>> = Data,
+            {ok, roadrunner_http:append_body(Body, Piece), Leftover};
         {ok, Data} ->
-            DataSz = byte_size(Data),
-            if
-                DataSz >= N ->
-                    <<Chunk:N/binary, Leftover/binary>> = Data,
-                    {ok, [Chunk], Leftover};
-                true ->
-                    case read_body_until_io(N - DataSz, RecvFun) of
-                        {ok, More, Leftover} -> {ok, [Data | More], Leftover};
-                        {error, _} = E -> E
-                    end
-            end;
+            gather(Need - byte_size(Data), RecvFun, roadrunner_http:append_body(Body, Data));
         {error, _} = E ->
             E
     end.
@@ -1961,43 +1947,10 @@ fill_n(N, Buf, _Recv) when byte_size(Buf) >= N ->
     <<Bytes:N/binary, Rest/binary>> = Buf,
     {ok, Bytes, Rest};
 fill_n(N, Buf, Recv) ->
-    %% Body recursion that conses each recv chunk onto the iolist on
-    %% the way OUT. The iolist propagates through `consume_body_reader`
-    %% to the caller unflattened so callers that only need
-    %% `iolist_size/1` (or want to forward via `gen_tcp:send/2`) avoid
-    %% an O(total-body) copy.
-    Need = N - byte_size(Buf),
-    case fill_iolist(Need, Recv) of
-        {ok, Iolist, Leftover} ->
-            {ok, [Buf | Iolist], Leftover};
-        {error, _} = E ->
-            E
-    end.
-
-%% Always called with `Need >= 1` from `fill_n/3` (the
-%% `byte_size(Buf) >= N` clause handles the Need = 0 case before
-%% we get here). When `MoreSize == Need` exactly, the
-%% `MoreSize >= Need` branch returns directly — we never recurse
-%% with Need = 0, so no base clause is needed.
--spec fill_iolist(pos_integer(), fun(() -> {ok, binary()} | {error, term()})) ->
-    {ok, iolist(), binary()} | {error, term()}.
-fill_iolist(Need, Recv) ->
-    case Recv() of
-        {ok, More} ->
-            MoreSize = byte_size(More),
-            if
-                MoreSize >= Need ->
-                    <<Take:Need/binary, Leftover/binary>> = More,
-                    {ok, [Take], Leftover};
-                true ->
-                    case fill_iolist(Need - MoreSize, Recv) of
-                        {ok, Rest, Leftover} -> {ok, [More | Rest], Leftover};
-                        {error, _} = E -> E
-                    end
-            end;
-        {error, _} = E ->
-            E
-    end.
+    %% The iolist propagates through `consume_body_reader` to the caller
+    %% unflattened so callers that only need `iolist_size/1` (or want to
+    %% forward via `gen_tcp:send/2`) avoid an O(total-body) copy.
+    gather(N - byte_size(Buf), Recv, roadrunner_http:append_body([], Buf)).
 
 -doc false.
 -spec parse_loop(binary(), fun(() -> {ok, binary()} | {error, term()})) ->
