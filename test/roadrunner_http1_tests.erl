@@ -657,11 +657,9 @@ request_full_test() ->
                 version => {1, 1},
                 headers => [{~"host", ~"x"}],
                 cached_decisions => #{
-                    is_chunked => false,
-                    has_transfer_encoding => false,
                     expectation => none,
                     connection_lower => ~"",
-                    content_length => none,
+                    framing => none,
                     has_host => true,
                     has_content_type => false
                 }
@@ -691,11 +689,9 @@ request_http10_no_host_accepted_test() ->
                 version => {1, 0},
                 headers => [],
                 cached_decisions => #{
-                    is_chunked => false,
-                    has_transfer_encoding => false,
                     expectation => none,
                     connection_lower => ~"",
-                    content_length => none,
+                    framing => none,
                     has_host => false,
                     has_content_type => false
                 }
@@ -838,11 +834,9 @@ control_char_in_query_rejected_test() ->
 cached_decisions_empty_for_empty_headers_test() ->
     ?assertEqual(
         #{
-            is_chunked => false,
-            has_transfer_encoding => false,
             expectation => none,
             connection_lower => ~"",
-            content_length => none,
+            framing => none,
             has_host => false,
             has_content_type => false
         },
@@ -853,56 +847,40 @@ cached_decisions_chunked_lowercased_match_test() ->
     %% RFC 9110 §10.1.4: case-insensitive. Each casing must flip the flag.
     [
         ?assertMatch(
-            #{is_chunked := true},
+            #{framing := chunked},
             roadrunner_http1:compute_cached_decisions([{~"transfer-encoding", V}])
         )
      || V <- [~"chunked", ~"Chunked", ~"CHUNKED", ~"ChUnKeD"]
     ].
 
-cached_decisions_chunked_unknown_te_does_not_set_flag_test() ->
-    %% Non-chunked TE values leave is_chunked false but flag the presence
-    %% of *some* Transfer-Encoding so `body_framing/1` can reject it
-    %% without re-reading the header.
-    ?assertMatch(
-        #{is_chunked := false, has_transfer_encoding := true},
-        roadrunner_http1:compute_cached_decisions([{~"transfer-encoding", ~"gzip"}])
-    ).
-
-cached_decisions_chunked_te_sets_has_transfer_encoding_test() ->
-    %% `is_chunked := true` always implies `has_transfer_encoding := true`.
-    ?assertMatch(
-        #{is_chunked := true, has_transfer_encoding := true},
-        roadrunner_http1:compute_cached_decisions([{~"transfer-encoding", ~"chunked"}])
-    ).
-
 cached_decisions_caches_valid_content_length_test() ->
     ?assertMatch(
-        #{content_length := {ok, 256}},
+        #{framing := {content_length, 256}},
         roadrunner_http1:compute_cached_decisions([{~"content-length", ~"256"}])
     ).
 
 cached_decisions_caches_zero_content_length_test() ->
     ?assertMatch(
-        #{content_length := {ok, 0}},
+        #{framing := {content_length, 0}},
         roadrunner_http1:compute_cached_decisions([{~"content-length", ~"0"}])
     ).
 
 cached_decisions_caches_bad_content_length_non_integer_test() ->
     ?assertMatch(
-        #{content_length := {error, bad_content_length}},
+        #{framing := {error, bad_content_length}},
         roadrunner_http1:compute_cached_decisions([{~"content-length", ~"abc"}])
     ).
 
 cached_decisions_caches_bad_content_length_negative_test() ->
     ?assertMatch(
-        #{content_length := {error, bad_content_length}},
+        #{framing := {error, bad_content_length}},
         roadrunner_http1:compute_cached_decisions([{~"content-length", ~"-1"}])
     ).
 
 cached_decisions_caches_bad_content_length_signed_test() ->
     [
         ?assertMatch(
-            #{content_length := {error, bad_content_length}},
+            #{framing := {error, bad_content_length}},
             roadrunner_http1:compute_cached_decisions([{~"content-length", V}])
         )
      || V <- [~"+5", ~"-0"]
@@ -910,7 +888,7 @@ cached_decisions_caches_bad_content_length_signed_test() ->
 
 cached_decisions_content_length_default_none_test() ->
     ?assertMatch(
-        #{content_length := none},
+        #{framing := none},
         roadrunner_http1:compute_cached_decisions([])
     ).
 
@@ -975,11 +953,9 @@ cached_decisions_full_map_test_() ->
     %% Every field and its repeats, checked against the whole decisions map so
     %% each one lands in its own key and leaves the others at their defaults.
     Default = #{
-        is_chunked => false,
-        has_transfer_encoding => false,
         expectation => none,
         connection_lower => ~"",
-        content_length => none,
+        framing => none,
         has_host => false,
         has_content_type => false
     },
@@ -990,23 +966,92 @@ cached_decisions_full_map_test_() ->
      || {Headers, Want} <- [
             {[], #{}},
             {[{~"x-other", ~"v"}], #{}},
-            {[{~"transfer-encoding", ~"chunked"}], #{
-                is_chunked => true, has_transfer_encoding => true
-            }},
-            {[{~"transfer-encoding", ~"Chunked"}], #{
-                is_chunked => true, has_transfer_encoding => true
-            }},
-            {[{~"transfer-encoding", ~"gzip"}], #{has_transfer_encoding => true}},
+            {[{~"transfer-encoding", ~"chunked"}], #{framing => chunked}},
+            {[{~"transfer-encoding", ~"Chunked"}], #{framing => chunked}},
+            {[{~"transfer-encoding", ~"gzip"}], #{framing => {error, bad_transfer_encoding}}},
+            %% Lines combine into one list (RFC 9110 §5.3): it must be chunked alone.
             {[{~"transfer-encoding", ~"chunked"}, {~"transfer-encoding", ~"gzip"}], #{
-                is_chunked => true, has_transfer_encoding => true
+                framing => {error, bad_transfer_encoding}
             }},
+            {[{~"transfer-encoding", ~"gzip"}, {~"transfer-encoding", ~"chunked"}], #{
+                framing => {error, unsupported_transfer_coding}
+            }},
+            {[{~"transfer-encoding", ~"chunked"}, {~"transfer-encoding", ~"chunked"}], #{
+                framing => {error, bad_transfer_encoding}
+            }},
+            {[{~"transfer-encoding", ~"chunked"}, {~"transfer-encoding", ~"Chunked"}], #{
+                framing => {error, bad_transfer_encoding}
+            }},
+            {[{~"transfer-encoding", ~"gzip"}, {~"transfer-encoding", ~"gzip"}], #{
+                framing => {error, bad_transfer_encoding}
+            }},
+            {
+                [
+                    {~"transfer-encoding", ~"chunked"},
+                    {~"transfer-encoding", ~"gzip"},
+                    {~"transfer-encoding", ~"chunked"}
+                ],
+                #{framing => {error, bad_transfer_encoding}}
+            },
+            {[{~"transfer-encoding", ~""}, {~"transfer-encoding", ~"chunked"}], #{
+                framing => {error, bad_transfer_encoding}
+            }},
+            {[{~"transfer-encoding", ~"chunked"}, {~"transfer-encoding", ~""}], #{
+                framing => {error, bad_transfer_encoding}
+            }},
+            %% One line: chunked last and once, no other coding.
+            {[{~"transfer-encoding", ~"chunked, gzip"}], #{
+                framing => {error, bad_transfer_encoding}
+            }},
+            {[{~"transfer-encoding", ~"gzip, chunked"}], #{
+                framing => {error, unsupported_transfer_coding}
+            }},
+            {[{~"transfer-encoding", ~"chunked, chunked"}], #{
+                framing => {error, bad_transfer_encoding}
+            }},
+            {[{~"transfer-encoding", ~"chunked;q=1"}], #{framing => {error, bad_transfer_encoding}}},
+            {[{~"transfer-encoding", ~"chunkedx"}], #{framing => {error, bad_transfer_encoding}}},
+            {[{~"transfer-encoding", ~"xchunked"}], #{framing => {error, bad_transfer_encoding}}},
+            {[{~"transfer-encoding", ~""}], #{framing => {error, bad_transfer_encoding}}},
+            {[{~"transfer-encoding", ~","}], #{framing => {error, bad_transfer_encoding}}},
+            % Ends in one chunked after codings roadrunner doesn't implement:
+            % the length is known but the body can't be decoded (501).
+            {[{~"transfer-encoding", ~"GZIP, deflate ,chunked"}], #{
+                framing => {error, unsupported_transfer_coding}
+            }},
+            {[{~"transfer-encoding", ~"gzip;q=1, chunked"}], #{
+                framing => {error, unsupported_transfer_coding}
+            }},
+            {[{~"transfer-encoding", ~"gzip"}, {~"transfer-encoding", ~", chunked"}], #{
+                framing => {error, unsupported_transfer_coding}
+            }},
+            {[{~"transfer-encoding", ~"gzip, chunked, chunked"}], #{
+                framing => {error, bad_transfer_encoding}
+            }},
+            {[{~"transfer-encoding", ~"gzip, chunked"}, {~"transfer-encoding", ~"gzip"}], #{
+                framing => {error, bad_transfer_encoding}
+            }},
+            {[{~"transfer-encoding", ~"gzip, chunked"}, {~"transfer-encoding", ~"chunked"}], #{
+                framing => {error, bad_transfer_encoding}
+            }},
+            {[{~"transfer-encoding", ~"gzip"}, {~"transfer-encoding", ~""}], #{
+                framing => {error, bad_transfer_encoding}
+            }},
+            {[{~"transfer-encoding", ~"gzip, deflate"}], #{
+                framing => {error, bad_transfer_encoding}
+            }},
+            %% Empty list elements and the whitespace around them are skipped.
+            {[{~"transfer-encoding", ~",chunked"}], #{framing => chunked}},
+            {[{~"transfer-encoding", ~"chunked,"}], #{framing => chunked}},
+            {[{~"transfer-encoding", ~", CHUNKED ,"}], #{framing => chunked}},
+            {[{~"transfer-encoding", <<"\tchunked\t">>}], #{framing => chunked}},
             {[{~"expect", ~"100-continue"}], #{expectation => continue}},
             {[{~"expect", ~"100-continue"}, {~"expect", ~"foo"}], #{expectation => unsupported}},
             {[{~"connection", ~"keep-alive"}], #{connection_lower => ~"keep-alive"}},
             {[{~"connection", ~"close"}], #{connection_lower => ~"close"}},
             {[{~"connection", ~"Upgrade"}], #{connection_lower => ~"upgrade"}},
-            {[{~"content-length", ~"42"}], #{content_length => {ok, 42}}},
-            {[{~"content-length", ~"x"}], #{content_length => {error, bad_content_length}}},
+            {[{~"content-length", ~"42"}], #{framing => {content_length, 42}}},
+            {[{~"content-length", ~"x"}], #{framing => {error, bad_content_length}}},
             {[{~"content-type", ~"a/b"}], #{has_content_type => true}},
             {[{~"content-type", ~"a/b"}, {~"content-type", ~"a/b"}], #{has_content_type => multiple}},
             {[{~"host", ~"example.com"}], #{has_host => true}},
@@ -1023,7 +1068,7 @@ cached_decisions_full_map_test_() ->
                 #{
                     has_host => true,
                     has_content_type => true,
-                    content_length => {ok, 5},
+                    framing => {content_length, 5},
                     connection_lower => ~"keep-alive",
                     expectation => continue
                 }
@@ -1038,11 +1083,9 @@ cached_decisions_ignores_unrelated_headers_test() ->
     %% and the assertion expects `has_host => true`.
     ?assertEqual(
         #{
-            is_chunked => false,
-            has_transfer_encoding => false,
             expectation => none,
             connection_lower => ~"",
-            content_length => none,
+            framing => none,
             has_host => true,
             has_content_type => true
         },
@@ -1056,7 +1099,7 @@ parse_request_attaches_cached_decisions_for_chunked_request_test() ->
     ?assertMatch(
         {ok,
             #{
-                cached_decisions := #{is_chunked := true, expectation := none}
+                cached_decisions := #{framing := chunked, expectation := none}
             },
             _},
         roadrunner_http1:parse_request(Bin)
