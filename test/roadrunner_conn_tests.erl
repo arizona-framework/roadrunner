@@ -2172,6 +2172,69 @@ h1_reader() ->
         erlang:monotonic_time(millisecond)
     ).
 
+%% Past its deadline a body read fails though more bytes wait, on the socket
+%% or in the mailbox: a client that sends faster than its body is read is cut
+%% off too. A drain that is pending still comes first. Each case runs in its
+%% own process: it drives its own mailbox.
+make_recv_past_its_deadline_leaves_waiting_bytes_test_() ->
+    [
+        {spawn, fun() ->
+            {Conn, _Client} = sent(~"more of the body"),
+            Recv = past_recv({gen_tcp, Conn}),
+            ?assertEqual({error, request_timeout}, Recv()),
+            self() ! {roadrunner_drain, infinity},
+            ?assertEqual({error, drained}, Recv()),
+            %% The bytes are still there.
+            ?assertEqual({ok, ~"more of the body"}, gen_tcp:recv(Conn, 0, 5000))
+        end},
+        {spawn, fun() ->
+            ok = roadrunner_conn:armed(4),
+            Recv = past_recv({fake, self()}),
+            self() ! {roadrunner_fake_data, fake, ~"more of the body"},
+            ?assertEqual({error, request_timeout}, Recv()),
+            self() ! {roadrunner_drain, infinity},
+            ?assertEqual({error, drained}, Recv())
+        end}
+    ].
+
+%% So is the drain of a body the handler left unread, while what came with
+%% the head needs no read and is there at any time.
+body_past_its_deadline_is_read_only_from_the_buffer_test_() ->
+    Reader = fun(Length, Socket) ->
+        roadrunner_conn:make_body_reader(
+            {content_length, Length},
+            ~"body",
+            roadrunner_conn:make_reader_recv(Socket, 0, 0),
+            1000,
+            {8192, 10240, 100},
+            erlang:monotonic_time(millisecond)
+        )
+    end,
+    {spawn, fun() ->
+        {Conn, _Client} = sent(~"more of the body"),
+        ?assertMatch(
+            {ok, ~"body", _}, roadrunner_conn:consume_body_reader(Reader(4, {gen_tcp, Conn}), all)
+        ),
+        ?assertEqual(
+            {error, request_timeout}, roadrunner_conn:drain_reader(Reader(20, {gen_tcp, Conn}))
+        ),
+        %% A handler that gave its reads no deadline still gets it all.
+        Recv = roadrunner_conn:make_reader_recv({gen_tcp, Conn}, 0, 0),
+        ?assertEqual({ok, ~"more of the body"}, Recv(infinity))
+    end}.
+
+past_recv(Socket) ->
+    roadrunner_conn:make_recv(Socket, erlang:monotonic_time(millisecond), 0, 0).
+
+%% A server-side socket whose client has sent `Bytes`.
+sent(Bytes) ->
+    {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}]),
+    {ok, Port} = inet:port(Listen),
+    {ok, Client} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary]),
+    {ok, Conn} = gen_tcp:accept(Listen, 5000),
+    ok = gen_tcp:send(Client, Bytes),
+    {Conn, Client}.
+
 %% Disarmed with reads still queued (`disarmed/0`): those come first, in
 %% order, then the socket. Its own process: it drives its own mailbox.
 make_recv_disarmed_reads_queued_then_socket_test_() ->
