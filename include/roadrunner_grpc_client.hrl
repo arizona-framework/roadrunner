@@ -20,6 +20,9 @@
 %% compressed, and its bytes.
 -type wire_message() :: {identity | gzip | deflate | unsupported, binary()}.
 
+%% Who waits in `send/2`, for the answer once its message is written.
+-type ack() :: {pid(), reference()}.
+
 %% What a call holds from when it is made and never changes: its
 %% reference and owner, its request headers, and its deadline and the
 %% timer for it. Kept apart from `#stream{}` so each update of that
@@ -45,9 +48,12 @@
     %% over.
     recv = headers :: headers | body | closed,
     send_window = 0 :: integer(),
-    out = queue:new() :: queue:queue({binary(), boolean(), undefined | {pid(), reference()}}),
+    out = queue:new() :: queue:queue({binary(), boolean(), undefined | ack()}),
     recv_window = ?STREAM_WINDOW :: integer(),
     buf = <<>> :: binary(),
+    %% How many bytes `buf` has to hold before it is worth looking for a
+    %% message in it.
+    need = 1 :: pos_integer(),
     encoding = unsupported :: gzip | deflate | unsupported,
     msgs = queue:new() :: queue:queue(wire_message()),
     %% The bytes of the messages in `msgs`, which the client credits back
@@ -61,6 +67,19 @@
 -record(state, {
     socket :: roadrunner_transport:socket() | closed,
     owner :: reference(),
+    %% The process that writes to the socket, and whether it is at a batch.
+    writer :: pid(),
+    writing = false :: boolean(),
+    %% What its next batch holds: the bytes to write, and whether to arm the
+    %% socket for the next read.
+    outbox = [] :: iodata(),
+    arm = false :: boolean(),
+    %% The `send/2` to answer once the batch is written, by call, and the
+    %% calls that wait for the writer before they send more.
+    sent = [] :: [{reference(), ack()}],
+    held = #{} :: #{reference() => []},
+    %% The monitor of the process that closes the socket, while it does.
+    closer :: undefined | reference(),
     max :: non_neg_integer(),
     %% The SETTINGS_MAX_HEADER_LIST_SIZE the client advertised.
     max_list :: pos_integer(),

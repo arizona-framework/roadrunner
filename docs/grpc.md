@@ -1041,6 +1041,10 @@ response message. Calls take the same codecs as your services, so
 `codec => my_json_codec` sends `application/grpc+json`. A non-`OK` call
 returns `{error, {grpc, Status, Message, Trailers}}`.
 
+A call with a `timeout` ends on time whatever the server does, one that
+stopped reading its connection included. Without one it waits for as long
+as the server takes, so give each call a `timeout`.
+
 It is not a production client. It has no HTTP/3, no reconnect or
 backoff, no keepalive pings, no name resolution or load balancing, no
 retries, hedging or service config, no connection pooling (one

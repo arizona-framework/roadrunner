@@ -132,10 +132,12 @@ ok = roadrunner_grpc_client:close_send(S),
   any
 - `send/3` with `#{compress => false}` sends one message uncompressed in
   a compressed call
-- `send/2` returns once the message is on the wire, which waits for the
-  server's flow control: a server that stops reading holds it until the
-  call's `timeout`. It returns `{error, closed}` once the call is over
-  (`recv/1` then tells how it ended) or after `close_send/1`
+- `send/2` returns once the message is handed to the socket, which waits for the
+  server's flow control and for the calls that send before it on the
+  connection: a server that stops reading holds it until the call's
+  `timeout`, a `cancel/1` or a `close/1`. It returns `{error, closed}`
+  once the call is over (`recv/1` then tells how it ended) or after
+  `close_send/1`
 - `cancel/1` ends the call at once: the client resets its stream
   (`CANCEL`), and the server learns the call was cancelled
 - once `recv/1` returned the end of the call, the stream is gone, and
@@ -210,7 +212,8 @@ what a production gRPC client does:
 - no reconnect or backoff: a closed connection stays closed; open a new
   one
 - no keepalive pings: an idle connection a server or a network drops is
-  only noticed by the next call
+  only noticed by the next call, and a call to a server that stopped
+  reading waits for as long as its `timeout` lets it, so give calls one
 - no name resolution or load balancing: one connection to one address
 - no retries, hedging or service config
 - no connection pooling: one connection, with every call multiplexed on
@@ -261,6 +264,9 @@ what a production gRPC client does:
 -define(MAX_TIMEOUT, 16#FFFFFFFF).
 %% The default SETTINGS_MAX_HEADER_LIST_SIZE the client advertises.
 -define(MAX_HEADER_LIST, 65_536).
+%% How long the last write of a connection that closes may take, in
+%% milliseconds, before the socket is closed under it.
+-define(LAST_WRITE_TIMEOUT, 1000).
 %% The highest stream id (RFC 9113 §5.1.1).
 -define(MAX_STREAM_ID, 16#7FFFFFFF).
 
@@ -394,7 +400,9 @@ connect(Host, Port, Opts) when is_map(Opts) ->
 
 -doc """
 Close the connection: the calls still on it end with `closed`. Closing a
-connection already closed does nothing.
+connection already closed does nothing. It returns at once: what is left to
+write to the server gets one second more in the background, then it is
+dropped.
 """.
 -spec close(conn()) -> ok.
 close(#grpc_conn{pid = Pid}) ->
@@ -464,7 +472,8 @@ send(Stream, Message) ->
     send(Stream, Message, #{}).
 
 -doc """
-Send one request message, and return once it is on the wire. With
+Send one request message, and return once it is handed to the socket,
+which may still queue a part of it for a server that reads slowly. With
 `#{compress => false}` the message goes out uncompressed, whatever the
 call's compression. Returns `{error, closed}` once the call is over or
 after `close_send/1`.
@@ -870,6 +879,8 @@ unbase64(Name, Part) ->
     ok.
 init(Owner, Host, Port, Opts) ->
     proc_lib:set_label({?MODULE, Host, Port}),
+    Conn = self(),
+    Guard = spawn(fun() -> guard_connect(Owner, Conn) end),
     MaxList = opt(max_header_list_size, Opts, ?MAX_HEADER_LIST),
     case open_socket(socket_host(Host), Port, Opts) of
         {ok, Socket} ->
@@ -879,9 +890,29 @@ init(Owner, Host, Port, Opts) ->
                 roadrunner_http2_frame:encode({settings, 0, Settings}),
                 roadrunner_http2_frame:encode({window_update, 0, ?CONN_WINDOW - ?DEFAULT_WINDOW})
             ]),
-            handshake(Socket, Owner, Opts, MaxList, <<>>);
+            handshake(Socket, Owner, Guard, Opts, MaxList, <<>>);
         {error, _} = Error ->
             proc_lib:init_ack(Error)
+    end.
+
+%% The process that called `connect/3` may be killed while it waits, and
+%% then nothing ends the connect: `connect_timeout` is kept by the caller.
+%% The connecting process blocks in the socket's own calls, so this one
+%% watches the caller for it, and ends once the connection watches the
+%% caller itself or is gone. A link would do it too, but a crash while
+%% connecting would then take the caller along.
+-spec guard_connect(pid(), pid()) -> ok.
+guard_connect(Owner, Conn) ->
+    OwnerMon = erlang:monitor(process, Owner),
+    ConnMon = erlang:monitor(process, Conn),
+    receive
+        {?MODULE, connected} ->
+            ok;
+        {'DOWN', ConnMon, process, _, _} ->
+            ok;
+        {'DOWN', OwnerMon, process, _, _} ->
+            true = exit(Conn, kill),
+            ok
     end.
 
 -spec socket_host(inet:hostname() | inet:ip_address() | binary()) ->
@@ -923,16 +954,22 @@ open_socket(Host, Port, _Opts) ->
     end.
 
 %% RFC 9113 §3.4: the server's preface is a SETTINGS frame, first.
--spec handshake(roadrunner_transport:socket(), pid(), connect_opts(), pos_integer(), binary()) ->
+-spec handshake(
+    roadrunner_transport:socket(), pid(), pid(), connect_opts(), pos_integer(), binary()
+) ->
     ok.
-handshake(Socket, Owner, Opts, MaxList, Buf) ->
+handshake(Socket, Owner, Guard, Opts, MaxList, Buf) ->
     case roadrunner_http2_frame:parse(Buf, ?MAX_FRAME) of
         {ok, {settings, 0, _Params}, _Rest} ->
+            OwnerMon = erlang:monitor(process, Owner),
+            Guard ! {?MODULE, connected},
             proc_lib:init_ack({ok, self()}),
+            Self = self(),
             loop(
                 frames(#state{
                     socket = Socket,
-                    owner = erlang:monitor(process, Owner),
+                    writer = spawn_link(fun() -> writer(Socket, monitor(process, Self), Self) end),
+                    owner = OwnerMon,
                     max = opt(max_message_size, Opts, ?MAX_MESSAGE),
                     max_list = MaxList,
                     buf = Buf,
@@ -943,7 +980,7 @@ handshake(Socket, Owner, Opts, MaxList, Buf) ->
         {more, _} ->
             case roadrunner_transport:recv(Socket, 0, infinity) of
                 {ok, Data} ->
-                    handshake(Socket, Owner, Opts, MaxList, <<Buf/binary, Data/binary>>);
+                    handshake(Socket, Owner, Guard, Opts, MaxList, <<Buf/binary, Data/binary>>);
                 {error, _} ->
                     ok = roadrunner_transport:close(Socket),
                     proc_lib:init_ack({error, closed})
@@ -957,15 +994,21 @@ handshake(Socket, Owner, Opts, MaxList, Buf) ->
 %% A hand-written receive loop, as roadrunner's connection processes are.
 %% It ends once the socket is closed and every call on it has been read to
 %% its end, and closes the socket once a GOAWAY left no call on it.
+%%
+%% Nothing in it may block on the server: deadlines, cancels and closes are
+%% served from here. So it never writes to the socket itself, see
+%% `writer/3`.
 -spec loop(#state{}) -> ok.
-loop(#state{socket = closed, streams = Streams}) when map_size(Streams) =:= 0 ->
+loop(#state{socket = closed, closer = undefined, streams = Streams}) when
+    map_size(Streams) =:= 0
+->
     ok;
 loop(#state{socket = Socket, closing = Closing, ids = Ids} = State) when
     Socket =/= closed, Closing =/= none, map_size(Ids) =:= 0
 ->
-    ok = roadrunner_transport:close(Socket),
-    loop(State#state{socket = closed});
-loop(#state{socket = Socket, owner = Owner, buf = Buf} = State) ->
+    loop(disconnect(State));
+loop(State0) ->
+    #state{socket = Socket, owner = Owner, closer = Closer, buf = Buf} = State = hand_over(State0),
     %% Socket messages count while the socket is open: one the client
     %% closed may have left some in the mailbox.
     receive
@@ -975,12 +1018,16 @@ loop(#state{socket = Socket, owner = Owner, buf = Buf} = State) ->
             loop(shutdown(closed, State));
         {Tag, _, _Reason} when Socket =/= closed, (Tag =:= tcp_error orelse Tag =:= ssl_error) ->
             loop(shutdown(closed, State));
+        {?MODULE, written, Result} when Socket =/= closed ->
+            loop(written(Result, State));
         {?MODULE, _From, _Mon, close} = Close ->
-            stop(handle(Close, State));
+            loop(stop(handle(Close, State)));
         {?MODULE, From, Mon, Request} ->
             loop(handle({?MODULE, From, Mon, Request}, State));
         {'DOWN', Owner, process, _, _} ->
-            stop(State);
+            loop(stop(State));
+        {'DOWN', Closer, process, _, _} ->
+            loop(State#state{closer = undefined});
         {'DOWN', _, process, Pid, _} ->
             loop(owner_down(Pid, State));
         {timeout, Timer, {deadline, Ref}} ->
@@ -994,29 +1041,124 @@ loop(#state{socket = Socket, owner = Owner, buf = Buf} = State) ->
             loop(State)
     end.
 
-%% Close the connection, telling the server (RFC 9113 §6.8).
--spec stop(#state{}) -> ok.
-stop(#state{socket = closed}) ->
-    ok;
-stop(#state{socket = Socket}) ->
-    _ = roadrunner_transport:send(Socket, goaway(no_error)),
-    roadrunner_transport:close(Socket).
+%% Close the connection, telling the server (RFC 9113 §6.8). Its calls are
+%% over, the ones ended but not read included.
+-spec stop(#state{}) -> #state{}.
+stop(#state{socket = closed} = State) ->
+    State#state{streams = #{}};
+stop(State) ->
+    stop(shutdown(closed, transmit(State, goaway(no_error)))).
 
 -spec goaway(roadrunner_http2_frame:error_code()) -> iodata().
 goaway(Code) ->
     %% The server opens no streams, so the last one processed is 0.
     roadrunner_http2_frame:encode({goaway, 0, Code, <<>>}).
 
--spec transmit(#state{}, iodata()) -> ok.
-transmit(#state{socket = Socket}, Data) ->
-    _ = roadrunner_transport:send(Socket, Data),
-    ok.
+%% =============================================================================
+%% The writer
+%% =============================================================================
+
+%% The process that makes the socket calls a server can hold up: a send
+%% waits for as long as a server reads nothing, and over TLS so may arming
+%% the socket for the next read. It works off one batch at a time and says
+%% when it is done. Arming goes first, so that a server that has to be read
+%% before it reads can go on. It ends with the connection.
+-spec writer(roadrunner_transport:socket(), reference(), pid()) -> ok.
+writer(Socket, Mon, Conn) ->
+    receive
+        {?MODULE, write, Arm, Data} ->
+            Conn ! {?MODULE, written, write(Socket, Arm, Data)},
+            writer(Socket, Mon, Conn);
+        {?MODULE, last_write, Data} ->
+            _ = send_bytes(Socket, Data),
+            ok;
+        {'DOWN', Mon, process, _, _} ->
+            ok
+    end.
+
+-spec write(roadrunner_transport:socket(), boolean(), iodata()) -> ok | {error, term()}.
+write(Socket, Arm, Data) ->
+    maybe
+        ok ?= arm(Socket, Arm),
+        send_bytes(Socket, Data)
+    end.
+
+-spec arm(roadrunner_transport:socket(), boolean()) -> ok | {error, term()}.
+arm(Socket, true) -> roadrunner_transport:setopts(Socket, [{active, once}]);
+arm(_Socket, false) -> ok.
+
+%% A batch that only arms the socket makes no send call.
+-spec send_bytes(roadrunner_transport:socket(), iodata()) -> ok | {error, term()}.
+send_bytes(_Socket, []) -> ok;
+send_bytes(Socket, Data) -> roadrunner_transport:send(Socket, Data).
+
+%% Queue bytes for the writer; the loop hands them over once the event it
+%% works on is done.
+-spec transmit(#state{}, iodata()) -> #state{}.
+transmit(#state{outbox = Outbox} = State, Data) ->
+    State#state{outbox = [Outbox | Data]}.
+
+%% Give the writer what there is to do, unless it is still at the last
+%% batch. A server that reads nothing is not read either then, past the one
+%% read armed ahead, so what its frames make the client answer stays small.
+-spec hand_over(#state{}) -> #state{}.
+hand_over(#state{socket = Socket, writing = Writing, outbox = Outbox, arm = Arm} = State) when
+    Socket =:= closed; Writing; Outbox =:= [], not Arm
+->
+    State;
+hand_over(#state{writer = Writer, outbox = Outbox, arm = Arm} = State) ->
+    Writer ! {?MODULE, write, Arm, Outbox},
+    State#state{writing = true, outbox = [], arm = false}.
+
+%% A batch is on the wire: each `send/2` whose message ended in it is
+%% answered, and the calls that had to wait for the writer go on.
+-spec written(ok | {error, term()}, #state{}) -> #state{}.
+written(ok, #state{sent = Sent, held = Held} = State) ->
+    lists:foreach(fun({_Ref, Ack}) -> ok = ack(Ack, ok) end, Sent),
+    open_queued(
+        lists:foldl(
+            fun flush_stream/2,
+            State#state{writing = false, sent = [], held = #{}},
+            maps:keys(Held)
+        )
+    );
+written({error, _}, State) ->
+    shutdown(closed, State).
+
+%% A call ends: answer the `send/2` whose message is with the writer, and
+%% wait for the writer no more.
+-spec answer_sent(reference(), ok | {error, closed}, #state{}) -> #state{}.
+answer_sent(Ref, Reply, #state{sent = Sent, held = Held} = State) ->
+    {Ended, Rest} = lists:partition(fun({SentRef, _Ack}) -> SentRef =:= Ref end, Sent),
+    lists:foreach(fun({_Ref, Ack}) -> ok = ack(Ack, Reply) end, Ended),
+    State#state{sent = Rest, held = maps:remove(Ref, Held)}.
+
+%% Let go of the socket: the writer writes what is left, and a process of
+%% its own closes the socket, as that may wait for the server too.
+-spec disconnect(#state{}) -> #state{}.
+disconnect(#state{socket = Socket, writer = Writer, outbox = Outbox} = State) ->
+    Writer ! {?MODULE, last_write, Outbox},
+    {_Pid, Closer} = spawn_monitor(fun() -> close_after(Writer, Socket) end),
+    State#state{socket = closed, closer = Closer, outbox = []}.
+
+%% With a zero linger the close drops what a server that stopped reading
+%% never took, rather than wait for it.
+-spec close_after(pid(), roadrunner_transport:socket()) -> ok.
+close_after(Writer, Socket) ->
+    Mon = erlang:monitor(process, Writer),
+    receive
+        {'DOWN', Mon, process, _, _} -> ok
+    after ?LAST_WRITE_TIMEOUT ->
+        _ = roadrunner_transport:setopts(Socket, [{linger, {true, 0}}]),
+        ok
+    end,
+    roadrunner_transport:close(Socket).
 
 %% The socket is gone: every call still running ends with `Error`, and the
 %% ones ended stay to be read.
 -spec shutdown(error(), #state{}) -> #state{}.
-shutdown(Error, #state{socket = Socket, streams = Streams} = State) ->
-    ok = roadrunner_transport:close(Socket),
+shutdown(Error, #state{streams = Streams, sent = Sent} = State) ->
+    lists:foreach(fun({_Ref, Ack}) -> ok = ack(Ack, {error, closed}) end, Sent),
     Ended =
         #{
             Ref => drop_out(S#stream{
@@ -1024,10 +1166,11 @@ shutdown(Error, #state{socket = Socket, streams = Streams} = State) ->
             })
          || Ref := #stream{final = Final} = S <- Streams, stop_timer(S) =:= ok
         },
+    Disconnected = disconnect(State),
     lists:foldl(
         fun deliver/2,
-        State#state{
-            socket = closed,
+        Disconnected#state{
+            sent = [],
             streams = Ended,
             ids = #{},
             queue = queue:new(),
@@ -1040,8 +1183,7 @@ shutdown(Error, #state{socket = Socket, streams = Streams} = State) ->
 %% that says why.
 -spec connection_error(roadrunner_http2_frame:error_code(), #state{}) -> #state{}.
 connection_error(Code, State) ->
-    ok = transmit(State, goaway(Code)),
-    shutdown({connection_error, Code}, State).
+    shutdown({connection_error, Code}, transmit(State, goaway(Code))).
 
 %% =============================================================================
 %% Requests from callers
@@ -1159,7 +1301,10 @@ cancel_stream(Ref, #state{streams = Streams} = State) ->
         #{Ref := _} ->
             #state{streams = Ended} =
                 State1 = end_call(
-                    Ref, {error, {grpc, cancelled, ~"cancelled by the client", []}}, cancel, State
+                    Ref,
+                    {error, {grpc, cancelled, ~"cancelled by the client", []}},
+                    cancel,
+                    answer_sent(Ref, {error, closed}, State)
                 ),
             State1#state{streams = maps:remove(Ref, Ended)};
         #{} ->
@@ -1171,7 +1316,10 @@ deadline(Ref, Timer, #state{streams = Streams} = State) ->
     case Streams of
         #{Ref := #stream{cfg = #call_cfg{timer = Timer}, final = undefined}} ->
             end_call(
-                Ref, {error, {grpc, deadline_exceeded, ~"deadline exceeded", []}}, cancel, State
+                Ref,
+                {error, {grpc, deadline_exceeded, ~"deadline exceeded", []}},
+                cancel,
+                answer_sent(Ref, {error, closed}, State)
             );
         #{} ->
             State
@@ -1190,6 +1338,10 @@ open_queued(#state{next_id = Next} = State) when Next > ?MAX_STREAM_ID ->
     %% The stream ids ran out: the connection takes no new call, and the
     %% ones waiting for a slot end `closed` (RFC 9113 §5.1.1).
     refuse_new(closed, [], State);
+open_queued(#state{writing = true} = State) ->
+    %% A call that has not gone out can still end without a trace, so none
+    %% goes out behind a write the server may never take.
+    State;
 open_queued(#state{max_streams = Max, ids = Ids} = State) when map_size(Ids) >= Max ->
     State;
 open_queued(#state{queue = Queue} = State) ->
@@ -1220,9 +1372,9 @@ start_stream(
     {Block2, Enc2} = roadrunner_http2_hpack:encode(timeout_field(Deadline), Enc1),
     {Block3, Enc3} = roadrunner_http2_hpack:encode(Tail, Enc2),
     Block = iolist_to_binary([Block1, Block2, Block3]),
-    ok = transmit(State, header_frames(Id, Block, MaxFrame)),
     S1 = S#stream{id = Id, send_window = Window},
-    flush_stream(Ref, State#state{
+    State1 = transmit(State, header_frames(Id, Block, MaxFrame)),
+    flush_stream(Ref, State1#state{
         streams = Streams#{Ref := S1}, ids = Ids#{Id => Ref}, next_id = Id + 2, enc = Enc3
     }).
 
@@ -1267,8 +1419,11 @@ flush_all(#state{streams = Streams} = State) ->
 %% Send what a call has queued, as far as the stream's and the
 %% connection's send windows let it (RFC 9113 §6.9), in frames of at most
 %% the server's SETTINGS_MAX_FRAME_SIZE. Each `send/2` is answered once
-%% its message is all on the wire.
+%% its message is all on the wire. While the writer is at a batch the call
+%% keeps what it has queued, so that its end can still drop it.
 -spec flush_stream(reference(), #state{}) -> #state{}.
+flush_stream(Ref, #state{writing = true, held = Held} = State) ->
+    State#state{held = Held#{Ref => []}};
 flush_stream(Ref, #state{streams = Streams} = State) ->
     case Streams of
         #{Ref := #stream{id = Id} = S} when Id =/= undefined ->
@@ -1280,7 +1435,7 @@ flush_stream(Ref, #state{streams = Streams} = State) ->
 
 -spec flush_out(#stream{}, #state{}) -> {#stream{}, #state{}}.
 flush_out(
-    #stream{id = Id, out = Out, send_window = StreamWindow} = S,
+    #stream{cfg = #call_cfg{ref = Ref}, id = Id, out = Out, send_window = StreamWindow} = S,
     #state{send_window = ConnWindow, max_frame = MaxFrame} = State
 ) ->
     case queue:out(Out) of
@@ -1288,36 +1443,34 @@ flush_out(
             {S, State};
         {{value, {<<>>, Fin, Ack}}, Rest} ->
             %% The END_STREAM of `close_send/1`, which no window holds back.
-            ok = transmit(State, roadrunner_http2_frame:encode({data, Id, ?END_STREAM, <<>>})),
-            ok = ack(Ack, ok),
-            flush_out(S#stream{out = Rest, local = local_after(Fin, S)}, State);
+            State1 = transmit(State, roadrunner_http2_frame:encode({data, Id, ?END_STREAM, <<>>})),
+            flush_out(S#stream{out = Rest, local = local_after(Fin, S)}, sent(Ref, Ack, State1));
         {{value, {Data, Fin, Ack}}, Rest} ->
             case min(min(StreamWindow, ConnWindow), MaxFrame) of
                 Room when Room =< 0 ->
                     {S, State};
                 Room when byte_size(Data) =< Room ->
                     Size = byte_size(Data),
-                    ok = transmit(
+                    State1 = transmit(
                         State, roadrunner_http2_frame:encode({data, Id, end_stream(Fin), Data})
                     ),
-                    ok = ack(Ack, ok),
                     flush_out(
                         S#stream{
                             out = Rest,
                             send_window = StreamWindow - Size,
                             local = local_after(Fin, S)
                         },
-                        State#state{send_window = ConnWindow - Size}
+                        sent(Ref, Ack, State1#state{send_window = ConnWindow - Size})
                     );
                 Room ->
                     <<Chunk:Room/binary, More/binary>> = Data,
-                    ok = transmit(State, roadrunner_http2_frame:encode({data, Id, 0, Chunk})),
+                    State1 = transmit(State, roadrunner_http2_frame:encode({data, Id, 0, Chunk})),
                     flush_out(
                         S#stream{
                             out = queue:in_r({More, Fin, Ack}, Rest),
                             send_window = StreamWindow - Room
                         },
-                        State#state{send_window = ConnWindow - Room}
+                        State1#state{send_window = ConnWindow - Room}
                     )
             end
     end.
@@ -1330,7 +1483,13 @@ end_stream(false) -> 0.
 local_after(true, _S) -> closed;
 local_after(false, #stream{local = Local}) -> Local.
 
--spec ack(undefined | {pid(), reference()}, ok | {error, closed}) -> ok.
+%% The end of a message is on its way to the writer: its `send/2` is
+%% answered once it is written.
+-spec sent(reference(), undefined | ack(), #state{}) -> #state{}.
+sent(_Ref, undefined, State) -> State;
+sent(Ref, Ack, #state{sent = Sent} = State) -> State#state{sent = [{Ref, Ack} | Sent]}.
+
+-spec ack(undefined | ack(), ok | {error, closed}) -> ok.
 ack(undefined, _Reply) ->
     ok;
 ack({From, Mon}, Reply) ->
@@ -1353,13 +1512,12 @@ drop_out(#stream{out = Out} = S) ->
 -spec frames(#state{}) -> #state{}.
 frames(#state{socket = closed} = State) ->
     State;
-frames(#state{socket = Socket, buf = Buf} = State) ->
+frames(#state{buf = Buf} = State) ->
     case roadrunner_http2_frame:parse(Buf, ?MAX_FRAME) of
         {ok, Frame, Rest} ->
             frames(frame(Frame, State#state{buf = Rest}));
         {more, _} ->
-            _ = roadrunner_transport:setopts(Socket, [{active, once}]),
-            State;
+            State#state{arm = true};
         {error, frame_size_error} ->
             connection_error(frame_size_error, State);
         {error, _} ->
@@ -1379,8 +1537,7 @@ frame({settings, 0, Params}, State) ->
 frame({settings, _Ack, _Params}, State) ->
     State;
 frame({ping, 0, Data}, State) ->
-    ok = transmit(State, roadrunner_http2_frame:encode({ping, 1, Data})),
-    State;
+    transmit(State, roadrunner_http2_frame:encode({ping, 1, Data}));
 frame({ping, _Ack, _Data}, State) ->
     State;
 frame({goaway, LastId, Code, _Debug}, State) ->
@@ -1447,8 +1604,7 @@ on_closed(idle, State) -> connection_error(protocol_error, State).
 -spec settings([roadrunner_http2_frame:settings_param()], #state{}) -> #state{}.
 settings([], State) ->
     %% RFC 9113 §6.5.3: acknowledge, then use what the new settings allow.
-    ok = transmit(State, roadrunner_http2_frame:encode({settings, 1, []})),
-    flush_all(open_queued(State));
+    flush_all(open_queued(transmit(State, roadrunner_http2_frame:encode({settings, 1, []}))));
 settings([{2, Value} | _], State) when Value =/= 0 ->
     %% RFC 9113 §6.5.2: a server never enables push.
     connection_error(protocol_error, State);
@@ -1506,9 +1662,11 @@ continuation(
 ) ->
     %% The most of one header block the client assembles: twice the header
     %% list size it advertised, as a block may encode a little larger than
-    %% its list (Huffman coding can grow a string).
+    %% its list (Huffman coding can grow a string). An empty frame that does
+    %% not end the block adds nothing to that size, so any number of them
+    %% would pass it: the first one is refused, as roadrunner's server does.
     case Size + iolist_size(Fragment) of
-        New when New > 2 * MaxList ->
+        New when New > 2 * MaxList; New =:= Size, Flags band ?END_HEADERS =:= 0 ->
             connection_error(enhance_your_calm, State);
         _New when Flags band ?END_HEADERS =/= 0 ->
             header_block(Id, End, [Block, Fragment], State#state{continuation = none});
@@ -1677,10 +1835,10 @@ field(Name, Fields) ->
 conn_credit(FlowLen, #state{recv_window = Window} = State) ->
     case Window - FlowLen of
         Left when Left < ?CONN_WINDOW div 2 ->
-            ok = transmit(
-                State, roadrunner_http2_frame:encode({window_update, 0, ?CONN_WINDOW - Left})
-            ),
-            State#state{recv_window = ?CONN_WINDOW};
+            transmit(
+                State#state{recv_window = ?CONN_WINDOW},
+                roadrunner_http2_frame:encode({window_update, 0, ?CONN_WINDOW - Left})
+            );
         Left ->
             State#state{recv_window = Left}
     end.
@@ -1704,7 +1862,8 @@ data(Id, Flags, Body, FlowLen, #state{streams = Streams, max = Max} = State) ->
                         State#state{streams = Streams#{Ref := S2}}
                     );
                 {ok, S2} ->
-                    deliver(Ref, State#state{streams = Streams#{Ref := refill(S2, State)}});
+                    {S3, State1} = refill(S2, State),
+                    deliver(Ref, State1#state{streams = Streams#{Ref := S3}});
                 {error, Error} ->
                     end_call(Ref, {error, Error}, cancel, State#state{streams = Streams#{Ref := S1}})
             end;
@@ -1712,8 +1871,13 @@ data(Id, Flags, Body, FlowLen, #state{streams = Streams, max = Max} = State) ->
             on_closed(Closed, State)
     end.
 
-%% Take the whole messages off the stream's body.
+%% Take the whole messages off the stream's body, once it holds the bytes
+%% that can tell more than the last look did. Until then the body is only
+%% appended to: matching on a binary makes the next append copy it, which
+%% for a large message in small DATA frames would be a copy per frame.
 -spec deframe(#stream{}, non_neg_integer()) -> {ok, #stream{}} | {error, error()}.
+deframe(#stream{buf = Buf, need = Need} = S, _Max) when byte_size(Buf) < Need ->
+    {ok, S};
 deframe(#stream{buf = Buf, msgs = Msgs, held = Held, encoding = Encoding} = S, Max) ->
     case roadrunner_grpc_frame:decode(Buf, Max) of
         {ok, Compressed, Message, Rest} ->
@@ -1725,32 +1889,42 @@ deframe(#stream{buf = Buf, msgs = Msgs, held = Held, encoding = Encoding} = S, M
             deframe(
                 S#stream{
                     buf = Rest,
+                    need = 1,
                     msgs = queue:in(Wire, Msgs),
                     held = Held + 5 + byte_size(Message)
                 },
                 Max
             );
         more ->
-            {ok, S};
+            {ok, S#stream{need = needed(Buf)}};
         {error, message_too_large} ->
             {error, {grpc, resource_exhausted, ~"message larger than max_message_size", []}};
         {error, bad_compressed_flag} ->
             {error, {grpc, internal, ~"bad Compressed-Flag", []}}
     end.
 
+%% How long the body has to be for the next look at it: the whole message
+%% once its length is known, else one more byte of its 5-byte prefix, so a
+%% bad flag or a length over the limit is refused as soon as it is there.
+-spec needed(binary()) -> pos_integer().
+needed(<<_Flag, Len:32, _/binary>>) -> 5 + Len;
+needed(Buf) -> byte_size(Buf) + 1.
+
 %% Credit the stream's window back as its messages are read: once it is
 %% half spent, back to its full size less what is held unread. A message
 %% still arriving is credited as it comes (`max_message_size` bounds it),
 %% so a message larger than the window never stalls.
--spec refill(#stream{}, #state{}) -> #stream{}.
+-spec refill(#stream{}, #state{}) -> {#stream{}, #state{}}.
 refill(#stream{recv = body, id = Id, recv_window = Window, held = Held} = S, State) when
     Window < ?STREAM_WINDOW div 2, ?STREAM_WINDOW - Held > Window
 ->
     Increment = ?STREAM_WINDOW - Held - Window,
-    ok = transmit(State, roadrunner_http2_frame:encode({window_update, Id, Increment})),
-    S#stream{recv_window = Window + Increment};
-refill(S, _State) ->
-    S.
+    {
+        S#stream{recv_window = Window + Increment},
+        transmit(State, roadrunner_http2_frame:encode({window_update, Id, Increment}))
+    };
+refill(S, State) ->
+    {S, State}.
 
 %% A stream error the client raises (RFC 9113 §5.4.2): the stream is reset
 %% with `Code` and the call ends `INTERNAL`.
@@ -1765,13 +1939,15 @@ stream_error(Ref, Code, Message, State) ->
 
 %% The call is over: it keeps the first end it got, its stream leaves the
 %% wire (reset with `Rst` unless `none`), what it had to send is dropped,
-%% and a slot frees for a queued call.
+%% and a slot frees for a queued call. A `send/2` whose message is with the
+%% writer already gets `ok`: the server's answer may overtake the writer's
+%% word that the message is out.
 -spec end_call(reference(), final(), none | roadrunner_http2_frame:error_code(), #state{}) ->
     #state{}.
 end_call(Ref, Final, Rst, #state{streams = Streams} = State) ->
     #{Ref := #stream{final = Kept} = S} = Streams,
     ok = stop_timer(S),
-    State1 = leave_wire(S, Rst, State),
+    State1 = leave_wire(S, Rst, answer_sent(Ref, ok, State)),
     S1 = drop_out(S#stream{final = keep(Kept, Final), local = closed, recv = closed}),
     deliver(Ref, open_queued(State1#state{streams = Streams#{Ref := S1}})).
 
@@ -1783,12 +1959,11 @@ leave_wire(
 leave_wire(#stream{recv = closed}, _Rst, State) ->
     State;
 leave_wire(#stream{id = Id}, Rst, #state{ids = Ids} = State) ->
-    ok = rst(Id, Rst, State),
-    State#state{ids = maps:remove(Id, Ids)}.
+    rst(Id, Rst, State#state{ids = maps:remove(Id, Ids)}).
 
--spec rst(pos_integer(), none | roadrunner_http2_frame:error_code(), #state{}) -> ok.
-rst(_Id, none, _State) ->
-    ok;
+-spec rst(pos_integer(), none | roadrunner_http2_frame:error_code(), #state{}) -> #state{}.
+rst(_Id, none, State) ->
+    State;
 rst(Id, Code, State) ->
     transmit(State, roadrunner_http2_frame:encode({rst_stream, Id, Code})).
 
@@ -1818,8 +1993,8 @@ deliver(Ref, #state{streams = Streams} = State) ->
                     State#state{streams = maps:remove(Ref, Streams)};
                 {Reply, S1} ->
                     From ! {Mon, Reply},
-                    S2 = refill(S1#stream{waiter = undefined}, State),
-                    State#state{streams = Streams#{Ref := S2}}
+                    {S2, State1} = refill(S1#stream{waiter = undefined}, State),
+                    State1#state{streams = Streams#{Ref := S2}}
             end;
         #{} ->
             State
