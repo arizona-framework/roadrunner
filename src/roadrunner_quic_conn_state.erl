@@ -172,9 +172,14 @@
 %% ACK of one range a challenge on the current path repeats (26 bytes at
 %% most) and the AEAD tag.
 -define(BARE_CHALLENGE, 76).
-%% A CRYPTO slice budget that leaves room for the packet header, an ACK
-%% frame, and the AEAD tag within the 1200-byte datagram (RFC 9000 §14).
--define(CRYPTO_BUDGET, 1000).
+%% A CRYPTO frame's header at most: the type, an offset below 2^30 and a
+%% length below 2^14 (RFC 9000 §19.6).
+-define(CRYPTO_HEADER, 7).
+%% The largest Initial packet that a Handshake packet follows in the same
+%% datagram. Behind a larger one, less than 200 bytes would be left, not worth
+%% a header and a tag of their own. One with a ServerHello and an ACK is far
+%% smaller, about 200 bytes itself.
+-define(MAX_SHARING_INITIAL, 1000).
 %% CRYPTO bytes held per level ahead of what TLS has consumed. RFC 9000 §7.5
 %% asks for at least 4096; a client's handshake messages (its ClientHello
 %% and Finished) fit far inside this.
@@ -3570,9 +3575,8 @@ send_close(
     {Datagram, _Sent} = roadrunner_quic_send:datagram(Entry, DCID, SCID),
     case roadrunner_quic_amp:can_send(byte_size(Datagram), Amp) of
         false ->
-            %% An Initial close is padded to 1200, and the first flight may
-            %% have spent the §8.1 3x budget on a client not validated yet: a
-            %% close that does not fit is dropped
+            %% The first flight may have spent the §8.1 3x budget on a client
+            %% not validated yet: a close that does not fit is dropped
             %% (no amplification reflector). The connection still closes and the
             %% owner still learns via the {closed, _} emit, same as a silent
             %% close.
@@ -4145,26 +4149,45 @@ build_ack_only([Level | Rest], Now, State) ->
     end.
 
 %% Build ONE packet for the highest-priority present level that has
-%% something to send, returned as a single-level datagram plus the
-%% post-send state (CRYPTO popped, ACK marked sent, pending cleared,
-%% next-PN advanced). Sending one level per datagram instead of coalescing
-%% keeps every datagram within 1200 bytes: `roadrunner_quic_send` pads an
-%% Initial up to 1200 but never caps, so a coalesced Initial+Handshake
-%% flight would overflow. It also makes the forbidden Initial+1-RTT
-%% coalescing structurally impossible. Coalescing Initial+Handshake is a
-%% deferred optimization. Returns `none` when nothing is pending anywhere.
+%% something to send, and behind an Initial packet a Handshake one, returned
+%% as the entries of one datagram plus the post-send state (CRYPTO popped,
+%% ACK marked sent, pending cleared, next-PN advanced). No packet shares a
+%% datagram with a 1-RTT one, which `roadrunner_quic_send` refuses behind an
+%% Initial. Returns `none` when nothing is pending anywhere.
 -spec build_first([level()], integer(), t()) ->
     none | {#{level() => roadrunner_quic_send:entry()}, t()}.
 build_first([], _Now, _State) ->
     none;
 build_first([Level | Rest], Now, State) ->
-    case build_level(Level, Now, State) of
+    case build_level(Level, 0, Now, State) of
         none -> build_first(Rest, Now, State);
+        {Entry, Built} when Level =:= initial -> share_datagram(Entry, Now, Built);
         {Entry, Built} -> {#{Level => Entry}, Built}
     end.
 
--spec build_level(level(), integer(), t()) -> none | {roadrunner_quic_send:entry(), t()}.
-build_level(Level, Now, State) ->
+%% Put what the Handshake space has to send behind an Initial packet (RFC 9000
+%% §12.2). The ServerHello takes a seventh of the 1200 bytes its datagram has
+%% to have (§14.1), and the client needs the rest of the flight as well before
+%% it can answer. So the flight is a datagram less to send and to lose, and
+%% more of it goes out before the client's address is validated (§8.1): 3.2 KB
+%% for a ClientHello of one datagram, enough for a common certificate chain.
+%% The room left holds what there is to send: the ACK frame, which is not cut
+%% to it, never comes behind an Initial, whose space the client's first
+%% Handshake packet ends (RFC 9001 §4.9.1).
+-spec share_datagram(roadrunner_quic_send:entry(), integer(), t()) ->
+    {#{level() => roadrunner_quic_send:entry()}, t()}.
+share_datagram(#quic_entry{pn = PN, frames = Frames} = Initial, Now, State) ->
+    #state{cfg = #quic_cfg{scid = SCID}, peer_scid = DCID} = State,
+    Used = roadrunner_quic_send:packet_size(initial, DCID, SCID, PN, Frames),
+    case Used =< ?MAX_SHARING_INITIAL andalso build_level(handshake, Used, Now, State) of
+        {Handshake, Built} -> {#{initial => Initial, handshake => Handshake}, Built};
+        _NoneOrNoRoom -> {#{initial => Initial}, State}
+    end.
+
+%% The packet for one level, `Used` bytes into its datagram.
+-spec build_level(level(), non_neg_integer(), integer(), t()) ->
+    none | {roadrunner_quic_send:entry(), t()}.
+build_level(Level, Used, Now, State) ->
     Space = space(Level, State),
     {AckFrames, Ack} = take_ack(Space#space.ack, Now),
     case Space#space.pending of
@@ -4174,21 +4197,28 @@ build_level(Level, Now, State) ->
             %% under a fresh ACK and a longer packet number, can outgrow a
             %% datagram, so the packet takes what fits and leaves the rest
             %% pending for the next one.
-            #state{cfg = #quic_cfg{scid = SCID}, peer_scid = DCID} = State,
-            Room =
-                roadrunner_quic_send:max_payload(Level, DCID, SCID, Space#space.next_pn) -
-                    frames_size(AckFrames),
-            {Frames, Rest} = fit_frames(Pending, Room),
+            {Frames, Rest} = fit_frames(Pending, room(Level, Used, AckFrames, Space, State)),
             build_entry(
                 Level,
                 prepend_ack(AckFrames, Frames),
                 Space#space{ack = Ack, pending = Rest},
                 cid_frames_sent(Frames, State)
             );
+        [] when Level =:= application ->
+            AckDue = ack_due(application, Now, Space),
+            build_data(Now, AckFrames, AckDue, Space#space{ack = Ack}, State);
         [] ->
-            AckDue = ack_due(Level, Now, Space),
-            build_data(Level, Now, AckFrames, AckDue, Space#space{ack = Ack}, State)
+            Room = room(Level, Used, AckFrames, Space, State),
+            build_crypto(Level, AckFrames, Room, Space#space{ack = Ack}, State)
     end.
+
+%% The bytes left for frames behind the ACK in a packet that starts `Used`
+%% bytes into its datagram.
+-spec room(level(), non_neg_integer(), [roadrunner_quic_frame:frame()], #space{}, t()) ->
+    integer().
+room(Level, Used, AckFrames, #space{next_pn = PN}, State) ->
+    #state{cfg = #quic_cfg{scid = SCID}, peer_scid = DCID} = State,
+    roadrunner_quic_send:max_payload(Level, DCID, SCID, PN) - Used - frames_size(AckFrames).
 
 %% The connection-id frames among `Frames` go out for the first time. The
 %% state of a packet that is held back after all is dropped with it, so they
@@ -4256,12 +4286,11 @@ ack_due(application, Now, #space{ack = Ack}) ->
 ack_due(_Level, _Now, _Space) ->
     true.
 
-%% With nothing pending to retransmit, fill the packet after any ACK with
-%% fresh data: CRYPTO at the handshake levels, application STREAM frames at
-%% the application level (which never carries CRYPTO).
--spec build_data(level(), integer(), [roadrunner_quic_frame:frame()], boolean(), #space{}, t()) ->
+%% With nothing pending to retransmit, fill a 1-RTT packet after any ACK with
+%% fresh application STREAM frames. It never carries CRYPTO.
+-spec build_data(integer(), [roadrunner_quic_frame:frame()], boolean(), #space{}, t()) ->
     none | {roadrunner_quic_send:entry(), t()}.
-build_data(application, Now, AckFrames, AckDue, #space{next_pn = PN} = Space, State) ->
+build_data(Now, AckFrames, AckDue, #space{next_pn = PN} = Space, State) ->
     {StreamFrames, State1} = take_stream(Now, AckFrames, PN, State),
     case {StreamFrames, AckDue} of
         {[], false} ->
@@ -4270,9 +4299,13 @@ build_data(application, Now, AckFrames, AckDue, #space{next_pn = PN} = Space, St
         _ ->
             %% Data, or an ACK that is due (so `AckFrames` holds it).
             build_entry(application, prepend_ack(AckFrames, StreamFrames), Space, State1)
-    end;
-build_data(Level, _Now, AckFrames, _AckDue, Space, State) ->
-    {CryptoFrames, Crypto} = take_crypto(Space#space.crypto),
+    end.
+
+%% The same at a handshake level, with the CRYPTO data that `Room` bytes hold.
+-spec build_crypto(level(), [roadrunner_quic_frame:frame()], integer(), #space{}, t()) ->
+    none | {roadrunner_quic_send:entry(), t()}.
+build_crypto(Level, AckFrames, Room, Space, State) ->
+    {CryptoFrames, Crypto} = take_crypto(Room, Space#space.crypto),
     case prepend_ack(AckFrames, CryptoFrames) of
         [] -> none;
         Frames -> build_entry(Level, Frames, Space#space{crypto = Crypto}, State)
@@ -4435,10 +4468,10 @@ take_ack(Ack, Now) ->
             }
     end.
 
--spec take_crypto(roadrunner_quic_stream:t()) ->
+-spec take_crypto(integer(), roadrunner_quic_stream:t()) ->
     {[roadrunner_quic_frame:frame()], roadrunner_quic_stream:t()}.
-take_crypto(Crypto) ->
-    case roadrunner_quic_stream:next_frame(?CRYPTO_BUDGET, Crypto) of
+take_crypto(Room, Crypto) ->
+    case roadrunner_quic_stream:next_frame(max(0, Room - ?CRYPTO_HEADER), Crypto) of
         nothing -> {[], Crypto};
         {Offset, Data, _Fin, Crypto1} -> {[{crypto, Offset, Data}], Crypto1}
     end.

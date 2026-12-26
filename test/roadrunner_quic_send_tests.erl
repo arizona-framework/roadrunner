@@ -26,6 +26,34 @@ initial_round_trip_test() ->
     ),
     ?assertMatch([#quic_sent{level = initial, pn = 0, ack_eliciting = true}], Sent).
 
+%% An Initial packet that does not ask for an ACK leaves its datagram as it is:
+%% only a client pads every one (RFC 9000 §14.1).
+initial_without_an_ack_eliciting_frame_is_not_padded_test() ->
+    [
+        begin
+            Entries = #{initial => #quic_entry{frames = [Frame], keys = initial_keys(), pn = 2}},
+            {Datagram, [#quic_sent{length = Length}]} = ?M:datagram(Entries, ?DCID, ?SCID),
+            ?assertEqual(Length, byte_size(Datagram)),
+            ?assert(Length < 100)
+        end
+     || Frame <- [{ack, 1, 0, 1, [], undefined}, {connection_close, transport, 10, 0, <<>>}]
+    ].
+
+%% `packet_size/5` is what the packet takes, or a byte more when its Length
+%% field takes one byte and not two (RFC 9000 §16: up to 63).
+packet_size_test() ->
+    Extra = fun(Level, Keys, PN, Frames) ->
+        Entry = #quic_entry{frames = Frames, keys = Keys, pn = PN},
+        {_, [#quic_sent{length = Length}]} = ?M:datagram(#{Level => Entry}, ?DCID, ?SCID),
+        ?M:packet_size(Level, ?DCID, ?SCID, PN, Frames) - Length
+    end,
+    Crypto = fun(Size) -> [{crypto, 0, binary:copy(~"x", Size)}] end,
+    ?assertEqual(1, Extra(initial, initial_keys(), 0, [ping])),
+    ?assertEqual(1, Extra(handshake, handshake_keys(), 0, [ping])),
+    ?assertEqual(0, Extra(initial, initial_keys(), 0, Crypto(120))),
+    ?assertEqual(0, Extra(initial, initial_keys(), 300, Crypto(900))),
+    ?assertEqual(0, Extra(handshake, handshake_keys(), 70000, Crypto(900))).
+
 %% A Handshake-only datagram is not padded to 1200.
 handshake_round_trip_test() ->
     Frames = [{crypto, 0, <<"encrypted-extensions-and-cert">>}],
