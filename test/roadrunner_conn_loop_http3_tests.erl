@@ -639,28 +639,31 @@ reply(From, Ref, Result) ->
     From ! {quic_reply, Ref, Result},
     From.
 
-%% The loop reports each chunk of a client's stream consumed once it has
-%% dealt with it, one that carries nothing left out. The client earns its
-%% credit there (the QUIC connection holds it back until then).
-uni_stream_chunks_are_reported_consumed_test() ->
-    %% The encoder stream's type and capacity, half an instruction, nothing.
-    Chunks = [{2, <<2, 16#3F, 16#E1, 16#1F>>}, {2, <<16#41, $x>>}, {2, <<>>}],
-    ?assertEqual([{2, 4}, {2, 2}], consumed(#{}, [{Sid, C, false} || {Sid, C} <- Chunks])).
-
-%% So it does a request stream's, one it refused included, but for the chunk
-%% that ends it. In manual mode the handler's reads give the credit back.
-request_stream_chunks_are_reported_consumed_test() ->
-    Head = hf(req_block(~"/")),
-    Refused = hf(<<0, 0, 16#D1>>),
-    Chunks = [
-        {0, Head, false}, {0, <<0, 1>>, false}, {0, <<"x", 0, 0>>, false}, {0, <<33, 0>>, true}
+%% The loop sends a mark back once it has dealt with what came before it, and
+%% not sooner: the client earns its credit there. Here that is a request it
+%% refuses, whose reset is out by then, and what still comes on its stream.
+%% It reports no bytes of its own, in either body mode.
+mark_is_sent_back_in_its_turn_test() ->
+    Refused = {stream_data, 0, hf(<<0, 0, 16#D1>>), false},
+    Events = [
+        {mark, {0, 1}},
+        Refused,
+        {mark, {0, 2}},
+        {stream_data, 0, ~"late", false},
+        {stream_data, 2, <<2, 16#3F, 16#E1, 16#1F>>, false},
+        {mark, {connection, 3}}
     ],
-    Late = [{4, Refused, false}, {4, ~"late", false}],
-    ?assertEqual(
-        [{0, byte_size(Head)}, {0, 2}, {0, 3}, {4, byte_size(Refused)}, {4, 4}],
-        consumed(#{}, Chunks ++ Late)
-    ),
-    ?assertEqual([], consumed(#{body_buffering => manual}, Late)).
+    [
+        ?assertMatch(
+            [{mark, {0, 1}}, {call, {reset_stream, 0, _}} | _],
+            [Told || Told <- told(#{body_buffering => Mode}, Events), Told =/= other]
+        )
+     || Mode <- [auto, manual]
+    ],
+    Told = told(#{}, Events),
+    ?assertEqual([{0, 1}, {0, 2}, {connection, 3}], [Mark || {mark, Mark} <- Told]),
+    ?assertEqual({mark, {connection, 3}}, lists:last(Told)),
+    ?assertEqual([], [Sid || {consumed, Sid, _Bytes} <- Told]).
 
 %% RFC 9114 §7.1: a request stream that ends inside a frame is a connection
 %% error of type H3_FRAME_ERROR, whatever the frame, so a cut body never
@@ -850,20 +853,15 @@ closed_with(Extra, Chunks) ->
     {close, Code, Reason} = lists:last(calls(Extra, Chunks)),
     {Code, Reason}.
 
-%% What the loop reports consumed of `Chunks`, handed to it one by one.
-consumed(Extra, Chunks) ->
-    [{StreamId, Bytes} || {consumed, StreamId, Bytes} <- told(Extra, Chunks)].
-
 %% What the loop asks of the QUIC connection over `Chunks`.
 calls(Extra, Chunks) ->
-    [Request || {call, Request} <- told(Extra, Chunks)].
+    Events = [{stream_data, Sid, C, Fin} || {Sid, C, Fin} <- Chunks],
+    [Request || {call, Request} <- told(Extra, Events)].
 
-%% All the loop tells the QUIC connection over `Chunks`, handed to it one by
+%% All the loop tells the QUIC connection over `Events`, handed to it one by
 %% one, until it ends.
-told(Extra, Chunks) ->
-    told_by(Extra, fun(Loop) ->
-        [Loop ! {quic, self(), {stream_data, Sid, C, Fin}} || {Sid, C, Fin} <- Chunks]
-    end).
+told(Extra, Events) ->
+    told_by(Extra, fun(Loop) -> [Loop ! {quic, self(), Event} || Event <- Events] end).
 
 %% All the loop tells the QUIC connection from the end of `Script` on, which
 %% the connection's process runs on it, until it ends.
@@ -890,6 +888,8 @@ told_by(Extra, Script) ->
 
 told_until_down(Mon) ->
     receive
+        {quic_mark, Mark} ->
+            [{mark, Mark} | told_until_down(Mon)];
         {quic_consumed, StreamId, Bytes} ->
             [{consumed, StreamId, Bytes} | told_until_down(Mon)];
         {quic_call, From, Ref, open_uni} ->

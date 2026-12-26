@@ -13,8 +13,12 @@
 %% an overrun is rejected as a flow-control error (§4.1), and once enough
 %% of the window has been consumed a fresh limit is granted so the peer is
 %% not stalled. The connection says which bytes are, and when: bytes held
-%% past a gap never are, so what is held stays within the window. Pure: the
-%% connection sends the frames and feeds the byte counts back in.
+%% past a gap never are, so what is held stays within the window. Bytes it
+%% hands to a process that has yet to deal with them count only once that
+%% process is past them. It is asked with a mark, sent behind them when
+%% they would earn a new limit and sent back when it gets there, so it
+%% reports once per limit granted and not once per chunk. Pure: the
+%% connection sends the frames and marks, and feeds the byte counts back in.
 
 -export([
     new/2,
@@ -24,8 +28,9 @@
     send_blocked/1,
     on_data_received/2,
     on_data_consumed/2,
-    should_send_max_data/1,
-    grant_max_data/1,
+    on_data_handed/2,
+    on_mark/2,
+    refill/1,
     send_window/1,
     recv_window/1,
     bytes_sent/1,
@@ -51,6 +56,10 @@
     %% The bytes consumed, which the window's credit is counted from: the
     %% peer is held to one window past them.
     bytes_credited = 0 :: non_neg_integer(),
+    %% The bytes handed over and not known to be dealt with yet, and
+    %% whether a mark is out behind some of them.
+    bytes_handed = 0 :: non_neg_integer(),
+    marked = false :: boolean(),
     %% The window size granted each refill.
     initial_max :: non_neg_integer()
 }).
@@ -122,19 +131,49 @@ on_data_received(Size, #flow{bytes_received = Received, recv_max = Max} = Flow) 
 on_data_consumed(Size, #flow{bytes_credited = Credited} = Flow) ->
     Flow#flow{bytes_credited = Credited + Size}.
 
--doc "Whether enough of the window has been consumed to grant a new limit (RFC 9000 §4.1).".
--spec should_send_max_data(t()) -> boolean().
-should_send_max_data(#flow{recv_max = Max, initial_max = Initial, bytes_credited = Credited}) ->
-    Credited > Max - Initial * ?REFILL_NUM div ?REFILL_DEN.
+-doc """
+Record `Size` of the bytes received as handed to a process that has yet to
+deal with them: they earn the peer credit once it is past a mark behind them
+(`on_mark/2`).
+""".
+-spec on_data_handed(non_neg_integer(), t()) -> t().
+on_data_handed(Size, #flow{bytes_handed = Handed} = Flow) ->
+    Flow#flow{bytes_handed = Handed + Size}.
+
+-doc "The mark `refill/1` gave with `Bytes` is back: they are consumed.".
+-spec on_mark(non_neg_integer(), t()) -> t().
+on_mark(Bytes, #flow{bytes_credited = Credited, bytes_handed = Handed} = Flow) ->
+    Flow#flow{bytes_credited = Credited + Bytes, bytes_handed = Handed - Bytes, marked = false}.
 
 -doc """
-Grant a fresh receive limit: the bytes credited so far plus a full window.
-Returns the new limit (to send in a MAX_DATA frame) and the updated state.
+What the receive side is due (RFC 9000 §4.1), to be asked after every change to
+it until the answer is `none`:
+
+- `{grant, NewMax, Flow}`: enough of the window is consumed. `NewMax` is the
+  bytes consumed plus a full window, to send in a MAX_DATA frame.
+- `{mark, Bytes, Flow}`: enough would be with the `Bytes` handed over, and no
+  mark is out. One is to follow them, and `on_mark/2` to be told `Bytes`
+  when it is back.
 """.
--spec grant_max_data(t()) -> {non_neg_integer(), t()}.
-grant_max_data(#flow{initial_max = Initial, bytes_credited = Credited} = Flow) ->
-    NewMax = Credited + Initial,
-    {NewMax, Flow#flow{recv_max = NewMax}}.
+-spec refill(t()) -> {grant | mark, non_neg_integer(), t()} | none.
+refill(
+    #flow{
+        recv_max = Max,
+        initial_max = Initial,
+        bytes_credited = Credited,
+        bytes_handed = Handed,
+        marked = Marked
+    } = Flow
+) ->
+    case Max - Initial * ?REFILL_NUM div ?REFILL_DEN of
+        Due when Credited > Due ->
+            NewMax = Credited + Initial,
+            {grant, NewMax, Flow#flow{recv_max = NewMax}};
+        Due when not Marked, Credited + Handed > Due ->
+            {mark, Handed, Flow#flow{marked = true}};
+        _Due ->
+            none
+    end.
 
 %% =============================================================================
 %% Queries

@@ -9,6 +9,10 @@ send window, a receive overrun of the advertised limit is rejected,
 limit increases never shrink the send window, a grant restores a full
 initial-sized receive window, and a new MAX_DATA is due exactly once the
 remaining receive window falls below the §4.1 refill threshold.
+
+`prop_marks/0` does the same for bytes handed to a process that deals with
+them later: the peer is never more than a window ahead of what that process
+is past, and never out of credit for good.
 """.
 
 -compile(export_all).
@@ -52,7 +56,7 @@ check([Op | Rest], Flow, Initial, Refill) ->
 global_invariants(Flow, Refill) ->
     roadrunner_quic_flow:send_window(Flow) >= 0 andalso
         roadrunner_quic_flow:recv_window(Flow) >= 0 andalso
-        roadrunner_quic_flow:should_send_max_data(Flow) =:=
+        (roadrunner_quic_flow:refill(Flow) =/= none) =:=
             (roadrunner_quic_flow:recv_window(Flow) < Refill).
 
 step({send, Size}, Flow, _Initial) ->
@@ -94,13 +98,18 @@ step({max_data, NewMax}, Flow, _Initial) ->
         Flow1
     );
 step(grant, Flow, Initial) ->
-    %% A grant restores a full initial-sized window above what is consumed.
-    {NewMax, Flow1} = roadrunner_quic_flow:grant_max_data(Flow),
-    ok_if(
-        roadrunner_quic_flow:recv_window(Flow1) =:= Initial andalso
-            NewMax >= roadrunner_quic_flow:bytes_received(Flow1),
-        Flow1
-    ).
+    %% A grant, once one is due, restores a full initial-sized window above
+    %% what is consumed.
+    case roadrunner_quic_flow:refill(Flow) of
+        none ->
+            {ok, Flow};
+        {grant, NewMax, Flow1} ->
+            ok_if(
+                roadrunner_quic_flow:recv_window(Flow1) =:= Initial andalso
+                    NewMax >= roadrunner_quic_flow:bytes_received(Flow1),
+                Flow1
+            )
+    end.
 
 blocked_implies_no_window(Flow) ->
     case roadrunner_quic_flow:send_blocked(Flow) of
@@ -110,3 +119,57 @@ blocked_implies_no_window(Flow) ->
 
 ok_if(true, Flow) -> {ok, Flow};
 ok_if(false, _Flow) -> false.
+
+%% =============================================================================
+%% Bytes handed over, and the marks behind them.
+%% =============================================================================
+
+prop_marks() ->
+    ?FORALL(
+        {Initial, Ops},
+        {
+            integer(4, 2000),
+            list(frequency([{4, {hand, integer(0, 600)}}, {1, {consume, integer(0, 600)}}, {2, back}]))
+        },
+        marks(Ops, roadrunner_quic_flow:new(Initial, 0), Initial, #{sent => 0, past => 0, out => []})
+    ).
+
+%% `sent`: all the peer sent. `past`: what of it is dealt with. `out`: the marks
+%% that are, oldest first. The peer sends only what it has credit for.
+marks([], Flow, Initial, #{out := Out} = Seen) ->
+    %% With every mark sent back, the peer has credit again.
+    case Out of
+        [] -> roadrunner_quic_flow:recv_window(Flow) > 0;
+        _ -> marks([back], Flow, Initial, Seen)
+    end;
+marks([Op | Ops], Flow, Initial, Seen) ->
+    {Flow1, Seen1} = mark_step(Op, Flow, Seen),
+    {Flow2, #{sent := Sent, past := Past, out := Out} = Seen2} = refilled(Flow1, Seen1),
+    Limit = Sent + roadrunner_quic_flow:recv_window(Flow2),
+    Limit =< Past + Initial andalso
+        length(Out) =< 1 andalso
+        (Out =/= [] orelse roadrunner_quic_flow:recv_window(Flow2) > 0) andalso
+        marks(Ops, Flow2, Initial, Seen2).
+
+mark_step({hand, Size}, Flow, Seen) ->
+    {Bytes, Flow1, Seen1} = arrived(Size, Flow, Seen),
+    {roadrunner_quic_flow:on_data_handed(Bytes, Flow1), Seen1};
+mark_step({consume, Size}, Flow, Seen) ->
+    {Bytes, Flow1, #{past := Past} = Seen1} = arrived(Size, Flow, Seen),
+    {roadrunner_quic_flow:on_data_consumed(Bytes, Flow1), Seen1#{past := Past + Bytes}};
+mark_step(back, Flow, #{out := []} = Seen) ->
+    {Flow, Seen};
+mark_step(back, Flow, #{out := [Bytes | Out], past := Past} = Seen) ->
+    {roadrunner_quic_flow:on_mark(Bytes, Flow), Seen#{out := Out, past := Past + Bytes}}.
+
+arrived(Size, Flow, #{sent := Sent} = Seen) ->
+    Bytes = min(Size, roadrunner_quic_flow:recv_window(Flow)),
+    {ok, Flow1} = roadrunner_quic_flow:on_data_received(Bytes, Flow),
+    {Bytes, Flow1, Seen#{sent := Sent + Bytes}}.
+
+refilled(Flow, #{out := Out} = Seen) ->
+    case roadrunner_quic_flow:refill(Flow) of
+        {grant, _NewMax, Flow1} -> refilled(Flow1, Seen);
+        {mark, Bytes, Flow1} -> refilled(Flow1, Seen#{out := Out ++ [Bytes]});
+        none -> {Flow, Seen}
+    end.

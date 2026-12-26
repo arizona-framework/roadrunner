@@ -27,6 +27,7 @@ process with its own listener, mirroring `roadrunner_http2_*_SUITE`.
     active_migration_follows_client/1,
     head_request/1,
     large_post/1,
+    uploads_in_small_pieces/1,
     not_found/1,
     method_not_allowed/1,
     options_star/1,
@@ -164,6 +165,7 @@ all() ->
         active_migration_follows_client,
         head_request,
         large_post,
+        uploads_in_small_pieces,
         not_found,
         method_not_allowed,
         options_star,
@@ -439,6 +441,32 @@ large_post(Config) ->
     Payload = binary:copy(<<"abcdefgh">>, 12_500),
     {200, _Headers, Body} = post(Conn, ~"/echo", Payload),
     ?assertEqual(Payload, Body),
+    close(Conn).
+
+uploads_in_small_pieces(Config) ->
+    %% Four uploads at once, a megabyte each and a DATA frame per 500 bytes.
+    %% Every stream goes past its window several times, and all of them past
+    %% the connection's, so they end only if the client gets its credit back
+    %% all along.
+    Conn = connect(?config(port, Config), #{stream_window => 2_000_000}),
+    Piece = binary:copy(~"0123456789", 50),
+    Streams = [
+        begin
+            {ok, StreamId} = roadrunner_quic_test_h3:open_request(
+                Conn, headers(~"POST", ~"/echo"), false
+            ),
+            StreamId
+        end
+     || _ <- lists:seq(1, 4)
+    ],
+    [
+        ok = roadrunner_quic_test_h3:send_data(Conn, StreamId, Piece, N =:= 2000)
+     || N <- lists:seq(1, 2000), StreamId <- Streams
+    ],
+    [
+        ?assertMatch({200, _, Body} when Body =:= Upload, collect(Conn, StreamId))
+     || Upload <- [binary:copy(Piece, 2000)], StreamId <- Streams
+    ],
     close(Conn).
 
 not_found(_Config) ->

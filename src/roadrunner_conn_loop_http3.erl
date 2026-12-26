@@ -492,6 +492,14 @@ loop(#h3{cfg = #h3_cfg{conn = Conn}} = State) ->
             loop(State);
         {quic, Conn, {stream_data, StreamId, Data, Fin}} ->
             next(handle_stream_data(State, StreamId, Data, Fin));
+        {quic, Conn, {mark, Mark}} ->
+            %% All that came before is dealt with, whatever became of it: the
+            %% client's credit for it goes back only now, so one whose frames
+            %% or QPACK instructions take this loop longer than they take to
+            %% send is held to one window ahead of it, not to what the mailbox
+            %% can hold.
+            ok = roadrunner_quic:mark(Conn, Mark),
+            loop(State);
         {quic, Conn, {stream_reset, StreamId, _ErrorCode}} ->
             next(handle_stream_reset(State, StreamId));
         {quic, Conn, {stop_sending, StreamId, _ErrorCode}} ->
@@ -809,38 +817,14 @@ handle_stream_data(State, StreamId, Data, Fin) ->
     case StreamId rem 4 of
         %% Client-initiated bidirectional stream — an HTTP/3 request.
         0 ->
-            Result = handle_request_stream(State, StreamId, Data, Fin),
-            ok = request_consumed(State, StreamId, byte_size(Data), Fin),
-            Result;
+            handle_request_stream(State, StreamId, Data, Fin);
         %% Client-initiated unidirectional (control / QPACK / push /
         %% unknown) — demultiplexed by stream type (RFC 9114 §6.2).
         2 ->
-            Result = handle_uni_stream(State, StreamId, Data, Fin),
-            ok = chunk_consumed(State, StreamId, byte_size(Data)),
-            Result
+            handle_uni_stream(State, StreamId, Data, Fin)
         %% Server-initiated ids (1, 3) only carry data this side writes,
         %% so inbound `stream_data` for one cannot occur.
     end.
-
-%% A chunk of a request stream whose body this loop buffers is dealt with. In
-%% manual mode its worker's reads give the stream's credit back instead
-%% (`deliver/3`), and a stream's last chunk needs no report
-%% (`roadrunner_quic:consumed/3`).
--spec request_consumed(#h3{}, non_neg_integer(), non_neg_integer(), boolean()) -> ok.
-request_consumed(#h3{cfg = #h3_cfg{body_buffering = auto}} = State, StreamId, Bytes, false) ->
-    chunk_consumed(State, StreamId, Bytes);
-request_consumed(_State, _StreamId, _Bytes, _Fin) ->
-    ok.
-
-%% A chunk of a client's stream is dealt with, whatever came of it: its QUIC
-%% credit goes back only now, so a client whose frames or QPACK instructions
-%% take this loop longer than they take to send is held to one window ahead of
-%% it, not to what the mailbox can hold.
--spec chunk_consumed(#h3{}, non_neg_integer(), non_neg_integer()) -> ok.
-chunk_consumed(_State, _StreamId, 0) ->
-    ok;
-chunk_consumed(#h3{cfg = #h3_cfg{conn = Conn}}, StreamId, Bytes) ->
-    roadrunner_quic:consumed(Conn, StreamId, Bytes).
 
 -spec handle_request_stream(#h3{}, non_neg_integer(), binary(), boolean()) -> handle_result().
 handle_request_stream(#h3{released = Released} = State, StreamId, _Data, _Fin) when

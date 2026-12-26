@@ -31,6 +31,7 @@
     release_stream/2,
     stop_sending/3,
     consumed/3,
+    mark/2,
     close/2,
     close/3,
     close_when_done/3
@@ -124,16 +125,26 @@ stop_sending(Conn, StreamId, ErrorCode) ->
     call(Conn, {stop_sending, StreamId, ErrorCode}).
 
 -doc """
-Report `Bytes` consumed of a client's stream, which earns its credit back
-this way: each chunk once the owner has dealt with it, or, for a request
-stream on a connection with `stream_credit => on_read`, what a reader has
-read of it. The connection grants the peer more once enough of the window is
-consumed. The chunk that ends a request stream needs no report.
+Report `Bytes` of a request stream read, on a connection with
+`stream_credit => on_read`, where the stream's credit comes back this way: the
+connection grants the peer more once enough of the window is consumed.
 Asynchronous, so the reader never waits on it.
 """.
 -spec consumed(pid(), non_neg_integer(), non_neg_integer()) -> ok.
 consumed(Conn, StreamId, Bytes) ->
     _ = Conn ! {quic_consumed, StreamId, Bytes},
+    ok.
+
+-doc """
+Send a mark back. The connection puts a `{mark, Mark}` event behind the
+stream data that would earn the peer new credit once dealt with, and grants
+it when the mark returns. So an owner takes its events in the order they
+come and answers each mark in its turn, or the peer runs out of credit.
+Asynchronous, so the owner never waits on it.
+""".
+-spec mark(pid(), roadrunner_quic_conn_state:mark()) -> ok.
+mark(Conn, Mark) ->
+    _ = Conn ! {quic_mark, Mark},
     ok.
 
 -doc "Close the connection with an h3 error code (an application CONNECTION_CLOSE, no reason phrase).".

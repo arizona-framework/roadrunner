@@ -57,17 +57,46 @@ recv_side_rejects_overrun_test() ->
 %% A new limit is granted once more than a quarter of the window
 %% (1000 - 1000*3/4 = 250) has been consumed; bytes only received do not
 %% count.
-should_send_max_data_threshold_test() ->
+grant_threshold_test() ->
     Flow = ?M:new(1000, 786432),
     {ok, Received} = ?M:on_data_received(900, Flow),
-    ?assertNot(?M:should_send_max_data(Received)),
-    ?assertNot(?M:should_send_max_data(?M:on_data_consumed(250, Received))),
-    ?assert(?M:should_send_max_data(?M:on_data_consumed(251, Received))).
+    ?assertEqual(none, ?M:refill(Received)),
+    ?assertEqual(none, ?M:refill(?M:on_data_consumed(250, Received))),
+    ?assertMatch({grant, 1251, _}, ?M:refill(?M:on_data_consumed(251, Received))).
 
 grant_extends_window_test() ->
     Flow = ?M:new(1000, 786432),
     {ok, Flow1} = ?M:on_data_received(300, Flow),
-    {NewMax, Flow2} = ?M:grant_max_data(?M:on_data_consumed(300, Flow1)),
-    ?assertEqual(1300, NewMax),
+    {grant, 1300, Flow2} = ?M:refill(?M:on_data_consumed(300, Flow1)),
     ?assertEqual(1000, ?M:recv_window(Flow2)),
-    ?assertNot(?M:should_send_max_data(Flow2)).
+    ?assertEqual(none, ?M:refill(Flow2)).
+
+%% Bytes handed over earn nothing until they are dealt with. Once they would
+%% earn a new limit, one mark goes out behind them, and none for what is
+%% handed over while it is out.
+one_mark_at_the_threshold_test() ->
+    {ok, Flow} = ?M:on_data_received(900, ?M:new(1000, 786432)),
+    Below = ?M:on_data_handed(250, Flow),
+    ?assertEqual(none, ?M:refill(Below)),
+    {mark, 251, Marked} = ?M:refill(?M:on_data_handed(1, Below)),
+    ?assertEqual(none, ?M:refill(Marked)),
+    ?assertEqual(none, ?M:refill(?M:on_data_handed(100, Marked))),
+    ?assertMatch({grant, 1251, _}, ?M:refill(?M:on_mark(251, Marked))).
+
+%% What was handed over behind a mark can earn the next limit with nothing
+%% more to come, from a peer that is out of credit: it is marked as the
+%% first one is back.
+mark_back_with_more_handed_test() ->
+    {ok, Flow} = ?M:on_data_received(1000, ?M:new(1000, 786432)),
+    {mark, 300, Marked} = ?M:refill(?M:on_data_handed(300, Flow)),
+    Back = ?M:on_mark(300, ?M:on_data_handed(700, Marked)),
+    {grant, 1300, Granted} = ?M:refill(Back),
+    {mark, 700, Marked1} = ?M:refill(Granted),
+    ?assertMatch({grant, 2000, _}, ?M:refill(?M:on_mark(700, Marked1))).
+
+%% Credit from elsewhere can take what was handed over past the threshold.
+consumed_bytes_can_make_a_mark_due_test() ->
+    {ok, Flow} = ?M:on_data_received(1000, ?M:new(1000, 786432)),
+    Handed = ?M:on_data_handed(200, Flow),
+    ?assertEqual(none, ?M:refill(Handed)),
+    ?assertMatch({mark, 200, _}, ?M:refill(?M:on_data_consumed(100, Handed))).

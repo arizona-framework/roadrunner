@@ -41,6 +41,7 @@ Add a new property:
     quic_loss_classification_invariants/1,
     quic_cc_newreno_invariants/1,
     quic_flow_invariants/1,
+    quic_flow_marks/1,
     quic_tls_handshake_round_trips/1,
     quic_transport_params_round_trips/1,
     quic_tls_hello_parse_never_crashes/1,
@@ -84,6 +85,7 @@ all() ->
         quic_loss_classification_invariants,
         quic_cc_newreno_invariants,
         quic_flow_invariants,
+        quic_flow_marks,
         quic_tls_handshake_round_trips,
         quic_transport_params_round_trips,
         quic_tls_hello_parse_never_crashes,
@@ -247,6 +249,9 @@ quic_flow_invariants(Config) ->
         roadrunner_quic_flow_props:prop_invariants(),
         Config
     ).
+
+quic_flow_marks(Config) ->
+    ct_property_test:quickcheck(roadrunner_quic_flow_props:prop_marks(), Config).
 
 quic_tls_handshake_round_trips(Config) ->
     ct_property_test:quickcheck(
