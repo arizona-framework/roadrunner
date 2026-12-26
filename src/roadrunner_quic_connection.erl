@@ -153,6 +153,10 @@ loop(State) ->
                 Sid, Bytes, Now, State#shell.conn
             ),
             continue(perform(Effects, Now, State#shell{conn = Conn}));
+        {quic_mark, Mark} ->
+            Now = erlang:monotonic_time(millisecond),
+            {Conn, Effects} = roadrunner_quic_conn_state:handle_mark(Mark, Now, State#shell.conn),
+            continue(perform(Effects, Now, State#shell{conn = Conn}));
         {quic_datagram, Peer, Datagram} ->
             Now = erlang:monotonic_time(millisecond),
             {Conn, Effects} = roadrunner_quic_conn_state:handle_datagram(

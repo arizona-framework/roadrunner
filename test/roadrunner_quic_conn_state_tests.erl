@@ -2972,17 +2972,21 @@ upload(Datagram, State) ->
     {State2, Granted} = take_in(Received, State1),
     {State2, Received ++ Granted}.
 
-%% The owner deals with the chunks it was handed, reporting each but the one
-%% that ends its stream (`roadrunner_quic:consumed/3`).
+%% The owner deals with what it was handed, sending each mark back as it
+%% comes to it (`roadrunner_quic:mark/2`), and those that draws in turn.
 take_in(Received, State) ->
     lists:foldl(
-        fun({Sid, Bytes}, {S, Acc}) ->
-            {S1, Effects} = ?M:handle_consumed(Sid, Bytes, ?NOW, S),
-            {S1, Acc ++ Effects}
+        fun(Mark, {S, Acc}) ->
+            {S1, Effects} = ?M:handle_mark(Mark, ?NOW, S),
+            {S2, More} = take_in(Effects, S1),
+            {S2, Acc ++ Effects ++ More}
         end,
         {State, []},
-        [{Sid, byte_size(Data)} || {emit, _, {stream_data, Sid, Data, false}} <- Received]
+        marks(Received)
     ).
+
+marks(Effects) ->
+    [Mark || {emit, _Owner, {mark, Mark}} <- Effects].
 
 %% A client that never sends a stream's first byte is held to the first
 %% window: the stream's own, or the connection's over several streams.
@@ -3207,7 +3211,7 @@ uni_stream_credit_granted_on_consumption_test() ->
     Body = app_datagram([{stream, 0, 0, binary:copy(~"b", 600), false}], 1, ClientApSecret),
     {State2, Effects2} = ?M:handle_datagram(?NOW, ?PEER, Body, State1),
     ?assertEqual([{max_data, 600 + ?CONN_RECV_WINDOW}], grants(Effects2, ServerApSecret)),
-    {_State3, Granted} = ?M:handle_consumed(2, 600, ?NOW, State2),
+    {_State3, Granted} = take_in(Effects1, State2),
     ?assertEqual(
         [{max_data, 1200 + ?CONN_RECV_WINDOW}, {max_stream_data, 2, 600 + ?STREAM_RECV_WINDOW}],
         lists:sort(grants(Granted, ServerApSecret))
@@ -3220,10 +3224,9 @@ ended_uni_stream_returns_connection_credit_test() ->
     Uni = app_datagram([{stream, 2, 0, binary:copy(~"i", 600), true}], 0, ClientApSecret),
     {State1, Effects} = ?M:handle_datagram(?NOW, ?PEER, Uni, State),
     ?assertEqual([], grants(Effects, ServerApSecret)),
-    {_State2, Granted} = ?M:handle_consumed(2, 600, ?NOW, State1),
-    ?assertEqual(
-        [600 + ?CONN_RECV_WINDOW], [Max || {max_data, Max} <- grants(Granted, ServerApSecret)]
-    ).
+    ?assertEqual([{connection, 600}], marks(Effects)),
+    {_State2, Granted} = take_in(Effects, State1),
+    ?assertEqual([{max_data, 600 + ?CONN_RECV_WINDOW}], grants(Granted, ServerApSecret)).
 
 %% A request stream's chunks earn no credit at either level until the owner
 %% has dealt with them, so many small ones hold the client to a window: one
@@ -3247,14 +3250,16 @@ unread_chunks_hold_the_client_to_a_window_test() ->
     {State4, _} = ?M:handle_datagram(?NOW, ?PEER, Over, State3),
     ?assertEqual(connected, ?M:phase(State4)).
 
-%% What the owner never hears of, or needs not report, counts for the
-%% connection as it arrives: the bytes of a stream it released, and the chunk
-%% that ends a request.
-unreported_bytes_return_connection_credit_test() ->
+%% What the owner never hears of, the bytes of a stream it released, counts
+%% for the connection as it arrives. The chunk that ends a request waits for
+%% it as the ones before do.
+unheard_bytes_return_connection_credit_test() ->
     {State0, ClientApSecret, ServerApSecret} = connect_owned(),
     Ended = app_datagram([{stream, 0, 0, binary:copy(~"b", 600), true}], 0, ClientApSecret),
-    {State1, E1} = ?M:handle_datagram(?NOW, ?PEER, Ended, State0),
-    ?assertEqual([{max_data, 600 + ?CONN_RECV_WINDOW}], grants(E1, ServerApSecret)),
+    {StateEnded, E1} = ?M:handle_datagram(?NOW, ?PEER, Ended, State0),
+    ?assertEqual([], grants(E1, ServerApSecret)),
+    {State1, G1} = take_in(E1, StateEnded),
+    ?assertEqual([{max_data, 600 + ?CONN_RECV_WINDOW}], grants(G1, ServerApSecret)),
     Open = app_datagram([{stream, 4, 0, <<>>, false}], 1, ClientApSecret),
     {State2, _} = ?M:handle_datagram(?NOW, ?PEER, Open, State1),
     {State3, _} = ?M:handle_call(self(), make_ref(), {reset_stream, 4, 7}, ?NOW, State2),
@@ -3262,6 +3267,59 @@ unreported_bytes_return_connection_credit_test() ->
     Late = app_datagram([{stream, 4, 0, binary:copy(~"b", 600), false}], 2, ClientApSecret),
     {_State5, E5} = ?M:handle_datagram(?NOW, ?PEER, Late, State4),
     ?assertEqual([{max_data, 1200 + ?CONN_RECV_WINDOW}], grants(E5, ServerApSecret)).
+
+%% However many chunks come, one mark goes out for each window, right behind
+%% the chunk that takes it past the threshold, and covers what came up to it.
+%% What came behind it is marked once it is back, as the client may have no
+%% credit left to send more.
+one_mark_per_window_test() ->
+    {State, ClientApSecret, ServerApSecret} = connect_owned(),
+    Chunks = [{stream, 0, Offset, ~"0123456789", false} || Offset <- lists:seq(0, 990, 10)],
+    {State1, Effects} = ?M:handle_datagram(
+        ?NOW, ?PEER, app_datagram(Chunks, 0, ClientApSecret), State
+    ),
+    ?assertEqual([{0, 260}, {connection, 510}], marks(Effects)),
+    Bytes = fun(Mark) ->
+        Before = lists:takewhile(fun(E) -> E =/= {emit, self(), {mark, Mark}} end, Effects),
+        lists:sum([byte_size(Data) || {emit, _, {stream_data, 0, Data, _}} <- Before])
+    end,
+    ?assertEqual([260, 510], [Bytes(Mark) || Mark <- marks(Effects)]),
+    {State2, Again} = ?M:handle_mark({0, 260}, ?NOW, State1),
+    ?assertEqual(
+        [{max_stream_data, 0, 260 + ?STREAM_RECV_WINDOW}], grants(Again, ServerApSecret)
+    ),
+    ?assertEqual([{0, 740}], marks(Again)),
+    {_State3, Last} = ?M:handle_mark({0, 740}, ?NOW, State2),
+    ?assertEqual([{max_stream_data, 0, 1000 + ?STREAM_RECV_WINDOW}], grants(Last, ServerApSecret)),
+    ?assertEqual([], marks(Last)).
+
+%% A stream's end takes its own mark with it, never the connection's.
+marks_of_a_stream_that_is_gone_test() ->
+    {State0, ClientApSecret, ServerApSecret} = connect_owned(),
+    Open = app_datagram([{stream, 0, 0, binary:copy(~"b", 600), false}], 0, ClientApSecret),
+    {State1, Effects} = ?M:handle_datagram(?NOW, ?PEER, Open, State0),
+    ?assertEqual([{0, 600}, {connection, 600}], marks(Effects)),
+    {State2, _} = ?M:handle_send_final(0, ~"done", ?NOW, State1),
+    End = app_datagram([{stream, 0, 600, <<>>, true}], 1, ClientApSecret),
+    {State3, _} = ?M:handle_datagram(?NOW, ?PEER, End, State2),
+    ?assertEqual({State3, []}, ?M:handle_mark({0, 600}, ?NOW, State3)),
+    {_State4, Granted} = ?M:handle_mark({connection, 600}, ?NOW, State3),
+    ?assertEqual([{max_data, 600 + ?CONN_RECV_WINDOW}], grants(Granted, ServerApSecret)).
+
+%% The part of a reset stream that never arrived is credited at once, which can
+%% take what the owner was handed past the threshold: it is marked then, as no
+%% chunk may come any more.
+reset_makes_a_mark_due_test() ->
+    {State0, ClientApSecret, ServerApSecret} = connect_owned(),
+    Small = app_datagram([{stream, 0, 0, binary:copy(~"b", 240), false}], 0, ClientApSecret),
+    {State1, E1} = ?M:handle_datagram(?NOW, ?PEER, Small, State0),
+    ?assertEqual([], marks(E1)),
+    Reset = app_datagram([{reset_stream, 4, 7, 300}], 1, ClientApSecret),
+    {State2, E2} = ?M:handle_datagram(?NOW, ?PEER, Reset, State1),
+    ?assertEqual([], grants(E2, ServerApSecret)),
+    ?assertEqual([{connection, 240}], marks(E2)),
+    {_State3, Granted} = take_in(E2, State2),
+    ?assertEqual([{max_data, 540 + ?CONN_RECV_WINDOW}], grants(Granted, ServerApSecret)).
 
 %% A closing connection grants nothing for what its owner still consumes.
 consumed_while_draining_sends_nothing_test() ->
@@ -3271,7 +3329,8 @@ consumed_while_draining_sends_nothing_test() ->
     ],
     {State1, _} = ?M:handle_datagram(?NOW, ?PEER, app_datagram(Frames, 0, ClientApSecret), State),
     ?assertEqual(draining, ?M:phase(State1)),
-    ?assertEqual({State1, []}, ?M:handle_consumed(2, 600, ?NOW, State1)).
+    ?assertEqual({State1, []}, ?M:handle_consumed(0, 600, ?NOW, State1)),
+    ?assertEqual({State1, []}, ?M:handle_mark({connection, 600}, ?NOW, State1)).
 
 %% Bytes consumed on a stream already gone grant nothing.
 consumed_on_unknown_stream_test() ->
