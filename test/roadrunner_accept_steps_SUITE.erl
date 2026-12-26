@@ -11,6 +11,11 @@ connection whose socket counted when it was taken reads what its client
 sent at once, without waiting to be told the bytes are there. Ordinary
 connections, and every connection a `normal` acceptor takes, are started
 as before.
+
+A burst of ordinary connections is taken in turns too: after every 128
+connections a `high` acceptor looks at its queue, and yields when 64 or
+more wait there, but not before it had half as long for itself as its last
+turn took.
 """.
 
 -behaviour(ct_suite).
@@ -30,7 +35,16 @@ as before.
     late_bytes_count_toward_turns/1,
     refused_bytes_count_toward_turns/1,
     a_backlog_past_16_bits_keeps_a_queue/1,
+    queued_counts_the_waiting_connections/1,
+    a_burst_is_taken_in_turns/1,
+    a_long_turn_gives_the_acceptor_time/1,
+    large_requests_put_the_look_off/1,
+    a_turn_for_large_requests_counts_for_a_burst/1,
+    sixty_four_waiting_make_a_burst/1,
+    sixty_three_waiting_do_not/1,
+    a_burst_turned_away_gets_no_turn/1,
     normal_acceptor_takes_no_turns/1,
+    normal_acceptor_takes_a_burst_whole/1,
     full_head_is_read_at_once/1,
     full_head_with_a_large_idle_buffer_is_read_as_is/1,
     full_conn_behind_a_proxy_header_answers_what_it_has/1,
@@ -57,6 +71,9 @@ as before.
 %% and not two.
 -define(LATE, 80).
 -define(GET, ~"GET / HTTP/1.1\r\nHost: x\r\n\r\n").
+%% How long a case holds the acceptor in its turn: half of it is far more
+%% than 128 connections take.
+-define(HOLD_MS, 400).
 -define(PREFACE, ~"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").
 %% Linux's `IPPROTO_TCP` level and its `TCP_INFO` option.
 -define(IPPROTO_TCP, 6).
@@ -79,7 +96,19 @@ groups() ->
             late_bytes_count_toward_turns,
             refused_bytes_count_toward_turns,
             a_backlog_past_16_bits_keeps_a_queue,
-            normal_acceptor_takes_no_turns
+            queued_counts_the_waiting_connections,
+            normal_acceptor_takes_no_turns,
+            {group, burst}
+        ]},
+        {burst, [], [
+            a_burst_is_taken_in_turns,
+            a_long_turn_gives_the_acceptor_time,
+            large_requests_put_the_look_off,
+            a_turn_for_large_requests_counts_for_a_burst,
+            sixty_four_waiting_make_a_burst,
+            sixty_three_waiting_do_not,
+            a_burst_turned_away_gets_no_turn,
+            normal_acceptor_takes_a_burst_whole
         ]},
         {first_read, [], [
             full_head_is_read_at_once,
@@ -112,13 +141,23 @@ init_per_group(acceptor, Config) ->
         {unix, linux} -> Config;
         _ -> {skip, linux_only}
     end;
+%% These queue up to 330 clients in one listen socket. Linux before 5.4 lets
+%% it hold 128.
+init_per_group(burst, Config) ->
+    case somaxconn() of
+        Most when Most >= 330 -> Config;
+        Most -> {skip, {somaxconn, Most}}
+    end;
 init_per_group(_Group, Config) ->
     Config.
 
 end_per_group(_Group, _Config) ->
     ok.
 
-init_per_testcase(Case, Config) ->
+init_per_testcase(Case, Config0) ->
+    %% One case takes schedulers offline. They are put back after every case,
+    %% so also when that one is killed.
+    Config = [{schedulers_online, erlang:system_info(schedulers_online)} | Config0],
     case listener_opts(Case) of
         none ->
             Config;
@@ -129,7 +168,8 @@ init_per_testcase(Case, Config) ->
             [{port, roadrunner_listener:port(?MODULE)} | Config]
     end.
 
-end_per_testcase(Case, _Config) ->
+end_per_testcase(Case, Config) ->
+    _ = erlang:system_flag(schedulers_online, ?config(schedulers_online, Config)),
     case listener_opts(Case) of
         none -> ok;
         _ -> ok = roadrunner_listener:stop(?MODULE)
@@ -140,7 +180,15 @@ listener_opts(ordinary_connections_are_checked_one_in_eight) -> #{};
 listener_opts(late_bytes_count_toward_turns) -> #{};
 listener_opts(refused_bytes_count_toward_turns) -> #{};
 listener_opts(a_backlog_past_16_bits_keeps_a_queue) -> #{socket_backlog => 65536};
+listener_opts(a_burst_is_taken_in_turns) -> #{};
+listener_opts(a_long_turn_gives_the_acceptor_time) -> #{};
+listener_opts(large_requests_put_the_look_off) -> #{};
+listener_opts(a_turn_for_large_requests_counts_for_a_burst) -> #{};
+listener_opts(sixty_four_waiting_make_a_burst) -> #{};
+listener_opts(sixty_three_waiting_do_not) -> #{};
+listener_opts(a_burst_turned_away_gets_no_turn) -> #{max_clients => 1};
 listener_opts(normal_acceptor_takes_no_turns) -> #{accept_priority => normal};
+listener_opts(normal_acceptor_takes_a_burst_whole) -> #{accept_priority => normal};
 listener_opts(_Case) -> none.
 
 %% --- the turn ---
@@ -220,8 +268,9 @@ full_connections_are_taken_in_steps(Config) ->
     %% and the 64th, whatever few bytes the kernel adds to each, and the
     %% acceptor gives its turn there, once. Each client still gets its
     %% answer, a 431 for a header line over `max_header_line`.
-    {Clients, Steps} = taken_together(Config, full_head()),
-    {Before, [turn | After]} = lists:splitwith(fun(Step) -> Step =/= turn end, Steps),
+    {Clients, Steps} = taken_together(Config, full_head(), ?CLIENTS),
+    {Before, [turn, {lasted, _, _} | After]} =
+        lists:splitwith(fun(Step) -> Step =/= turn end, Steps),
     Taken = length(Before) div 2,
     ?assert(Taken >= 57 andalso Taken =< 64, Taken),
     ?assertEqual(lists:append(lists:duplicate(Taken, [check, read_now])), Before),
@@ -235,7 +284,7 @@ ordinary_connections_are_checked_one_in_eight(Config) ->
     %% Seventy ordinary requests queued at once: the acceptor checks the
     %% first socket and then one in eight, none counts, and none is read at
     %% once or makes a turn.
-    {Clients, Steps} = taken_together(Config, ?GET),
+    {Clients, Steps} = taken_together(Config, ?GET, ?CLIENTS),
     ?assertEqual(
         lists:append([
             case I rem 8 of
@@ -270,15 +319,112 @@ a_backlog_past_16_bits_keeps_a_queue(_Config) ->
     {ok, Clamp} = file:read_file("/proc/sys/net/core/somaxconn"),
     ?assert(Most >= min(65535, binary_to_integer(string:trim(Clamp)))).
 
+queued_counts_the_waiting_connections(_Config) ->
+    {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {backlog, 100}]),
+    {ok, Port} = inet:port(Listen),
+    Queued = fun() -> roadrunner_acceptor:queued({gen_tcp, Listen}, {unix, linux}) end,
+    ?assertEqual(0, Queued()),
+    Clients = [sent_client(Port, ?GET) || _ <- lists:seq(1, 3)],
+    ?assertEqual(3, Queued()),
+    {ok, Taken} = gen_tcp:accept(Listen, 5000),
+    ?assertEqual(2, Queued()),
+    ok = gen_tcp:close(Listen),
+    ?assertEqual(0, Queued()),
+    [ok = gen_tcp:close(S) || S <- [Taken | Clients]],
+    ok.
+
+a_burst_is_taken_in_turns(Config) ->
+    %% Ordinary clients queued at once: 202 still wait after the 128th, so
+    %% the acceptor gives a turn there, and 74 after the 256th, where it
+    %% gives one unless the first took so long that it still has time of its
+    %% own. No socket held more than the allowance, so the turns are not
+    %% among `accept_turns`.
+    {Clients, Steps} = taken_together(Config, ?GET, 330),
+    ?assertMatch([{128, _} | _], burst_turns(Steps)),
+    ?assertEqual(2, length([Now || {allowed, Now, _Next} <- Steps])),
+    ?assertMatch(#{accept_turns := 0}, roadrunner_listener:info(?MODULE)),
+    answered_and_closed(Clients).
+
+a_long_turn_gives_the_acceptor_time(Config) ->
+    %% The acceptor is held in the turn after the 128th connection, so that
+    %% one takes long, and the next waits for half as long: a full server
+    %% still takes clients in. `burst_turns/1` checks that. On one scheduler,
+    %% at the priority the acceptor gives up for a turn, this process runs
+    %% before the turn can end.
+    _ = erlang:system_flag(schedulers_online, 1),
+    normal = process_flag(priority, high),
+    {Clients, Steps} = taken_together_with(Config, lists:duplicate(330, ?GET), fun hold/1),
+    high = process_flag(priority, normal),
+    [{128, Took} | _] = burst_turns(Steps),
+    ?assert(Took >= ?HOLD_MS * 1000),
+    ?assertEqual(2, length([Now || {allowed, Now, _Next} <- Steps])),
+    answered_and_closed(Clients).
+
+large_requests_put_the_look_off(Config) ->
+    %% Each of these counts 32 KB, so a turn for counted bytes comes before
+    %% every 128th connection. It serves a burst just as well, so it starts
+    %% the count to the next look over: no second turn right behind it.
+    {Clients, Steps} = taken_together(Config, full_head(), 140),
+    ?assertMatch([_ | _], taken_at_turns(Steps)),
+    ?assertNot(lists:member(look, Steps)),
+    [ok = gen_tcp:close(C) || C <- Clients],
+    ok.
+
+a_turn_for_large_requests_counts_for_a_burst(Config) ->
+    %% The large requests in front bring a turn for counted bytes. It gives
+    %% the acceptor time of its own as well, so the look at the ordinary
+    %% clients waiting behind them goes by it: `burst_turns/1` checks that.
+    Sent = lists:duplicate(66, full_head()) ++ lists:duplicate(264, ?GET),
+    {Clients, Steps} = taken_together(Config, Sent),
+    _ = burst_turns(Steps),
+    ?assertMatch([_ | _], [Now || {allowed, Now, _Next} <- Steps]),
+    [ok = gen_tcp:close(C) || C <- Clients],
+    ok.
+
+sixty_four_waiting_make_a_burst(Config) ->
+    {Clients, Steps} = taken_together(Config, ?GET, 128 + 64),
+    ?assertMatch([{128, _}], burst_turns(Steps)),
+    answered_and_closed(Clients).
+
+sixty_three_waiting_do_not(Config) ->
+    %% Fewer are taken in a moment, so there is nothing to step back from.
+    %% The look starts the count over, so the 63 bring no other.
+    {Clients, Steps} = taken_together(Config, ?GET, 128 + 63),
+    ?assertEqual([], burst_turns(Steps)),
+    ?assertEqual([look], [Step || Step <- Steps, Step =:= look]),
+    answered_and_closed(Clients).
+
+a_burst_turned_away_gets_no_turn(Config) ->
+    %% At `max_clients` the acceptor turns clients away at `normal`. A turn
+    %% would leave it at `high`, ahead of the connections being served.
+    Port = ?config(port, Config),
+    Served = sent_client(Port, ?GET),
+    ?assertMatch({ok, <<"HTTP/1.1 200 ", _/binary>>}, gen_tcp:recv(Served, 0, 5000)),
+    [Acceptor] = acceptor_pids(?MODULE),
+    true = erlang:suspend_process(Acceptor),
+    Refused = [sent_client(Port, ?GET) || _ <- lists:seq(1, 330)],
+    true = erlang:resume_process(Acceptor),
+    [?assertMatch({error, _}, gen_tcp:recv(C, 0, 5000)) || C <- Refused],
+    ?assertEqual({priority, normal}, process_info(Acceptor, priority)),
+    [ok = gen_tcp:close(C) || C <- [Served | Refused]],
+    ok.
+
 %% A guard, not a regression test: code without the steps passes it too.
 %% It pins that a `normal` acceptor checks no socket and gives no turn.
 normal_acceptor_takes_no_turns(Config) ->
-    {Clients, Steps} = taken_together(Config, full_head()),
+    {Clients, Steps} = taken_together(Config, full_head(), ?CLIENTS),
     ?assertEqual(lists:duplicate(?CLIENTS, shoot), Steps),
     ?assertMatch(#{accept_turns := 0}, roadrunner_listener:info(?MODULE)),
     [?assertMatch({ok, <<"HTTP/1.1 431 ", _/binary>>}, gen_tcp:recv(C, 0, 5000)) || C <- Clients],
     [ok = gen_tcp:close(C) || C <- Clients],
     ok.
+
+%% A guard too: a `normal` acceptor takes turns with the connections
+%% anyway, so it does not look at its queue.
+normal_acceptor_takes_a_burst_whole(Config) ->
+    {Clients, Steps} = taken_together(Config, ?GET, 330),
+    ?assertEqual(lists:duplicate(330, shoot), Steps),
+    answered_and_closed(Clients).
 
 %% --- the connection's first read, over the test transport ---
 
@@ -487,40 +633,117 @@ acked(Sock, Size, Deadline) ->
             acked(Sock, Size, Deadline)
     end.
 
-%% Queue `?CLIENTS` clients that each sent `Data` while the listener's one
+%% The most waiting connections the kernel lets a listen socket hold.
+somaxconn() ->
+    {ok, Most} = file:read_file("/proc/sys/net/core/somaxconn"),
+    binary_to_integer(string:trim(Most)).
+
+%% Queue a client for each of `Sent`, what it sends, while the listener's one
 %% acceptor is suspended, then let it take them all at once, and return the
 %% clients with what the acceptor did, in order: each socket it checked
-%% (`check`), the `shoot` it sent each connection (`shoot` or `read_now`)
-%% and each turn it gave.
-taken_together(Config, Data) ->
+%% (`check`), the `shoot` it sent each connection (`shoot` or `read_now`),
+%% each look at its queue (`look`), each time it asked whether a turn for a
+%% burst is allowed (`{allowed, Now, Next}`), each turn it gave (`turn`) and
+%% when one for a burst began and ended (`{lasted, Start, End}`).
+taken_together(Config, Sent) when is_list(Sent) ->
+    taken_together_with(Config, Sent, fun(_Acceptor) -> ok end).
+
+taken_together(Config, Data, N) ->
+    taken_together(Config, lists:duplicate(N, Data)).
+
+%% The same, with `InTurn` called at each turn the acceptor gives.
+taken_together_with(Config, Sent, InTurn) ->
     [Acceptor] = acceptor_pids(?MODULE),
     true = erlang:suspend_process(Acceptor),
-    Clients = [sent_client(?config(port, Config), Data) || _ <- lists:seq(1, ?CLIENTS)],
-    Patterns = [{roadrunner_acceptor, give_turn, 0}, {roadrunner_acceptor, held, 2}],
+    Clients = [sent_client(?config(port, Config), Data) || Data <- Sent],
+    N = length(Sent),
+    Patterns = [
+        {roadrunner_acceptor, give_turn, 0},
+        {roadrunner_acceptor, held, 2},
+        {roadrunner_acceptor, queued, 2},
+        {roadrunner_acceptor, turn_allowed, 2},
+        {roadrunner_acceptor, next_turn, 2}
+    ],
     [1 = erlang:trace_pattern(MFA, true, [local]) || MFA <- Patterns],
     1 = erlang:trace(Acceptor, true, [call, send]),
     true = erlang:resume_process(Acceptor),
-    Steps = steps(Acceptor, ?CLIENTS),
+    Steps = steps(Acceptor, N, InTurn),
     1 = erlang:trace(Acceptor, false, [call, send]),
     [_ = erlang:trace_pattern(MFA, false, [local]) || MFA <- Patterns],
     %% Nothing more came after the last connection's `shoot`.
     ok = delivered(Acceptor),
-    {Clients, Steps ++ steps(Acceptor, 0)}.
+    {Clients, Steps ++ steps(Acceptor, 0, InTurn)}.
+
+%% The turns given for a burst: how many connections the acceptor had taken
+%% at each, and how many microseconds it lasted. A look at a burst brings a
+%% turn if the acceptor has no time of its own left, half of what the last
+%% turn took, one for counted bytes among them, and none if it has: anything
+%% else has no clause here. The times are the acceptor's own, so this holds
+%% on any machine.
+burst_turns(Steps) ->
+    burst_turns(Steps, 0, none).
+
+burst_turns([{allowed, Now, Next}, turn, {lasted, Start, End} | Steps], Taken, Last) when
+    Now >= Next, Start >= Now, (Last =:= none orelse Last =:= Next)
+->
+    [{Taken, End - Start} | burst_turns(Steps, Taken, End + (End - Start) div 2)];
+burst_turns([{allowed, Now, Next}], _Taken, Next) when Now < Next ->
+    [];
+burst_turns([{allowed, Now, Next}, Step | Steps], Taken, Next) when Now < Next, Step =/= turn ->
+    burst_turns([Step | Steps], Taken, Next);
+burst_turns([turn, {lasted, Start, End} | Steps], Taken, _Last) ->
+    burst_turns(Steps, Taken, End + (End - Start) div 2);
+burst_turns([Shoot | Steps], Taken, Last) when Shoot =:= shoot; Shoot =:= read_now ->
+    burst_turns(Steps, Taken + 1, Last);
+burst_turns([Step | Steps], Taken, Last) when Step =:= check; Step =:= look ->
+    burst_turns(Steps, Taken, Last);
+burst_turns([], _Taken, _Last) ->
+    [].
+
+%% Hold the acceptor in the turn it just began.
+hold(Acceptor) ->
+    true = erlang:suspend_process(Acceptor),
+    receive
+    after ?HOLD_MS -> ok
+    end,
+    true = erlang:resume_process(Acceptor),
+    ok.
+
+%% How many connections the acceptor had taken at each turn it gave.
+taken_at_turns(Steps) ->
+    taken_at_turns(Steps, 0).
+
+taken_at_turns([turn | Steps], Taken) -> [Taken | taken_at_turns(Steps, Taken)];
+taken_at_turns([shoot | Steps], Taken) -> taken_at_turns(Steps, Taken + 1);
+taken_at_turns([_Other | Steps], Taken) -> taken_at_turns(Steps, Taken);
+taken_at_turns([], _Taken) -> [].
+
+answered_and_closed(Clients) ->
+    [?assertMatch({ok, <<"HTTP/1.1 200 ", _/binary>>}, gen_tcp:recv(C, 0, 5000)) || C <- Clients],
+    [ok = gen_tcp:close(C) || C <- Clients],
+    ok.
 
 %% The acceptor's steps until it has sent `N` more `shoot`s; with `N` 0,
 %% those already delivered.
-steps(Acceptor, N) ->
+steps(Acceptor, N, InTurn) ->
     receive
         {trace, Acceptor, send, shoot, _Conn} ->
-            [shoot | steps(Acceptor, N - 1)];
+            [shoot | steps(Acceptor, N - 1, InTurn)];
         {trace, Acceptor, send, {shoot, read_now}, _Conn} ->
-            [read_now | steps(Acceptor, N - 1)];
+            [read_now | steps(Acceptor, N - 1, InTurn)];
         {trace, Acceptor, call, {roadrunner_acceptor, give_turn, []}} ->
-            [turn | steps(Acceptor, N)];
+            ok = InTurn(Acceptor),
+            [turn | steps(Acceptor, N, InTurn)];
         {trace, Acceptor, call, {roadrunner_acceptor, held, [_Socket, _OsType]}} ->
-            [check | steps(Acceptor, N)];
+            [check | steps(Acceptor, N, InTurn)];
+        {trace, Acceptor, call, {roadrunner_acceptor, queued, [_LSocket, _OsType]}} ->
+            [look | steps(Acceptor, N, InTurn)];
+        {trace, Acceptor, call, {roadrunner_acceptor, turn_allowed, [Now, Next]}} ->
+            [{allowed, Now, Next} | steps(Acceptor, N, InTurn)];
+        {trace, Acceptor, call, {roadrunner_acceptor, next_turn, [Start, End]}} ->
+            [{lasted, Start, End} | steps(Acceptor, N, InTurn)];
         {trace, Acceptor, send, _Other, _To} ->
-            steps(Acceptor, N)
+            steps(Acceptor, N, InTurn)
     after timeout(N) ->
         []
     end.

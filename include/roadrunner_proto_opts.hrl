@@ -68,10 +68,10 @@
     rejected_counter :: atomics:atomics_ref(),
     %% The `high` acceptors' steps through bursts of large requests
     %% (`roadrunner_acceptor`): cell 1 counts the bytes new connections held
-    %% beyond an ordinary first request, cell 2 the turns given (`info/1`'s
-    %% `accept_turns`). The listener always sets it, which a `high` acceptor
-    %% needs; with `undefined` (a record built by hand) a connection counts
-    %% nothing.
+    %% beyond an ordinary first request, cell 2 the turns given for them
+    %% (`info/1`'s `accept_turns`). The listener always sets it, which a
+    %% `high` acceptor needs; with `undefined` (a record built by hand) a
+    %% connection counts nothing.
     accept_steps = undefined :: atomics:atomics_ref() | undefined,
     %% The listener's cap on connections lingering at once, with its
     %% counters (`roadrunner_conn:linger/3`, the `max_lingering` opt).

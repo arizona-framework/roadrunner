@@ -752,8 +752,9 @@ and they share the server with everyone else.
 At `normal`, the acceptors take turns with every busy connection
 process. Under load that means a new client can sit in the kernel queue
 long after it connected, and it sees a slow first response. At `high`
-new clients are taken in promptly, and every client gets its share of
-the server instead of some waiting outside it.
+new clients are taken in promptly (a large burst in steps, see below),
+and every client gets its share of the server instead of some waiting
+outside it.
 
 High priority has a guard. While the listener is at `max_clients`, it
 accepts each new connection and closes it right away without a
@@ -788,8 +789,32 @@ waits in the kernel queue, where it does not count against the server.
 The turn is one yield, not a wait: connections that need longer, or that
 another scheduler runs, are not waited for. Ordinary first requests
 count nothing, and `accept_turns` in `roadrunner_listener:info/1` shows
-how often the acceptors stepped back. This guard needs Linux, which
-reports how much a socket holds, and it is always on too.
+how often the acceptors stepped back for it. This guard needs Linux,
+which reports how much a socket holds, and it is always on too.
+
+A third guard is for bursts of connections of any kind, such as every
+client coming back at once after a deploy or a network blip, or a flood
+of clients that connect and close. An acceptor at high priority runs
+ahead of the connections its scheduler serves, so if it took thousands
+of new ones in a row, those would wait until the last one was in.
+Instead, after every 128 connections an acceptor asks how many more wait
+in its queue, and while 64 or more do it steps back for one turn before
+it goes on. The connections already being served are answered in the
+middle of the burst, and the new ones get started as it goes. On a server
+with more work than it can do such a turn takes long, so the acceptor
+then takes new connections for half as long before the next one, and new
+clients still get in. The rest of the burst waits in the queue meanwhile,
+so the queue has to be deep enough to hold it (`socket_backlog`). A deeper
+queue can also hold more kernel memory, see
+[Bounding total memory](#bounding-total-memory).
+
+This guard needs Linux, which reports the queue's length, and plain TCP.
+It helps on Erlang's default `inet` socket backend; on the `socket` one
+(`-kernel inet_backend socket`) it makes no difference. Each acceptor
+counts its own 128 connections, so keep `num_acceptors` near its default
+(one per scheduler, at most 10): with many more, a burst is again taken
+nearly whole. The guard is always on at `high` and is not counted in
+`accept_turns`.
 
 The trade-off: taking every client in at once has a cost. More
 connections are in service at the same time, so more of them hold memory
@@ -802,8 +827,9 @@ kernel queue. Workloads made mostly of very short-lived connections can
 also see lower throughput at saturation. Connection churn below
 `max_clients` is admitted promptly too: a flood of clients that connect
 and close under the cap shares CPU with the existing connections, so
-their deepest latency tail can rise, because the guard only engages at
-the cap. Below saturation both settings behave the same.
+their latency can rise. The acceptors step back during such a flood too,
+so it cannot keep a scheduler to itself, but each connection it makes
+still costs its share. Below saturation both settings behave the same.
 
 Choose `accept_priority => normal` when three things are true: most
 connections are short-lived (clients make a few requests and reconnect),
@@ -918,6 +944,12 @@ roadrunner:start_listener(api, #{
 
 Every limit above bounds one connection. What a server needs in the worst
 case is that bound times the connections it holds at once, `max_clients`.
+The connections still waiting in the kernel's listen queues are not among
+them: up to `num_listen_sockets` times `socket_backlog`, each with up to
+about 128 KB of kernel memory on Linux if its client sends that much
+before it is accepted. That is the machine's memory: a container's limit
+only counts it once the connection is accepted. A smaller
+`kernel_recv_buffer` lowers it.
 On a small box, or one that holds many connections, work out the total
 before an attack does it for you.
 
