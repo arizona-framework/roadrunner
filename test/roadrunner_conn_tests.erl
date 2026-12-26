@@ -82,6 +82,37 @@ body_framing_http10_transfer_encoding_test_() ->
         ]
     ].
 
+body_with_a_length_in_tiny_pieces_takes_its_size_test_() ->
+    %% A byte per read, whether the connection reads the whole body or a
+    %% handler asks for it: it is held as bytes, not as a term for each.
+    {spawn, fun() ->
+        Size = 20000,
+        Body = binary:copy(~"0123456789", Size div 10),
+        Recv = fun(_Deadline) ->
+            At = get(at),
+            _ = put(at, At + 1),
+            {ok, binary:part(Body, At, 1)}
+        end,
+        _ = put(at, 1),
+        {ok, Whole, ~""} = roadrunner_conn:read_body(
+            {content_length, Size}, ~"0", fun() -> Recv(infinity) end, Size, {100, 100, 10}
+        ),
+        ?assertEqual(Body, iolist_to_binary(Whole)),
+        ?assert(erts_debug:flat_size(Whole) < 100),
+        _ = put(at, 1),
+        Reader = roadrunner_conn:make_body_reader(
+            {content_length, Size},
+            ~"0",
+            Recv,
+            Size,
+            {100, 100, 10},
+            erlang:monotonic_time(millisecond)
+        ),
+        {ok, Read, _} = roadrunner_conn:consume_body_reader(Reader, all),
+        ?assertEqual(Body, iolist_to_binary(Read)),
+        ?assert(erts_debug:flat_size(Read) < 100)
+    end}.
+
 read_body_cl_within_buffer_test() ->
     Req = req_with_headers([{~"content-length", ~"5"}]),
     NoRecv = fun() -> error(should_not_be_called) end,
