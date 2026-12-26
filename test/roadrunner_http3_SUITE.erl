@@ -141,6 +141,7 @@ process with its own listener, mirroring `roadrunner_http2_*_SUITE`.
     drain_reaches_workers_started_after_it/1,
     request_refused_once_routes_are_gone/1,
     request_refused_once_rate_limit_table_is_gone/1,
+    unfinished_request_refused_once_rate_limit_table_is_gone/1,
     crashed_worker_frees_its_slot/1
 ]).
 
@@ -275,6 +276,7 @@ all() ->
         drain_reaches_workers_started_after_it,
         request_refused_once_routes_are_gone,
         request_refused_once_rate_limit_table_is_gone,
+        unfinished_request_refused_once_rate_limit_table_is_gone,
         crashed_worker_frees_its_slot
     ].
 
@@ -303,6 +305,7 @@ init_per_testcase(Case, Config) when
     Case =:= route_rate_limit_refuses;
     Case =:= request_refused_once_routes_are_gone;
     Case =:= request_refused_once_rate_limit_table_is_gone;
+    Case =:= unfinished_request_refused_once_rate_limit_table_is_gone;
     Case =:= protocols_tuple_form;
     Case =:= certfile_keyfile;
     Case =:= certs_keys_form;
@@ -1222,7 +1225,24 @@ route_body_cap_raises(_Config) ->
             {fin, Bytes} = ll_collect_until_end(Raw, StreamId, <<>>),
             {ok, {headers, Final}, Rest} = roadrunner_quic_h3_frame:decode(Bytes),
             ?assertMatch({ok, [{~":status", ~"200"} | _]}, roadrunner_qpack:decode(Final)),
-            ?assertMatch({ok, {data, ~"25"}, _}, roadrunner_quic_h3_frame:decode(Rest))
+            ?assertMatch({ok, {data, ~"25"}, _}, roadrunner_quic_h3_frame:decode(Rest)),
+            %% The same with the end of the request in the chunk too.
+            Whole = roadrunner_quic_test_conn:open_bidi(Raw),
+            ok = roadrunner_quic_test_conn:send(
+                Raw,
+                Whole,
+                [
+                    roadrunner_quic_h3_frame:encode_headers(
+                        roadrunner_qpack:encode(headers(~"POST", ~"/up"))
+                    ),
+                    roadrunner_quic_h3_frame:encode_data(binary:copy(~"x", 20), 20)
+                ],
+                true
+            ),
+            {fin, WholeBytes} = ll_collect_until_end(Raw, Whole, <<>>),
+            {ok, {headers, WholeFinal}, WholeRest} = roadrunner_quic_h3_frame:decode(WholeBytes),
+            ?assertMatch({ok, [{~":status", ~"200"} | _]}, roadrunner_qpack:decode(WholeFinal)),
+            ?assertMatch({ok, {data, ~"20"}, _}, roadrunner_quic_h3_frame:decode(WholeRest))
         after
             ll_close(Raw)
         end
@@ -1327,21 +1347,15 @@ route_expect_headers(Path, ContentLength) ->
     ).
 
 other_expectation_gets_no_interim(Config) ->
-    %% Only `100-continue` asks for the interim response.
+    %% Only `100-continue` asks for the interim response. Any other
+    %% expectation is refused from the headers, before the body.
     Conn = ll_connect(?config(port, Config)),
     try
         StreamId = roadrunner_quic_test_conn:open_bidi(Conn),
         ok = roadrunner_quic_test_conn:send(
             Conn, StreamId, expect_headers(~"3", ~"something-else"), false
         ),
-        receive
-            {quic_test_stream, Conn, StreamId, _, _} -> ct:fail(unexpected_interim)
-        after 300 -> ok
-        end,
-        ok = roadrunner_quic_test_conn:send(
-            Conn, StreamId, roadrunner_quic_h3_frame:encode_data(~"abc", 3), true
-        ),
-        ?assertMatch({fin, _}, ll_collect_until_end(Conn, StreamId, <<>>))
+        ?assertMatch({417, _}, ll_collect(Conn, StreamId, <<>>))
     after
         ll_close(Conn)
     end.
@@ -2659,6 +2673,26 @@ request_refused_once_rate_limit_table_is_gone(_Config) ->
         ),
         true = ets:delete(Table),
         ?assertEqual({error, {stream_reset, 16#10b}}, get(Conn, ~"/")),
+        ?assertMatch({goaway, _}, await_goaway(Conn))
+    after
+        close(Conn),
+        roadrunner_listener:stop(Name)
+    end.
+
+unfinished_request_refused_once_rate_limit_table_is_gone(_Config) ->
+    %% The same for a request whose body is still to come, which is charged
+    %% to its client's rate before the body: it is refused there and then.
+    Name = listener_name(unfinished_request_refused_once_rate_limit_table_is_gone),
+    {ok, _} = start_h3(Name, #{rate_limit => #{rate => 1000, sweep_interval => 3_600_000}}),
+    Conn = connect(roadrunner_listener:port(Name)),
+    try
+        ?assertMatch({200, _}, status_body(get(Conn, ~"/"))),
+        #{rate_limit := #{table := Table}} = roadrunner_test_proto_opts:to_map(
+            element(4, sys:get_state(whereis(Name)))
+        ),
+        true = ets:delete(Table),
+        {ok, StreamId} = roadrunner_quic_test_h3:open_request(Conn, headers(~"POST", ~"/"), false),
+        ?assertEqual(16#10b, ll_await_reset(Conn, StreamId)),
         ?assertMatch({goaway, _}, await_goaway(Conn))
     after
         close(Conn),

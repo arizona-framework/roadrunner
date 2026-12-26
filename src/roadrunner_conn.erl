@@ -46,6 +46,7 @@
     reclaim_request_slots/4,
     with_slot_cell/1,
     consume_body_reader/2,
+    arrival_timeout/1,
     register_for_drain/2,
     unregister_for_drain/1,
     close/3,
@@ -306,6 +307,20 @@ register_for_drain(Pid, #proto_opts{drain_table = Table, slot_cell = Cell}) ->
             Pid ! {roadrunner_drain, erlang:monotonic_time(millisecond)},
             ok
     end.
+
+-doc """
+How long, in milliseconds, an HTTP/2 or HTTP/3 client has to finish a request
+head, or a body the connection buffers (`auto` mode), from when it began: the
+longer of the two deadlines HTTP/1.1 reads a request within, `request_timeout`
+for a connection's first and `keep_alive_timeout` (at least 1 s, as those
+connections' idle timeout) for the next, so an upload HTTP/1.1 has time for is
+never cut short there.
+""".
+-spec arrival_timeout(proto_opts()) -> non_neg_integer().
+arrival_timeout(#proto_opts{
+    request_timeout = RequestTimeout, keep_alive_timeout = KeepAliveTimeout
+}) ->
+    max(RequestTimeout, max(KeepAliveTimeout, 1000)).
 
 -doc """
 Remove the calling process from its listener's drain registry, paired

@@ -388,7 +388,7 @@
     body_buffering = auto :: roadrunner_listener:body_buffering(),
     request_timeout :: non_neg_integer(),
     %% How long the client has to finish a header block, or a body the
-    %% conn buffers, from when it began (`arrival_timeout/1`).
+    %% conn buffers, from when it began (`roadrunner_conn:arrival_timeout/1`).
     arrival_timeout :: non_neg_integer(),
     %% Decoded header-list cap (RFC 9113 §6.5.2 SETTINGS_MAX_HEADER_LIST_SIZE):
     %% advertised in our SETTINGS and enforced after HPACK decode in
@@ -699,7 +699,7 @@ enter(Socket, ProtoOpts, ListenerName, Peer, ConnSpan, Buffered, SniffDeadline) 
         max_content_length = MaxContentLength,
         body_buffering = BodyBuffering,
         request_timeout = RequestTimeout,
-        arrival_timeout = arrival_timeout(ProtoOpts),
+        arrival_timeout = roadrunner_conn:arrival_timeout(ProtoOpts),
         hibernate_after = HibernateAfter,
         alt_svc = AltSvc,
         max_concurrent_requests = MaxConcReq,
@@ -833,17 +833,6 @@ idle_timeout(#proto_opts{keep_alive_timeout = KeepAliveTimeout}) ->
         Override ->
             Override
     end.
-
-%% How long a header block, or a body the conn buffers (`auto` mode), may
-%% take to arrive, from when it began: the longer of the two deadlines
-%% HTTP/1.1 reads a request within, `request_timeout` for a connection's
-%% first and `keep_alive_timeout` (as `idle_timeout/1` bounds it) for the
-%% next, so an upload HTTP/1.1 has time for is never cut short here.
--spec arrival_timeout(roadrunner_conn:proto_opts()) -> non_neg_integer().
-arrival_timeout(#proto_opts{
-    request_timeout = RequestTimeout, keep_alive_timeout = KeepAliveTimeout
-}) ->
-    max(RequestTimeout, max(KeepAliveTimeout, ?MIN_IDLE_TIMEOUT)).
 
 %% What the first bytes of a plain-TCP connection on a port shared with
 %% HTTP/1.1 say: `http2` once they hold the whole client preface, `more`

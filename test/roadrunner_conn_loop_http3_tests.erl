@@ -68,7 +68,8 @@ new_request_stream_test() ->
             body_error => undefined,
             declared => undefined,
             fin => false,
-            headers_at => undefined
+            headers_at => undefined,
+            request => undefined
         },
         fields(new(8))
     ).
@@ -126,10 +127,38 @@ body_too_large_test() ->
 trailers_accepted_test() ->
     %% HEADERS, DATA, then trailing HEADERS — trailers are accepted but
     %% not surfaced (header_block keeps the request headers).
-    Buf = <<(hf(~"req"))/binary, (df(~"body"))/binary, (hf(<<0, "trailer">>))/binary>>,
+    Trailers = hf(roadrunner_qpack:encode([{~"x-checksum", ~"abc"}])),
+    Buf = <<(hf(~"req"))/binary, (df(~"body"))/binary, Trailers/binary>>,
     {ok, Stream} = decode(Buf, 1000),
     ?assertEqual(expecting_done, maps:get(frame_state, fields(Stream))),
     ?assertEqual(~"req", maps:get(header_block, fields(Stream))).
+
+pseudo_header_in_trailers_is_malformed_test() ->
+    %% RFC 9114 §4.3: trailers carry no pseudo-header, whether they use the
+    %% dynamic table (and are then owed an acknowledgment) or not.
+    Request = <<(hf(<<0, 0, 16#D1>>))/binary, (df(~"body"))/binary>>,
+    Static = hf(roadrunner_qpack:encode([{~"x-checksum", ~"abc"}, {~":path", ~"/admin"}])),
+    ?assertEqual({malformed_trailers, 0}, decode(<<Request/binary, Static/binary>>, 1000)),
+    ?assertEqual(
+        {malformed_trailers, 1},
+        roadrunner_conn_loop_http3:decode_request_frames(
+            <<Request/binary, (hf(<<2, 0, 16#80>>))/binary>>,
+            new(1000),
+            ?HANDLER,
+            16384,
+            qpack_table([{~":path", ~"/admin"}])
+        )
+    ).
+
+trailers_are_held_to_the_header_limits_test() ->
+    %% Decoding them is bounded as the request's own field section is, and
+    %% one that does not decode is H3_QPACK_DECOMPRESSION_FAILED.
+    Request = <<(hf(~"req"))/binary, (df(~"body"))/binary>>,
+    Large = hf(<<0, 0, (binary:copy(<<16#D1>>, 100))/binary>>),
+    ?assertEqual(headers_too_large, decode(<<Request/binary, Large/binary>>, 1000, 50)),
+    ?assertMatch(
+        {conn_error, 16#0200, _}, decode(<<Request/binary, (hf(<<0, "trailer">>))/binary>>, 1000)
+    ).
 
 dynamic_trailers_acknowledged_test() ->
     %% Trailers that use the QPACK dynamic table (RFC 9204 §2.2.2.1) are
@@ -188,7 +217,8 @@ blocked_trailers_test() ->
 
 frame_after_trailers_test() ->
     %% A DATA frame after the trailing HEADERS → H3_FRAME_UNEXPECTED.
-    Buf = <<(hf(~"req"))/binary, (hf(<<0, "trailer">>))/binary, (df(~"x"))/binary>>,
+    Trailers = hf(roadrunner_qpack:encode([{~"x-checksum", ~"abc"}])),
+    Buf = <<(hf(~"req"))/binary, Trailers/binary, (df(~"x"))/binary>>,
     ?assertMatch({conn_error, 16#0105, _}, decode(Buf, 1000)).
 
 settings_on_request_stream_test() ->

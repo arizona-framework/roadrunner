@@ -571,9 +571,10 @@ insert_one(Conn) ->
 second_insert() ->
     <<16#48, "x-custom", 13, "dynamic-value">>.
 
-%% `:authority: localhost` again, absolute 2 after `insert_two/1`.
+%% `x-sum: abc` with a literal name, absolute 2 after `insert_two/1`: an
+%% ordinary field, as trailers may carry.
 third_insert() ->
-    <<16#C0, 9, "localhost">>.
+    <<16#45, "x-sum", 3, "abc">>.
 
 %% A POST of `/echo` with Required Insert Count `Ric`, its `:authority`
 %% from absolute 0 (relative `Ric - 1`).

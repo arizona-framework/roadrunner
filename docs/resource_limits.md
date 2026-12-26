@@ -418,6 +418,16 @@ real limit. HTTP/3 does the same with `SETTINGS_MAX_FIELD_SECTION_SIZE`
 | `initial_max_streams_bidi` | 100 | yes |
 | QPACK dynamic table (`SETTINGS_QPACK_MAX_TABLE_CAPACITY`) | 4 KB | yes |
 | QPACK blocked streams (`SETTINGS_QPACK_BLOCKED_STREAMS`) | 16 | yes |
+| A field section, or a body the listener reads whole, still arriving | 60 s | yes, the longer of `request_timeout` and `keep_alive_timeout` |
+
+A body the listener reads whole (`body_buffering => auto`) has as long to
+arrive as on HTTP/2, from its request's headers, and is answered `408
+Request Timeout` past it, with a `STOP_SENDING`. A field section has as
+long from the stream's first bytes, one that waits on QPACK inserts
+included, and gets the same answer: a stream holds up no other here, so
+the connection goes on. Trailers obey the field section limits, and a
+pseudo-header among them resets the stream with `H3_MESSAGE_ERROR` (RFC
+9114 §4.3).
 
 The encoded request field section is capped before it reaches the
 handler; an overrun answers `431 Request Header Fields Too Large`, as
@@ -523,7 +533,7 @@ table.
 | `max_concurrent_requests` | `infinity` | yes | concurrent in-flight request cap per listener (HTTP/2 and HTTP/3, every protocol in `shed` mode) |
 | `overload_mode` | `refuse` | yes | what a request over `max_concurrent_requests` gets: refused, queued, or shed with `503` |
 | `max_lingering` | 256 | yes | connections lingering at once after a close the client may still be sending into: a response before the request was read to its end, on HTTP/1.1 the close at `max_keep_alive_requests` or after a handler's closing response with pipelined bytes in hand, on HTTP/2 every GOAWAY, and the end of a WebSocket session; over it the close follows at once (`lingers_skipped` in `roadrunner_listener:info/1`); a fixed count, since a lingering connection whose client keeps sending holds about 150 KB |
-| `request_timeout` | 30 s | yes | header-read timeout on a fresh connection; in `manual` body mode, also how long the body may take to read (on HTTP/2 and HTTP/3 from dispatch, on HTTP/1.1 within the request's read deadline, which is `keep_alive_timeout` for a connection's later requests), which `roadrunner_req:set_body_timeout/2` changes per request; on HTTP/2 with `auto`, the longer of this and `keep_alive_timeout` is how long a body may take to arrive; at most `16#FFFFFFFF` ms, as `keep_alive_timeout` and `tls_handshake_timeout` |
+| `request_timeout` | 30 s | yes | header-read timeout on a fresh connection; in `manual` body mode, also how long the body may take to read (on HTTP/2 and HTTP/3 from dispatch, on HTTP/1.1 within the request's read deadline, which is `keep_alive_timeout` for a connection's later requests), which `roadrunner_req:set_body_timeout/2` changes per request; on HTTP/2 and HTTP/3 with `auto`, the longer of this and `keep_alive_timeout` is how long a body may take to arrive; at most `16#FFFFFFFF` ms, as `keep_alive_timeout` and `tls_handshake_timeout` |
 | `tls_handshake_timeout` | 5 s | yes | how long a TLS handshake may take, on HTTP/3 the QUIC handshake, before the connection closes and gives its `max_clients` slot back |
 | `keep_alive_timeout` | 60 s | yes | idle timeout between requests (on HTTP/2 and HTTP/3, of the whole connection, at least 1 s; on HTTP/2 counted from the end of the last request, whatever else the client sends; an HTTP/2 connection with a handler still at work, or a request waiting for its slot in `queue` overload mode, gets a PING instead, while on HTTP/3 the client waiting on a response keeps the connection open, as RFC 9114 §5.1 expects of it) |
 | `max_keep_alive_requests` | `infinity` | yes | requests an HTTP/1.1 connection serves before it closes |
@@ -599,15 +609,15 @@ ceiling, a new HTTP/2 or HTTP/3 stream is refused with `REFUSED_STREAM` /
 `H3_REQUEST_REJECTED` (both retry-safe per RFC 9113 §8.7) before any
 handler runs, and the refusal emits `request_throttled` and
 increments the `throttled` count from `roadrunner_listener:info/1`. An
-HTTP/2 request holds its slot from its headers on, while its body
-arrives, so it is refused before it sends the body (in `queue` mode it
-asks for the slot once the body is in, as on HTTP/3). One client can so
-fill the ceiling with requests it never finishes, until their bodies'
-deadline (60 s by default, see [HTTP/2 framing
-limits](#http2-framing-limits)), and again after it. A `rate_limit` is
-what stops that: each such request is charged at its headers, before it
-takes a slot, and stays charged however it ends. A request no route
-answers gets its 404 or 405 at once and holds no slot for its body. HTTP/1
+HTTP/2 or HTTP/3 request holds its slot from its headers on, while its
+body arrives, so it is refused before it sends the body (in `queue` mode
+it asks for the slot once the body is in). One client can so fill the
+ceiling with requests it never finishes, until their bodies' deadline
+(60 s by default, see [HTTP/2 framing limits](#http2-framing-limits)),
+and again after it. A `rate_limit` is what stops that: each such request
+is charged at its headers, before it takes a slot, and stays charged
+however it ends. A request no route answers gets its 404 or 405 at once
+and holds no slot for its body. HTTP/1
 is unaffected: it serves one request per connection, so `max_clients`
 already bounds it.
 
@@ -674,7 +684,7 @@ a single **source**, so one peer cannot monopolize the server. It is a
 token bucket keyed on the client IP: `#{rate := N, period => Secs, burst
 => B}` allows `N` requests per `period` seconds (default 1) with a burst
 of `B` (default `N`). A peer over its rate gets `429 Too Many Requests` +
-`Retry-After` before any handler runs, on HTTP/1.1 and HTTP/2 from the request's
+`Retry-After` before any handler runs, from the request's
 headers alone, before any of its body is read (a real 429 on HTTP/2 and HTTP/3,
 not the retry-safe `REFUSED_STREAM` / `H3_REQUEST_REJECTED`, so clients
 back off instead of retrying at once), emitting the `request_throttled` event with
@@ -954,11 +964,10 @@ send:
   the requests in flight across every protocol. A request over the
   ceiling gets a `503` with `Retry-After` before any of its body is
   read, so only that many bodies and handlers hold memory at once,
-  whatever `max_clients` is. On HTTP/2 `refuse`, the default mode, bounds
-  the bodies as well. HTTP/3 is the exception, as is HTTP/2 in `queue`
-  mode: with `auto` buffering a request there takes its slot once its body
-  is in, so what bounds the bodies still arriving is the connection's
-  stream limit.
+  whatever `max_clients` is. On HTTP/2 and HTTP/3 `refuse`, the default
+  mode, bounds the bodies as well. `queue` mode is the exception: with
+  `auto` buffering a request there takes its slot once its body is in, so
+  what bounds the bodies still arriving is the connection's stream limit.
 - `max_lingering` caps the connections lingering after a refusal, a
   close over requests the client may have pipelined, an HTTP/2 GOAWAY or
   the end of a WebSocket session. A flood of oversized heads or bodies
