@@ -796,6 +796,40 @@ retire_issued_connection_id_test() ->
     ?assertEqual([], registers(Effects2)),
     ?assertEqual([], new_cids(Effects2, ServerApSecret)).
 
+retire_unsent_connection_id_closes_test() ->
+    %% RFC 9000 §19.16: retiring a sequence number never sent to the client is
+    %% a PROTOCOL_VIOLATION, one issued but still waiting to go out included,
+    %% here the replacement for the id retired in the same packet.
+    {State, ClientApSecret, _ServerApSecret} = connect_owned(),
+    Retire = app_datagram(
+        [{retire_connection_id, 1}, {retire_connection_id, 2}], 0, ClientApSecret
+    ),
+    {State1, Effects} = ?M:handle_datagram(?NOW, ?PEER, Retire, State),
+    ?assertEqual(draining, ?M:phase(State1)),
+    ?assertEqual([{emit, self(), {closed, {local, protocol_violation}}}], emits(Effects)).
+
+connection_id_held_back_by_the_window_stays_unsent_test() ->
+    %% The replacement is unsent as long as the congestion window holds its
+    %% packet back, and can be retired once it went out.
+    {State0, ClientApSecret, ServerApSecret} = connect_owned(),
+    Payload = binary:copy(~"x", 100000),
+    {State, Sent} = ?M:handle_send(self(), make_ref(), 0, Payload, false, ?NOW, State0),
+    Retire = fun(Seq, PN, S) ->
+        Datagram = app_datagram([{retire_connection_id, Seq}], PN, ClientApSecret),
+        ?M:handle_datagram(?NOW, ?PEER, Datagram, S)
+    end,
+    {Held, Effects} = Retire(1, 0, State),
+    ?assertEqual([], new_cids(Effects, ServerApSecret)),
+    {Early, _} = Retire(2, 1, Held),
+    ?assertEqual(draining, ?M:phase(Early)),
+
+    Largest = largest_app_pn(Sent, ServerApSecret),
+    Ack = app_datagram([{ack, Largest, 0, Largest, [], undefined}], 1, ClientApSecret),
+    {Out, Released} = ?M:handle_datagram(?NOW, ?PEER, Ack, Held),
+    ?assertMatch([{new_connection_id, 2, 0, _, _}], new_cids(Released, ServerApSecret)),
+    {Later, _} = Retire(2, 2, Out),
+    ?assertEqual(connected, ?M:phase(Later)).
+
 retire_handshake_connection_id_test() ->
     %% The handshake's id (sequence number 0) can be retired too, from a
     %% packet sent to another of the server's ids.
@@ -962,6 +996,30 @@ client_connection_id_errors_test_() ->
             )
         )
     ].
+
+client_ids_retired_up_to_a_limit_test() ->
+    %% RFC 9000 §5.1.2: the client may make us retire ids faster than we can
+    %% tell it so, up to a limit: 16 waiting here, whether each id replaces
+    %% the last or comes below the largest Retire Prior To.
+    Replacing = [{new_connection_id, S, S, <<(100 + S):64>>, <<S:128>>} || S <- lists:seq(1, 17)],
+    assert_client_cids_retired(lists:seq(0, 15), lists:sublist(Replacing, 16)),
+    assert_client_cids_close(Replacing, connection_id_limit_error),
+
+    Newest = {new_connection_id, 90, 90, <<190:64>>, <<90:128>>},
+    Late = [{new_connection_id, S, 0, <<(100 + S):64>>, <<S:128>>} || S <- lists:seq(1, 16)],
+    assert_client_cids_retired(lists:seq(0, 15), [Newest | lists:sublist(Late, 15)]),
+    assert_client_cids_close([Newest | Late], connection_id_limit_error),
+    %% A repeated frame asks for nothing more while the first answer waits.
+    assert_client_cids_retired([0, 1], [Newest | lists:duplicate(20, hd(Late))]).
+
+assert_client_cids_retired(Seqs, Frames) ->
+    {State, ClientApSecret, ServerApSecret} = connect_owned(),
+    {State1, Effects} = ?M:handle_datagram(
+        ?NOW, ?PEER, app_datagram(Frames, 0, ClientApSecret), State
+    ),
+    ?assertEqual(connected, ?M:phase(State1)),
+    Retired = [Seq || {retire_connection_id, Seq} <- sent_app_frames(Effects, ServerApSecret)],
+    ?assertEqual(Seqs, lists:sort(Retired)).
 
 assert_client_cids_close(Frames, Reason) ->
     {State, ApSecret} = connected_with_owner(),
@@ -1357,6 +1415,36 @@ path_challenge_answered_test() ->
     ?assert(lists:member({path_response, ~"8 bytes!"}, sent_app_frames(Effects, ServerApSecret))),
     %% The datagram carrying it fills 1200 bytes (§8.2.2 MUST).
     ?assertEqual([1200], [byte_size(D) || D <- path_datagrams(sends(Effects), ServerApSecret)]).
+
+only_the_latest_path_challenge_answered_test() ->
+    %% Each answer fills a datagram, so a packet full of challenges draws one:
+    %% the latest one's.
+    {State, ClientApSecret, ServerApSecret} = connect_owned(),
+    Challenges = [{path_challenge, <<N:64>>} || N <- lists:seq(1, 20)],
+    {_State1, Effects} = ?M:handle_datagram(
+        ?NOW, ?PEER, app_datagram(Challenges, 0, ClientApSecret), State
+    ),
+    ?assertEqual([{path_response, <<20:64>>}], path_frames(sends(Effects), ServerApSecret)).
+
+path_response_waits_for_the_congestion_window_test() ->
+    %% On the current path the answer counts in the bytes in flight, so with
+    %% the window full it waits, one at most, and goes out once an ACK makes
+    %% room.
+    {State0, ClientApSecret, ServerApSecret} = connect_owned(),
+    Payload = binary:copy(~"x", 100000),
+    {State, Sent} = ?M:handle_send(self(), make_ref(), 0, Payload, false, ?NOW, State0),
+    Challenge = fun(N, S) ->
+        ?M:handle_datagram(
+            ?NOW, ?PEER, app_datagram([{path_challenge, <<N:64>>}], N, ClientApSecret), S
+        )
+    end,
+    {Held1, Effects1} = Challenge(0, State),
+    {Held2, Effects2} = Challenge(1, Held1),
+    ?assertEqual([], path_frames(sends(Effects1) ++ sends(Effects2), ServerApSecret)),
+    Largest = largest_app_pn(Sent, ServerApSecret),
+    Ack = app_datagram([{ack, Largest, 0, Largest, [], undefined}], 2, ClientApSecret),
+    {_State1, Effects3} = ?M:handle_datagram(?NOW, ?PEER, Ack, Held2),
+    ?assertEqual([{path_response, <<1:64>>}], path_frames(sends(Effects3), ServerApSecret)).
 
 replayed_packet_is_discarded_test() ->
     %% RFC 9000 §12.3: a packet whose number was already processed in its
@@ -4185,6 +4273,40 @@ coalesced_initial_error_then_handshake_does_not_crash_test() ->
     ?assertEqual(closed, ?M:phase(State2)),
     ?assertEqual([{emit, self(), {closed, {local, protocol_violation}}}], emits(Effects)).
 
+drain_window_leaves_out_the_probe_backoff_test() ->
+    %% RFC 9000 §10.2: the drain lasts three PTOs. Unanswered probes double
+    %% the PTO each time, and none of that lengthens the drain.
+    {State0, ApSecret} = connected_with_owner(),
+    {State, _} = ?M:handle_send(self(), make_ref(), 0, ~"x", true, ?NOW, State0),
+    Probed = lists:foldl(
+        fun(_, S) ->
+            {S1, _} = ?M:handle_timeout(?NOW, pto, S),
+            S1
+        end,
+        State,
+        lists:seq(1, 12)
+    ),
+    Close = app_datagram([{connection_close, transport, 0, 0, <<>>}], 0, ApSecret),
+    [At] = drain_deadlines(?M:handle_datagram(?NOW, ?PEER, Close, State)),
+    ?assertEqual([At], drain_deadlines(?M:handle_datagram(?NOW, ?PEER, Close, Probed))).
+
+drain_window_is_capped_test() ->
+    %% A client that acknowledges late raises the RTT and so the PTO: the
+    %% drain ends within 10 s all the same.
+    {State0, ApSecret, ServerApSecret} = connect_owned(),
+    {State, Sent} = ?M:handle_send(self(), make_ref(), 0, ~"x", true, ?NOW, State0),
+    Largest = largest_app_pn(Sent, ServerApSecret),
+    Ack = app_datagram([{ack, Largest, 0, 0, [], undefined}], 0, ApSecret),
+    {Slow, _} = ?M:handle_datagram(?NOW + 20000, ?PEER, Ack, State),
+    Close = app_datagram([{connection_close, transport, 0, 0, <<>>}], 1, ApSecret),
+    ?assertEqual(
+        [?NOW + 20000 + 10000],
+        drain_deadlines(?M:handle_datagram(?NOW + 20000, ?PEER, Close, Slow))
+    ).
+
+drain_deadlines({_State, Effects}) ->
+    [At || {arm_timer, drain, At} <- Effects].
+
 late_packet_during_draining_is_absorbed_test() ->
     %% A packet arriving during the drain window is absorbed silently (RFC 9000
     %% §10.2.2): the phase stays draining, the late frame is not reprocessed,
@@ -4682,6 +4804,31 @@ confidentiality_limit_closes_without_update_test() ->
     ?assert(lists:member({emit, self(), {closed, {local, aead_limit_reached}}}, emits(Effects))),
     ?assertMatch([_], [At || {arm_timer, drain, At} <- Effects]),
     ?assertEqual(draining, ?M:phase(?M:key_limit((1 bsl 23) - 1, ?NOW, State))).
+
+%% RFC 9001 §6.6: probing packets count toward the limit like any other. A
+%% move to a new address owes a challenge on each path; with room for one
+%% packet before the close, one goes out and the connection then closes,
+%% sending nothing else.
+confidentiality_limit_closes_between_path_challenges_test() ->
+    {State, ClientApSecret, ServerApSecret} = connect_owned(),
+    Near = ?M:key_limit((1 bsl 23) - 2, ?NOW, State),
+    {Closed, Effects} = ?M:handle_datagram(
+        ?NOW, ?PEER2, padded_ping(0, ClientApSecret), Near
+    ),
+    ?assertEqual(draining, ?M:phase(Closed)),
+    Sent = [D || {send_to, _, D} <- Effects] ++ sends(Effects),
+    ?assertEqual(2, length(Sent)),
+    ?assertMatch([{path_challenge, _}], path_frames(Sent, ServerApSecret)),
+    ?assertEqual(
+        [{connection_close, transport, 16#0f, 0, <<>>}],
+        [
+            F
+         || {connection_close, _, _, _, _} = F <- sent_app_frames(
+                [{send, D} || D <- Sent], ServerApSecret
+            )
+        ]
+    ),
+    ?assert(lists:member({emit, self(), {closed, {local, aead_limit_reached}}}, emits(Effects))).
 
 %% The confidentiality limit is the negotiated AEAD's (RFC 9001 §6.6):
 %% AEAD_CHACHA20_POLY1305's is beyond the 2^62 packet numbers, so 2^23

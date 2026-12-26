@@ -145,6 +145,10 @@
 %% enough for the client to migrate and probe a path more, while every one is
 %% a routing row in the listener's registry.
 -define(ACTIVE_CID_LIMIT, 4).
+%% The RETIRE_CONNECTION_ID frames a client may have waiting to be sent for
+%% the first time (RFC 9000 §5.1.2: an endpoint SHOULD limit them, to no
+%% fewer than twice its active_connection_id_limit, which is 2 here).
+-define(UNSENT_RETIRE_LIMIT, 16).
 %% RFC 9000 §8.2.1 / §8.2.2: a datagram carrying PATH_CHALLENGE or
 %% PATH_RESPONSE is expanded to the smallest allowed maximum datagram size.
 -define(MIN_PATH_DATAGRAM, 1200).
@@ -184,6 +188,9 @@
 %% The ACK Delay field's scale: microseconds shifted right by the default
 %% ack_delay_exponent of 3, since none is advertised (RFC 9000 §18.2).
 -define(ACK_DELAY_EXPONENT, 3).
+%% The longest a closed connection stays to absorb late packets, in
+%% milliseconds: three PTOs of a path with a round trip of about a second.
+-define(MAX_DRAIN, 10000).
 %% Idle-timeout fallback (RFC 9000 §10.1): used only when neither endpoint
 %% advertises a max_idle_timeout, so a dead peer cannot pin the connection. The
 %% live value is the negotiated minimum of the two advertised limits.
@@ -292,6 +299,11 @@
     %% The sequence number the next issued connection id takes (§5.1.1: each
     %% one increases by 1).
     next_cid_seq = 1 :: pos_integer(),
+    %% The NEW_CONNECTION_ID and RETIRE_CONNECTION_ID frames not sent for the
+    %% first time yet, newest first. The client cannot know of an id in one,
+    %% and what one draws from us stays bounded (`retire_cid/2`,
+    %% `excess_retires/1`), however long our packets are held back.
+    unsent_cid_frames = [] :: [roadrunner_quic_frame:frame()],
     %% The client's connection ids we may address (RFC 9000 §5.1.2), by
     %% sequence number: its handshake Source Connection ID is 0, the rest came
     %% in NEW_CONNECTION_ID frames. `peer_cid_seq` is the one `peer_scid`
@@ -337,7 +349,8 @@
     validation = undefined :: undefined | #validation{},
     %% Probing packets the next send pass sends ahead of everything else,
     %% newest-first: frames for a path, or `challenge`, a fresh PATH_CHALLENGE
-    %% validating the current path.
+    %% validating the current path. One answer to the client's challenges at
+    %% most waits per path (`queue_answer/3`).
     path_out = [] :: [challenge | {path(), [roadrunner_quic_frame:frame()]}],
     phase = handshaking :: phase(),
     tls :: roadrunner_quic_tls_server:t(),
@@ -1895,10 +1908,34 @@ issue_cid(#state{cfg = #quic_cfg{reset_key = Key}, cids = Cids, next_cid_seq = S
     State1 = queue_effect(
         {register_cid, CID}, State#state{cids = Cids#{Seq => CID}, next_cid_seq = Seq + 1}
     ),
-    queue_frame(application, {new_connection_id, Seq, 0, CID, Token}, State1).
+    queue_cid_frame({new_connection_id, Seq, 0, CID, Token}, State1).
+
+%% Queue a connection-id frame, noted as unsent until a packet takes it.
+-spec queue_cid_frame(roadrunner_quic_frame:frame(), t()) -> t().
+queue_cid_frame(Frame, #state{unsent_cid_frames = Unsent} = State) ->
+    queue_frame(application, Frame, State#state{unsent_cid_frames = [Frame | Unsent]}).
+
+%% Ask the client to retire its id numbered `Seq`, unless that is already
+%% waiting to be asked.
+-spec queue_retire(non_neg_integer(), t()) -> t().
+queue_retire(Seq, #state{unsent_cid_frames = Unsent} = State) ->
+    Frame = {retire_connection_id, Seq},
+    case lists:member(Frame, Unsent) of
+        true -> State;
+        false -> queue_cid_frame(Frame, State)
+    end.
+
+%% Whether the client made us retire more ids than we may wait to tell it of
+%% (RFC 9000 §5.1.2), as one that keeps replacing its ids while it takes in
+%% nothing of ours would.
+-spec excess_retires(t()) -> boolean().
+excess_retires(#state{unsent_cid_frames = Unsent}) ->
+    length([Seq || {retire_connection_id, Seq} <- Unsent]) > ?UNSENT_RETIRE_LIMIT.
 
 %% The client retires one of our connection ids (RFC 9000 §19.16). A
-%% sequence number we never issued is a PROTOCOL_VIOLATION (a MUST). So is
+%% sequence number we never sent it is a PROTOCOL_VIOLATION (a MUST), one
+%% whose NEW_CONNECTION_ID still waits to go out included: retiring those
+%% would draw a new one each time, all of them held here. So is
 %% retiring the id the datagram itself was sent to, which the client MUST
 %% NOT do; §19.16 lets us treat it as one, and we do, since a client that
 %% retires the id it is using is left addressing an id it gave up. An id
@@ -1912,9 +1949,16 @@ retire_cid(Seq, #state{cids = Cids, rx_dcid = RxDCID} = State) ->
         #{Seq := RxDCID} ->
             connection_fatal(application, protocol_violation, State);
         #{Seq := CID} ->
-            issue_cids(
-                queue_effect({unregister_cid, CID}, State#state{cids = maps:remove(Seq, Cids)})
-            );
+            case lists:keymember(CID, 4, State#state.unsent_cid_frames) of
+                true ->
+                    connection_fatal(application, protocol_violation, State);
+                false ->
+                    issue_cids(
+                        queue_effect(
+                            {unregister_cid, CID}, State#state{cids = maps:remove(Seq, Cids)}
+                        )
+                    )
+            end;
         #{} ->
             State
     end.
@@ -1931,7 +1975,8 @@ retire_cid(Seq, #state{cids = Cids, rx_dcid = RxDCID} = State) ->
 %% its stateless reset token routed here (§10.3.1), and then the ids below
 %% its Retire Prior To are retired (§5.1.2). More active ids than we
 %% advertised in active_connection_id_limit is a CONNECTION_ID_LIMIT_ERROR
-%% (§5.1.1 MUST).
+%% (§5.1.1 MUST), and so is making us retire more than ?UNSENT_RETIRE_LIMIT
+%% ids before we can tell the client of the first (§5.1.2 MAY).
 -spec new_peer_cid(non_neg_integer(), non_neg_integer(), binary(), <<_:128>>, t()) -> t().
 new_peer_cid(_Seq, _Prior, _CID, _Token, #state{peer_scid = <<>>} = State) ->
     connection_fatal(application, protocol_violation, State);
@@ -1948,7 +1993,11 @@ new_peer_cid(
         #{Seq := _Other} ->
             connection_fatal(application, protocol_violation, State);
         #{} when Seq < Retired ->
-            queue_frame(application, {retire_connection_id, Seq}, State);
+            State1 = queue_retire(Seq, State),
+            case excess_retires(State1) of
+                true -> connection_fatal(application, connection_id_limit_error, State1);
+                false -> State1
+            end;
         #{} ->
             case lists:member(Seq, Dropped) of
                 true -> State;
@@ -1969,7 +2018,10 @@ add_peer_cid(
         Limit when map_size(Active) > Limit ->
             connection_fatal(application, connection_id_limit_error, State1);
         _Limit ->
-            State1
+            case excess_retires(State1) of
+                true -> connection_fatal(application, connection_id_limit_error, State1);
+                false -> State1
+            end
     end.
 
 %% Honour an increased Retire Prior To (RFC 9000 §5.1.2): stop using every
@@ -2002,7 +2054,7 @@ retire_prior(
     ),
     State1 = lists:foldl(
         fun(Seq, S) ->
-            queue_frame(application, {retire_connection_id, Seq}, forget_reset_token(Seq, S))
+            queue_retire(Seq, forget_reset_token(Seq, S))
         end,
         State#state{
             peer_cids = Kept,
@@ -2058,9 +2110,8 @@ release_peer_cid(Seq, #state{peer_cids = PeerCids, peer_cids_retired = Dropped} 
         true ->
             State;
         false ->
-            queue_frame(
-                application,
-                {retire_connection_id, Seq},
+            queue_retire(
+                Seq,
                 forget_reset_token(Seq, State#state{
                     peer_cids = maps:remove(Seq, PeerCids), peer_cids_retired = [Seq | Dropped]
                 })
@@ -2284,20 +2335,33 @@ queue_path(Path, Frames, #state{path_out = Out} = State) ->
 %% it, on the path it arrived on (MUST). From an address the connection is
 %% not on, the answer is a probing packet there (§9.1), addressed with a
 %% client id kept for that address (§9.5), and dropped when the client left
-%% none for it.
+%% none for it. Each answer fills a datagram (§8.2.2), whatever the size of
+%% the challenge, so only the latest one is answered when several come before
+%% an answer goes out: a client needs one to validate the path.
 -spec answer_challenge(binary(), t()) -> t().
 answer_challenge(Data, #state{rx_peer = Peer, peer = Peer} = State) ->
-    queue_path(current, [{path_response, Data}], State);
+    queue_answer(current, Data, State);
 answer_challenge(
     Data, #state{rx_peer = Addr, prev_path = {Addr, Seq, _PathDcid}, peer_cids = PeerCids} = State
 ) ->
     #{Seq := DCID} = PeerCids,
-    queue_path({validated, Addr, DCID}, [{path_response, Data}], State);
+    queue_answer({validated, Addr, DCID}, Data, State);
 answer_challenge(Data, State) ->
     case probe_path(State) of
         none -> State;
-        State1 -> queue_path(probe, [{path_response, Data}], State1)
+        State1 -> queue_answer(probe, Data, State1)
     end.
+
+%% Queue the PATH_RESPONSE echoing `Data` on `Path`, in place of one still
+%% waiting there.
+-spec queue_answer(path(), binary(), t()) -> t().
+queue_answer(Path, Data, #state{path_out = Out} = State) ->
+    Others = [Queued || Queued <- Out, not is_answer(Path, Queued)],
+    queue_path(Path, [{path_response, Data}], State#state{path_out = Others}).
+
+-spec is_answer(path(), challenge | {path(), [roadrunner_quic_frame:frame()]}) -> boolean().
+is_answer(Path, {Path, [{path_response, _Data}]}) -> true;
+is_answer(_Path, _Queued) -> false.
 
 %% Keep a client id for the address the client probes from (RFC 9000 §9.5),
 %% with an anti-amplification account of its own (§8.1) that this datagram
@@ -3054,10 +3118,14 @@ closing_phase(#state{phase = connected}) -> draining;
 closing_phase(_State) -> closed.
 
 %% The absolute time the drain window ends: three PTOs from now (RFC 9000 §10.2),
-%% the largest across the still-present spaces.
+%% the largest across the still-present spaces, before any backoff: a client
+%% that stopped answering would double it with every probe, and the connection
+%% has given its slot back by now. For the same reason the client's
+%% acknowledgments, which set the RTT it is made of, cannot take it past
+%% ?MAX_DRAIN.
 -spec drain_deadline(integer(), t()) -> integer().
 drain_deadline(Now, State) ->
-    Now + 3 * max_pto(State).
+    Now + min(3 * max_pto_period(State), ?MAX_DRAIN).
 
 -spec max_pto_period(t()) -> non_neg_integer().
 max_pto_period(#state{spaces = Spaces}) ->
@@ -3065,14 +3133,6 @@ max_pto_period(#state{spaces = Spaces}) ->
         fun(_Level, #space{loss = Loss}, Acc) ->
             max(Acc, roadrunner_quic_loss:pto_period(Loss))
         end,
-        0,
-        Spaces
-    ).
-
--spec max_pto(t()) -> non_neg_integer().
-max_pto(#state{spaces = Spaces}) ->
-    maps:fold(
-        fun(_Level, #space{loss = Loss}, Acc) -> max(Acc, roadrunner_quic_loss:get_pto(Loss)) end,
         0,
         Spaces
     ).
@@ -3526,11 +3586,47 @@ release_all(Result, #state{parked = Parked} = State) ->
 %% datagram cannot be sent. Returns the send effects newest-first (the caller
 %% reverses them and adds the timer effect).
 -spec drain_send(integer(), t(), [effect()]) -> {t(), [effect()]}.
-drain_send(Now, State, Acc) ->
+drain_send(Now, #state{phase = Phase, path_out = Out} = State0, Acc0) ->
     %% The present encryption levels are invariant across a send burst (spaces
     %% are added or discarded only on the receive path), so resolve them once
     %% here rather than on every packet built in the loop.
-    drain_send(Now, present_levels(State), State, Acc).
+    case send_paths(Now, Out, State0#state{path_out = []}, Acc0) of
+        {#state{phase = Phase} = State, Acc} ->
+            drain_send(Now, present_levels(State), State, Acc);
+        Closed ->
+            Closed
+    end.
+
+%% Send the queued probing packets first, each through the same key-limit
+%% check as every packet. They bypass the congestion window, like a probe
+%% (RFC 9002 §7.5), so a path validation never waits on it, all but an
+%% answer on the current path: that is a full datagram the client can draw at
+%% will, so it waits for room in the window as data does (§7), and goes ahead
+%% of the data in the pass that finds some.
+-spec send_paths(
+    integer(), [challenge | {path(), [roadrunner_quic_frame:frame()]}], t(), [effect()]
+) -> {t(), [effect()]}.
+send_paths(_Now, [], State, Acc) ->
+    {State, Acc};
+send_paths(Now, [Path | Rest], #state{sealed = Sealed, phase = Phase} = State0, Acc) ->
+    case is_answer(current, Path) andalso not window_open(State0) of
+        true ->
+            {State1, Acc1} = send_paths(Now, Rest, State0, Acc),
+            {State1#state{path_out = [Path | State1#state.path_out]}, Acc1};
+        false ->
+            case key_limit(Sealed, Now, State0) of
+                #state{phase = Phase} = State ->
+                    {State1, Acc1} = send_path(Now, Path, State, Acc),
+                    send_paths(Now, Rest, State1, Acc1);
+                Closed ->
+                    {Closed, Acc}
+            end
+    end.
+
+%% Whether the congestion window has room for an ack-eliciting packet.
+-spec window_open(t()) -> boolean().
+window_open(#state{cc = Cc} = State) ->
+    roadrunner_quic_cc_newreno:can_send(total_bytes_in_flight(State), Cc).
 
 -spec drain_send(integer(), [level()], t(), [effect()]) -> {t(), [effect()]}.
 drain_send(Now, Levels, #state{sealed = Sealed, phase = Phase} = State0, Acc) ->
@@ -3540,19 +3636,13 @@ drain_send(Now, Levels, #state{sealed = Sealed, phase = Phase} = State0, Acc) ->
     end.
 
 -spec drain_built(integer(), [level()], t(), [effect()]) -> {t(), [effect()]}.
-drain_built(Now, Levels, #state{path_out = [Path | Rest]} = State, Acc) ->
-    %% A queued probing packet goes first, through the same key-limit check
-    %% as every packet; it bypasses the congestion window, like a probe
-    %% (RFC 9002 §7.5), so a path validation never waits on it.
-    {State1, Acc1} = send_path(Now, Path, State#state{path_out = Rest}, Acc),
-    drain_send(Now, Levels, State1, Acc1);
 drain_built(Now, Levels, State, Acc) ->
     case build_first(Levels, Now, State) of
         none ->
             {State, Acc};
         {Entries, Built} ->
             #state{
-                cfg = #quic_cfg{scid = SCID}, peer_scid = DCID, amp = Amp, cc = Cc, probes = Probes
+                cfg = #quic_cfg{scid = SCID}, peer_scid = DCID, amp = Amp, probes = Probes
             } = State,
             {Datagram, Sent} = roadrunner_quic_send:datagram(Entries, DCID, SCID),
             %% Gate ack-eliciting datagrams on the congestion window (RFC 9002
@@ -3562,8 +3652,7 @@ drain_built(Now, Levels, State, Acc) ->
             %% slice stays pending for the next pass.
             AckEliciting = lists:any(fun(#quic_sent{ack_eliciting = Elicit}) -> Elicit end, Sent),
             CcOk =
-                not AckEliciting orelse Probes > 0 orelse
-                    roadrunner_quic_cc_newreno:can_send(total_bytes_in_flight(State), Cc),
+                not AckEliciting orelse Probes > 0 orelse window_open(State),
             case {roadrunner_quic_amp:can_send(byte_size(Datagram) + reserve(State), Amp), CcOk} of
                 {false, _} ->
                     %% The anti-amplification limit holds the datagram back
@@ -3683,11 +3772,23 @@ build_level(Level, Now, State) ->
                     frames_size(AckFrames),
             {Frames, Rest} = fit_frames(Pending, Room),
             build_entry(
-                Level, prepend_ack(AckFrames, Frames), Space#space{ack = Ack, pending = Rest}, State
+                Level,
+                prepend_ack(AckFrames, Frames),
+                Space#space{ack = Ack, pending = Rest},
+                cid_frames_sent(Frames, State)
             );
         [] ->
             build_data(Level, AckFrames, ack_due(Level, Now, Space), Space#space{ack = Ack}, State)
     end.
+
+%% The connection-id frames among `Frames` go out for the first time. The
+%% state of a packet that is held back after all is dropped with it, so they
+%% stay unsent then.
+-spec cid_frames_sent([roadrunner_quic_frame:frame()], t()) -> t().
+cid_frames_sent(_Frames, #state{unsent_cid_frames = []} = State) ->
+    State;
+cid_frames_sent(Frames, #state{unsent_cid_frames = Unsent} = State) ->
+    State#state{unsent_cid_frames = [Frame || Frame <- Unsent, not lists:member(Frame, Frames)]}.
 
 %% Take frames in order while they fit `Room` bytes. A STREAM or CRYPTO frame
 %% that does not fit is split at a byte offset so the packet fills up, the
