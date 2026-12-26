@@ -30,9 +30,9 @@
     %% what is left of the body once the response is out is drained by
     %% then at the latest.
     request_deadline :: integer(),
-    %% Tells this reader apart from the readers of other bodies
-    %% (`roadrunner_conn:reader_id/1`): `erlang:unique_integer/0`, unique
-    %% on the node and cheaper than a reference.
+    %% Tells this reader apart from the readers of other bodies:
+    %% `erlang:unique_integer/0`, unique on the node and cheaper than a
+    %% reference.
     id :: integer(),
     max :: roadrunner_router:body_limit(),
     %% Trailer-header limits `{max_header_line, max_header_block,
@@ -41,11 +41,16 @@
     %% What the chunk a chunked body is partway through still lacks, `0`
     %% between chunks (`roadrunner_http1:parse_chunk_part/4`).
     chunk_left = 0 :: non_neg_integer(),
+    %% The reads the body has had, which all copies of its reader share, and
+    %% those this copy knows of (`roadrunner_conn:latest_reader/1`).
+    ledger = none :: atomics:atomics_ref() | none,
+    reads = 0 :: non_neg_integer(),
     %% Set while a 100 Continue is owed to a client holding its body back:
-    %% the transport socket the first read sends it on and the flag that
-    %% has it sent once, by that read or by a streaming response starting
-    %% first.
-    continue = undefined :: {term(), atomics:atomics_ref()} | undefined
+    %% the transport socket the first read sends it on, the flag that has
+    %% it sent once, by that read or by a streaming response starting first,
+    %% and who may read the body.
+    continue = undefined ::
+        {term(), atomics:atomics_ref(), roadrunner_conn:body_source()} | undefined
 }).
 
 %% HTTP/2 and HTTP/3: the request's DATA is delimited by the stream itself.

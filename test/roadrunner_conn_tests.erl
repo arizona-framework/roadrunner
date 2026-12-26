@@ -2131,18 +2131,33 @@ h1_reader_set_body_timeout_test_() ->
 h1_failed_read_ends_the_body_test_() ->
     {spawn, fun() ->
         Reader = h1_reader(),
+        ok = roadrunner_conn:own_reader(Reader),
         Req = #{body_reader => Reader},
         ?assertEqual({error, request_timeout}, roadrunner_req:read_body(Req)),
-        %% The failure is this reader's alone: another one is as it was.
-        Other = roadrunner_conn:stream_body_reader(self(), 7, 0, 64, true),
-        ?assertEqual(Other, roadrunner_conn:latest_reader(Other)),
         ?assertEqual({error, request_timeout}, roadrunner_req:read_body(Req)),
         self() ! {roadrunner_fake_data, x, ~"body"},
         ?assertEqual(
             {error, request_timeout},
             roadrunner_req:read_body(roadrunner_req:set_body_timeout(infinity, Req))
         ),
-        ?assertEqual({failed, request_timeout}, roadrunner_conn:latest_reader(Reader))
+        ?assert(roadrunner_conn:closes_after(Reader)),
+        ?assertEqual({error, request_timeout}, roadrunner_conn:latest_reader(Reader)),
+        %% The failure is this body's alone.
+        Next = h1_reader(),
+        ok = roadrunner_conn:own_reader(Next),
+        ?assertNot(roadrunner_conn:closes_after(Reader)),
+        ?assertEqual({ok, Next}, roadrunner_conn:latest_reader(Reader))
+    end}.
+
+%% The drain goes by the deadline the handler set on the request it gave
+%% back: its reader is taken before the connection's own, as far on as it is.
+h1_drain_takes_the_deadline_given_back_test_() ->
+    {spawn, fun() ->
+        Reader = h1_reader(),
+        ok = roadrunner_conn:own_reader(Reader),
+        #{body_reader := Moved} = roadrunner_req:set_body_timeout(60_000, #{body_reader => Reader}),
+        ?assertNotEqual(Reader, Moved),
+        ?assertEqual({ok, Moved}, roadrunner_conn:latest_reader(Moved))
     end}.
 
 %% A content-length 4 reader on an armed fake socket, its deadline now.

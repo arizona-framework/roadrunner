@@ -75,10 +75,13 @@
     conn_info/1,
     make_body_reader/6,
     make_reader_recv/3,
+    body_source/0,
+    own_reader/1,
     latest_reader/1,
+    closes_after/1,
+    bodyless/0,
     finish_body/1,
     forget_reader/0,
-    read_failed/1,
     stream_body_reader/5,
     with_body_reader/5,
     with_arrived_body_reader/4,
@@ -128,6 +131,7 @@
 ]).
 
 -export_type([
+    body_source/0,
     proto_opts/0,
     close_opts/0,
     dispatch/0,
@@ -982,8 +986,11 @@ disarmed() ->
     ok.
 
 %% The manual-mode body reader of the request in flight, as its last read
-%% left it (`remember_reader/1`).
+%% left it (`own_reader/1`, `remember_reader/2`).
 -define(READER_PDKEY, {?MODULE, body_reader}).
+%% The HTTP/1.1 body whose read failed in this process, and why, for a later
+%% read of it to fail the same way.
+-define(FAILED_PDKEY, {?MODULE, failed_body}).
 %% How much of an unread body a drain reads before it drops it and reads on
 %% (`drain_reader/1`).
 -define(DRAIN_STEP, 65536).
@@ -1033,7 +1040,36 @@ make_recv(Socket, Deadline, MinRate, Seed) ->
     fun((roadrunner_req:deadline()) -> {ok, binary()} | {error, term()}).
 make_reader_recv(Socket, MinRate, Seed) ->
     _ = erase(?RECV_BYTES_PDKEY),
-    fun(Deadline) -> recv_body_chunk(Socket, Deadline, MinRate, Seed) end.
+    Source = body_source(),
+    fun(Deadline) ->
+        case reads_from(Source) of
+            connection ->
+                recv_body_chunk(Socket, Deadline, MinRate, Seed);
+            socket ->
+                Now = erlang:monotonic_time(microsecond),
+                recv_body_passive(Socket, Deadline, MinRate, Seed, Now);
+            nowhere ->
+                {error, not_owner}
+        end
+    end.
+
+%% Who may read this body off the socket: the connection's process, and how
+%% it reads. An armed socket leaves the body in the connection's mailbox,
+%% which another process cannot see: the socket would give that one the bytes
+%% behind those, and the connection would take the ones left for the next
+%% request. So such a read is refused, which leaves the body unaccounted
+%% for, and the connection closes.
+-type body_source() :: {pid(), pos_integer() | queued | undefined}.
+
+-doc false.
+-spec body_source() -> body_source().
+body_source() ->
+    {self(), get(?ACTIVE_PDKEY)}.
+
+-spec reads_from(body_source()) -> connection | socket | nowhere.
+reads_from({Conn, _Mode}) when Conn =:= self() -> connection;
+reads_from({_Conn, undefined}) -> socket;
+reads_from({_Conn, _Mode}) -> nowhere.
 
 %% One drain-aware body read, kept out of the closure so a
 %% chunk-timeout tick can recurse without rebuilding it.
@@ -1528,7 +1564,7 @@ expects_continue(Req) ->
     integer()
 ) -> h1_body_reader().
 make_body_reader(Framing, Buffered, Recv, Max, TrailerLimits, Deadline) ->
-    _ = erase(?READER_PDKEY),
+    ok = forget_reader(),
     #h1_body_reader{
         framing = Framing,
         buffered = Buffered,
@@ -1541,8 +1577,25 @@ make_body_reader(Framing, Buffered, Recv, Max, TrailerLimits, Deadline) ->
         id = erlang:unique_integer(),
         max = Max,
         trailer_limits = TrailerLimits,
-        chunk_left = 0
+        chunk_left = 0,
+        ledger = new_ledger(Framing)
     }.
+
+%% What all copies of a body's reader share: how many reads it has had, `-1`
+%% while one is under way and for good once one failed. A request without a
+%% body needs none.
+-spec new_ledger(roadrunner_http1:body_framing()) -> atomics:atomics_ref() | none.
+new_ledger(none) -> none;
+new_ledger(_Framing) -> atomics:new(1, []).
+
+%% The connection keeps the reader it hands to a handler, and the later ones
+%% its own process reads with (`moved/1`), so the request the handler gives
+%% back decides nothing by itself (`latest_reader/1`).
+-doc false.
+-spec own_reader(h1_body_reader()) -> ok.
+own_reader(Reader) ->
+    _ = put(?READER_PDKEY, Reader),
+    ok.
 
 %% The body reader of an HTTP/2 request in manual body mode: its DATA is
 %% delimited by the stream, so the reader pulls what the connection has
@@ -1619,7 +1672,7 @@ with_body_reader(Req, StreamId, Timeout, Max, ContinueOwed) ->
 %% a body no handler reads is never asked for.
 -doc false.
 -spec continue_before_stream(roadrunner_req:request()) -> ok.
-continue_before_stream(#{body_reader := #h1_body_reader{continue = {Socket, Owed}}}) ->
+continue_before_stream(#{body_reader := #h1_body_reader{continue = {Socket, Owed, _Source}}}) ->
     send_continue_once(Owed, Socket);
 continue_before_stream(#{body_reader := #stream_body_reader{continue = {Conn, StreamId}}}) ->
     MRef = monitor(process, Conn),
@@ -1640,7 +1693,7 @@ continue_before_stream(_Req) ->
 %% HTTP/3 the connection is told, ahead of the reads it orders after it.
 -doc false.
 -spec skip_continue(roadrunner_req:request()) -> ok.
-skip_continue(#{body_reader := #h1_body_reader{continue = {_Socket, Owed}}}) ->
+skip_continue(#{body_reader := #h1_body_reader{continue = {_Socket, Owed, _Source}}}) ->
     atomics:put(Owed, 1, 1);
 skip_continue(#{body_reader := #stream_body_reader{continue = {Conn, StreamId}}}) ->
     _ = Conn ! {roadrunner_skip_continue, StreamId},
@@ -1945,38 +1998,85 @@ drain_reader(BS) ->
         {error, _} = E -> E
     end.
 
-%% The request's body reader as its last read left it, or `BS` when it was
-%% never read: a handler that read its body inside a stream, or handed
-%% back an older request, leaves the connection a copy that does not know
-%% what was read, and draining that copy would wait for bytes already
-%% taken. `{failed, Reason}` once a read failed: what is left of the body
-%% is unknown, so it cannot be drained.
+%% The reader that knows where the request's body stands, to drain it from
+%% there: the connection's own when its process did the reading, else the one
+%% in the request the handler gave back (`none` without one), when another
+%% process did. An error when neither is up to date, `body_lost` or what a
+%% read failed with: a read failed, is still under way, or its result was not
+%% given back. Bytes were then taken off the socket that nobody here knows
+%% of, and what follows them must not be taken for the next request.
+%%
+%% The reader is the connection's from here on: the ledger is taken for good,
+%% as by a read that never ends, so a process the handler left with a copy
+%% takes nothing off the socket while the connection drains it, or after.
 -doc false.
--spec latest_reader(body_reader()) ->
-    body_reader() | {failed, term()}.
-latest_reader(BS) ->
-    case {erase(?READER_PDKEY), reader_id(BS)} of
-        {undefined, _} -> BS;
-        {{failed, Id, Reason}, Id} -> {failed, Reason};
-        {{failed, _OtherId, _Reason}, _} -> BS;
-        {Latest, _} -> Latest
+-spec latest_reader(body_reader() | none) -> {ok, h1_body_reader()} | {error, term()}.
+latest_reader(Returned) ->
+    %% Looked at and taken in one step, so no read can begin in between.
+    Take = fun(Ledger) -> atomics:exchange(Ledger, 1, -1) end,
+    up_to_date(erase(?READER_PDKEY), Returned, Take).
+
+%% Whether the connection cannot go on past this request's body, as far as
+%% can be told before it drains: `latest_reader/1` would find no reader, or
+%% one of a body that is never read, held back for a 100 Continue nobody
+%% asked for or declared over its cap. A read in another process can still
+%% begin before the drain.
+-doc false.
+-spec closes_after(body_reader() | none) -> boolean().
+closes_after(Returned) ->
+    case up_to_date(get(?READER_PDKEY), Returned, fun(Ledger) -> atomics:get(Ledger, 1) end) of
+        {ok, #h1_body_reader{framing = none}} -> false;
+        {ok, #h1_body_reader{continue = {_, _, _}}} -> true;
+        {ok, #h1_body_reader{framing = {content_length, N}, max = Max}} -> N > Max;
+        {ok, _Chunked} -> false;
+        {error, _Reason} -> true
+    end.
+
+-spec up_to_date(
+    h1_body_reader() | undefined, body_reader() | none, fun((atomics:atomics_ref()) -> integer())
+) ->
+    {ok, h1_body_reader()} | {error, term()}.
+up_to_date(#h1_body_reader{ledger = none} = Own, _Returned, _ReadsOf) ->
+    {ok, Own};
+up_to_date(#h1_body_reader{ledger = Ledger, reads = Reads, id = Id} = Own, Returned, ReadsOf) ->
+    %% The one given back first: it has the deadline the handler set.
+    case {ReadsOf(Ledger), Returned} of
+        {Now, #h1_body_reader{ledger = Ledger, reads = Now}} -> {ok, Returned};
+        {Reads, _} -> {ok, Own};
+        _ -> {error, failure(Id)}
+    end;
+up_to_date(undefined, _Returned, _ReadsOf) ->
+    {error, body_lost}.
+
+-spec failure(integer()) -> term().
+failure(Id) ->
+    case get(?FAILED_PDKEY) of
+        {Id, Reason} -> Reason;
+        _ -> body_lost
+    end.
+
+%% Whether the request in flight, one in manual mode, has no body at all.
+-doc false.
+-spec bodyless() -> boolean().
+bodyless() ->
+    case get(?READER_PDKEY) of
+        #h1_body_reader{framing = none} -> true;
+        _ -> false
     end.
 
 %% Take the body to its end, from where the handler's reads left it, and
-%% return the bytes after it: what a WebSocket session starts from. Unlike
-%% `drain_reader/1` it asks for a body the client still holds back for a
-%% 100 Continue, and the reader remembers where it got, so the connection's
-%% own drain finds the body done, or failed, until `forget_reader/0`. By
-%% the request's own deadline at the latest, whatever the handler moved its
-%% reads to.
+%% return the bytes after it: what a WebSocket session starts from. A body
+%% the client still holds back for a 100 Continue is asked for, where a
+%% plain response leaves it unsent. By the request's own deadline at the
+%% latest, whatever the handler moved its reads to.
 -doc false.
--spec finish_body(h1_body_reader()) -> {ok, binary()} | {error, term()}.
+-spec finish_body(h1_body_reader() | none) -> {ok, binary()} | {error, term()}.
 finish_body(Reader) ->
     case latest_reader(Reader) of
-        {failed, Reason} ->
-            remember_reader(Reader, {error, Reason});
-        #h1_body_reader{deadline = Deadline, request_deadline = RequestDeadline} = Latest ->
-            finish_reader(Latest#h1_body_reader{deadline = min(Deadline, RequestDeadline)})
+        {error, _} = Error ->
+            Error;
+        {ok, #h1_body_reader{deadline = Deadline, request_deadline = RequestDeadline} = Latest} ->
+            drain_reader(Latest#h1_body_reader{deadline = min(Deadline, RequestDeadline)})
     end.
 
 %% Drop the reader the last read left, which holds what it read off the
@@ -1986,22 +2086,12 @@ finish_body(Reader) ->
 -spec forget_reader() -> ok.
 forget_reader() ->
     _ = erase(?READER_PDKEY),
+    _ = erase(?FAILED_PDKEY),
     ok.
 
--spec finish_reader(h1_body_reader()) -> {ok, binary()} | {error, term()}.
-finish_reader(Reader) ->
-    case consume_body_reader(Reader, {length, ?DRAIN_STEP}) of
-        {more, _Bytes, Reader1} -> finish_reader(Reader1);
-        {ok, _Bytes, #h1_body_reader{buffered = Leftover}} -> {ok, Leftover};
-        {error, _} = Error -> Error
-    end.
-
-%% Whether a read of this reader's body failed (`remember_reader/2`), which
-%% ends the body: the connection then closes after its response.
--doc false.
--spec read_failed(body_reader()) -> boolean().
-read_failed(BS) ->
-    Id = reader_id(BS),
+%% Whether a read of this body failed (`remember_reader/2`), which ends it.
+-spec read_failed(stream_body_reader()) -> boolean().
+read_failed(#stream_body_reader{id = Id}) ->
     case get(?READER_PDKEY) of
         {failed, Id, _Reason} -> true;
         _ -> false
@@ -2021,33 +2111,54 @@ full read).
     body_reader(), all | next_chunk | {length, non_neg_integer()}
 ) ->
     read_result().
-consume_body_reader(BS, Mode) ->
-    case {get(?READER_PDKEY), reader_id(BS)} of
-        {{failed, Id, Reason}, Id} -> {error, Reason};
+consume_body_reader(#stream_body_reader{id = Id} = BS, Mode) ->
+    case get(?READER_PDKEY) of
+        {failed, Id, Reason} -> {error, Reason};
         _ -> remember_reader(BS, consume_reader(BS, Mode))
+    end;
+consume_body_reader(#h1_body_reader{ledger = none} = BS, Mode) ->
+    consume_reader(BS, Mode);
+consume_body_reader(#h1_body_reader{id = Id, ledger = Ledger, reads = Reads} = BS, Mode) ->
+    case get(?FAILED_PDKEY) of
+        {Id, Reason} ->
+            {error, Reason};
+        _ ->
+            case atomics:compare_exchange(Ledger, 1, Reads, -1) of
+                ok -> settle(BS, consume_reader(BS, Mode));
+                %% An older copy: the body was read past it, or a read failed
+                %% or is under way.
+                _Now -> {error, body_already_read}
+            end
     end.
 
-%% What tells a body reader apart from the readers of other bodies.
--spec reader_id(body_reader()) -> integer().
-reader_id(#h1_body_reader{id = Id}) -> Id;
-reader_id(#stream_body_reader{id = Id}) -> Id.
+%% A read of the body is over: the ledger moves on, unless it failed.
+-spec settle(h1_body_reader(), read_result()) -> read_result().
+settle(#h1_body_reader{id = Id}, {error, Reason} = Error) ->
+    _ = put(?FAILED_PDKEY, {Id, Reason}),
+    Error;
+settle(#h1_body_reader{ledger = Ledger, reads = Reads}, {Tag, Bytes, BS}) ->
+    BS1 = BS#h1_body_reader{reads = Reads + 1},
+    ok = atomics:put(Ledger, 1, Reads + 1),
+    ok = moved(BS1),
+    {Tag, Bytes, BS1}.
 
-%% The reader as the handler last left it, so the connection drains from
-%% there (`latest_reader/1`) even when the request the handler hands
-%% back, or none at all for a stream, still holds an older copy. One
-%% reader per HTTP/1 connection process at a time; `make_body_reader/6`
-%% clears it for the next request. A failed read ends the body: a read
-%% gathers what it takes from several receives before it returns, and
-%% one that fails partway has taken bytes no copy of the reader knows of,
-%% so every later read of that body fails the same way
-%% (`consume_body_reader/2`) instead of reading on from the wrong place.
--spec remember_reader(
-    body_reader(),
-    read_result()
-) ->
-    read_result().
-remember_reader(BS, {error, Reason} = E) ->
-    _ = put(?READER_PDKEY, {failed, reader_id(BS), Reason}),
+%% In the connection's own process, a read of its current body moves the
+%% reader it keeps (`own_reader/1`).
+-spec moved(h1_body_reader()) -> ok.
+moved(#h1_body_reader{ledger = Ledger} = BS) ->
+    case get(?READER_PDKEY) of
+        #h1_body_reader{ledger = Ledger} -> own_reader(BS);
+        _ -> ok
+    end.
+
+%% A failed read ends the body: a read gathers what it takes from several
+%% receives before it returns, and one that fails partway has taken bytes no
+%% copy of the reader knows of, so every later read of that body fails the
+%% same way (`consume_body_reader/2`) instead of reading on from the wrong
+%% place.
+-spec remember_reader(stream_body_reader(), read_result()) -> read_result().
+remember_reader(#stream_body_reader{id = Id}, {error, Reason} = E) ->
+    _ = put(?READER_PDKEY, {failed, Id, Reason}),
     E;
 remember_reader(_BS, {_, _Bytes, BS} = Result) ->
     _ = put(?READER_PDKEY, BS),
@@ -2057,13 +2168,19 @@ remember_reader(_BS, {_, _Bytes, BS} = Result) ->
     body_reader(), all | next_chunk | {length, non_neg_integer()}
 ) ->
     read_result().
-consume_reader(#h1_body_reader{continue = {Socket, Owed}} = BS, Mode) ->
+consume_reader(#h1_body_reader{continue = {Socket, Owed, Source}} = BS, Mode) ->
     %% The client is holding its body back for a 100 Continue the conn left
     %% to this first read (`roadrunner_conn_loop:read_body/8`): send it,
     %% then read. The rate counts only the time the reads wait, so none is
-    %% counted before the client could start sending.
-    ok = send_continue_once(Owed, Socket),
-    consume_reader(BS#h1_body_reader{continue = undefined}, Mode);
+    %% counted before the client could start sending. Not for a read that is
+    %% refused.
+    case reads_from(Source) of
+        nowhere ->
+            {error, not_owner};
+        _ ->
+            ok = send_continue_once(Owed, Socket),
+            consume_reader(BS#h1_body_reader{continue = undefined}, Mode)
+    end;
 consume_reader(#stream_body_reader{} = BS, all) ->
     stream_collect(BS, infinity, [], 0);
 consume_reader(#stream_body_reader{} = BS, {length, N}) ->

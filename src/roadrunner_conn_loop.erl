@@ -1497,12 +1497,22 @@ refuse_route(S, Req, RetryAfter) ->
     case roadrunner_conn:body_framing(Req) of
         none ->
             Headers = [{~"retry-after", integer_to_binary(RetryAfter)}],
-            run_pipeline(S, roadrunner_route_keeper, Req#{body => <<>>}, fun(Req1) ->
+            run_pipeline(S, roadrunner_route_keeper, without_body(S, Req), fun(Req1) ->
                 {{503, Headers, ~""}, Req1}
             end);
         Framing ->
             refuse_retry_later(S, 503, RetryAfter, Framing)
     end.
+
+%% A bodyless request as its handler would get it. In manual mode its reader
+%% holds the requests pipelined behind it (`pipelined_leftover/2`).
+-spec without_body(#loop_state{}, roadrunner_req:request()) -> roadrunner_req:request().
+without_body(#loop_state{cfg = #h1_cfg{body_buffering = manual}} = S, Req) ->
+    Reader = manual_reader(S, none, 0, erlang:monotonic_time(millisecond)),
+    ok = roadrunner_conn:own_reader(Reader),
+    Req#{body_reader => Reader};
+without_body(_S, Req) ->
+    Req#{body => <<>>}.
 
 %% Take the request's in-flight slot when HTTP/1 is under the ceiling
 %% (shed mode), or shed it: 503 + `Retry-After`, counted and reported as a
@@ -1845,23 +1855,35 @@ read_body(
 read_body(auto, none, S, Req, Framing, MaxCL, Resolved, Deadline) ->
     read_auto_body(S, Req, Framing, MaxCL, Resolved, Deadline);
 read_body(manual, Answer, S, Req, Framing, MaxCL, Resolved, Deadline) ->
+    BodyState = manual_reader(S, Framing, MaxCL, Deadline),
+    case Answer of
+        continue ->
+            #loop_state{cfg = #h1_cfg{socket = Socket}} = S,
+            Owed = atomics:new(1, []),
+            Reader = BodyState#h1_body_reader{
+                continue = {Socket, Owed, roadrunner_conn:body_source()}
+            },
+            ok = roadrunner_conn:own_reader(Reader),
+            dispatch_phase(flush_out(S), Req#{body_reader => Reader}, Resolved);
+        none ->
+            ok = roadrunner_conn:own_reader(BodyState),
+            dispatch_phase(S, Req#{body_reader => BodyState}, Resolved)
+    end.
+
+%% The reader of a manual-mode request, over what came with its head.
+-spec manual_reader(
+    #loop_state{}, roadrunner_http1:framing(), roadrunner_router:body_limit(), integer()
+) -> #h1_body_reader{}.
+manual_reader(#loop_state{buffered = Buffered} = S, Framing, MaxCL, Deadline) ->
     #loop_state{cfg = #h1_cfg{socket = Socket, min_rate = MinRate}} = S,
-    BodyState = roadrunner_conn:make_body_reader(
+    roadrunner_conn:make_body_reader(
         Framing,
-        S#loop_state.buffered,
-        roadrunner_conn:make_reader_recv(Socket, MinRate, byte_size(S#loop_state.buffered)),
+        Buffered,
+        roadrunner_conn:make_reader_recv(Socket, MinRate, byte_size(Buffered)),
         MaxCL,
         trailer_limits(S),
         Deadline
-    ),
-    case Answer of
-        continue ->
-            Owed = atomics:new(1, []),
-            Reader = BodyState#h1_body_reader{continue = {Socket, Owed}},
-            dispatch_phase(flush_out(S), Req#{body_reader => Reader}, Resolved);
-        none ->
-            dispatch_phase(S, Req#{body_reader => BodyState}, Resolved)
-    end.
+    ).
 
 %% Auto mode with a body (or a framing error the read reports): read it
 %% all before dispatch, under the request's body cap `MaxCL`; `Resolved` is
@@ -1951,11 +1973,11 @@ dispatch_phase(#loop_state{cfg = #h1_cfg{socket = Socket}} = S, Req, Resolved) -
             %% decision, ahead of per-route middleware).
             S1 = flush_out(S),
             _ = roadrunner_conn:send_method_not_allowed(Socket, Allowed),
-            exit_unread(S1, Req);
+            exit_unread(S1);
         not_found ->
             S1 = flush_out(S),
             _ = roadrunner_conn:send_not_found(Socket),
-            exit_unread(S1, Req)
+            exit_unread(S1)
     end.
 
 -spec run_pipeline(
@@ -1988,7 +2010,7 @@ run_pipeline(S, Handler, Req, Pipeline) ->
                 {ws_crashed, Class, Reason, Stack, S3} ->
                     %% Upgrade options the session cannot run with: a
                     %% handler bug, found before anything was sent.
-                    handler_crashed(S3, Handler, Req2, Span, Class, Reason, Stack);
+                    handler_crashed(S3, Handler, Span, Class, Reason, Stack);
                 {ws_rejected, Status, S3} ->
                     %% The upgrade was refused, its 400, 426 or 500 already
                     %% sent: that is the status the request ends with.
@@ -1998,13 +2020,13 @@ run_pipeline(S, Handler, Req, Pipeline) ->
                     %% A response that cannot be put on the wire (a header
                     %% with CR, LF or NUL, a value that is not a binary): a
                     %% handler bug, found before any of it was sent.
-                    handler_crashed(S3, Handler, Req2, Span, Class, Reason, Stack);
+                    handler_crashed(S3, Handler, Span, Class, Reason, Stack);
                 {writer_crashed, Class, Reason, Stack, S3} ->
                     %% A stream fun or a loop's `handle_info/3` raised with
                     %% the head already sent, often on a write to a client
                     %% that is gone: the connection only closes.
                     ok = report_crash(Handler, Span, Class, Reason, Stack),
-                    exit_unread(S3, Req2);
+                    exit_unread(S3);
                 {cut, S3} ->
                     %% The file could not be sent to its end (it is shorter
                     %% than its length, or the socket failed): the client was
@@ -2014,7 +2036,7 @@ run_pipeline(S, Handler, Req, Pipeline) ->
                         roadrunner_conn:response_status(Response),
                         roadrunner_conn:response_kind(Response)
                     ),
-                    exit_unread(S3, Req2);
+                    exit_unread(S3);
                 #loop_state{} = S3 ->
                     ok = roadrunner_event:request_stop(
                         Span,
@@ -2025,7 +2047,7 @@ run_pipeline(S, Handler, Req, Pipeline) ->
             end
     catch
         Class:Reason:Stack ->
-            handler_crashed(S, Handler, Req, Span, Class, Reason, Stack)
+            handler_crashed(S, Handler, Span, Class, Reason, Stack)
     end.
 
 %% A handler crash: `request_exception`, the crash logged, then a 500
@@ -2033,17 +2055,16 @@ run_pipeline(S, Handler, Req, Pipeline) ->
 -spec handler_crashed(
     #loop_state{},
     module(),
-    roadrunner_req:request(),
     roadrunner_event_handler:span(),
     error | exit | throw,
     term(),
     erlang:stacktrace()
 ) -> no_return().
-handler_crashed(S0, Handler, Req, Span, Class, Reason, Stack) ->
+handler_crashed(S0, Handler, Span, Class, Reason, Stack) ->
     ok = report_crash(Handler, Span, Class, Reason, Stack),
     #loop_state{cfg = #h1_cfg{socket = Socket}} = S = flush_out(S0),
     _ = roadrunner_conn:send_internal_error(Socket),
-    exit_unread(S, Req).
+    exit_unread(S).
 
 -spec report_crash(
     module(), roadrunner_event_handler:span(), error | exit | throw, term(), erlang:stacktrace()
@@ -2159,11 +2180,11 @@ send_phase(S0, Handler, Req, Headers, Fun, Span) ->
             %% The fun stopped on purpose (`{shutdown, _}`): what it read of
             %% the body is unknown, so the connection closes.
             ok = roadrunner_event:request_stop(Span, Status, Kind),
-            exit_unread(S, Req);
+            exit_unread(S);
         {crashed, Class, Reason, Stack, Sent} ->
             ok = report_crash(Handler, Span, Class, Reason, Stack),
             _ = crash_answer(Sent, Socket),
-            exit_unread(S, Req)
+            exit_unread(S)
     end.
 
 %% A 500 for a fun that crashed before its final response; after it, the
@@ -2321,41 +2342,16 @@ ensure_close_signaled(_S, _Req, Response) ->
 %% the handler answered without asking for a body the client holds back
 %% for a 100 Continue (`read_body/8`; RFC 9110 §10.1.1 asks a server
 %% answering before the body to say whether it closes), or the request
-%% declared a manual-mode body over its cap, which is never read, or a read
-%% of its manual-mode body failed (`roadrunner_conn:read_failed/1`), so the
+%% declared a manual-mode body over its cap, which is never read, or whose
+%% read failed or is unaccounted for (`roadrunner_conn:closes_after/1`), so the
 %% connection cannot go on past it. In the common case the
 %% response has no `connection` header, so the prepend is the only token; if a
 %% handler set one explicitly, `close` is the first token on the wire and takes
 %% precedence (RFC 9112 §9.6). Every other case is left byte-for-byte unchanged.
 -spec with_close_if_closing(#loop_state{}, roadrunner_req:request(), roadrunner_http:headers()) ->
     roadrunner_http:headers().
-with_close_if_closing(
-    #loop_state{cfg = #h1_cfg{body_buffering = manual}},
-    #{body_reader := #h1_body_reader{continue = {_, _}}} = Req,
-    Headers
-) ->
-    with_close(Req, Headers);
-with_close_if_closing(
-    #loop_state{cfg = #h1_cfg{body_buffering = manual}},
-    #{body_reader := #h1_body_reader{framing = {content_length, N}, max = Max}} = Req,
-    Headers
-) when N > Max ->
-    with_close(Req, Headers);
-with_close_if_closing(
-    #loop_state{cfg = #h1_cfg{body_buffering = manual}} = S,
-    #{body_reader := #h1_body_reader{framing = none}} = Req,
-    Headers
-) ->
-    %% No body, so no read to fail: the common bodyless request skips the
-    %% lookup below.
-    close_at_ceiling(S, Req, Headers);
-with_close_if_closing(
-    #loop_state{cfg = #h1_cfg{body_buffering = manual}} = S, #{body_reader := Reader} = Req, Headers
-) ->
-    %% A read of the body failed: where the rest of it starts is unknown,
-    %% so the connection closes after this response instead of draining it
-    %% (`drain_latest/1`), and says so (RFC 9112 §9.6).
-    case roadrunner_conn:read_failed(Reader) of
+with_close_if_closing(#loop_state{cfg = #h1_cfg{body_buffering = manual}} = S, Req, Headers) ->
+    case roadrunner_conn:closes_after(maps:get(body_reader, Req, none)) of
         true -> with_close(Req, Headers);
         false -> close_at_ceiling(S, Req, Headers)
     end;
@@ -2702,8 +2698,8 @@ start_websocket(S0, Req, Mod, State, Handshake) ->
 %% no place for a session to start from, and is answered as in auto mode.
 -spec past_request(#loop_state{}, roadrunner_req:request()) ->
     {ok, binary()} | {rejected, roadrunner_http:status()}.
-past_request(#loop_state{cfg = #h1_cfg{socket = Socket}}, #{body_reader := Reader}) ->
-    case roadrunner_conn:finish_body(Reader) of
+past_request(#loop_state{cfg = #h1_cfg{body_buffering = manual, socket = Socket}}, Req) ->
+    case roadrunner_conn:finish_body(maps:get(body_reader, Req, none)) of
         {ok, _} = Past ->
             ok = roadrunner_conn:forget_reader(),
             Past;
@@ -2750,7 +2746,7 @@ finishing_phase(S, Req, _Response) ->
 %% or, when it cannot be, lingering over.
 -spec writer_finish(#loop_state{}, roadrunner_req:request()) -> no_return().
 writer_finish(S, Req) ->
-    case drain_body_if_manual(Req) of
+    case drain_body_if_manual(S, Req) of
         {ok, _Leftover} -> exit_normal(S, normal);
         {error, _} -> exit_lingering(S, normal)
     end.
@@ -2769,12 +2765,16 @@ buffered_finish(S0, Req, Headers) ->
     %% hot path) and auto mode (body consumed pre-dispatch) skip the
     %% flush and keep coalescing.
     S =
-        case Req of
-            #{body_reader := #h1_body_reader{framing = none}} -> S0;
-            #{body_reader := _} -> flush_out(S0);
-            _ -> S0
+        case S0 of
+            #loop_state{cfg = #h1_cfg{body_buffering = auto}} ->
+                S0;
+            #loop_state{} ->
+                case roadrunner_conn:bodyless() of
+                    true -> S0;
+                    false -> flush_out(S0)
+                end
         end,
-    case drain_body_if_manual(Req) of
+    case drain_body_if_manual(S, Req) of
         {ok, ManualLeftover} ->
             case roadrunner_conn:keep_alive_decision(Req, Headers) of
                 close ->
@@ -2784,7 +2784,7 @@ buffered_finish(S0, Req, Headers) ->
                     %% — both land here, and both close the connection.
                     exit_closing(S, Req, ManualLeftover);
                 keep_alive ->
-                    Leftover = pipelined_leftover(Req, S, ManualLeftover),
+                    Leftover = pipelined_leftover(S, ManualLeftover),
                     S1 = release_request_slot(collect_route_heap(S)),
                     read_request_phase(S1#loop_state{
                         phase = keep_alive,
@@ -2817,7 +2817,7 @@ exit_closing(
 ->
     exit_lingering(S, normal);
 exit_closing(S, Req, ManualLeftover) ->
-    case pipelined_leftover(Req, S, ManualLeftover) of
+    case pipelined_leftover(S, ManualLeftover) of
         <<>> ->
             exit_normal(S, normal);
         _Pipelined ->
@@ -2869,39 +2869,37 @@ ws_finish(
         exit_clean(Socket, Close, ConnSpan, Served, normal)
     end.
 
-%% Manual-mode body_reader owns its post-body leftover (returned by
-%% `drain_reader/1`). Auto-mode stashes the leftover in the loop state's
+%% A manual-mode body's reader owns its post-body leftover (returned by
+%% `drain_manual/1`). Auto-mode stashes the leftover in the loop state's
 %% `buffered` field — set by `read_auto_body/4` from the body read, or
 %% left as is by `read_body_phase/3` for a request with no body.
--spec pipelined_leftover(roadrunner_req:request(), #loop_state{}, binary()) -> binary().
-pipelined_leftover(Req, _S, ManualLeftover) when is_map_key(body_reader, Req) ->
+-spec pipelined_leftover(#loop_state{}, binary()) -> binary().
+pipelined_leftover(#loop_state{cfg = #h1_cfg{body_buffering = manual}}, ManualLeftover) ->
     ManualLeftover;
-pipelined_leftover(_Req, #loop_state{buffered = Buf}, _ManualLeftover) ->
+pipelined_leftover(#loop_state{buffered = Buf}, _ManualLeftover) ->
     Buf.
 
 %% In auto-mode the body has already been fully read by
-%% `read_body_phase` — the request map has no `body_reader` key, so
-%% there is nothing to drain. Manual-mode (where the handler may have
-%% left bytes unread) drains the body_reader (`drain_reader/1`).
--spec drain_body_if_manual(roadrunner_req:request()) ->
+%% `read_body_phase`, so there is nothing to drain. In manual-mode the
+%% handler may have left bytes unread.
+-spec drain_body_if_manual(#loop_state{}, roadrunner_req:request()) ->
     {ok, binary()} | {error, term()}.
-drain_body_if_manual(#{body_reader := Reader}) ->
-    drain_reader(Reader);
-drain_body_if_manual(_Req) ->
+drain_body_if_manual(#loop_state{cfg = #h1_cfg{body_buffering = manual}}, Req) ->
+    drain_manual(Req);
+drain_body_if_manual(_S, _Req) ->
     {ok, <<>>}.
 
-%% Drain a manual-mode body reader.
--spec drain_reader(roadrunner_conn:h1_body_reader()) -> {ok, binary()} | {error, term()}.
-drain_reader(Reader) ->
-    drain_latest(roadrunner_conn:latest_reader(Reader)).
+%% Read a manual-mode body to its end from where it stands
+%% (`roadrunner_conn:latest_reader/1`), and return what follows it.
+-spec drain_manual(roadrunner_req:request()) -> {ok, binary()} | {error, term()}.
+drain_manual(Req) ->
+    case roadrunner_conn:latest_reader(maps:get(body_reader, Req, none)) of
+        {ok, Reader} -> drain_latest(Reader);
+        {error, _} = Error -> Error
+    end.
 
--spec drain_latest(roadrunner_conn:h1_body_reader() | {failed, term()}) ->
-    {ok, binary()} | {error, term()}.
-drain_latest({failed, Reason}) ->
-    %% A read of the body failed: where the rest of it starts is unknown,
-    %% so the connection closes instead of draining it.
-    {error, Reason};
-drain_latest(#h1_body_reader{continue = {_, _}}) ->
+-spec drain_latest(roadrunner_conn:h1_body_reader()) -> {ok, binary()} | {error, term()}.
+drain_latest(#h1_body_reader{continue = {_, _, _}}) ->
     %% The handler answered without asking for the body (`read_body/8`):
     %% no 100 went out and the client is holding the body back, so there is
     %% nothing to drain, and the connection closes.
@@ -2944,10 +2942,13 @@ exit_lingering(
 %% Close after a response sent ahead of the handler, or for its crash: a
 %% manual-mode body the request frames may still be on its way, so the
 %% close lingers. An auto-mode body was read before dispatch.
--spec exit_unread(#loop_state{}, roadrunner_req:request()) -> no_return().
-exit_unread(S, #{body_reader := #h1_body_reader{framing = Framing}}) when Framing =/= none ->
-    exit_lingering(S, normal);
-exit_unread(S, _Req) ->
+-spec exit_unread(#loop_state{}) -> no_return().
+exit_unread(#loop_state{cfg = #h1_cfg{body_buffering = manual}} = S) ->
+    case roadrunner_conn:bodyless() of
+        true -> exit_normal(S, normal);
+        false -> exit_lingering(S, normal)
+    end;
+exit_unread(S) ->
     exit_normal(S, normal).
 
 -spec rejection(#loop_state{}, atom()) -> ok.
