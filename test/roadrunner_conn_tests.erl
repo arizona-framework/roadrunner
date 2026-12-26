@@ -259,6 +259,86 @@ read_body_chunked_needs_more_recv_test() ->
         read_body(Req, ~"2\r\nhi\r\n", Recv, 1000, {8192, 10240, 100})
     ).
 
+read_body_chunked_large_chunk_in_pieces_test() ->
+    %% A large chunk is handed on as it comes, not parsed again from its
+    %% start for each read: what the parser is given adds up to about the
+    %% bytes on the wire. The chunks after it, and what follows the body, are
+    %% read as ever, wherever the reads cut.
+    Large = binary:copy(~"0123456789abcdef", 6250),
+    Wire = iolist_to_binary([
+        ~"186A0\r\n", Large, ~"\r\n3\r\nxyz\r\n186A0\r\n", Large, ~"\r\n0\r\n\r\nNEXT"
+    ]),
+    [
+        begin
+            {Result, Parsed} = parsed_bytes(fun() ->
+                roadrunner_conn:read_body(
+                    chunked, ~"", pieces(Wire, Size), 1000000, {8192, 10240, 100}
+                )
+            end),
+            {ok, Body, Leftover} = Result,
+            ?assertEqual(<<Large/binary, "xyz", Large/binary>>, iolist_to_binary(Body)),
+            ?assertEqual(prefix, prefix_of(Leftover, ~"NEXT")),
+            ?assert(Parsed < 3 * byte_size(Wire) + 100000)
+        end
+     || Size <- [1, 7, 1000, 70000, byte_size(Wire)]
+    ].
+
+read_body_chunked_large_chunk_cut_short_test() ->
+    %% The client is gone partway through a large chunk.
+    [
+        ?assertEqual(
+            {error, closed},
+            roadrunner_conn:read_body(
+                chunked, Buf, fun() -> {error, closed} end, 1000000, {8192, 10240, 100}
+            )
+        )
+     || Buf <- [~"186A0\r\n", ~"186A0\r\nabc"]
+    ].
+
+%% The bytes handed to the chunk parser, one call after another, while `Fun`
+%% runs.
+parsed_bytes(Fun) ->
+    Self = self(),
+    Pid = spawn_link(fun() ->
+        receive
+            go ->
+                Result = Fun(),
+                Delivered = erlang:trace_delivered(self()),
+                receive
+                    {trace_delivered, _, Delivered} -> Self ! {self(), Result}
+                end
+        end
+    end),
+    Calls = [{roadrunner_http1, F, '_'} || F <- [parse_chunk, parse_chunk_part]],
+    [_ = erlang:trace_pattern(MFA, true, [global]) || MFA <- Calls],
+    1 = erlang:trace(Pid, true, [call]),
+    Pid ! go,
+    Sum = sum_parsed(Pid, 0),
+    [_ = erlang:trace_pattern(MFA, false, [global]) || MFA <- Calls],
+    Sum.
+
+sum_parsed(Pid, Sum) ->
+    receive
+        {trace, Pid, call, {roadrunner_http1, _, [Bin | _]}} ->
+            sum_parsed(Pid, Sum + byte_size(Bin));
+        {Pid, Result} ->
+            {Result, Sum}
+    end.
+
+%% A recv fun that hands out `Bin` in pieces of `Size` bytes.
+pieces(Bin, Size) ->
+    Ref = atomics:new(1, []),
+    fun() ->
+        At = atomics:add_get(Ref, 1, Size) - Size,
+        {ok, binary:copy(binary:part(Bin, At, min(Size, byte_size(Bin) - At)))}
+    end.
+
+prefix_of(Part, Whole) ->
+    case binary:longest_common_prefix([Part, Whole]) of
+        Len when Len =:= byte_size(Part) -> prefix;
+        _ -> {not_a_prefix, Part}
+    end.
+
 read_body_chunked_exceeds_max_test() ->
     Req = req_with_headers([{~"transfer-encoding", ~"chunked"}]),
     NoRecv = fun() -> error(should_not_be_called) end,
@@ -1898,6 +1978,56 @@ assert_gathered(Size, Bytes) ->
     ?assertEqual(binary:copy(~"a", Size), iolist_to_binary(Bytes)),
     ?assert(erts_debug:flat_size(Bytes) < 100).
 
+consume_state_large_chunk_in_pieces_test() ->
+    %% As for a body read before the handler runs: a large chunk is not
+    %% parsed again from its start for each read. A read of the next chunk
+    %% still returns the whole of it, one a length-bounded read began
+    %% included.
+    Large = binary:copy(~"0123456789abcdef", 6250),
+    Wire = iolist_to_binary([
+        ~"186A0\r\n", Large, ~"\r\n3\r\nxyz\r\n186A0\r\n", Large, ~"\r\n0\r\n\r\n"
+    ]),
+    Whole = <<Large/binary, "xyz", Large/binary>>,
+    <<First:10/binary, Rest/binary>> = Large,
+    [
+        begin
+            State = (chunked_state(~"", pieces(Wire, Size)))#{max := 1000000},
+            {Read, Parsed} = parsed_bytes(fun() -> read_with(Modes, State) end),
+            ?assertEqual(Expected, Read),
+            ?assert(Parsed < 3 * byte_size(Wire) + 100000)
+        end
+     || Size <- [1, 1000, 70000, byte_size(Wire)],
+        {Modes, Expected} <- [
+            {[all], [{ok, Whole}]},
+            {[{length, 100001}, all], [
+                {more, <<Large/binary, "x">>}, {ok, <<"yz", Large/binary>>}
+            ]},
+            {[next_chunk, next_chunk, next_chunk, next_chunk], [
+                {more, Large}, {more, ~"xyz"}, {more, Large}, {ok, ~""}
+            ]}
+        ]
+    ],
+    Begun = (chunked_state(~"", pieces(Wire, 1000)))#{max := 1000000},
+    ?assertEqual([{more, First}, {more, Rest}], read_with([{length, 10}, next_chunk], Begun)).
+
+consume_state_large_chunk_cut_short_test() ->
+    %% The client is gone partway through a large chunk.
+    [
+        ?assertEqual(
+            {error, closed},
+            roadrunner_conn:consume_body_reader(
+                (chunked_state(Buf, fun() -> {error, closed} end))#{max := 1000000}, Mode
+            )
+        )
+     || Buf <- [~"186A0\r\n", ~"186A0\r\nabc"], Mode <- [all, next_chunk]
+    ].
+
+read_with([], _State) ->
+    [];
+read_with([Mode | Modes], State) ->
+    {Tag, Bytes, State1} = roadrunner_conn:consume_body_reader(State, Mode),
+    [{Tag, iolist_to_binary(Bytes)} | read_with(Modes, State1)].
+
 consume_state_chunked_error_propagates_test() ->
     State = chunked_state(~"xyz\r\nhello\r\n", fun() -> error(unused) end),
     ?assertEqual({error, bad_chunk_size}, roadrunner_conn:consume_body_reader(State, all)).
@@ -2056,6 +2186,7 @@ consume_state_next_chunk_for_content_length_drains_fully_test() ->
         buffered => ~"hello",
         bytes_read => 0,
         pending => <<>>,
+        chunk_left => 0,
         done => false,
         recv => fun() -> error(unused) end,
         max => 1000,
@@ -2085,6 +2216,7 @@ chunked_state(Buf, Recv) ->
         buffered => Buf,
         bytes_read => 0,
         pending => <<>>,
+        chunk_left => 0,
         done => false,
         recv => Recv,
         max => 1000,

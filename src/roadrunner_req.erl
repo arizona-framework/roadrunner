@@ -201,6 +201,9 @@ and `done` flips true with the stream's end.
     %% Trailer-header limits `{max_header_line, max_header_block,
     %% max_header_count}` threaded to `roadrunner_http1:parse_chunk/2`.
     trailer_limits := {pos_integer(), pos_integer(), pos_integer()},
+    %% What the chunk a chunked body is partway through still lacks, `0`
+    %% between chunks (`roadrunner_http1:parse_chunk_part/4`).
+    chunk_left := non_neg_integer(),
     %% Present while a 100 Continue is owed to a client holding its body
     %% back: the transport socket the first read sends it on, the request
     %% deadline and minimum byte rate of the recv that read then starts, and
