@@ -577,10 +577,11 @@ sniff_wait(
     Deadline
 ) ->
     {DataTag, ClosedTag, ErrorTag} = roadrunner_transport:messages(Socket),
+    Sock = roadrunner_transport:message_socket(Socket),
     HibernateAfter = hibernate_after(Mode),
     Remaining = max(0, Deadline - erlang:monotonic_time(millisecond)),
     receive
-        {DataTag, _Sock, Bytes} ->
+        {DataTag, Sock, Bytes} ->
             %% The slowloris window opens at the first byte, so an HTTP/1.1
             %% request is measured from there once it is told apart.
             case PhaseBytes of
@@ -595,9 +596,9 @@ sniff_wait(
                         Deadline
                     )
             end;
-        {ClosedTag, _Sock} ->
+        {ClosedTag, Sock} ->
             exit_normal(S, peer_closed);
-        {ErrorTag, _Sock, Reason} ->
+        {ErrorTag, Sock, Reason} ->
             exit_normal(S, {transport, Reason});
         {roadrunner_drain, _DrainDeadline} ->
             exit_normal(S, drained);
@@ -854,8 +855,9 @@ await_proxy_bytes(Socket, Deadline, MinRate, OsPeer, Start, Acc) ->
             _ -> min(Deadline, roadrunner_conn:rate_deadline(Start, byte_size(Acc), MinRate))
         end,
     {DataTag, ClosedTag, ErrorTag} = roadrunner_transport:messages(Socket),
+    Sock = roadrunner_transport:message_socket(Socket),
     receive
-        {DataTag, _Sock, Bytes} ->
+        {DataTag, Sock, Bytes} ->
             %% No rate check here: more bytes only raise the average, and
             %% the next wait ends where the new total falls below it.
             Start1 =
@@ -866,9 +868,9 @@ await_proxy_bytes(Socket, Deadline, MinRate, OsPeer, Start, Acc) ->
             parsed_proxy_header(
                 Socket, Deadline, MinRate, OsPeer, Start1, <<Acc/binary, Bytes/binary>>
             );
-        {ClosedTag, _Sock} ->
+        {ClosedTag, Sock} ->
             {close, closed};
-        {ErrorTag, _Sock, Reason} ->
+        {ErrorTag, Sock, Reason} ->
             {close, Reason};
         {roadrunner_drain, _DrainDeadline} ->
             {close, drained};
@@ -1053,9 +1055,10 @@ recv_idle(S, Deadline) ->
 -spec wait_idle(#loop_state{}, integer()) -> no_return().
 wait_idle(#loop_state{cfg = #h1_cfg{socket = Socket}, buffered = Buf} = S, Deadline) ->
     {DataTag, ClosedTag, ErrorTag} = roadrunner_transport:messages(Socket),
+    Sock = roadrunner_transport:message_socket(Socket),
     Remaining = max(0, Deadline - erlang:monotonic_time(millisecond)),
     receive
-        {DataTag, _Sock, Bytes} ->
+        {DataTag, Sock, Bytes} ->
             %% Anchor the anti-slowloris window at this first byte rather
             %% than at phase entry, so the idle keep-alive gap that just
             %% ended is not counted as slow transmission. No rate check
@@ -1063,9 +1066,9 @@ wait_idle(#loop_state{cfg = #h1_cfg{socket = Socket}, buffered = Buf} = S, Deadl
             %% first chunk always passes. `recv_passive/2` measures every
             %% chunk after it.
             handle_request_bytes(anchored(S, Buf, Bytes), Deadline);
-        {ClosedTag, _Sock} ->
+        {ClosedTag, Sock} ->
             exit_normal(S, peer_closed);
-        {ErrorTag, _Sock, Reason} ->
+        {ErrorTag, Sock, Reason} ->
             exit_normal(S, {transport, Reason});
         {roadrunner_drain, _DrainDeadline} ->
             exit_normal(S, drained);
@@ -1216,6 +1219,7 @@ recv_active(
     HibernateAfter
 ) ->
     {DataTag, ClosedTag, ErrorTag} = roadrunner_transport:messages(Socket),
+    Sock = roadrunner_transport:message_socket(Socket),
     PassiveTag = roadrunner_transport:passive_message(Socket),
     Active = active_count(S#loop_state.recv_mode),
     %% Waiting for a request's first byte is idle time, not slow sending,
@@ -1227,7 +1231,7 @@ recv_active(
         end,
     Remaining = max(0, Wake - erlang:monotonic_time(millisecond)),
     receive
-        {DataTag, _Sock, Bytes} ->
+        {DataTag, Sock, Bytes} ->
             %% Anchor the slowloris window at the first byte of the
             %% request (`PhaseBytes =:= 0`), not at phase entry, so an
             %% idle keep-alive gap before a reused connection's next
@@ -1247,11 +1251,11 @@ recv_active(
                         Deadline
                     )
             end;
-        {ClosedTag, _Sock} ->
+        {ClosedTag, Sock} ->
             exit_normal(S, peer_closed);
-        {ErrorTag, _Sock, Reason} ->
+        {ErrorTag, Sock, Reason} ->
             exit_normal(S, {transport, Reason});
-        {PassiveTag, _Sock} when Active =/= once ->
+        {PassiveTag, Sock} when Active =/= once ->
             %% Only an `{active, N}` socket goes passive.
             ok = arm_active_n(S, Active),
             recv_active(S, Deadline, HibernateAfter);
@@ -2974,13 +2978,15 @@ disarm(#loop_state{recv_mode = Mode} = S) ->
 passive(#loop_state{cfg = #h1_cfg{socket = Socket}} = S) ->
     _ = roadrunner_transport:setopts(Socket, [{active, false}]),
     ok = roadrunner_conn:disarmed(),
-    ok = drop_passive(roadrunner_transport:passive_message(Socket)),
+    ok = drop_passive(
+        roadrunner_transport:passive_message(Socket), roadrunner_transport:message_socket(Socket)
+    ),
     S#loop_state{recv_mode = once}.
 
--spec drop_passive(atom()) -> ok.
-drop_passive(PassiveTag) ->
+-spec drop_passive(atom(), term()) -> ok.
+drop_passive(PassiveTag, Sock) ->
     receive
-        {PassiveTag, _Sock} -> drop_passive(PassiveTag)
+        {PassiveTag, Sock} -> drop_passive(PassiveTag, Sock)
     after 0 ->
         ok
     end.

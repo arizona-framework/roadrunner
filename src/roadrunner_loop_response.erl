@@ -68,15 +68,20 @@ run(Socket, Head, Handler, State) ->
     %% Active-mode tags for this transport (`{tcp, tcp_closed, tcp_error}`
     %% / `{ssl, ssl_closed, ssl_error}`), matched in `info_loop` so a peer
     %% close surfaces as a message rather than only on the next write.
-    Tags = roadrunner_transport:messages(Socket),
+    {Data, Closed, Error} = roadrunner_transport:messages(Socket),
+    Tags = {Data, Closed, Error, roadrunner_transport:message_socket(Socket)},
     arm_and_loop(Socket, Tags, Handler, Push, State).
+
+%% The tags of the connection's socket messages and the socket in them: those
+%% of a socket the handler opened go to it like any other message.
+-type tags() :: {Data :: atom(), Closed :: atom(), Error :: atom(), Socket :: term()}.
 
 %% Arm `{active, once}` and enter the loop. If arming fails the socket
 %% is already gone, so deliver the disconnect straight away. Shared by
 %% `run/4` (initial arm) and the inbound-data clause (re-arm).
 -spec arm_and_loop(
     roadrunner_transport:socket(),
-    {atom(), atom(), atom()},
+    tags(),
     module(),
     roadrunner_handler:push_fun(),
     term()
@@ -106,18 +111,18 @@ arm_and_loop(Socket, Tags, Handler, Push, State) ->
 %% the contract for `{loop, ...}` responses (e.g. SSE feeds).
 -spec info_loop(
     roadrunner_transport:socket(),
-    {atom(), atom(), atom()},
+    tags(),
     module(),
     roadrunner_handler:push_fun(),
     term()
 ) -> ok.
-info_loop(Socket, {DataTag, ClosedTag, ErrorTag} = Tags, Handler, Push, State) ->
+info_loop(Socket, {DataTag, ClosedTag, ErrorTag, Sock} = Tags, Handler, Push, State) ->
     receive
-        {ClosedTag, _} ->
+        {ClosedTag, Sock} ->
             deliver_disconnect(Handler, Push, State, closed);
-        {ErrorTag, _, _} ->
+        {ErrorTag, Sock, _} ->
             deliver_disconnect(Handler, Push, State, closed);
-        {DataTag, _, _} ->
+        {DataTag, Sock, _} ->
             %% Inbound bytes on a unidirectional streaming response (the
             %% request body was already read before dispatch); discard
             %% them and re-arm so the next socket event is still seen.

@@ -179,10 +179,10 @@ drain_recv_sink(Tag, Logger, Script) ->
             %% `roadrunner_fake_data` (or close on empty script).
             case Script of
                 [] ->
-                    ConnPid ! {roadrunner_fake_closed, self()},
+                    ConnPid ! {roadrunner_fake_closed, fake},
                     drain_recv_sink(Tag, Logger, []);
                 [{recv, Bytes} | Rest] ->
-                    ConnPid ! {roadrunner_fake_data, self(), Bytes},
+                    ConnPid ! {roadrunner_fake_data, fake, Bytes},
                     drain_recv_sink(Tag, Logger, Rest)
             end;
         {roadrunner_fake_send, _, Data} ->

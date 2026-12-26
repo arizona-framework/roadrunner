@@ -771,7 +771,7 @@ fake_conn_drives_handler_without_sockets_test() ->
     receive
         {roadrunner_fake_setopts, ConnPid, _Opts} ->
             ConnPid !
-                {roadrunner_fake_data, undefined, ~"GET / HTTP/1.1\r\nHost: x\r\n\r\n"}
+                {roadrunner_fake_data, fake, ~"GET / HTTP/1.1\r\nHost: x\r\n\r\n"}
     after 1000 -> error(no_arm_for_request)
     end,
     Reply =

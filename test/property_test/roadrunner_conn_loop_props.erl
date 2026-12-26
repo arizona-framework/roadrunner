@@ -209,17 +209,17 @@ recv_sink_loop(Script) ->
                 [] ->
                     recv_sink_loop([]);
                 [{recv, {error, closed}} | Rest] ->
-                    ConnPid ! {roadrunner_fake_closed, self()},
+                    ConnPid ! {roadrunner_fake_closed, fake},
                     recv_sink_loop(Rest);
                 [{recv, {error, timeout}} | Rest] ->
                     recv_sink_loop(Rest);
                 [{recv, {error, slow_client}} | Rest] ->
                     recv_sink_loop(Rest);
                 [{recv, {error, Reason}} | Rest] ->
-                    ConnPid ! {roadrunner_fake_error, self(), Reason},
+                    ConnPid ! {roadrunner_fake_error, fake, Reason},
                     recv_sink_loop(Rest);
                 [{recv, Bytes} | Rest] ->
-                    ConnPid ! {roadrunner_fake_data, self(), Bytes},
+                    ConnPid ! {roadrunner_fake_data, fake, Bytes},
                     recv_sink_loop(Rest)
             end;
         _ ->
