@@ -219,6 +219,13 @@
     %% 1 KB+ text frames was 40% of own time per fprof. Reset
     %% alongside `frame_validated`.
     unmasked_buf = <<>> :: binary(),
+    %% What the frame begun in `buffer` still lacks, once its header is read
+    %% and within the caps, else 0. Until then what comes is only added to
+    %% the buffer (`frame_piece/2`), whose match would make the next append
+    %% copy it all: a large frame would cost its size once per read.
+    frame_left = 0 :: non_neg_integer(),
+    %% The mask key of that frame when it is text checked as it arrives.
+    frame_mask = undefined :: undefined | binary(),
     %% Encoded outbound frames queued during the current buffer-drain
     %% pass, written in ONE send by `flush_out/1` before every park and
     %% before a close-frame exit. Order is dispatch order. Always empty
@@ -850,8 +857,48 @@ process_input(#data{buffer = <<>>, msg_acc = undefined, frame_validated = 0} = D
         partial ->
             process_partial(Data#data{buffer = Bytes}, false)
     end;
-process_input(Data, Bytes) ->
-    process_buffer(append_buffer(Data, Bytes), false).
+process_input(#data{frame_left = Left} = Data, Bytes) when Left > byte_size(Bytes) ->
+    frame_piece(Data, Bytes);
+process_input(#data{buffer = Buf} = Data, Bytes) ->
+    process_buffer(Data#data{buffer = roadrunner_bin:append(Buf, Bytes), frame_left = 0}, false).
+
+%% More of the frame begun, though not the end of it. Text is checked as it
+%% comes, so invalid UTF-8 closes at once (RFC 6455 §8.1).
+-spec frame_piece(#data{}, binary()) -> finished.
+frame_piece(#data{buffer = Buf, frame_left = Left, frame_mask = MaskKey} = Data0, Bytes) ->
+    Data = Data0#data{
+        buffer = roadrunner_bin:append(Buf, Bytes), frame_left = Left - byte_size(Bytes)
+    },
+    case MaskKey of
+        undefined ->
+            arm_rest(Data);
+        _ ->
+            case validate_text_piece(Bytes, MaskKey, Data) of
+                {ok, Data1} -> arm_rest(Data1);
+                invalid_utf8 -> close_with(close_invalid_payload(), reset_msg(Data))
+            end
+    end.
+
+%% Wait for the rest of a frame whose header is read, `Buf` holding what
+%% came of it.
+-spec await_rest(#data{}, binary(), map(), boolean()) -> finished.
+await_rest(Data, Buf, #{payload_offset := Off, total_payload_len := Len} = Header, Hibernate) ->
+    MaskKey =
+        case Header of
+            #{opcode := text, rsv1 := false, mask_key := Key} -> Key;
+            #{} -> undefined
+        end,
+    arm_and_recv(
+        Data#data{frame_left = Off + Len - byte_size(Buf), frame_mask = MaskKey}, Hibernate
+    ).
+
+%% `arm_and_recv/2` without a look at the buffer: the socket's was sized for
+%% the frame when its header was read.
+-spec arm_rest(#data{}) -> finished.
+arm_rest(#data{active = N} = Data) when is_integer(N) ->
+    flush_and_wait(Data, false);
+arm_rest(Data) ->
+    arm_once([{active, once}], Data, false).
 
 %% A whole data frame at the head of `Buf` (`roadrunner_ws:match_data_frame/2`,
 %% compressed only once permessage-deflate is negotiated) within both
@@ -996,7 +1043,7 @@ process_parsed_frame(Data1, Buf, Header, HibernateAcc) ->
                 HibernateAcc
             );
         {more, _} ->
-            arm_and_recv(Data1, HibernateAcc)
+            await_rest(Data1, Buf, Header, HibernateAcc)
     end.
 
 %% Hand the cached unmasked payload to `parse_frame_known` when (and only
@@ -1052,27 +1099,16 @@ early_validate_text(Data, Buf, Opts) ->
                 total_payload_len := TotalLen
             } = Header,
             Available} ->
-            #data{
-                frame_validated = AlreadyValidated,
-                utf8_pending = Pending,
-                unmasked_buf = UnmaskedBuf
-            } = Data,
+            #data{frame_validated = AlreadyValidated} = Data,
             ToValidate = min(Available, TotalLen) - AlreadyValidated,
             case ToValidate > 0 of
                 false ->
                     {frame, Header, Data};
                 true ->
                     Slice = binary:part(Buf, Off + AlreadyValidated, ToValidate),
-                    Unmasked = unmask_slice(Slice, MaskKey, AlreadyValidated),
-                    case validate_incremental(text, false, Pending, Unmasked) of
-                        {ok, NewPending} ->
-                            {frame, Header, Data#data{
-                                utf8_pending = NewPending,
-                                frame_validated = AlreadyValidated + ToValidate,
-                                unmasked_buf = roadrunner_bin:append(UnmaskedBuf, Unmasked)
-                            }};
-                        invalid_utf8 ->
-                            invalid_utf8
+                    case validate_text_piece(Slice, MaskKey, Data) of
+                        {ok, Data1} -> {frame, Header, Data1};
+                        invalid_utf8 -> invalid_utf8
                     end
             end;
         {ok, Header, _Available} ->
@@ -1087,6 +1123,23 @@ early_validate_text(Data, Buf, Opts) ->
             {more, Data};
         {error, _} = Err ->
             Err
+    end.
+
+%% Check the next bytes of a text frame's payload, still masked, and keep
+%% them unmasked.
+-spec validate_text_piece(binary(), binary(), #data{}) -> {ok, #data{}} | invalid_utf8.
+validate_text_piece(Piece, MaskKey, Data) ->
+    #data{frame_validated = Validated, utf8_pending = Pending, unmasked_buf = UnmaskedBuf} = Data,
+    Unmasked = unmask_slice(Piece, MaskKey, Validated),
+    case validate_incremental(text, false, Pending, Unmasked) of
+        {ok, NewPending} ->
+            {ok, Data#data{
+                utf8_pending = NewPending,
+                frame_validated = Validated + byte_size(Piece),
+                unmasked_buf = roadrunner_bin:append(UnmaskedBuf, Unmasked)
+            }};
+        invalid_utf8 ->
+            invalid_utf8
     end.
 
 %% Unmask `Slice` where its first byte sits at `Offset` into the
@@ -1107,10 +1160,6 @@ unmask_slice(Slice, <<MaskKey:32>>, Offset) ->
     %% alignment invariant.
     Rotated32 = Rotated band 16#FFFFFFFF,
     roadrunner_ws:unmask_words(Slice, Rotated32).
-
--spec append_buffer(#data{}, binary()) -> #data{}.
-append_buffer(#data{buffer = Buf} = Data, Bytes) ->
-    Data#data{buffer = roadrunner_bin:append(Buf, Bytes)}.
 
 %% Re-arm the active-once socket and receive the next message, hibernating
 %% first when a handler opted in (`Hibernate`). The hibernate continuation
