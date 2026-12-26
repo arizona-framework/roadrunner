@@ -1331,15 +1331,27 @@ heap up before the cap fires.
         | content_length_too_large}.
 parse_chunk(Bin, Limits, Budget) when is_binary(Bin) ->
     case parse_chunk_size_line(Bin) of
-        {ok, 0, AfterSize} ->
-            parse_last_chunk(AfterSize, Limits);
-        {ok, Size, _AfterSize} when is_integer(Budget), Size > Budget ->
-            {error, content_length_too_large};
-        {ok, Size, AfterSize} ->
-            parse_chunk_data(Size, AfterSize);
-        Other ->
-            Other
+        {ok, Size, AfterSize} -> parse_sized_chunk(Size, AfterSize, Limits, Budget);
+        {extension, _Length, Size, AfterSize} -> parse_sized_chunk(Size, AfterSize, Limits, Budget);
+        Other -> Other
     end.
+
+-spec parse_sized_chunk(
+    non_neg_integer(),
+    binary(),
+    {pos_integer(), pos_integer(), pos_integer()},
+    roadrunner_router:body_limit()
+) ->
+    {ok, binary(), binary()}
+    | {ok, last, headers(), binary()}
+    | {more, undefined}
+    | {error, atom()}.
+parse_sized_chunk(0, AfterSize, Limits, _Budget) ->
+    parse_last_chunk(AfterSize, Limits);
+parse_sized_chunk(Size, _AfterSize, _Limits, Budget) when is_integer(Budget), Size > Budget ->
+    {error, content_length_too_large};
+parse_sized_chunk(Size, AfterSize, _Limits, _Budget) ->
+    parse_chunk_data(Size, AfterSize).
 
 -doc """
 Like `parse_chunk/3`, but hands back the data of a chunk over 64 KB as it
@@ -1356,6 +1368,12 @@ yet), `Left1` what it still lacks, and nothing of `Bin` is left over. A
 chunk whole in `Bin`, the last chunk, `more` and errors are as
 `parse_chunk/3` returns them; `more` here means a size line, trailers, a
 small chunk's data or a chunk's closing CRLF still to come.
+
+A size line with an extension comes back alone, as `{extension, Length,
+Left1, Rest}`: `Length` is the line's, `Left1` bytes of data follow in
+`Rest`. The line counts against `Budget`, and the caller takes `Length`
+off the next one: a server ought to limit the total length of a body's
+extensions (RFC 9112 §7.1.1).
 """.
 -spec parse_chunk_part(
     binary(),
@@ -1365,6 +1383,7 @@ small chunk's data or a chunk's closing CRLF still to come.
 ) ->
     {ok, Data :: binary(), Rest :: binary()}
     | {part, Data :: binary(), Left :: pos_integer()}
+    | {extension, Length :: pos_integer(), Left :: pos_integer(), Rest :: binary()}
     | {ok, last, Trailers :: headers(), Rest :: binary()}
     | {more, undefined}
     | {error,
@@ -1388,6 +1407,10 @@ parse_chunk_part(Bin, Limits, Budget, 0) when is_binary(Bin) ->
             chunk_data_part(Size, AfterSize);
         {ok, Size, AfterSize} ->
             parse_chunk_data(Size, AfterSize);
+        {extension, _Length, 0, AfterSize} ->
+            parse_last_chunk(AfterSize, Limits);
+        {extension, Length, Size, _AfterSize} when is_integer(Budget), Length + Size > Budget ->
+            {error, content_length_too_large};
         Other ->
             Other
     end.
@@ -1432,8 +1455,11 @@ parse_chunk_data(Size, AfterSize) ->
             {error, bad_chunk}
     end.
 
+%% `{extension, _, _, _}` is a line that is not a plain size, with its
+%% length: one with an extension, or a size with blanks or needless zeros.
 -spec parse_chunk_size_line(binary()) ->
     {ok, non_neg_integer(), binary()}
+    | {extension, pos_integer(), non_neg_integer(), binary()}
     | {more, undefined}
     | {error, bad_chunk_size | bad_chunk}.
 parse_chunk_size_line(Bin) ->
@@ -1461,15 +1487,16 @@ chunk_size_fast(_Bin, _Size, _Digits) ->
     slow.
 
 -spec parse_chunk_size_line_slow(binary()) ->
-    {ok, non_neg_integer(), binary()}
+    {extension, pos_integer(), non_neg_integer(), binary()}
     | {more, undefined}
     | {error, bad_chunk_size | bad_chunk}.
 parse_chunk_size_line_slow(Bin) ->
     case chunk_size(Bin, 0, false) of
-        {ok, _Size, Rest} when byte_size(Bin) - byte_size(Rest) - 2 > ?MAX_CHUNK_HEADER ->
-            {error, bad_chunk};
-        {ok, _Size, _Rest} = Ok ->
-            Ok;
+        {ok, Size, Rest} ->
+            case byte_size(Bin) - byte_size(Rest) - 2 of
+                Length when Length > ?MAX_CHUNK_HEADER -> {error, bad_chunk};
+                Length -> {extension, Length, Size, Rest}
+            end;
         more when byte_size(Bin) > ?MAX_CHUNK_HEADER ->
             {error, bad_chunk};
         more ->

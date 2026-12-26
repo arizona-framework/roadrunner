@@ -310,7 +310,9 @@ Optional middleware and timing knobs (durations in milliseconds):
   list (`t:roadrunner_middleware:middlewares/0`).
 - `max_content_length`: request-body cap across HTTP/1.1, HTTP/2, and
   HTTP/3; an over-cap body answers `413 Payload Too Large` (and resets
-  the stream on h2/h3). A non-negative integer, default 10 MB. The
+  the stream on h2/h3). A non-negative integer, default 10 MB. On
+  HTTP/1.1 it covers the chunk extensions of a chunked body too, which
+  are not part of its content but could make it any length. The
   listener's cap takes no `infinity`, since it also bounds the bodies the
   listener reads whole before the handler runs. A route can set its own,
   larger or smaller, or `infinity` for bodies its handler reads as they
