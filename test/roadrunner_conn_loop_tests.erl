@@ -2439,14 +2439,14 @@ active_n_streaming_handler_reads_a_body_queued_at_disarm_test() ->
 
 active_once_hibernating_conn_treats_a_passive_message_as_stray_test() ->
     %% Only an `{active, N}` socket goes passive: on an `{active, once}`
-    %% one the message is a stray, and the conn arms `once` as for any.
+    %% one the message is a stray, and a stray leaves the arm as it is.
     Tag = make_ref(),
     {Pid, Ref} = start_active_n(Tag, size_opts(#{hibernate_after => 60000})),
     [{active, once}] = expect_setopts(Tag),
     Pid ! {roadrunner_fake_passive, x},
-    ?assertEqual([{active, once}], expect_setopts(Tag)),
     Pid ! {roadrunner_fake_closed, x},
-    ok = await_normal_exit(Ref, Pid).
+    ok = await_normal_exit(Ref, Pid),
+    ?assertEqual(none, take_setopts(Tag)).
 
 %% --- growing the socket buffer before a large body ---
 
