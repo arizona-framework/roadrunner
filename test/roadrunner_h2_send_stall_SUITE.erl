@@ -350,7 +350,7 @@ encode_frame(Frame) ->
 
 serve_recv(ConnPid, Data) ->
     drain_setopts(),
-    ConnPid ! {roadrunner_fake_data, {fake, self()}, iolist_to_binary([Data])},
+    ConnPid ! {roadrunner_fake_data, fake, iolist_to_binary([Data])},
     ok.
 
 drain_setopts() ->

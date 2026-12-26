@@ -98,6 +98,8 @@ a_client_that_cancels_a_few_is_served_on(_Config) ->
     ok = send(Conn, [request(Id) || Id <- [1, 3, 5, 7]]),
     Workers = started(4),
     ok = send(Conn, [reset(1), reset(3)]),
+    %% The server has seen both before their handlers end.
+    ok = none_started(Conn),
     [ok = finish(Worker) || Worker <- Workers],
     ?assertEqual([5, 7], answered(Conn, 2)),
     ok = send(Conn, [request(Id) || Id <- [9, 11, 13, 15]]),
