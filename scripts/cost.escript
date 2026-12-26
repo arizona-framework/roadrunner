@@ -102,6 +102,8 @@ growth_cases() ->
             {"1 frame of 8 MB", ws_frames(1, 8000000)}},
         {h3_large_frame, h3, #{}, {"4 x 5000 single bytes after 1 KB", h3_frames(4, 1000)},
             {"the same after 200 KB", h3_frames(4, 200000)}},
+        {h3_header_table, h3, #{}, {"10 values of 1000 bytes, short names", h3_inserts(10, 10)},
+            {"the same, names of 3000 bytes", h3_inserts(10, 3000)}},
         {quic_hello, h3, #{}, {"8000 single bytes after 1 KB", quic_hellos(5, 1000)},
             {"8000 single bytes after 50 KB", quic_hellos(5, 50000)}}
     ].
@@ -471,6 +473,47 @@ h3_frames(N, Held) ->
         end),
         roadrunner_quic_test_h3:close(Conn)
     end.
+
+%% N entries for the server's table of header fields (RFC 9204 §4.3.3), each a
+%% Huffman-coded name of NameSize bytes and a value of 1000, which comes in
+%% STREAM frames of one byte, 100 to a packet and a moment apart.
+h3_inserts(N, NameSize) ->
+    Name = iolist_to_binary(
+        roadrunner_http2_hpack_huffman:encode(binary:copy(~"a", NameSize))
+    ),
+    Insert = iolist_to_binary([
+        %% 01 for a literal name, H for its coding, the length in 5 bits.
+        roadrunner_http2_hpack:encode_integer(5, 2#01100000, byte_size(Name)),
+        Name,
+        roadrunner_http2_hpack:encode_integer(7, 0, 1000)
+    ]),
+    %% The stream's type, then the table's capacity, 4096.
+    Open = <<2, 16#3F, 16#E1, 16#1F>>,
+    fun(Port) ->
+        {ok, Conn} = roadrunner_quic_test_h3:connect({127, 0, 0, 1}, Port),
+        Id = roadrunner_quic_test_conn:open_uni(Conn),
+        ok = roadrunner_quic_test_conn:send(Conn, Id, Open, false),
+        _ = fold(N, byte_size(Open) + byte_size(Insert), fun(Offset) ->
+            ok = roadrunner_quic_test_conn:send(Conn, Id, Insert, false),
+            ok = single_bytes(Conn, Id, Offset, 1000),
+            Offset + 1000 + byte_size(Insert)
+        end),
+        {200, _, _} = roadrunner_quic_test_h3:get(Conn, ~"/"),
+        roadrunner_quic_test_h3:close(Conn)
+    end.
+
+%% `Count` bytes of a stream from `Offset` on, each in a STREAM frame.
+single_bytes(Conn, Id, Offset, Count) ->
+    lists:foreach(
+        fun(First) ->
+            ok = roadrunner_quic_test_conn:send_frames(Conn, [
+                {stream, Id, First + I, ~"x", false}
+             || I <- lists:seq(0, 99)
+            ]),
+            ok = pause(600)
+        end,
+        lists:seq(Offset, Offset + Count - 1, 100)
+    ).
 
 %% N connections that each send the first bytes of a ClientHello, Held of them
 %% in packets of 1000 and then 8000 more as CRYPTO frames of one byte, 120 to a
