@@ -670,8 +670,13 @@ recv_request_bytes(S0, Deadline) ->
 %% receive's own `after` clause: no `send_after` / `cancel_timer` pair per
 %% request, which is what kept the passive path cheap.
 -spec recv_idle(#loop_state{}, integer()) -> no_return().
-recv_idle(#loop_state{socket = Socket, buffered = Buf} = S, Deadline) ->
+recv_idle(S, Deadline) ->
     arm_active_once(S),
+    wait_idle(S, Deadline).
+
+%% The wait itself, on a socket armed already (`arm_active_once/1`).
+-spec wait_idle(#loop_state{}, integer()) -> no_return().
+wait_idle(#loop_state{socket = Socket, buffered = Buf} = S, Deadline) ->
     {DataTag, ClosedTag, ErrorTag} = roadrunner_transport:messages(Socket),
     Remaining = max(0, Deadline - erlang:monotonic_time(millisecond)),
     receive
@@ -697,7 +702,7 @@ recv_idle(#loop_state{socket = Socket, buffered = Buf} = S, Deadline) ->
         {roadrunner_drain, _DrainDeadline} ->
             exit_normal(S, drained);
         _Stray ->
-            recv_idle(S, Deadline)
+            wait_idle(S, Deadline)
     after Remaining ->
         timeout_response(S),
         exit_normal(S, timeout_reason(S))
@@ -873,7 +878,6 @@ recv_active(
         {roadrunner_drain, _Deadline} ->
             exit_normal(S, drained);
         _Stray ->
-            ok = rearm_after_stray(S, Active),
             recv_active(S, Deadline, HibernateAfter)
     after min(HibernateAfter, Remaining) ->
         case Remaining =< HibernateAfter of
@@ -892,13 +896,14 @@ recv_active(
     end.
 
 %% Hibernate continuation. Drops the deadline timer armed before
-%% hibernating, then re-enters `recv_request_bytes/2` so the next
-%% iteration picks up wherever the recv shape demands. If the timer is
-%% what woke the conn, its message is consumed here and the deadline,
-%% now in the past, times the conn out on the next receive.
+%% hibernating, then goes on with the wait it left, on a socket that is
+%% armed still or whose message is what woke the conn
+%% (`arm_active_once/1`). If the timer is what woke it, its message is
+%% consumed here and the deadline, now in the past, times the conn out on
+%% the next receive.
 -doc false.
 -spec recv_request_bytes_hib(#loop_state{}, integer(), reference()) -> no_return().
-recv_request_bytes_hib(S, Deadline, TRef) ->
+recv_request_bytes_hib(#loop_state{recv_mode = {_Mode, HibernateAfter}} = S, Deadline, TRef) ->
     case erlang:cancel_timer(TRef) of
         false ->
             %% Already fired: its message is queued or on its way, and
@@ -909,7 +914,7 @@ recv_request_bytes_hib(S, Deadline, TRef) ->
         _Left ->
             ok
     end,
-    recv_request_bytes(S, Deadline).
+    recv_active(S, Deadline, HibernateAfter).
 
 %% Slowloris on first request → 408. Idle keep-alive timeout →
 %% silent close (peer wasn't waiting on bytes).
@@ -2196,14 +2201,10 @@ arm_active_n(#loop_state{socket = Socket} = S, N) ->
         {error, Reason} -> exit_normal(S, transport_reason(Reason))
     end.
 
-%% A stray message did not use up an `{active, once}` arm, but arming
-%% again is how the hibernating `once` path has always resumed; an
-%% `{active, N}` socket is still armed, and arming it again would add
-%% `N` more unread reads.
--spec rearm_after_stray(#loop_state{}, once | 1..32767) -> ok.
-rearm_after_stray(S, once) -> arm_active_once(S);
-rearm_after_stray(_S, _N) -> ok.
-
+%% Arm `{active, once}`, only when the message of the last arm was taken:
+%% the arm lasts until a message uses it up, however the process that waits
+%% for it is woken. Armed again with that message in the mailbox, the socket
+%% would leave a second one there, for reads off the socket to miss.
 -spec arm_active_once(#loop_state{}) -> ok.
 arm_active_once(#loop_state{socket = Socket} = S) ->
     %% On socket failure (peer RST during the gap, kernel-side close)
