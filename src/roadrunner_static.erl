@@ -106,8 +106,9 @@ when no byte of the file falls in it. A header with more than one range
 gets the whole file (`200`), as RFC 9110 §14.2 allows a server to ignore
 `Range`: no `multipart/byteranges` response is built, so many or
 overlapping ranges cannot make a response larger than the file. On plain
-TCP the file goes out with `sendfile`, so the connection holds none of it
-in memory.
+TCP a file over 16 KB goes out with `sendfile`, so the connection holds
+none of it in memory. A smaller one goes out with the response head in one
+write.
 
 ## Precompressed-sibling serving
 

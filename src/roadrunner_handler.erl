@@ -30,7 +30,8 @@ threading `Req` through the entire request lifecycle.
   verbatim (the handler is responsible for `Content-Length` and
   `Content-Type`), then dispatches `file:sendfile/5` for plain TCP
   (kernel-space copy) or a chunked read+send loop for TLS (where
-  the kernel sendfile path can't see plaintext). Used by
+  the kernel sendfile path can't see plaintext). On HTTP/1.1 a part of
+  up to 16 KB is read and sent with the headers instead. Used by
   `roadrunner_static` so large assets don't get copied through the
   Erlang heap.
 - `{loop, StatusCode, Headers, State}` — message-driven streaming.

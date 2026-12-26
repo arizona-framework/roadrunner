@@ -667,6 +667,79 @@ sendfile_of_no_bytes_sends_nothing_test() ->
     ok = gen_tcp:close(LSock),
     ok = file:delete(Path).
 
+%% =============================================================================
+%% send_file/5
+%% =============================================================================
+
+send_file_sends_a_small_part_with_the_head_test_() ->
+    %% The whole part in the write the head goes out in, up to 16 KB of it.
+    {spawn, fun() ->
+        Path = tmp_path(?FUNCTION_NAME),
+        ok = file:write_file(Path, binary:copy(~"0123456789abcdef", 1025)),
+        ?assertEqual(ok, send_file(Path, 14, 4)),
+        ?assertEqual([~"head ef01"], sent()),
+        ?assertEqual(ok, send_file(Path, 16, 16384)),
+        ?assertEqual([<<"head ", (binary:copy(~"0123456789abcdef", 1024))/binary>>], sent()),
+        ok = file:delete(Path)
+    end}.
+
+send_file_sends_a_large_part_behind_the_head_test_() ->
+    {spawn, fun() ->
+        Path = tmp_path(?FUNCTION_NAME),
+        File = binary:copy(~"0123456789abcdef", 1025),
+        ok = file:write_file(Path, File),
+        ?assertEqual(ok, send_file(Path, 0, 16385)),
+        ?assertEqual([~"head ", binary:part(File, 0, 16385)], sent()),
+        ok = file:delete(Path)
+    end}.
+
+send_file_of_no_bytes_sends_the_head_test_() ->
+    {spawn, fun() ->
+        ?assertEqual(ok, send_file("/no/such/path/roadrunner_xx", 0, 0)),
+        ?assertEqual([~"head "], sent())
+    end}.
+
+send_file_of_a_file_that_ends_early_test_() ->
+    %% The client was promised more, so nothing can follow on the connection.
+    {spawn, fun() ->
+        Path = tmp_path(?FUNCTION_NAME),
+        ok = file:write_file(Path, ~"abcdef"),
+        ?assertEqual({error, short_write}, send_file(Path, 4, 10)),
+        ?assertEqual([~"head ef"], sent()),
+        ?assertEqual({error, short_write}, send_file(Path, 6, 10)),
+        ?assertEqual([~"head "], sent()),
+        ok = file:delete(Path),
+        ?assertEqual({error, enoent}, send_file(Path, 0, 10)),
+        ?assertEqual([~"head "], sent())
+    end}.
+
+send_file_to_a_closed_socket_test() ->
+    Path = tmp_path(?FUNCTION_NAME),
+    ok = file:write_file(Path, binary:copy(~"x", 16385)),
+    {ok, LSock} = gen_tcp:listen(0, [{ip, {127, 0, 0, 1}}]),
+    {ok, Port} = inet:port(LSock),
+    {ok, Sock} = gen_tcp:connect({127, 0, 0, 1}, Port, []),
+    ok = gen_tcp:close(Sock),
+    ?assertEqual(
+        [{error, closed}, {error, closed}],
+        [
+            roadrunner_transport:send_file({gen_tcp, Sock}, ~"head ", Path, 0, Length)
+         || Length <- [1, 16385]
+        ]
+    ),
+    ok = gen_tcp:close(LSock),
+    ok = file:delete(Path).
+
+send_file(Path, Offset, Length) ->
+    roadrunner_transport:send_file({fake, self()}, ~"head ", Path, Offset, Length).
+
+%% What this process sent itself through the fake socket, write by write.
+sent() ->
+    receive
+        {roadrunner_fake_send, _From, Data} -> [iolist_to_binary(Data) | sent()]
+    after 0 -> []
+    end.
+
 tmp_path(Suffix) ->
     filename:join(
         "/tmp",
