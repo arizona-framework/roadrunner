@@ -5,7 +5,8 @@ The TLS handshake runs in the connection process, not the acceptor.
 Drives a real `roadrunner_listener` over TLS with clients that never
 complete a handshake, and checks the three things that follow from
 where the handshake runs: a failed handshake is reported as an
-`accept_error` and frees its `max_clients` slot, a silent peer is cut
+`accept_error` and frees its `max_clients` slot once its connection is
+closed, a silent peer is cut
 off by `tls_handshake_timeout` without ever firing `accept`, and
 parked peers do not stop other connections from being accepted. Also
 checks that a client turned away at `max_clients` leaves nothing behind,
@@ -23,6 +24,8 @@ the next.
 -export([suite/0, all/0, init_per_testcase/2, end_per_testcase/2]).
 -export([
     garbage_hello_reports_accept_error_and_releases_slot/1,
+    refused_client_counts_until_it_is_closed/1,
+    refused_client_behind_a_proxy_counts_until_it_is_closed/1,
     silent_peer_times_out_without_accept_telemetry/1,
     parked_handshakes_do_not_block_accepting/1,
     client_refused_at_max_clients_is_closed/1,
@@ -42,6 +45,8 @@ suite() ->
 all() ->
     [
         garbage_hello_reports_accept_error_and_releases_slot,
+        refused_client_counts_until_it_is_closed,
+        refused_client_behind_a_proxy_counts_until_it_is_closed,
         silent_peer_times_out_without_accept_telemetry,
         parked_handshakes_do_not_block_accepting,
         client_refused_at_max_clients_is_closed,
@@ -90,6 +95,45 @@ garbage_hello_reports_accept_error_and_releases_slot(_Config) ->
     %% And the listener is none the worse for it.
     ?assertMatch(<<"HTTP/1.1 200 OK", _/binary>>, tls_get(Port, 5000)),
     ok.
+
+refused_client_counts_until_it_is_closed(_Config) ->
+    counts_until_it_is_closed(#{}, ~"").
+
+refused_client_behind_a_proxy_counts_until_it_is_closed(_Config) ->
+    %% There the connection starts as plain TCP.
+    counts_until_it_is_closed(
+        #{proxy_protocol => true}, ~"PROXY TCP4 192.0.2.1 192.0.2.2 1234 443\r\n"
+    ).
+
+%% The order the connection process takes: the wait for the socket returns,
+%% then the slot is given back.
+counts_until_it_is_closed(Opts, First) ->
+    Port = start_listener(Opts),
+    Calls = [{roadrunner_transport, await_closed, 2}, {roadrunner_conn, release_slot, 1}],
+    _ = [{module, M} = code:ensure_loaded(M) || {M, _, _} <- Calls],
+    _ = [1 = erlang:trace_pattern(C, [{'_', [], [{return_trace}]}], [local]) || C <- Calls],
+    _ = erlang:trace(new_processes, true, [call]),
+    {ok, Client} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}], 1000),
+    ok = gen_tcp:send(Client, [First, ~"GET / HTTP/1.1\r\nHost: x\r\n\r\n"]),
+    {ok, <<21, _/binary>>} = gen_tcp:recv(Client, 0, 5000),
+    ok = gen_tcp:close(Client),
+    ?assertMatch(
+        [
+            {call, {roadrunner_transport, await_closed, _}},
+            {return_from, {roadrunner_transport, await_closed, 2}},
+            {call, {roadrunner_conn, release_slot, _}},
+            {return_from, {roadrunner_conn, release_slot, 1}}
+        ],
+        [traced() || _ <- lists:seq(1, 4)]
+    ),
+    _ = erlang:trace(new_processes, false, [call]),
+    ok = wait_for_active_clients(0).
+
+traced() ->
+    receive
+        {trace, _Conn, call, MFA} -> {call, MFA};
+        {trace, _Conn, return_from, MFA, _Result} -> {return_from, MFA}
+    end.
 
 silent_peer_times_out_without_accept_telemetry(_Config) ->
     Port = start_listener(#{tls_handshake_timeout => 200}),

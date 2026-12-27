@@ -214,6 +214,10 @@ acceptors hit `emfile` at the descriptor ceiling — each emits
 back-off rather than going silent — so raise `ulimit -n` (and the systemd
 `LimitNOFILE`) for high concurrency.
 
+A client whose TLS handshake failed counts toward `max_clients` until it
+closes its side, for up to 5 s: it is given that time to read why. One that
+sent more than 16 KB by then is closed at once.
+
 A plain-TCP connection waiting to read holds a read buffer of
 `idle_recv_buffer` (4 KB), so idle memory scales as `max_clients` times
 that buffer. One that receives a request head larger than that reads

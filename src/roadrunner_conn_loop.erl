@@ -74,6 +74,10 @@
 %% re-enter them after wake-from-hibernate.
 -export([init_loop/2, recv_request_bytes_hib/3]).
 
+%% How long `ssl` may take to close the socket of a failed handshake. It takes
+%% at most 5 s for its alert and 5 s more for the client to close.
+-define(TLS_CLOSE_TIMEOUT, 15000).
+
 %% Loop-state record carried through every phase. Allocated once on
 %% the transition out of `awaiting_shoot` and pattern-matched (not
 %% reconstructed) thereafter, so the per-request hot path stays
@@ -246,7 +250,7 @@ awaiting_shoot(Socket0, ProtoOpts, ListenerName) ->
                         {ok, Socket} ->
                             serve(Socket, ProtoOpts, ListenerName, Peer, Buffered);
                         {error, {handshake, _} = Reason} ->
-                            handshake_failed(ProtoOpts, ListenerName, Reason)
+                            handshake_failed(Socket0, ProtoOpts, ListenerName, Reason)
                     end;
                 {close, Reason} ->
                     %% Malformed/absent PROXY header on a proxy_protocol
@@ -284,20 +288,29 @@ tls_handshake(Socket, #{tls_upgrade := TlsOpts, tls_handshake_timeout := HsTimeo
 tls_handshake(Socket, #{tls_handshake_timeout := HsTimeout}) ->
     roadrunner_transport:handshake(Socket, HsTimeout).
 
--spec handshake_failed(roadrunner_conn:proto_opts(), atom(), {handshake, term()}) -> no_return().
-handshake_failed(ProtoOpts, ListenerName, Reason) ->
+-spec handshake_failed(
+    roadrunner_transport:socket(), roadrunner_conn:proto_opts(), atom(), {handshake, term()}
+) -> no_return().
+handshake_failed(Socket, ProtoOpts, ListenerName, Reason) ->
     %% A garbage ClientHello, a TLS alert, a peer gone mid-handshake, or the
     %% `tls_handshake_timeout` bound — routine noise on an internet-facing
     %% TLS port. Surface it as the same accept_error event the acceptor pool
     %% emits for its own failures, then release the slot. No accept
     %% telemetry has fired (it pairs with the peer in serve/5), so no
-    %% conn_close either. The socket is not closed here: `handshake/2`
-    %% already closed a timed-out one, and on any other failure (every
-    %% failure, for the `handshake/3` upgrade) `ssl` tore the connection
-    %% down itself.
+    %% conn_close either. `handshake/2` already closed a timed-out socket,
+    %% and on any other failure (every failure, for the `handshake/3`
+    %% upgrade) `ssl` closes it itself, but only once the client closed its
+    %% side or 5 s went by, unless it sent so much that it is closed at once
+    %% (`roadrunner_transport:await_closed/2`). The slot is held until then: a
+    %% client could otherwise hold sockets past `max_clients` with bytes that
+    %% are no TLS. A drain does not wait for that.
     ok = roadrunner_event:listener_accept_error(ListenerName, Reason),
     ok = roadrunner_conn:unregister_for_drain(ProtoOpts),
-    ok = roadrunner_conn:release_slot(ProtoOpts),
+    try
+        roadrunner_transport:await_closed(Socket, ?TLS_CLOSE_TIMEOUT)
+    after
+        ok = roadrunner_conn:release_slot(ProtoOpts)
+    end,
     exit(normal).
 
 %% The handshake is the one pre-serve phase that can block for a while (up
