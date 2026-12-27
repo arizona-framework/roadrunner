@@ -16,7 +16,8 @@ all_test_() ->
         fun invalid_listeners_opt_fails_listener_start/0,
         fun valid_listeners_opt_lets_listener_boot/0,
         fun custom_max_streams_bidi_threads_into_proto_opts/0,
-        fun secret_keys_the_quic_pool/0
+        fun secret_keys_the_quic_pool/0,
+        fun info_counts_dropped_datagrams/0
     ],
     [{spawn, T} || T <- Tests].
 
@@ -113,3 +114,43 @@ secret_keys_the_quic_pool() ->
         roadrunner_quic_cid_registry:reset_key(Registry)
     ),
     ok = roadrunner_listener:stop(Name).
+
+info_counts_dropped_datagrams() ->
+    %% What the pool's listeners drop, as more waits for a connection than may,
+    %% shows in `info/1` as `dropped_datagrams`.
+    {ok, _} = application:ensure_all_started(ssl),
+    Name = list_to_atom(
+        "h3_dropped_test_" ++ integer_to_list(erlang:unique_integer([positive]))
+    ),
+    {ok, ListenerPid} = roadrunner_listener:start_link(Name, #{
+        port => 0,
+        protocols => [{http3, #{listeners => 1}}],
+        tls => roadrunner_test_certs:server_opts(),
+        routes => roadrunner_keepalive_handler
+    }),
+    ?assertMatch(#{dropped_datagrams := 0}, roadrunner_listener:info(Name)),
+    [QuicListener] = roadrunner_quic_listener_sup:get_listeners(
+        element(7, sys:get_state(ListenerPid))
+    ),
+    Registry = element(5, sys:get_state(QuicListener)),
+    %% A connection with as much waiting as it may have, but for a few bytes.
+    Backlog = roadrunner_quic_backlog:new(),
+    ok = atomics:put(Backlog, 1, 2 * 1048576 - 10),
+    ok = roadrunner_quic_cid_registry:register_pair(
+        Registry, ~"behind01", ~"behind02", self(), Backlog
+    ),
+    {ok, Client} = roadrunner_quic_socket:open(0),
+    ok = roadrunner_quic_socket:send(
+        Client, {127, 0, 0, 1}, roadrunner_listener:port(Name), <<16#40, "behind01", 0:160>>
+    ),
+    ok = until_dropped(Name),
+    ?assertMatch(#{dropped_datagrams := 1}, roadrunner_listener:info(Name)),
+    ok = roadrunner_quic_socket:close(Client),
+    ok = roadrunner_listener:stop(Name).
+
+%% The time limit of the test ends this if the datagram is never counted.
+until_dropped(Name) ->
+    case roadrunner_listener:info(Name) of
+        #{dropped_datagrams := 0} -> until_dropped(Name);
+        #{} -> ok
+    end.

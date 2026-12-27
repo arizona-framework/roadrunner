@@ -42,6 +42,7 @@ Add a new property:
     quic_cc_newreno_invariants/1,
     quic_flow_invariants/1,
     quic_flow_marks/1,
+    quic_backlog_limits/1,
     quic_tls_handshake_round_trips/1,
     quic_transport_params_round_trips/1,
     quic_tls_hello_parse_never_crashes/1,
@@ -86,6 +87,7 @@ all() ->
         quic_cc_newreno_invariants,
         quic_flow_invariants,
         quic_flow_marks,
+        quic_backlog_limits,
         quic_tls_handshake_round_trips,
         quic_transport_params_round_trips,
         quic_tls_hello_parse_never_crashes,
@@ -252,6 +254,9 @@ quic_flow_invariants(Config) ->
 
 quic_flow_marks(Config) ->
     ct_property_test:quickcheck(roadrunner_quic_flow_props:prop_marks(), Config).
+
+quic_backlog_limits(Config) ->
+    ct_property_test:quickcheck(roadrunner_quic_backlog_props:prop_limits(), Config).
 
 quic_tls_handshake_round_trips(Config) ->
     ct_property_test:quickcheck(

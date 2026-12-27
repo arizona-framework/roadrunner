@@ -3,14 +3,16 @@
 -include_lib("eunit/include/eunit.hrl").
 
 -define(M, roadrunner_quic_cid_registry).
+%% The table hands a connection's backlog back as it was given.
+-define(BACKLOG, backlog).
 
 register_pair_routes_both_ids_test() ->
     %% Both the client DCID and the server SCID route to the connection pid.
     Table = ?M:new(),
     Pid = self(),
-    ok = ?M:register_pair(Table, ~"client-dcid", ~"server-scid", Pid),
-    ?assertEqual({ok, Pid}, ?M:lookup(Table, ~"client-dcid")),
-    ?assertEqual({ok, Pid}, ?M:lookup(Table, ~"server-scid")).
+    ok = ?M:register_pair(Table, ~"client-dcid", ~"server-scid", Pid, ?BACKLOG),
+    ?assertEqual({ok, Pid, ?BACKLOG}, ?M:lookup(Table, ~"client-dcid")),
+    ?assertEqual({ok, Pid, ?BACKLOG}, ?M:lookup(Table, ~"server-scid")).
 
 lookup_unknown_cid_is_error_test() ->
     Table = ?M:new(),
@@ -22,21 +24,21 @@ delete_pid_drops_all_its_ids_test() ->
     Table = ?M:new(),
     Gone = spawn(fun() -> ok end),
     Kept = self(),
-    ok = ?M:register_pair(Table, ~"gone-dcid", ~"gone-scid", Gone),
-    ok = ?M:register_pair(Table, ~"kept-dcid", ~"kept-scid", Kept),
+    ok = ?M:register_pair(Table, ~"gone-dcid", ~"gone-scid", Gone, ?BACKLOG),
+    ok = ?M:register_pair(Table, ~"kept-dcid", ~"kept-scid", Kept, ?BACKLOG),
     ok = ?M:delete_pid(Table, Gone),
     ?assertEqual(error, ?M:lookup(Table, ~"gone-dcid")),
     ?assertEqual(error, ?M:lookup(Table, ~"gone-scid")),
-    ?assertEqual({ok, Kept}, ?M:lookup(Table, ~"kept-dcid")),
-    ?assertEqual({ok, Kept}, ?M:lookup(Table, ~"kept-scid")).
+    ?assertEqual({ok, Kept, ?BACKLOG}, ?M:lookup(Table, ~"kept-dcid")),
+    ?assertEqual({ok, Kept, ?BACKLOG}, ?M:lookup(Table, ~"kept-scid")).
 
 add_and_remove_route_an_issued_id_test() ->
     %% A spare id the connection issued routes to it once added, and stops
     %% routing once removed (the peer retired it).
     Table = ?M:new(),
     Pid = self(),
-    ok = ?M:add(Table, ~"spare-cid", Pid),
-    ?assertEqual({ok, Pid}, ?M:lookup(Table, ~"spare-cid")),
+    ok = ?M:add(Table, ~"spare-cid", Pid, ?BACKLOG),
+    ?assertEqual({ok, Pid, ?BACKLOG}, ?M:lookup(Table, ~"spare-cid")),
     ok = ?M:remove(Table, ~"spare-cid", Pid),
     ?assertEqual(error, ?M:lookup(Table, ~"spare-cid")).
 
@@ -46,17 +48,17 @@ remove_leaves_another_owners_route_test() ->
     Table = ?M:new(),
     Former = spawn(fun() -> ok end),
     Owner = self(),
-    ok = ?M:add(Table, ~"cid", Former),
-    ok = ?M:add(Table, ~"cid", Owner),
+    ok = ?M:add(Table, ~"cid", Former, ?BACKLOG),
+    ok = ?M:add(Table, ~"cid", Owner, ?BACKLOG),
     ok = ?M:remove(Table, ~"cid", Former),
-    ?assertEqual({ok, Owner}, ?M:lookup(Table, ~"cid")).
+    ?assertEqual({ok, Owner, ?BACKLOG}, ?M:lookup(Table, ~"cid")).
 
 delete_pid_drops_added_ids_test() ->
     %% The listener's cleanup reaps the ids a connection added itself too.
     Table = ?M:new(),
     Gone = spawn(fun() -> ok end),
-    ok = ?M:register_pair(Table, ~"dcid", ~"scid", Gone),
-    ok = ?M:add(Table, ~"spare-cid", Gone),
+    ok = ?M:register_pair(Table, ~"dcid", ~"scid", Gone, ?BACKLOG),
+    ok = ?M:add(Table, ~"spare-cid", Gone, ?BACKLOG),
     ok = ?M:delete_pid(Table, Gone),
     ?assertEqual(error, ?M:lookup(Table, ~"spare-cid")).
 
@@ -81,16 +83,16 @@ remove_all_drops_a_closing_connections_ids_test() ->
     Table = ?M:new(),
     Closing = spawn(fun() -> ok end),
     Other = self(),
-    ok = ?M:register_pair(Table, ~"dcid", ~"scid", Closing),
-    ok = ?M:add(Table, ~"spare-cid", Closing),
-    ok = ?M:add(Table, ~"taken-cid", Other),
-    ok = ?M:add(Table, ~"other-cid", Other),
+    ok = ?M:register_pair(Table, ~"dcid", ~"scid", Closing, ?BACKLOG),
+    ok = ?M:add(Table, ~"spare-cid", Closing, ?BACKLOG),
+    ok = ?M:add(Table, ~"taken-cid", Other, ?BACKLOG),
+    ok = ?M:add(Table, ~"other-cid", Other, ?BACKLOG),
     ok = ?M:remove_all(Table, [~"dcid", ~"scid", ~"spare-cid", ~"taken-cid"], Closing),
     ?assertEqual(error, ?M:lookup(Table, ~"dcid")),
     ?assertEqual(error, ?M:lookup(Table, ~"scid")),
     ?assertEqual(error, ?M:lookup(Table, ~"spare-cid")),
-    ?assertEqual({ok, Other}, ?M:lookup(Table, ~"taken-cid")),
-    ?assertEqual({ok, Other}, ?M:lookup(Table, ~"other-cid")).
+    ?assertEqual({ok, Other, ?BACKLOG}, ?M:lookup(Table, ~"taken-cid")),
+    ?assertEqual({ok, Other, ?BACKLOG}, ?M:lookup(Table, ~"other-cid")).
 
 secret_derives_the_reset_key_test() ->
     %% A namespace made from a secret derives the same reset key from it
@@ -114,15 +116,15 @@ client_reset_tokens_route_to_their_connection_test() ->
     Table = ?M:new(),
     Pid = self(),
     Other = spawn(fun() -> ok end),
-    ok = ?M:add_reset(Table, <<1:128>>, Pid),
-    ok = ?M:add_reset(Table, <<2:128>>, Pid),
-    ?assertEqual({ok, Pid}, ?M:lookup_reset(Table, <<1:128>>)),
+    ok = ?M:add_reset(Table, <<1:128>>, Pid, ?BACKLOG),
+    ok = ?M:add_reset(Table, <<2:128>>, Pid, ?BACKLOG),
+    ?assertEqual({ok, Pid, ?BACKLOG}, ?M:lookup_reset(Table, <<1:128>>)),
     ?assertEqual(error, ?M:lookup(Table, <<1:128>>)),
     ?assertEqual(error, ?M:lookup_reset(Table, <<3:128>>)),
-    ok = ?M:add_reset(Table, <<2:128>>, Other),
+    ok = ?M:add_reset(Table, <<2:128>>, Other, ?BACKLOG),
     ok = ?M:remove_resets(Table, [<<1:128>>, <<2:128>>], Pid),
     ?assertEqual(error, ?M:lookup_reset(Table, <<1:128>>)),
-    ?assertEqual({ok, Other}, ?M:lookup_reset(Table, <<2:128>>)),
+    ?assertEqual({ok, Other, ?BACKLOG}, ?M:lookup_reset(Table, <<2:128>>)),
     %% The listener's cleanup of a crashed connection reaps its tokens too.
     ok = ?M:delete_pid(Table, Other),
     ?assertEqual(error, ?M:lookup_reset(Table, <<2:128>>)).

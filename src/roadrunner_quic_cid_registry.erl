@@ -3,7 +3,8 @@
 
 %% The connection-id namespace of a native QUIC listener (or a SO_REUSEPORT
 %% pool of them): the connection-id -> connection-pid routing table (an ETS
-%% set) and the keys derived from the namespace's secret.
+%% set, each row with the connection's `roadrunner_quic_backlog` too) and the
+%% keys derived from the namespace's secret.
 %%
 %% A received datagram is routed to its owning connection by the Destination
 %% Connection ID in its header. A connection is registered under BOTH the
@@ -59,9 +60,9 @@
 %% The set is per namespace: another server, or this one after a restart,
 %% may accept a token once more within its lifetime.
 
--export([new/0, new/1, register_pair/4, add/3, remove/3, remove_all/3, lookup/2, delete_pid/2]).
+-export([new/0, new/1, register_pair/5, add/4, remove/3, remove_all/3, lookup/2, delete_pid/2]).
 -export([reset_key/1, reset_token/2]).
--export([add_reset/3, remove_resets/3, lookup_reset/2]).
+-export([add_reset/4, remove_resets/3, lookup_reset/2]).
 -export([token_key/1, spend_token/3]).
 
 -export_type([t/0]).
@@ -122,20 +123,20 @@ new(Secret) when byte_size(Secret) >= 32 ->
 -doc """
 Route a connection's client DCID and server SCID to its pid (the dual
 registration of RFC 9000 §5.1), so a datagram addressed to either id reaches
-the connection.
+the connection, by way of its `Backlog`.
 """.
--spec register_pair(t(), binary(), binary(), pid()) -> ok.
-register_pair(#registry{table = Table}, DCID, SCID, Pid) ->
-    true = ets:insert(Table, [{DCID, Pid}, {SCID, Pid}]),
+-spec register_pair(t(), binary(), binary(), pid(), roadrunner_quic_backlog:t()) -> ok.
+register_pair(#registry{table = Table}, DCID, SCID, Pid, Backlog) ->
+    true = ets:insert(Table, [{DCID, Pid, Backlog}, {SCID, Pid, Backlog}]),
     ok.
 
 -doc """
 Route one more connection id to `Pid`: a spare id the connection issued with
 NEW_CONNECTION_ID (RFC 9000 §5.1.1).
 """.
--spec add(t(), binary(), pid()) -> ok.
-add(#registry{table = Table}, CID, Pid) ->
-    true = ets:insert(Table, {CID, Pid}),
+-spec add(t(), binary(), pid(), roadrunner_quic_backlog:t()) -> ok.
+add(#registry{table = Table}, CID, Pid, Backlog) ->
+    true = ets:insert(Table, {CID, Pid, Backlog}),
     ok.
 
 -doc """
@@ -145,7 +146,7 @@ connection keeps its route.
 """.
 -spec remove(t(), binary(), pid()) -> ok.
 remove(#registry{table = Table}, CID, Pid) ->
-    true = ets:delete_object(Table, {CID, Pid}),
+    true = ets:match_delete(Table, {CID, Pid, '_'}),
     ok.
 
 -doc """
@@ -156,13 +157,13 @@ connection keeps its route.
 """.
 -spec remove_all(t(), [binary()], pid()) -> ok.
 remove_all(#registry{table = Table}, CIDs, Pid) ->
-    lists:foreach(fun(CID) -> true = ets:delete_object(Table, {CID, Pid}) end, CIDs).
+    lists:foreach(fun(CID) -> true = ets:match_delete(Table, {CID, Pid, '_'}) end, CIDs).
 
 -doc "The connection owning a destination connection id, if one is registered.".
--spec lookup(t(), binary()) -> {ok, pid()} | error.
+-spec lookup(t(), binary()) -> {ok, pid(), roadrunner_quic_backlog:t()} | error.
 lookup(#registry{table = Table}, CID) ->
     case ets:lookup(Table, CID) of
-        [{_CID, Pid}] -> {ok, Pid};
+        [{_CID, Pid, Backlog}] -> {ok, Pid, Backlog};
         [] -> error
     end.
 
@@ -172,7 +173,7 @@ removing its own): a scan of the whole table.
 """.
 -spec delete_pid(t(), pid()) -> ok.
 delete_pid(#registry{table = Table}, Pid) ->
-    true = ets:match_delete(Table, {'_', Pid}),
+    true = ets:match_delete(Table, {'_', Pid, '_'}),
     ok.
 
 -doc """
@@ -180,9 +181,9 @@ Route a stateless reset token the client gave with NEW_CONNECTION_ID (RFC
 9000 §10.3.1) to `Pid`, so a reset from a client that has lost its state
 reaches the connection, which decides whether it is one.
 """.
--spec add_reset(t(), <<_:128>>, pid()) -> ok.
-add_reset(#registry{table = Table, peer_reset_key = Key}, Token, Pid) ->
-    true = ets:insert(Table, {reset_row(Key, Token), Pid}),
+-spec add_reset(t(), <<_:128>>, pid(), roadrunner_quic_backlog:t()) -> ok.
+add_reset(#registry{table = Table, peer_reset_key = Key}, Token, Pid, Backlog) ->
+    true = ets:insert(Table, {reset_row(Key, Token), Pid, Backlog}),
     ok.
 
 -doc """
@@ -193,17 +194,18 @@ taken over by another connection keeps its route.
 -spec remove_resets(t(), [<<_:128>>], pid()) -> ok.
 remove_resets(#registry{table = Table, peer_reset_key = Key}, Tokens, Pid) ->
     lists:foreach(
-        fun(Token) -> true = ets:delete_object(Table, {reset_row(Key, Token), Pid}) end, Tokens
+        fun(Token) -> true = ets:match_delete(Table, {reset_row(Key, Token), Pid, '_'}) end,
+        Tokens
     ).
 
 -doc """
 The connection holding the client stateless reset token `Tail` (the last 16
 bytes of a datagram that routes by no connection id), if one does.
 """.
--spec lookup_reset(t(), <<_:128>>) -> {ok, pid()} | error.
+-spec lookup_reset(t(), <<_:128>>) -> {ok, pid(), roadrunner_quic_backlog:t()} | error.
 lookup_reset(#registry{table = Table, peer_reset_key = Key}, Tail) ->
     case ets:lookup(Table, reset_row(Key, Tail)) of
-        [{_Row, Pid}] -> {ok, Pid};
+        [{_Row, Pid, Backlog}] -> {ok, Pid, Backlog};
         [] -> error
     end.
 

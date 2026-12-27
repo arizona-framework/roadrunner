@@ -421,6 +421,7 @@ real limit. HTTP/3 does the same with `SETTINGS_MAX_FIELD_SECTION_SIZE`
 | `initial_max_streams_bidi` | 100 | yes |
 | QPACK dynamic table (`SETTINGS_QPACK_MAX_TABLE_CAPACITY`) | 4 KB | yes |
 | QPACK blocked streams (`SETTINGS_QPACK_BLOCKED_STREAMS`) | 16 | yes |
+| UDP datagrams waiting for their connection | 2 MB a connection, 16 MB for those of a QUIC listener together | no |
 | Response waiting for the client's credit (`send_stall_timeout`) | 60 s with nothing sent | yes (`infinity` disables) |
 | A field section, or a body the listener reads whole, still arriving | 60 s | yes, the longer of `request_timeout` and `keep_alive_timeout` |
 
@@ -513,6 +514,22 @@ arrived earns its credit once the connection has taken it in, so a client
 that sends many tiny frames faster than they can be read is slowed down to
 those windows instead of filling memory. A stream
 the client resets gives the connection its credit back (§4.5).
+
+The process of a connection may be behind with the UDP datagrams that come
+for it, on a busy server or while it writes a large response. What waits
+for it is counted, each datagram with the memory it takes besides its
+bytes, and what is past the limit is dropped. To the client that is a
+packet lost on the way: it sends the data again and slows down. One
+connection may have 2 MB waiting, twice its flow-control window, so all
+the data a client can have on its way fits. The connections of one QUIC
+listener process (there are `listeners` of them, 8 unless set) may have 16
+MB together, which only counts those with more than 32 KB each: up to that
+nothing is dropped, so a new client gets through its handshake on a busy
+server too. While the 16 MB are taken, an upload that falls further behind
+gets slower, but goes on. `dropped_datagrams` in
+`roadrunner_listener:info/1` counts what was dropped. A garbage collection
+copies what waits, so the process of a connection with 2 MB of small
+datagrams waiting was seen to hold 5 MB for a moment.
 
 Data that arrives ahead of a lost packet waits for it, and each gap left
 in a stream makes the frames after it more work to place. A client may
@@ -1016,6 +1033,7 @@ What one connection can hold, layer by layer, at the defaults:
 | Kernel send buffer | the response bytes the client has not yet acknowledged, up to `net.ipv4.tcp_wmem`'s maximum | the operating system |
 | Read buffer (inet `buffer`) | `idle_recv_buffer` (4 KB) while waiting; 16 KB after a large request head; `recv_buffer` (64 KB) once a large body comes in, and from the start on TLS | `idle_recv_buffer`, `recv_buffer` |
 | TLS read-ahead | 2.4 to 4.8 MB measured, held by the TLS connection process for a client that keeps sending while the connection process is busy, in a handler or in a write the client does not read | `ssl`'s `internal_active_n`, for the whole node; see below |
+| UDP datagrams waiting (HTTP/3) | up to 2 MB, and past the first 32 KB of each connection no more than 16 MB for all of a QUIC listener process | fixed; see [HTTP/3 framing limits](#http3-framing-limits) |
 | Request head | the header caps: up to `max_header_block` (10 KB) plus the request line | `{http1, #{...}}`, `{http2, #{...}}`, `{http3, #{...}}` |
 | Request body | up to `max_content_length` (10 MB) when the listener reads it whole (`body_buffering => auto`), on HTTP/2 and HTTP/3 for each stream open at once | `max_content_length`, per-route `max_content_length`; `max_concurrent_streams` on HTTP/2, `max_streams_bidi` on HTTP/3 |
 | WebSocket message | an unfinished fragmented message, up to `ws.max_message_size` (1 MB), and a frame still arriving, up to `ws.max_frame_size` (1 MB); `max_concurrent_requests` does not bound them, since an upgrade holds its slot only until the `101` | `ws.max_message_size`, `ws.max_frame_size`, a session's own options; `ws.max_unfinished_bytes` caps the unfinished messages of all connections together |

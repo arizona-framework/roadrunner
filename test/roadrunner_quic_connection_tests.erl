@@ -28,6 +28,7 @@ shell_test_() ->
         fun datagram_from_another_address_is_answered_there/1,
         fun handshake_ends_before_what_waits_behind_it/1,
         fun peer_close_terminates_shell/1,
+        fun datagrams_count_until_they_are_taken/1,
         fun peername_round_trip/1,
         fun migration_follows_new_address/1,
         fun set_owner_emits_connected/1,
@@ -48,8 +49,9 @@ setup() ->
     {ok, {_Ip, ClientPort}} = roadrunner_quic_socket:sockname(ClientSocket),
     Peer = {{127, 0, 0, 1}, ClientPort},
     {Registry, Settings, Ctx} = config(),
+    Backlog = roadrunner_quic_backlog:new(),
     {ok, Shell} = ?CONN:start(
-        ServerSocket, Registry, Settings, Peer, ?DCID, ?SCID, ?SCID, false, #{}
+        ServerSocket, Registry, Settings, Peer, ?DCID, ?SCID, ?SCID, false, Backlog, #{}
     ),
     #{
         shell => Shell,
@@ -57,7 +59,8 @@ setup() ->
         client => ClientSocket,
         server => ServerSocket,
         ctx => Ctx,
-        registry => Registry
+        registry => Registry,
+        backlog => Backlog
     }.
 
 cleanup(#{shell := Shell, client := ClientSocket, server := ServerSocket}) ->
@@ -85,9 +88,14 @@ handshake_completes(#{shell := Shell, peer := Peer, client := ClientSocket, ctx 
 %% in the registry (RFC 9000 §5.1.1), and stops routing once the client
 %% retires it (§19.16), while its replacement takes over. A client id's
 %% stateless reset token routes to the shell too (§10.3.1), until the id is
-%% retired.
+%% retired. All of them count for the one backlog of the shell.
 issued_connection_id_routes_to_shell(#{
-    shell := Shell, peer := Peer, client := ClientSocket, ctx := Ctx, registry := Registry
+    shell := Shell,
+    peer := Peer,
+    client := ClientSocket,
+    ctx := Ctx,
+    registry := Registry,
+    backlog := Backlog
 }) ->
     fun() ->
         {ClientApSecret, ServerApSecret} = do_handshake(Shell, Peer, ClientSocket, Ctx),
@@ -97,7 +105,7 @@ issued_connection_id_routes_to_shell(#{
         [{new_connection_id, 1, 0, CID1, _}] = new_cids(
             ?TC:frames(recv_all(ClientSocket), application, ServerKeys, byte_size(?DCID))
         ),
-        ?assertEqual({ok, Shell}, roadrunner_quic_cid_registry:lookup(Registry, CID1)),
+        ?assertEqual({ok, Shell, Backlog}, roadrunner_quic_cid_registry:lookup(Registry, CID1)),
         Retire = ?TC:seal(
             application,
             0,
@@ -111,7 +119,7 @@ issued_connection_id_routes_to_shell(#{
             ?TC:frames(recv_all(ClientSocket), application, ServerKeys, byte_size(?DCID))
         ),
         ?assertEqual(error, roadrunner_quic_cid_registry:lookup(Registry, CID1)),
-        ?assertEqual({ok, Shell}, roadrunner_quic_cid_registry:lookup(Registry, CID2)),
+        ?assertEqual({ok, Shell, Backlog}, roadrunner_quic_cid_registry:lookup(Registry, CID2)),
         ClientKeys = roadrunner_quic_keys:traffic_keys(aes_128_gcm, ClientApSecret),
         Spare = ?TC:seal(
             application,
@@ -123,7 +131,9 @@ issued_connection_id_routes_to_shell(#{
         ),
         Shell ! {quic_datagram, Peer, Spare},
         true = still_running(Shell),
-        ?assertEqual({ok, Shell}, roadrunner_quic_cid_registry:lookup_reset(Registry, <<1:128>>)),
+        ?assertEqual(
+            {ok, Shell, Backlog}, roadrunner_quic_cid_registry:lookup_reset(Registry, <<1:128>>)
+        ),
         Next = ?TC:seal(
             application,
             2,
@@ -135,7 +145,9 @@ issued_connection_id_routes_to_shell(#{
         Shell ! {quic_datagram, Peer, Next},
         true = still_running(Shell),
         ?assertEqual(error, roadrunner_quic_cid_registry:lookup_reset(Registry, <<1:128>>)),
-        ?assertEqual({ok, Shell}, roadrunner_quic_cid_registry:lookup_reset(Registry, <<2:128>>))
+        ?assertEqual(
+            {ok, Shell, Backlog}, roadrunner_quic_cid_registry:lookup_reset(Registry, <<2:128>>)
+        )
     end.
 
 %% A stream write round-trips through the shell: {quic_send, ...} is answered
@@ -430,7 +442,7 @@ peer_close_terminates_shell(#{
         [{new_connection_id, 1, 0, CID1, _}] = new_cids(
             ?TC:frames(recv_all(ClientSocket), application, ServerKeys, byte_size(?DCID))
         ),
-        ?assertEqual({ok, Shell}, roadrunner_quic_cid_registry:lookup(Registry, CID1)),
+        ?assertMatch({ok, Shell, _}, roadrunner_quic_cid_registry:lookup(Registry, CID1)),
         %% Install self as owner (handshake already done, so {connected, _}
         %% comes back immediately) to receive the {closed, _} event.
         Ref = make_ref(),
@@ -469,6 +481,51 @@ peer_close_terminates_shell(#{
         ?assertEqual(error, roadrunner_quic_cid_registry:lookup(Registry, CID1)),
         ?assertEqual(error, roadrunner_quic_cid_registry:lookup_reset(Registry, <<1:128>>))
     end}.
+
+%% A datagram counts as waiting until the shell takes it from its mailbox,
+%% whatever becomes of it then: one it reads, one it can't open, and those
+%% that close the connection and come while it closes.
+datagrams_count_until_they_are_taken(#{
+    shell := Shell, peer := Peer, client := ClientSocket, ctx := Ctx, backlog := Backlog
+}) ->
+    fun() ->
+        {ClientApSecret, _ServerApSecret} = do_handshake(Shell, Peer, ClientSocket, Ctx),
+        true = still_running(Shell),
+        ClientKeys = roadrunner_quic_keys:traffic_keys(aes_128_gcm, ClientApSecret),
+        Packet = fun(PN, Frame) ->
+            ?TC:seal(application, PN, ClientKeys, [Frame], ?DCID, ?SCID)
+        end,
+        %% The handshake's own datagrams came by themselves here, uncounted.
+        Before = atomics:get(Backlog, 1),
+        Crowd = roadrunner_quic_backlog:crowd(1048576),
+        Come = fun(Datagram) ->
+            ok = roadrunner_quic_backlog:admit(byte_size(Datagram), Shell, Backlog, Crowd),
+            ?assert(atomics:get(Backlog, 1) >= Before + byte_size(Datagram)),
+            Shell ! {quic_datagram, Peer, Datagram}
+        end,
+        Taken = fun() ->
+            true = still_running(Shell),
+            ?assertEqual(Before, atomics:get(Backlog, 1))
+        end,
+        %% Twenty that wait together.
+        true = erlang:suspend_process(Shell),
+        _ = [Come(Packet(PN, ping)) || PN <- lists:seq(1, 20)],
+        true = erlang:resume_process(Shell),
+        ok = Taken(),
+        lists:foreach(
+            fun(Datagram) ->
+                _ = Come(Datagram),
+                ok = Taken()
+            end,
+            [
+                Packet(21, ping),
+                <<16#40, ?DCID/binary, 0:(1191 * 8)>>,
+                <<>>,
+                Packet(22, {connection_close, transport, 0, 0, <<>>}),
+                Packet(23, ping)
+            ]
+        )
+    end.
 
 %% A synchronous peername control call round-trips through the shell.
 peername_round_trip(#{shell := Shell, peer := Peer}) ->
