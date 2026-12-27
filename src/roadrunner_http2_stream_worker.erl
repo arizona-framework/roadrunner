@@ -367,9 +367,8 @@ emit(ConnPid, StreamId, _Handler, {sendfile, Status, Headers, {File, Offset, Len
     roadrunner_handler:sendfile_spec()
 ) -> ok.
 send_large_part(ConnPid, StreamId, Status, Headers, {File, Offset, Length}) ->
-    {ok, IoDev} = file:open(File, [read, raw, binary]),
+    {ok, IoDev} = roadrunner_transport:open_at(File, Offset),
     try
-        {ok, _} = file:position(IoDev, Offset),
         Fun = fun(Send) -> sendfile_loop(IoDev, Length, Send) end,
         ok = roadrunner_http2_stream_response:run(ConnPid, StreamId, Status, Headers, Fun)
     after

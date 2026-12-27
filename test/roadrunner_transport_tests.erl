@@ -902,6 +902,43 @@ small_part_test() ->
     ?assertEqual({error, enoent}, roadrunner_transport:small_part(Path, 0, 1)),
     ?assertEqual({ok, ~""}, roadrunner_transport:small_part(Path, 0, 0)).
 
+open_at_test() ->
+    Path = tmp_path(?FUNCTION_NAME),
+    ok = file:write_file(Path, ~"0123456789"),
+    %% A step on the file is only taken when there is somewhere to go.
+    ?assertEqual({~"0123", []}, read_at(Path, 0)),
+    ?assertMatch({~"4567", [[_, 4]]}, read_at(Path, 4)),
+    ok = file:delete(Path),
+    ?assertEqual({error, enoent}, roadrunner_transport:open_at(Path, 0)).
+
+%% What is read of a file opened at `Offset`, with the arguments of each
+%% `file:position/2` it took.
+read_at(Path, Offset) ->
+    _ = erlang:trace_pattern({file, position, 2}, true, []),
+    Tracer = spawn_link(fun() -> calls([]) end),
+    1 = erlang:trace(self(), true, [call, {tracer, Tracer}]),
+    {ok, File} = roadrunner_transport:open_at(Path, Offset),
+    1 = erlang:trace(self(), false, [call]),
+    _ = erlang:trace_pattern({file, position, 2}, false, []),
+    Delivered = erlang:trace_delivered(self()),
+    receive
+        {trace_delivered, _, Delivered} -> ok
+    end,
+    Tracer ! {self(), calls},
+    Calls =
+        receive
+            {Tracer, Got} -> Got
+        end,
+    {ok, Read} = file:read(File, 4),
+    ok = file:close(File),
+    {Read, Calls}.
+
+calls(Calls) ->
+    receive
+        {trace, _Pid, call, {file, position, Args}} -> calls([Args | Calls]);
+        {From, calls} -> From ! {self(), lists:reverse(Calls)}
+    end.
+
 send_file(Path, Offset, Length) ->
     roadrunner_transport:send_file({fake, self()}, ~"head ", Path, Offset, Length).
 

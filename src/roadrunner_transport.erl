@@ -107,6 +107,7 @@
     sendfile/4,
     send_file/5,
     small_part/3,
+    open_at/2,
     setopts/2,
     messages/1,
     message_socket/1,
@@ -797,6 +798,29 @@ small_part(Filename, Offset, Length) when Length =< ?SMALL_FILE ->
 small_part(_Filename, _Offset, _Length) ->
     large.
 
+-doc """
+A file opened to be read from `Offset` on. It stays open until it is closed
+or the calling process ends.
+""".
+-spec open_at(file:filename_all(), non_neg_integer()) ->
+    {ok, file:io_device()} | {error, term()}.
+open_at(Filename, Offset) ->
+    maybe
+        {ok, File} ?= file:open(Filename, [read, raw, binary]),
+        ok = position(File, Offset),
+        {ok, File}
+    end.
+
+%% Each step on a file is a trip to one of the emulator's few file threads and
+%% back, so a part that begins where a file just opened is, at its start, as a
+%% whole file does, takes none here.
+-spec position(file:io_device(), non_neg_integer()) -> ok.
+position(_File, 0) ->
+    ok;
+position(File, Offset) ->
+    {ok, Offset} = file:position(File, Offset),
+    ok.
+
 %% `Length` bytes of a file from `Offset` on, or as many as it has.
 -spec read_part(file:filename_all(), non_neg_integer(), pos_integer()) ->
     {ok, binary()} | {error, term()}.
@@ -838,7 +862,7 @@ sendfile_result(_Length, {error, _} = Err) -> Err.
     non_neg_integer()
 ) -> ok | {error, term()}.
 sendfile_chunked(SendFun, File, Offset, Length) ->
-    {ok, _} = file:position(File, {bof, Offset}),
+    ok = position(File, Offset),
     sendfile_chunked_loop(SendFun, File, Length).
 
 -spec sendfile_chunked_loop(
