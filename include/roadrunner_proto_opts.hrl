@@ -196,6 +196,7 @@
     %% HPACK table; 0 turns the dynamic table off.
     http3_qpack_max_table_capacity = 4096 :: 0..16#7FFFFFFF,
     http3_qpack_blocked_streams = 16 :: 0..16#7FFFFFFF,
+    http3_send_stall_timeout = 60000 :: roadrunner_listener:wait_ms(),
     %% HTTP/1 inbound size limits and close linger, flattened from
     %% `{http1, #{...}}`.
     http1_max_request_line = 8192 :: 1..16#7FFFFFFF,

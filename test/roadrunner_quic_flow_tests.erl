@@ -24,18 +24,18 @@ send_side_test() ->
     Flow = ?M:new(786432, 1000),
     ?assert(?M:can_send(1000, Flow)),
     ?assertNot(?M:can_send(1001, Flow)),
-    {ok, Flow1} = ?M:on_data_sent(400, Flow),
+    {ok, Flow1} = ?M:on_data_sent(400, 5, Flow),
     ?assertEqual(600, ?M:send_window(Flow1)),
     ?assertEqual(400, ?M:bytes_sent(Flow1)),
     ?assertNot(?M:send_blocked(Flow1)),
-    {blocked, Flow2} = ?M:on_data_sent(600, Flow1),
+    {blocked, Flow2} = ?M:on_data_sent(600, 6, Flow1),
     ?assert(?M:send_blocked(Flow2)),
     ?assertEqual(0, ?M:send_window(Flow2)).
 
 %% A received MAX_DATA raises the limit and clears the block; a lower value
 %% is ignored (limits only increase).
 max_data_raises_and_never_lowers_test() ->
-    {blocked, Flow1} = ?M:on_data_sent(1000, ?M:new(786432, 1000)),
+    {blocked, Flow1} = ?M:on_data_sent(1000, 5, ?M:new(786432, 1000)),
     Flow2 = ?M:on_max_data_received(1500, Flow1),
     ?assertNot(?M:send_blocked(Flow2)),
     ?assertEqual(500, ?M:send_window(Flow2)),
@@ -100,3 +100,14 @@ consumed_bytes_can_make_a_mark_due_test() ->
     Handed = ?M:on_data_handed(200, Flow),
     ?assertEqual(none, ?M:refill(Handed)),
     ?assertMatch({mark, 200, _}, ?M:refill(?M:on_data_consumed(100, Handed))).
+
+sent_at_test() ->
+    %% When data last went out, or when some began to wait.
+    Flow = ?M:new(1000, 1000),
+    ?assertEqual(undefined, ?M:sent_at(Flow)),
+    Waiting = ?M:on_wait(-50, Flow),
+    ?assertEqual(-50, ?M:sent_at(Waiting)),
+    {ok, Sent} = ?M:on_data_sent(10, -20, Waiting),
+    ?assertEqual(-20, ?M:sent_at(Sent)),
+    {blocked, Blocked} = ?M:on_data_sent(990, -10, Sent),
+    ?assertEqual(-10, ?M:sent_at(?M:on_max_data_received(2000, Blocked))).

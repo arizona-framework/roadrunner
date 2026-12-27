@@ -105,7 +105,7 @@
 %% / sent times / the oldest unacknowledged frames, a separate follow-up.
 
 -export([
-    settings/7,
+    settings/8,
     new/7,
     handle_datagram/4,
     handle_timeout/3,
@@ -137,7 +137,7 @@
 
 -include("roadrunner_quic.hrl").
 
--export_type([t/0, settings/0, validated/0, effect/0, event/0, mark/0]).
+-export_type([t/0, settings/0, send_stall/0, validated/0, effect/0, event/0, mark/0]).
 
 %% Whether, and how, the client's address was validated before its
 %% connection began (`new/7`).
@@ -297,7 +297,11 @@
     %% streams (`delivered/7`). Data past a gap earns none at either level
     %% until the gap is filled. Whatever this is, a client's unidirectional
     %% stream earns credit as its owner takes it in.
-    stream_credit = on_receipt :: on_receipt | on_read
+    stream_credit = on_receipt :: on_receipt | on_read,
+    %% How long what we have to send on a client's stream may wait for the
+    %% client's credit, and the error code the stream is reset with then
+    %% (`handle_timeout/3`, `stall`).
+    send_stall = infinity :: send_stall()
 }).
 
 -record(state, {
@@ -438,6 +442,9 @@
     %% per-pass work is O(streams-with-pending-data); a fully-terminal stream
     %% leaves both this set and `streams` (pruned in `put_stream`).
     sendable = [] :: ordsets:ordset(non_neg_integer()),
+    %% When to look for responses the client's credit has held back for the
+    %% whole of `#quic_cfg.send_stall`, set while one is held (`watch_held/2`).
+    stall_at = undefined :: integer() | undefined,
     %% Deferred send replies, one per stream id: a synchronous `send_data`
     %% whose bytes did not fully flush this pass (closed flow / congestion
     %% window) is parked here instead of replied, so the stream worker (and
@@ -538,7 +545,7 @@
 
 -opaque t() :: #state{}.
 
-%% What every connection of a listener shares (`settings/7`).
+%% What every connection of a listener shares (`settings/8`).
 -record(settings, {
     cert_chain :: [binary()],
     priv_key :: public_key:private_key(),
@@ -547,10 +554,13 @@
     transport_params :: roadrunner_quic_transport_params:params(),
     reset_key :: binary(),
     token_key :: <<_:256>>,
-    stream_credit :: on_receipt | on_read
+    stream_credit :: on_receipt | on_read,
+    send_stall :: send_stall()
 }).
 
 -opaque settings() :: #settings{}.
+
+-type send_stall() :: {Timeout :: pos_integer(), ErrorCode :: non_neg_integer()} | infinity.
 
 %% A monotonic-clock millisecond, the same epoch `erlang:monotonic_time/1`
 %% returns (negative on the BEAM), so an `arm_timer` deadline is `integer()`.
@@ -573,6 +583,8 @@
 %% FIN-only end-of-stream as `{stream_data, Sid, <<>>, true}`. `mark` asks its
 %% owner to send it back (`handle_mark/3`) once it is past the events before it.
 %% `stream_released` is the last one about a stream its owner released.
+%% `send_stalled` tells that the connection reset a stream whose client granted
+%% no credit for what waited to be sent (`handle_timeout/3`).
 %% `peer_changed` names the address the connection moved to (RFC 9000 §9).
 %% `closed` is the terminal event: `{peer, ErrorCode}` is a peer
 %% CONNECTION_CLOSE, `{peer, stateless_reset}` a client's stateless reset
@@ -587,6 +599,7 @@
     | {stream_reset, non_neg_integer(), non_neg_integer()}
     | {stop_sending, non_neg_integer(), non_neg_integer()}
     | {stream_released, non_neg_integer()}
+    | {send_stalled, non_neg_integer()}
     | {mark, mark()}
     | {peer_changed, address()}
     | {closed, {peer, non_neg_integer() | stateless_reset} | {local, atom()} | drained}.
@@ -611,6 +624,9 @@ token), the key the stateless reset tokens of its connection ids derive from,
 the key its NEW_TOKEN tokens are sealed under, and when a request stream's
 receive credit is granted back (`roadrunner_quic:consumed/3`): as its owner
 takes each chunk in (`on_receipt`), or as the body is read (`on_read`).
+`SendStall` is how long, in milliseconds, what the server has to send on a
+client's stream may wait for the client's flow-control credit with nothing
+sent, and the error code of the RESET_STREAM that ends it then, or `infinity`.
 """.
 -spec settings(
     [binary()],
@@ -619,9 +635,10 @@ takes each chunk in (`on_receipt`), or as the body is read (`on_read`).
     roadrunner_quic_transport_params:params(),
     binary(),
     <<_:256>>,
-    on_receipt | on_read
+    on_receipt | on_read,
+    send_stall()
 ) -> settings().
-settings(CertChain, PrivKey, Alpn, TransportParams, ResetKey, TokenKey, StreamCredit) ->
+settings(CertChain, PrivKey, Alpn, TransportParams, ResetKey, TokenKey, StreamCredit, SendStall) ->
     #settings{
         cert_chain = CertChain,
         priv_key = PrivKey,
@@ -629,7 +646,8 @@ settings(CertChain, PrivKey, Alpn, TransportParams, ResetKey, TokenKey, StreamCr
         transport_params = TransportParams,
         reset_key = ResetKey,
         token_key = TokenKey,
-        stream_credit = StreamCredit
+        stream_credit = StreamCredit,
+        send_stall = SendStall
     }.
 
 -doc """
@@ -665,7 +683,8 @@ new(
         transport_params = BaseParams,
         reset_key = ResetKey,
         token_key = TokenKey,
-        stream_credit = StreamCredit
+        stream_credit = StreamCredit,
+        send_stall = SendStall
     },
     DCID,
     SCID,
@@ -697,7 +716,8 @@ new(
             alpn = Alpn,
             params = TransportParams,
             max_streams_uni = MaxStreamsUni,
-            stream_credit = StreamCredit
+            stream_credit = StreamCredit,
+            send_stall = SendStall
         },
         peer_scid = PeerSCID,
         cids = #{0 => SCID},
@@ -1182,7 +1202,7 @@ handle_call(From, Ref, {queue_data, Sid, IoData}, Now, #state{phase = Before} = 
             true ->
                 finish_datagram(Now, Before, connection_fatal(application, internal_error, State));
             false ->
-                send_pass(Now, enqueue_send(Sid, IoData, false, State))
+                send_pass(Now, enqueue_send(Sid, IoData, false, Now, State))
         end,
     {State1, [{reply, From, Ref, ok} | SendEffects]};
 handle_call(From, Ref, {reset_stream, Sid, ErrorCode}, Now, State) ->
@@ -1426,7 +1446,7 @@ on a draining connection, which sends no application data (RFC 9000 §10.2.2).
 handle_send(From, Ref, _Sid, _IoData, _Fin, _Now, #state{phase = draining} = State) ->
     {State, [{reply, From, Ref, {error, closed}}]};
 handle_send(From, Ref, Sid, IoData, Fin, Now, State) ->
-    State1 = enqueue_send(Sid, IoData, Fin, State),
+    State1 = enqueue_send(Sid, IoData, Fin, Now, State),
     {State2, SendEffects} = send_pass(Now, State1),
     case park_send(Sid, From, Ref, State2) of
         {parked, State3} ->
@@ -1451,7 +1471,7 @@ connection, which sends no application data (RFC 9000 §10.2.2).
 handle_send_final(_Sid, _IoData, _Now, #state{phase = draining} = State) ->
     {State, []};
 handle_send_final(Sid, IoData, Now, State) ->
-    send_pass(Now, enqueue_send(Sid, IoData, true, State)).
+    send_pass(Now, enqueue_send(Sid, IoData, true, Now, State)).
 
 %% Decide a send's reply: park (withhold) it iff the stream is still present,
 %% not abandoned, and did not fully drain this pass — mirroring
@@ -1491,33 +1511,52 @@ unsent(Sid, #state{streams = Streams}) ->
         #{} -> 0
     end.
 
--spec enqueue_send(non_neg_integer(), iodata(), boolean(), t()) -> t().
-enqueue_send(Sid, IoData, Fin, #state{streams = Streams} = State) ->
+-spec enqueue_send(non_neg_integer(), iodata(), boolean(), integer(), t()) -> t().
+enqueue_send(Sid, IoData, Fin, Now, #state{streams = Streams} = State) ->
     case Streams of
         #{Sid := {Stream, _Flow}} ->
             case roadrunner_quic_stream:send_ended(Stream) of
                 true -> State;
-                false -> append_send(Sid, IoData, Fin, State)
+                false -> append_send(Sid, IoData, Fin, Now, State)
             end;
         #{} when Sid rem 4 =:= 0 ->
             case opened_before(Sid, State) of
                 true -> State;
-                false -> append_send(Sid, IoData, Fin, State)
+                false -> append_send(Sid, IoData, Fin, Now, State)
             end;
         #{} ->
-            append_send(Sid, IoData, Fin, State)
+            append_send(Sid, IoData, Fin, Now, State)
     end.
 
--spec append_send(non_neg_integer(), iodata(), boolean(), t()) -> t().
-append_send(Sid, IoData, Fin, State) ->
-    {Stream0, Flow, State1} = stream_for_send(Sid, State),
+-spec append_send(non_neg_integer(), iodata(), boolean(), integer(), t()) -> t().
+append_send(Sid, IoData, Fin, Now, State) ->
+    {Stream0, Flow0, State1} = stream_for_send(Sid, State),
+    %% What goes behind data that waits already does not start the wait over.
+    Flow =
+        case roadrunner_quic_stream:send_pending(Stream0) of
+            true -> Flow0;
+            false -> roadrunner_quic_flow:on_wait(Now, Flow0)
+        end,
     Stream1 = roadrunner_quic_stream:enqueue(IoData, Stream0),
     Stream2 =
         case Fin of
             true -> roadrunner_quic_stream:finish(Stream1);
             false -> Stream1
         end,
-    put_stream(Sid, Stream2, Flow, State1).
+    State2 = put_stream(Sid, Stream2, Flow, State1),
+    case roadrunner_quic_flow:send_window(Flow) of
+        0 -> watch_held(Now, State2);
+        _ -> watch_conn_held(Now, State2)
+    end.
+
+%% A stream with credit of its own waits all the same if the connection has
+%% none left.
+-spec watch_conn_held(integer(), t()) -> t().
+watch_conn_held(Now, #state{conn_flow = ConnFlow} = State) ->
+    case roadrunner_quic_flow:send_window(ConnFlow) of
+        0 -> watch_held(Now, State);
+        _ -> State
+    end.
 
 %% Look up a stream for sending, or create it without announcing. Sends go to
 %% the server's own streams or to existing client request streams, never to a
@@ -3729,6 +3768,54 @@ no_response_owed({Sid, {Stream, _Flow}, Iter}) ->
         false -> no_response_owed(maps:next(Iter))
     end.
 
+%% The client's credit just ran out, on a stream or on the connection, or
+%% there is more to send where it had. Have the timer come back to what waits
+%% for it (`handle_timeout/3`, `stall`), unless it is to come for something
+%% already. Nothing else makes a stream wait: the limits only grow.
+-spec watch_held(integer(), t()) -> t().
+watch_held(
+    Now,
+    #state{
+        stall_at = undefined,
+        sendable = [_ | _],
+        cfg = #quic_cfg{send_stall = {Timeout, _ErrorCode}}
+    } = State
+) ->
+    State#state{stall_at = Now + Timeout};
+watch_held(_Now, State) ->
+    State.
+
+%% Since when the client's credit holds back what a stream of its own has to
+%% send, with nothing sent, or `undefined` when it does not. For want of the
+%% stream's credit that is since the stream last sent. For want of the
+%% connection's, with some of its own, it is since any stream did: one queued
+%% behind a stream the client reads is not held back for good. A client so
+%% cannot start the wait over by granting the one and not the other. Our own
+%% streams are left out: they may not be reset (RFC 9114 §6.2.1), and little
+%% waits on them. A FIN alone needs no credit.
+-spec held_since(non_neg_integer(), t()) -> integer() | undefined.
+held_since(Sid, #state{streams = Streams, conn_flow = ConnFlow}) when Sid rem 4 =:= 0 ->
+    #{Sid := {Stream, Flow}} = Streams,
+    SentAt = roadrunner_quic_flow:sent_at(Flow),
+    case
+        {
+            roadrunner_quic_stream:unsent(Stream),
+            roadrunner_quic_flow:send_window(Flow),
+            roadrunner_quic_flow:send_window(ConnFlow)
+        }
+    of
+        {0, _, _} -> undefined;
+        {_, 0, _} -> SentAt;
+        {_, _, 0} -> max_defined(SentAt, roadrunner_quic_flow:sent_at(ConnFlow));
+        _ -> undefined
+    end;
+held_since(_Sid, _State) ->
+    undefined.
+
+-spec max_defined(integer(), integer() | undefined) -> integer().
+max_defined(A, undefined) -> A;
+max_defined(A, B) -> max(A, B).
+
 %% Release each parked reply whose stream can no longer make progress toward
 %% draining: the stream is gone (pruned after its FIN flushed -> `ok`), its
 %% send side was abandoned by a reset / STOP_SENDING (`send_abandoned/1` ->
@@ -3976,7 +4063,8 @@ build_level(Level, Now, State) ->
                 cid_frames_sent(Frames, State)
             );
         [] ->
-            build_data(Level, AckFrames, ack_due(Level, Now, Space), Space#space{ack = Ack}, State)
+            AckDue = ack_due(Level, Now, Space),
+            build_data(Level, Now, AckFrames, AckDue, Space#space{ack = Ack}, State)
     end.
 
 %% The connection-id frames among `Frames` go out for the first time. The
@@ -4048,10 +4136,10 @@ ack_due(_Level, _Now, _Space) ->
 %% With nothing pending to retransmit, fill the packet after any ACK with
 %% fresh data: CRYPTO at the handshake levels, application STREAM frames at
 %% the application level (which never carries CRYPTO).
--spec build_data(level(), [roadrunner_quic_frame:frame()], boolean(), #space{}, t()) ->
+-spec build_data(level(), integer(), [roadrunner_quic_frame:frame()], boolean(), #space{}, t()) ->
     none | {roadrunner_quic_send:entry(), t()}.
-build_data(application, AckFrames, AckDue, #space{next_pn = PN} = Space, State) ->
-    {StreamFrames, State1} = take_stream(AckFrames, PN, State),
+build_data(application, Now, AckFrames, AckDue, #space{next_pn = PN} = Space, State) ->
+    {StreamFrames, State1} = take_stream(Now, AckFrames, PN, State),
     case {StreamFrames, AckDue} of
         {[], false} ->
             %% No data, and no ACK, or one that may still wait: send nothing.
@@ -4060,7 +4148,7 @@ build_data(application, AckFrames, AckDue, #space{next_pn = PN} = Space, State) 
             %% Data, or an ACK that is due (so `AckFrames` holds it).
             build_entry(application, prepend_ack(AckFrames, StreamFrames), Space, State1)
     end;
-build_data(Level, AckFrames, _AckDue, Space, State) ->
+build_data(Level, _Now, AckFrames, _AckDue, Space, State) ->
     {CryptoFrames, Crypto} = take_crypto(Space#space.crypto),
     case prepend_ack(AckFrames, CryptoFrames) of
         [] -> none;
@@ -4084,19 +4172,22 @@ prepend_ack([Ack], Frames) -> [Ack | Frames].
 %% the AEAD tag (so the datagram fills the 1200-byte path limit without
 %% exceeding it); the bytes are accounted against both windows. The same-packet
 %% ACK frames and the packet number size the per-datagram room.
--spec take_stream([roadrunner_quic_frame:frame()], non_neg_integer(), t()) ->
+-spec take_stream(integer(), [roadrunner_quic_frame:frame()], non_neg_integer(), t()) ->
     {[roadrunner_quic_frame:frame()], t()}.
-take_stream(AckFrames, PN, #state{sendable = Sendable} = State) ->
+take_stream(Now, AckFrames, PN, #state{sendable = Sendable} = State) ->
     %% Only streams with pending send data are candidates, already ascending;
     %% finished/drained streams never enter the walk (see `put_stream/4`).
-    take_stream(Sendable, AckFrames, PN, State).
+    take_stream(Sendable, Now, AckFrames, PN, State).
 
--spec take_stream([non_neg_integer()], [roadrunner_quic_frame:frame()], non_neg_integer(), t()) ->
+-spec take_stream(
+    [non_neg_integer()], integer(), [roadrunner_quic_frame:frame()], non_neg_integer(), t()
+) ->
     {[roadrunner_quic_frame:frame()], t()}.
-take_stream([], _AckFrames, _PN, State) ->
+take_stream([], _Now, _AckFrames, _PN, State) ->
     {[], State};
 take_stream(
     [Sid | Rest],
+    Now,
     AckFrames,
     PN,
     #state{streams = Streams, conn_flow = ConnFlow, peer_scid = DCID} = State
@@ -4110,17 +4201,16 @@ take_stream(
     ]),
     case roadrunner_quic_stream:next_frame(Budget, Stream0) of
         nothing ->
-            take_stream(Rest, AckFrames, PN, State);
+            take_stream(Rest, Now, AckFrames, PN, State);
         {Offset, Data, Fin, Stream1} ->
             Size = byte_size(Data),
-            {ConnResult, ConnFlow1} = roadrunner_quic_flow:on_data_sent(Size, ConnFlow),
-            {StreamResult, StreamFlow1} = roadrunner_quic_flow:on_data_sent(Size, StreamFlow0),
+            {ConnResult, ConnFlow1} = roadrunner_quic_flow:on_data_sent(Size, Now, ConnFlow),
+            {StreamResult, StreamFlow1} = roadrunner_quic_flow:on_data_sent(Size, Now, StreamFlow0),
             State1 = put_stream(Sid, Stream1, StreamFlow1, State#state{conn_flow = ConnFlow1}),
-            Frames = [
-                {stream, Sid, Offset, Data, Fin}
-                | blocked_frames(Sid, ConnResult, ConnFlow1, StreamResult, StreamFlow1)
-            ],
-            {Frames, State1}
+            case blocked_frames(Sid, ConnResult, ConnFlow1, StreamResult, StreamFlow1) of
+                [] -> {[{stream, Sid, Offset, Data, Fin}], State1};
+                Blocked -> {[{stream, Sid, Offset, Data, Fin} | Blocked], watch_held(Now, State1)}
+            end
     end.
 
 %% RFC 9000 §4.1 / §19.12-13: when a send exhausts the connection- or
@@ -4272,7 +4362,11 @@ and surfaces the terminal `{closed, _}` event to the owner. A path timeout
 (`path`) sends the validation of the current path another PATH_CHALLENGE,
 or gives the validation up (RFC 9000 §8.2.4), returning to the last
 validated path (§9.3.2, led by `{migrate, Peer}`) or, with none, closing
-silently.
+silently. A send stall (`stall`) resets every client stream that had something
+to send for the whole `SendStall` timeout of `settings/8`, the client granting
+no credit for it and nothing sent, and drops what it held: a response already
+complete too, as none of it is on its way. The owner is told with `{send_stalled,
+Sid}`, and a write that waits on the stream is answered `{error, stalled}`.
 """.
 -spec handle_timeout(integer(), atom(), t()) -> {t(), [effect()]}.
 handle_timeout(Now, pto, State) ->
@@ -4293,11 +4387,20 @@ handle_timeout(Now, idle, #state{idle_since = Since, idle_timeout = IdleTimeout}
             close_silently(idle_timeout, State)
     end;
 handle_timeout(_Now, Kind, #state{phase = Phase} = State) when
-    Kind =:= ack orelse Kind =:= path, Phase =:= closed orelse Phase =:= draining
+    Kind =:= ack orelse Kind =:= path orelse Kind =:= stall,
+    Phase =:= closed orelse Phase =:= draining
 ->
-    %% A closing connection sends nothing more, a delayed ACK or a path
-    %% challenge included.
+    %% A closing connection sends nothing more, a delayed ACK, a path
+    %% challenge or a reset included.
     {State, []};
+handle_timeout(Now, stall, State) ->
+    {Stalled, Next} = stalled(Now, State),
+    {State1, Releases} = lists:foldl(
+        fun reset_stalled/2, {State#state{stall_at = Next}, []}, Stalled
+    ),
+    {State2, Effects} = send_pass(Now, State1),
+    {State3, Emits} = drain_emits(State2),
+    {State3, Releases ++ Emits ++ Effects};
 handle_timeout(Now, path, #state{peer = Peer} = State) ->
     {State1, Effects} = path_timeout(Now, State),
     {State1, peer_effects(Peer, State1, Effects)};
@@ -4309,6 +4412,41 @@ handle_timeout(_Now, drain, State) ->
     %% tears the connection down. The owner already knows of the close: it
     %% made it, or heard `{closed, _}` as the connection began to close.
     {State#state{phase = closed}, []}.
+
+%% The streams held back for the whole timeout, and when the first of the
+%% others will have been, `undefined` with none.
+-spec stalled(integer(), t()) -> {[non_neg_integer()], integer() | undefined}.
+stalled(Now, #state{sendable = Sendable, cfg = #quic_cfg{send_stall = {Timeout, _}}} = State) ->
+    lists:foldl(
+        fun(Sid, {Stalled, Next}) ->
+            case held_since(Sid, State) of
+                undefined -> {Stalled, Next};
+                Since when Since + Timeout =< Now -> {[Sid | Stalled], Next};
+                Since -> {Stalled, min_defined(Next, Since + Timeout)}
+            end
+        end,
+        {[], undefined},
+        Sendable
+    ).
+
+%% Reset a stalled stream, its write answered first if one waits: the writer
+%% then knows why before anything else tells it that the stream is gone.
+-spec reset_stalled(non_neg_integer(), {t(), [effect()]}) -> {t(), [effect()]}.
+reset_stalled(Sid, {State, Releases}) ->
+    #state{
+        cfg = #quic_cfg{send_stall = {_Timeout, ErrorCode}}, streams = Streams, parked = Parked
+    } = State,
+    #{Sid := {Stream, Flow}} = Streams,
+    State1 = emit_unreleased(
+        {send_stalled, Sid}, Stream, reset_send_side(Sid, ErrorCode, Stream, Flow, State)
+    ),
+    case Parked of
+        #{Sid := {From, Ref}} ->
+            Release = {reply, From, Ref, {error, stalled}},
+            {State1#state{parked = maps:remove(Sid, Parked)}, [Release | Releases]};
+        #{} ->
+            {State1, Releases}
+    end.
 
 %% A probe timeout on the current path, while the address a failed
 %% validation left is still the one the client probes from, challenges that
@@ -4429,14 +4567,16 @@ timer_effects(State) ->
 %% probe timeout nor a delayed ACK is armed: nothing more can be sent until
 %% the client sends again (RFC 9002 §6.2.2.1 MUST NOT arm the PTO), and that
 %% datagram runs a send pass of its own. A deadline already past would
-%% otherwise fire at once, again and again.
--spec earliest_deadline(t()) -> {pto | idle | ack | path, integer()}.
+%% otherwise fire at once, again and again. The stall timer is, as it moves
+%% on or stops whenever it fires: a client that keeps coming from new
+%% addresses cannot hold it off.
+-spec earliest_deadline(t()) -> {pto | idle | ack | path | stall, integer()}.
 earliest_deadline(#state{amp = Amp} = State) ->
     earliest_deadline(roadrunner_quic_amp:blocked(Amp), State).
 
--spec earliest_deadline(boolean(), t()) -> {pto | idle | ack | path, integer()}.
-earliest_deadline(true, #state{idle_deadline = Idle, validation = Validation}) ->
-    path_or(Validation, {idle, Idle});
+-spec earliest_deadline(boolean(), t()) -> {pto | idle | ack | path | stall, integer()}.
+earliest_deadline(true, #state{idle_deadline = Idle, validation = Validation} = State) ->
+    sooner(stall, State#state.stall_at, path_or(Validation, {idle, Idle}));
 earliest_deadline(false, #state{idle_deadline = Idle, validation = Validation} = State) ->
     Timed =
         case earliest_pto(State) of
@@ -4444,11 +4584,17 @@ earliest_deadline(false, #state{idle_deadline = Idle, validation = Validation} =
             PtoAt when PtoAt =< Idle -> {pto, PtoAt};
             _PtoAt -> {idle, Idle}
         end,
-    Nearest = path_or(Validation, Timed),
+    Nearest = sooner(stall, State#state.stall_at, path_or(Validation, Timed)),
     case {ack_deadline(State), Nearest} of
         {AckAt, {_Kind, At}} when is_integer(AckAt), AckAt < At -> {ack, AckAt};
         _ -> Nearest
     end.
+
+%% The timer that watches the client, when one is due before the nearest.
+-spec sooner(stall, integer() | undefined, {pto | idle | path, integer()}) ->
+    {pto | idle | path | stall, integer()}.
+sooner(Kind, At, {_NearestKind, NearestAt}) when is_integer(At), At < NearestAt -> {Kind, At};
+sooner(_Kind, _At, Nearest) -> Nearest.
 
 %% A path validation in progress challenges again on its own timer, which
 %% wins a tie: the probe timeout due with it re-arms at once after it.

@@ -355,7 +355,7 @@ How a gRPC call ended, as carried by `grpc_call_stop`, with the
 - `send_stall`: as `cancelled`, but roadrunner reset the stream itself,
   the client having held the call's response back for the listener's
   `send_stall_timeout`; `Status` is `cancelled`, as the client reads the
-  reset (`CANCEL`)
+  reset (`CANCEL` on HTTP/2, `H3_REQUEST_CANCELLED` on HTTP/3)
 - `connection_age_grace`: as `send_stall`, but the call was still
   running as the `connection_age` grace ran out, which reset its stream;
   `Status` is `cancelled`

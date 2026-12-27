@@ -35,10 +35,16 @@ events and answers its calls, so every order is the test's own.
     malformed_trailers_reset_the_stream/1,
     malformed_trailers_fail_a_read/1,
     refused_stream_is_dropped_in_its_turn/1,
-    request_stopped_before_it_came_is_not_served/1
+    request_stopped_before_it_came_is_not_served/1,
+    arriving_request_whose_100_stalled_is_not_served/1,
+    parked_request_whose_100_stalled_is_not_served/1,
+    blocked_request_whose_100_stalled_is_not_served/1,
+    read_whose_100_stalled_fails/1,
+    refusal_that_stalled_releases_its_stream/1
 ]).
 
 -define(REQUEST_REJECTED, 16#010B).
+-define(REQUEST_CANCELLED, 16#010C).
 -define(MESSAGE_ERROR, 16#010E).
 -define(NO_ERROR, 16#0100).
 -define(FRAME_UNEXPECTED, 16#0105).
@@ -69,7 +75,12 @@ all() ->
         malformed_trailers_reset_the_stream,
         malformed_trailers_fail_a_read,
         refused_stream_is_dropped_in_its_turn,
-        request_stopped_before_it_came_is_not_served
+        request_stopped_before_it_came_is_not_served,
+        arriving_request_whose_100_stalled_is_not_served,
+        parked_request_whose_100_stalled_is_not_served,
+        blocked_request_whose_100_stalled_is_not_served,
+        read_whose_100_stalled_fails,
+        refusal_that_stalled_releases_its_stream
     ].
 
 %% =============================================================================
@@ -363,10 +374,7 @@ queued_request_takes_its_slot_once_read(_Config) ->
     Fields = roadrunner_test_proto_opts:with_slot_keeper(#{
         max_concurrent_requests => 1, inflight_counter => Inflight
     }),
-    #{slot_keeper := Queue} = Fields,
-    Loop = start_loop(Fields#{
-        overload => {queue, Queue, roadrunner_overload_queue:waiters_ref(Queue), 5000, 1}
-    }),
+    Loop = start_loop(queueing(Fields)),
     post(Loop, 0, ~"/hold", [{~"expect", ~"100-continue"}]),
     ?assertEqual([{answer, 0, ~"100"}], steps(1)),
     ?assertEqual(0, counters:get(Inflight, 1)),
@@ -487,12 +495,113 @@ request_stopped_before_it_came_is_not_served(_Config) ->
     ?assertEqual([{answer, 4, ~"200"}], steps(1)),
     stop(Loop).
 
+arriving_request_whose_100_stalled_is_not_served(_Config) ->
+    %% The client granted no credit for the 100 Continue, so the QUIC
+    %% connection reset the stream, and no answer can follow. Its slot is free
+    %% again, the client is asked to stop, and what still comes is dropped.
+    %% Its deadline, which passes while the next request waits for its own,
+    %% finds nothing of it.
+    Inflight = counters:new(1, []),
+    Loop = start_loop(short(#{max_concurrent_requests => 1, inflight_counter => Inflight})),
+    post(Loop, 0, ~"/never", [{~"expect", ~"100-continue"}]),
+    ?assertEqual([{answer, 0, ~"100"}], steps(1)),
+    Loop ! {quic, self(), {send_stalled, 0}},
+    data(Loop, 0, ~"x", true),
+    ?assertEqual([{stop, 0, ?NO_ERROR}, {release, 0}], steps(2)),
+    ?assertEqual(0, counters:get(Inflight, 1)),
+    post(Loop, 4, ~"/slow", []),
+    ?assertEqual([{answer, 4, ~"408"}, {stop, 4, ?NO_ERROR}], steps(2)),
+    stop(Loop).
+
+parked_request_whose_100_stalled_is_not_served(_Config) ->
+    %% The request came whole and waits for a slot: it leaves the queue, and
+    %% the slot goes to the next one.
+    Inflight = counters:new(1, []),
+    Loop = start_loop(
+        queueing(
+            roadrunner_test_proto_opts:with_slot_keeper(#{
+                max_concurrent_requests => 1, inflight_counter => Inflight
+            })
+        )
+    ),
+    post(Loop, 0, ~"/hold", []),
+    data(Loop, 0, ~"x", true),
+    Worker = holding(),
+    post(Loop, 4, ~"/hold", [{~"expect", ~"100-continue"}]),
+    ?assertEqual([{answer, 4, ~"100"}], steps(1)),
+    data(Loop, 4, ~"x", true),
+    Loop ! {quic, self(), {send_stalled, 4}},
+    ?assertEqual([{stop, 4, ?NO_ERROR}, {release, 4}], steps(2)),
+    Worker ! release,
+    ?assertEqual([{answer, 0, ~"200"}], steps(1)),
+    post(Loop, 8, ~"/next", []),
+    data(Loop, 8, ~"x", true),
+    ?assertEqual([{answer, 8, ~"200"}], steps(1)),
+    ok = wait_inflight(Inflight, 0),
+    stop(Loop).
+
+blocked_request_whose_100_stalled_is_not_served(_Config) ->
+    %% Its trailers wait for a QPACK insert, which finds nothing of it as it
+    %% comes.
+    Loop = start_loop(#{}),
+    post(Loop, 0, ~"/never", [{~"expect", ~"100-continue"}]),
+    ?assertEqual([{answer, 0, ~"100"}], steps(1)),
+    stream(Loop, 0, trailers(<<2, 0, 16#80>>), true),
+    Loop ! {quic, self(), {send_stalled, 0}},
+    ?assertEqual([{release, 0}], steps(1)),
+    stream(Loop, 2, <<2, 16#3F, 16#E1, 16#1F, 16#45, ":path", 6, "/admin">>, false),
+    ?assertEqual([open_uni, {data, 7}], steps(2)),
+    post(Loop, 4, ~"/next", []),
+    data(Loop, 4, ~"x", true),
+    ?assertEqual([{answer, 4, ~"200"}], steps(1)),
+    stop(Loop).
+
+read_whose_100_stalled_fails(_Config) ->
+    %% In manual mode the 100 goes out as the handler reads, and the body it
+    %% waits for would not come without.
+    Loop = start_loop(#{body_buffering => manual}),
+    post(Loop, 0, ~"/read", [{~"expect", ~"100-continue"}]),
+    Worker = holding(),
+    Worker ! release,
+    ?assertEqual([{answer, 0, ~"100"}], steps(1)),
+    Loop ! {quic, self(), {send_stalled, 0}},
+    ?assertEqual([{reset, 0, ?REQUEST_CANCELLED}], steps(1)),
+    receive
+        {read, Result} -> ?assertEqual({error, closed}, Result)
+    after 5000 -> ct:fail(read_never_failed)
+    end,
+    %% The handler's answer finds the stream reset, and its end asks the
+    %% client to stop and releases it.
+    ?assertEqual([{answer, 0, ~"400"}, {stop, 0, ?NO_ERROR}, {release, 0}], steps(3)),
+    stop(Loop).
+
+refusal_that_stalled_releases_its_stream(_Config) ->
+    %% The client was asked to stop as the request was refused. Once the
+    %% stream is released a second word of it changes nothing.
+    Loop = start_loop(#{max_content_length => 8}),
+    post(Loop, 0, ~"/slow", []),
+    data(Loop, 0, ~"far too long", false),
+    ?assertEqual([{answer, 0, ~"413"}, {stop, 0, ?NO_ERROR}], steps(2)),
+    true = erlang:suspend_process(Loop),
+    Loop ! {quic, self(), {send_stalled, 0}},
+    Loop ! {quic, self(), {send_stalled, 0}},
+    true = erlang:resume_process(Loop),
+    ?assertEqual([{release, 0}], steps(1)),
+    post(Loop, 4, ~"/next", []),
+    data(Loop, 4, ~"x", true),
+    ?assertEqual([{answer, 4, ~"200"}], steps(1)),
+    stop(Loop).
+
 %% =============================================================================
 %% Helpers
 %% =============================================================================
 
 short(Fields) ->
     Fields#{request_timeout => 0, keep_alive_timeout => 0}.
+
+%% One request may wait for a slot, for 5 s.
+queueing(#{slot_keeper := Queue} = Fields) ->
+    Fields#{overload => {queue, Queue, roadrunner_overload_queue:waiters_ref(Queue), 5000, 1}}.
 
 %% A listener's rate limit of `Burst` requests, refilled far slower than a
 %% test runs.

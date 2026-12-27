@@ -420,6 +420,7 @@ real limit. HTTP/3 does the same with `SETTINGS_MAX_FIELD_SECTION_SIZE`
 | `initial_max_streams_bidi` | 100 | yes |
 | QPACK dynamic table (`SETTINGS_QPACK_MAX_TABLE_CAPACITY`) | 4 KB | yes |
 | QPACK blocked streams (`SETTINGS_QPACK_BLOCKED_STREAMS`) | 16 | yes |
+| Response waiting for the client's credit (`send_stall_timeout`) | 60 s with nothing sent | yes (`infinity` disables) |
 | A field section, or a body the listener reads whole, still arriving | 60 s | yes, the longer of `request_timeout` and `keep_alive_timeout` |
 
 A body the listener reads whole (`body_buffering => auto`) has as long to
@@ -452,6 +453,20 @@ handler ends, as on HTTP/2, so cancelling requests in a loop (the HTTP/3
 form of the rapid reset attack) runs no more handlers at once than the
 limit. A client that opens a stream past its credit breaks the QUIC
 limit and the connection is closed with `STREAM_LIMIT_ERROR`.
+
+A response waits in the server for the client's flow-control credit
+(RFC 9000 §4.1) as an HTTP/2 one does for its windows, so it has the same
+limit: a stream whose response has waited `send_stall_timeout`
+milliseconds (60 s unless set) is reset with `H3_REQUEST_CANCELLED`, and
+what was left of the response is dropped. A stream without credit of its
+own counts from when nothing more was sent on it; one that waits for the
+connection's credit counts from when no response data at all went out on
+the connection, so the streams queued behind one the client is reading
+are not reset. Its handler, if it is still sending, stops as on a client
+reset, and keeps its in-flight slot until it ends. Whatever is sent
+starts the wait over, so a client that grants a little credit now and
+then is not reset. The QUIC idle timeout does not end such a connection
+for as long as the client sends anything, a PING included.
 
 A datagram starts a connection, and takes a `max_clients` slot, only when
 its first packet is a valid QUIC Initial: one that does not decrypt is

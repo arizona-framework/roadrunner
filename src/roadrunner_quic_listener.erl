@@ -125,8 +125,11 @@
     %% and creates (and owns) its own.
     registry => roadrunner_quic_cid_registry:t(),
     %% When a request stream's receive credit is granted back
-    %% (`roadrunner_quic_conn_state:settings/7`); `on_receipt` by default.
+    %% (`roadrunner_quic_conn_state:settings/8`); `on_receipt` by default.
     stream_credit => on_receipt | on_read,
+    %% How long what waits for the client's flow-control credit may, and the
+    %% error code its stream is reset with then; `infinity` by default.
+    send_stall => roadrunner_quic_conn_state:send_stall(),
     %% When set and closed, a datagram that would start a new connection is
     %% dropped (RFC 9000 lets a server ignore an Initial). Unset, the
     %% listener always accepts.
@@ -280,7 +283,8 @@ init(
                 TransportParams,
                 roadrunner_quic_cid_registry:reset_key(Registry),
                 roadrunner_quic_cid_registry:token_key(Registry),
-                maps:get(stream_credit, Opts, on_receipt)
+                maps:get(stream_credit, Opts, on_receipt),
+                maps:get(send_stall, Opts, infinity)
             ),
             loop(#listener{
                 socket = Socket,

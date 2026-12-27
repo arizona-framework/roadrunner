@@ -128,7 +128,8 @@ How long a connection or WebSocket session waits before it acts: a
 `t:positive_timeout_ms/0`, or `infinity` to wait forever. It is what the
 idle and stall options take (`hibernate_after` in `t:opts/0` and in
 `t:ws_opts/0`, `idle_timeout` in `t:ws_opts/0`, `send_stall_timeout` in
-`t:http2_opts/0`), where `0` would mean nothing and is refused.
+`t:http2_opts/0` and `t:http3_opts/0`), where `0` would mean nothing and is
+refused.
 """.
 -type wait_ms() :: positive_timeout_ms() | infinity.
 
@@ -200,8 +201,8 @@ least one must have needed to raise it (`min`).
 %% Linux clamps the effective value at `net.core.somaxconn`.
 -define(DEFAULT_SOCKET_BACKLOG, 1024).
 %% How long a send may wait for a client that reads nothing before the
-%% connection closes: the default `keep_alive_timeout` and HTTP/2
-%% `send_stall_timeout`.
+%% connection closes: the default `keep_alive_timeout` and, on HTTP/2 and
+%% HTTP/3, `send_stall_timeout`.
 -define(DEFAULT_SEND_TIMEOUT, 60000).
 %% The most bytes the kernel holds for a connection that it has not sent
 %% yet (`TCP_NOTSENT_LOWAT`).
@@ -246,6 +247,8 @@ least one must have needed to raise it (`min`).
 %% (and the memory it implies: streams × `max_content_length`) is
 %% roadrunner's, not whatever default the QUIC transport happens to use.
 -define(H3_MAX_STREAMS_BIDI, 100).
+%% RFC 9114 §8.1.
+-define(H3_REQUEST_CANCELLED, 16#010C).
 
 %% Default number of reuseport listeners in the HTTP/3 pool, overridable
 %% per listener via `{http3, #{listeners => N}}` in `protocols`. The N
@@ -1293,9 +1296,9 @@ HTTP/2 listener tunables (under `{http2, ThisMap}` in `protocols`).
   waiting for the connection window counts from when no DATA at all went
   out on the connection, so a client reading one stream does not get the
   streams queued behind it reset. Each DATA frame sent starts the wait
-  over, so a client that keeps reading, however slowly, is never reset
-  for it, nor is a stream with nothing to send (an event stream waiting
-  for its next event). Default `60000`
+  over, so a client that keeps opening its window is not reset for it,
+  nor is a stream with nothing to send (an event stream waiting for its
+  next event). Default `60000`
   (60 s), the default `keep_alive_timeout`: a client that reads nothing
   of a waiting response for a minute has stopped reading it. Raise it,
   or set `infinity`, for clients that stop reading for longer on purpose
@@ -1387,6 +1390,23 @@ HTTP/3 listener tunables (under `{http3, ThisMap}` in `protocols`).
   is read once the entries it needs arrive; it holds no in-flight slot
   until then. Default `16`; `0` allows none, so a client may only use
   entries it knows the server has.
+- `send_stall_timeout`: how long, in milliseconds, a response may wait
+  for the client's flow-control credit with nothing sent, or
+  `infinity` for no limit. A client grants credit as it reads (RFC
+  9000 §4.1); one that grants none leaves the response waiting in the
+  server, for as long as it keeps the connection open (with a PING now
+  and then, say). A stream whose response has waited this long is
+  reset with `H3_REQUEST_CANCELLED`: the rest of the response is
+  dropped, and its handler, if it is still sending, stops as on a
+  client reset. A stream without credit of its own counts from when
+  nothing more was sent on it; one that waits for the connection's
+  credit counts from when no response data at all went out on the
+  connection, so a client reading one stream does not get the streams
+  queued behind it reset. Whatever is sent starts the wait over, so a
+  client that keeps granting credit is not reset for it, nor is a
+  stream with nothing to send (an event stream waiting for its next
+  event). Default `60000` (60 s), as on HTTP/2; raise it, or set
+  `infinity`, for clients that stop reading for longer on purpose.
 - `secret` — a binary of at least 32 random bytes the QUIC keys of the
   listener derive from: the key of the stateless reset tokens (RFC 9000
   §10.3), so a client still talking to a connection the server has lost
@@ -1410,6 +1430,7 @@ HTTP/3 listener tunables (under `{http3, ThisMap}` in `protocols`).
     max_field_section_size => positive_limit(),
     qpack_max_table_capacity => limit(),
     qpack_blocked_streams => limit(),
+    send_stall_timeout => wait_ms(),
     secret => binary()
 }.
 
@@ -2312,6 +2333,7 @@ start_quic(Port, {Cert, CertChain, Key}, Opts, ProtoOpts, AcceptGate) ->
             %% In manual body mode a request stream's credit is granted
             %% as its handler reads the body, not as the body arrives.
             stream_credit => stream_credit(ProtoOpts),
+            send_stall => send_stall(ProtoOpts),
             accept_gate => AcceptGate,
             %% A client whose address is not validated may hold its slot for
             %% the whole handshake timeout without being at the address it
@@ -2347,6 +2369,12 @@ with_quic_secret(#{protocols := Protocols}, PoolOpts) ->
 -spec stream_credit(roadrunner_conn:proto_opts()) -> on_receipt | on_read.
 stream_credit(#proto_opts{body_buffering = manual}) -> on_read;
 stream_credit(_ProtoOpts) -> on_receipt.
+
+%% A response the client grants no credit for is cancelled, which RFC 9114
+%% §4.1.1 has H3_REQUEST_CANCELLED for.
+-spec send_stall(roadrunner_conn:proto_opts()) -> roadrunner_quic_conn_state:send_stall().
+send_stall(#proto_opts{http3_send_stall_timeout = infinity}) -> infinity;
+send_stall(#proto_opts{http3_send_stall_timeout = Timeout}) -> {Timeout, ?H3_REQUEST_CANCELLED}.
 
 %% The pool is a supervisor, so it can only be `start_link`ed - which
 %% makes this gen_server its parent (the pool then lives as long as the
@@ -4005,7 +4033,8 @@ flatten_protocol_entry(
         max_streams_bidi := MaxStreamsBidi,
         max_field_section_size := MaxFieldSection,
         qpack_max_table_capacity := QpackMaxTableCapacity,
-        qpack_blocked_streams := QpackBlockedStreams
+        qpack_blocked_streams := QpackBlockedStreams,
+        send_stall_timeout := SendStallTimeout
     }},
     ProtoOpts
 ) ->
@@ -4015,7 +4044,8 @@ flatten_protocol_entry(
         http3_max_streams_bidi = MaxStreamsBidi,
         http3_max_field_section_size = MaxFieldSection,
         http3_qpack_max_table_capacity = QpackMaxTableCapacity,
-        http3_qpack_blocked_streams = QpackBlockedStreams
+        http3_qpack_blocked_streams = QpackBlockedStreams,
+        http3_send_stall_timeout = SendStallTimeout
     }.
 
 -spec http2_defaults() -> http2_opts().
@@ -4203,7 +4233,8 @@ http3_defaults() ->
         %% explicitly (see `resolve_max_field_section_size/2`).
         max_field_section_size => 32768,
         qpack_max_table_capacity => 4096,
-        qpack_blocked_streams => 16
+        qpack_blocked_streams => 16,
+        send_stall_timeout => 60000
     }.
 
 -spec validate_http3_opts(map(), term()) -> http3_opts().
@@ -4213,6 +4244,8 @@ validate_http3_opts(Opts, Raw) ->
         fun
             (secret, V, Acc) when is_binary(V), byte_size(V) >= ?MIN_H3_SECRET ->
                 Acc#{secret => V};
+            (send_stall_timeout, V, Acc) ->
+                Acc#{send_stall_timeout => validate_send_stall_timeout(V, Raw)};
             (K, V, Acc) ->
                 validate_http3_int_opt(K, V, Acc, Defaults, Raw)
         end,

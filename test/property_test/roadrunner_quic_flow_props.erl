@@ -65,7 +65,7 @@ step({send, Size}, Flow, _Initial) ->
     WithinWindow =
         (not roadrunner_quic_flow:can_send(Size, Flow)) orelse
             Size =< roadrunner_quic_flow:send_window(Flow),
-    {Tag, Flow1} = roadrunner_quic_flow:on_data_sent(Size, Flow),
+    {Tag, Flow1} = roadrunner_quic_flow:on_data_sent(Size, 0, Flow),
     ok_if(
         WithinWindow andalso
             roadrunner_quic_flow:bytes_sent(Flow1) =:=

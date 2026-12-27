@@ -61,6 +61,7 @@ call emitted.
     h3_deadline_cancels/1,
     h3_client_cancels/1,
     h3_connection_gone/1,
+    h3_send_stall_resets/1,
     keys_of_a_reported_call/1,
     no_handler_same_answers/1,
     no_handler_keeps_nothing/1,
@@ -135,6 +136,7 @@ groups() ->
             h3_deadline_cancels,
             h3_client_cancels,
             h3_connection_gone,
+            h3_send_stall_resets,
             h3_cancelled_before_trailers_only
         ]}
     ].
@@ -150,6 +152,7 @@ init_per_testcase(Case, Config) ->
     ok = telemetry:attach_many(Id, ?EVENTS, fun ?MODULE:forward/4, self()),
     Protocols =
         case atom_to_list(Case) of
+            "h3_send_stall" ++ _ -> [{http3, #{send_stall_timeout => 300}}];
             "h3_" ++ _ -> [http3];
             _ -> [{http2, http2_opts(Case)}]
         end,
@@ -190,8 +193,8 @@ http2_opts(connection_age_grace_resets_without_linger) ->
 http2_opts(_Case) ->
     #{}.
 
-tls([http3]) -> #{tls => roadrunner_test_certs:server_opts()};
-tls(_Protocols) -> #{}.
+tls([{http2, _}]) -> #{};
+tls(_Http3) -> #{tls => roadrunner_test_certs:server_opts()}.
 
 end_per_testcase(_Case, Config) ->
     ok = telemetry:detach(?config(handler_id, Config)),
@@ -750,6 +753,19 @@ h3_connection_gone(Config) ->
     _ = roadrunner_quic_test_h3:close(Conn),
     {stop, _, Md} = ending(Pid),
     ?assertMatch(#{status := cancelled, reason := cancelled}, Md).
+
+%% As `send_stall_resets` over HTTP/3. The write that waits fails with the
+%% reset, and the call knows by then which reset it was.
+h3_send_stall_resets(Config) ->
+    %% A small window is full after a few messages.
+    {ok, Conn} = roadrunner_quic_test_h3:connect(
+        {127, 0, 0, 1}, ?config(port, Config), #{stream_window => 10_000}
+    ),
+    _ = h3_flood(Conn, []),
+    {Pid, _Start} = started(),
+    {stop, _, Md} = ending(Pid),
+    ?assertMatch(#{status := cancelled, message := <<>>, reason := send_stall}, Md),
+    _ = roadrunner_quic_test_h3:close(Conn).
 
 %% --- helpers ---
 

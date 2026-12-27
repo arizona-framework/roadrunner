@@ -23,7 +23,9 @@
 -export([
     new/2,
     can_send/2,
-    on_data_sent/2,
+    on_data_sent/3,
+    on_wait/2,
+    sent_at/1,
     on_max_data_received/2,
     send_blocked/1,
     on_data_received/2,
@@ -50,6 +52,9 @@
     bytes_sent = 0 :: non_neg_integer(),
     send_max :: non_neg_integer(),
     send_blocked = false :: boolean(),
+    %% Since when nothing was sent on it with something to send (`sent_at/1`),
+    %% in `erlang:monotonic_time(millisecond)`.
+    sent_at = undefined :: integer() | undefined,
     %% Receive side: our advertised limit on the peer.
     bytes_received = 0 :: non_neg_integer(),
     recv_max :: non_neg_integer(),
@@ -89,16 +94,29 @@ can_send(Size, #flow{bytes_sent = Sent, send_max = Max}) ->
     Sent + Size =< Max.
 
 -doc """
-Record `Size` bytes sent. Returns `blocked` once the send limit is
+Record `Size` bytes sent at `Now`. Returns `blocked` once the send limit is
 reached (the connection then sends DATA_BLOCKED), otherwise `ok`.
 """.
--spec on_data_sent(non_neg_integer(), t()) -> {ok | blocked, t()}.
-on_data_sent(Size, #flow{bytes_sent = Sent, send_max = Max} = Flow) ->
+-spec on_data_sent(non_neg_integer(), integer(), t()) -> {ok | blocked, t()}.
+on_data_sent(Size, Now, #flow{bytes_sent = Sent, send_max = Max} = Flow) ->
     NewSent = Sent + Size,
     case NewSent >= Max of
-        true -> {blocked, Flow#flow{bytes_sent = NewSent, send_blocked = true}};
-        false -> {ok, Flow#flow{bytes_sent = NewSent, send_blocked = false}}
+        true -> {blocked, Flow#flow{bytes_sent = NewSent, sent_at = Now, send_blocked = true}};
+        false -> {ok, Flow#flow{bytes_sent = NewSent, sent_at = Now, send_blocked = false}}
     end.
+
+-doc "There is something to send from `Now` on, where there was nothing: its wait starts.".
+-spec on_wait(integer(), t()) -> t().
+on_wait(Now, Flow) ->
+    Flow#flow{sent_at = Now}.
+
+-doc """
+Since when nothing was sent on this window while there was something to send:
+when data last went out, or when it began to wait. `undefined` before either.
+""".
+-spec sent_at(t()) -> integer() | undefined.
+sent_at(#flow{sent_at = SentAt}) ->
+    SentAt.
 
 -doc "Raise the send limit from a received MAX_DATA frame (limits only increase).".
 -spec on_max_data_received(non_neg_integer(), t()) -> t().
