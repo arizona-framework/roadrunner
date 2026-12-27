@@ -22,8 +22,8 @@
 %%
 %% Two paddings, deliberately distinct: every packet's plaintext is padded
 %% to the RFC 9001 §5.4.2 header-protection-sample minimum before sealing,
-%% and a datagram that carries an Initial is padded once at the end to the
-%% RFC 9000 §14.1 minimum of 1200 bytes with trailing zero bytes
+%% and a datagram whose Initial packet asks for an ACK is padded once at the
+%% end to the RFC 9000 §14.1 minimum of 1200 bytes with trailing zero bytes
 %% (`roadrunner_quic_recv` stops at them). The trailing pad is valid only
 %% when the datagram's last packet is long-header, so coalescing an Initial
 %% with a 1-RTT (short-header) packet is rejected: a server never holds
@@ -38,7 +38,7 @@
 %% the returned datagram's size. The record also carries the packet's
 %% frames so the loop can retransmit them if it is later declared lost.
 
--export([datagram/3, stream_data_budget/5, max_payload/4]).
+-export([datagram/3, stream_data_budget/5, max_payload/4, packet_size/5]).
 %% Exported for the connection loop's ack-tracking and loss-retransmit
 %% decisions: the single source of truth for which frames are ack-eliciting.
 -export([ack_eliciting/1, is_ack_eliciting/1]).
@@ -49,7 +49,8 @@
 
 %% The QUIC v1 version number (RFC 9000 §15); this is a v1-only endpoint.
 -define(QUIC_V1, 16#00000001).
-%% RFC 9000 §14.1: a datagram carrying an Initial packet is >= 1200 bytes.
+%% RFC 9000 §14.1: a datagram carrying an ack-eliciting Initial packet is
+%% >= 1200 bytes.
 -define(MIN_INITIAL_DATAGRAM, 1200).
 %% RFC 9000 §14: 1200 bytes is the conservative path limit every QUIC path is
 %% guaranteed to carry without fragmentation, and the ceiling a 1-RTT datagram
@@ -177,8 +178,10 @@ pad_plaintext(Plaintext, Floor) when byte_size(Plaintext) >= Floor ->
 pad_plaintext(Plaintext, Floor) ->
     <<Plaintext/binary, 0:((Floor - byte_size(Plaintext)) * 8)>>.
 
-%% Pad a datagram that carries an Initial packet to the RFC 9000 §14.1
-%% minimum with trailing zero bytes. Coalescing an Initial with a 1-RTT
+%% Pad a datagram whose Initial packet asks for an ACK to the RFC 9000 §14.1
+%% minimum with trailing zero bytes. One that only acknowledges or closes need
+%% not be, unlike a client's, and 1200 bytes would be a third of what may go to
+%% a client not validated yet (§8.1). Coalescing an Initial with a 1-RTT
 %% packet is a contract violation: the 1-RTT short header has no Length, so
 %% the trailing pad would fold into its ciphertext and the peer could not
 %% decrypt it. A server never has 1-RTT keys while still sending Initials,
@@ -186,8 +189,13 @@ pad_plaintext(Plaintext, Floor) ->
 -spec pad_datagram(binary(), #{level() => entry()}) -> binary().
 pad_datagram(_Datagram, #{initial := _, application := _}) ->
     error(initial_with_application_coalesced);
-pad_datagram(Datagram, #{initial := _}) when byte_size(Datagram) < ?MIN_INITIAL_DATAGRAM ->
-    <<Datagram/binary, 0:((?MIN_INITIAL_DATAGRAM - byte_size(Datagram)) * 8)>>;
+pad_datagram(Datagram, #{initial := #quic_entry{frames = Frames}}) when
+    byte_size(Datagram) < ?MIN_INITIAL_DATAGRAM
+->
+    case ack_eliciting(Frames) of
+        true -> <<Datagram/binary, 0:((?MIN_INITIAL_DATAGRAM - byte_size(Datagram)) * 8)>>;
+        false -> Datagram
+    end;
 pad_datagram(Datagram, _Entries) ->
     Datagram.
 
@@ -230,6 +238,18 @@ holds up to 16383 bytes) and the AEAD tag.
 max_payload(Level, DCID, SCID, PN) ->
     Header = header(Level, DCID, SCID, PN, ?MAX_1RTT_DATAGRAM, 0),
     ?MAX_1RTT_DATAGRAM - byte_size(Header) - ?TAG_LEN.
+
+-doc """
+The bytes a packet of these frames takes of its datagram, a byte too many when
+its Length field fits one: what is left is room for a packet behind it (RFC
+9000 §12.2).
+""".
+-spec packet_size(
+    level(), binary(), binary(), non_neg_integer(), [roadrunner_quic_frame:frame()]
+) -> non_neg_integer().
+packet_size(Level, DCID, SCID, PN, Frames) ->
+    Payload = iolist_size([roadrunner_quic_frame:encode(F) || F <- Frames]),
+    ?MAX_1RTT_DATAGRAM - max_payload(Level, DCID, SCID, PN) + max(Payload, ?MIN_SAMPLE_PLAINTEXT).
 
 %% A packet is ack-eliciting if it carries any frame other than PADDING,
 %% ACK, or CONNECTION_CLOSE (RFC 9002 §2).

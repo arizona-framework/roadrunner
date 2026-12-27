@@ -1385,8 +1385,20 @@ handshake_pto_not_armed_while_amplification_blocked_test() ->
     %% RFC 9002 §6.2.2.1: a server the anti-amplification limit stops from
     %% sending its probe arms no probe timeout until the client sends again.
     #{state1 := State1} = connect(),
-    {State2, _} = ?M:handle_timeout(?NOW, pto, State1),
+    %% The flight and each probe, which sends both handshake spaces' data in
+    %% one datagram (§6.2.4), are 1200 bytes: two probes spend the budget that
+    %% the ClientHello's 1200 bytes gave.
+    {State2, Probes} = lists:foldl(
+        fun(_, {S, Sent}) ->
+            {S1, Effects} = ?M:handle_timeout(?NOW, pto, S),
+            {S1, Sent ++ [byte_size(D) || D <- sends(Effects)]}
+        end,
+        {State1, []},
+        [1, 2]
+    ),
+    ?assertEqual([1200, 1200], Probes),
     {_State3, Effects} = ?M:handle_timeout(?NOW, pto, State2),
+    ?assertEqual([], sends(Effects)),
     ?assertMatch([{arm_timer, idle, _}], [T || {arm_timer, _, _} = T <- Effects]).
 
 pto_sends_a_probe_test() ->
@@ -1400,6 +1412,121 @@ pto_sends_a_probe_test() ->
     ?assert(
         lists:any(
             fun roadrunner_quic_send:is_ack_eliciting/1, sent_app_frames(Effects, ServerApSecret)
+        )
+    ).
+
+%% RFC 9000 §12.2: the ServerHello and the rest of a short flight go out as one
+%% datagram, which the ServerHello has filled up to 1200 bytes (§14.1).
+server_flight_shares_the_server_hello_datagram_test() ->
+    {State0, Ctx} = new_conn([~"leaf-cert-der"], #{}),
+    #{client_priv := ClientPriv} = Ctx,
+    {Hello, HelloFramed} = client_hello_datagram(Ctx, #{}),
+    {State1, Effects} = ?M:handle_datagram(?NOW, ?PEER, Hello, State0),
+    [Datagram] = sends(Effects),
+    ?assertEqual(1200, byte_size(Datagram)),
+    #{state2 := State2, flight := Flight} =
+        finish_handshake(State1, Effects, HelloFramed, ClientPriv),
+    ?assertEqual(connected, ?M:phase(State2)),
+    ?assertEqual([8, 11, 15, 20], [Type || {Type, _} <- ?TC:deframe_all(Flight)]).
+
+%% What fits the anti-amplification limit of one ClientHello datagram (RFC 9000
+%% §8.1): a flight with 2.7 KB of certificates, whole, so the client can answer
+%% it at once. No datagram is over 1200 bytes (§14).
+certificate_chain_fits_the_first_flight_test() ->
+    {State0, Ctx} = new_conn([binary:copy(~"l", 1400), binary:copy(~"i", 1300)], #{}),
+    #{client_priv := ClientPriv} = Ctx,
+    {Hello, HelloFramed} = client_hello_datagram(Ctx, #{}),
+    ?assertEqual(1200, byte_size(Hello)),
+    {State1, Effects} = ?M:handle_datagram(?NOW, ?PEER, Hello, State0),
+    ?assertMatch([_, _, _], sends(Effects)),
+    ?assertEqual([], [D || D <- sends(Effects), byte_size(D) > 1200]),
+    #{state2 := State2, flight := Flight} =
+        finish_handshake(State1, Effects, HelloFramed, ClientPriv),
+    ?assertEqual([8, 11, 15, 20], [Type || {Type, _} <- ?TC:deframe_all(Flight)]),
+    ?assertEqual(connected, ?M:phase(State2)).
+
+%% A longer chain waits for the client's address to be validated (RFC 9000
+%% §8.1). The client's first Handshake packet does that, and its ACK shares the
+%% next full datagram with more of the flight, which stays within 1200 bytes.
+rest_of_a_long_flight_shares_the_datagram_of_an_ack_test() ->
+    {State0, Ctx} = new_conn([binary:copy(~"c", 6000)], #{}),
+    #{client_priv := ClientPriv} = Ctx,
+    {Hello, HelloFramed} = client_hello_datagram(Ctx, #{}),
+    {State1, Effects1} = ?M:handle_datagram(?NOW, ?PEER, Hello, State0),
+    #{aead := Aead, server_hs_secret := HsSecret, client_hs_secret := ClientHsSecret} =
+        finish_handshake(State1, Effects1, HelloFramed, ClientPriv),
+    Ack = ?TC:seal(
+        handshake,
+        0,
+        roadrunner_quic_keys:traffic_keys(Aead, ClientHsSecret),
+        [{ack, 2, 0, 2, [], undefined}, ping],
+        ?DCID,
+        ?SCID
+    ),
+    {_State2, Effects2} = ?M:handle_datagram(?NOW + 40, ?PEER, Ack, State1),
+    [First | _] = Rest = sends(Effects2),
+    ?assertEqual([], [D || D <- Rest, byte_size(D) > 1200]),
+    Keys = #{handshake => roadrunner_quic_keys:traffic_keys(Aead, HsSecret)},
+    ?assertMatch([{ack, 0, _, 0, [], undefined}, {crypto, _, _}], hs_frames([First], Keys)),
+    ?assert(byte_size(First) > 1190),
+    Flight = ?TC:crypto_bytes(
+        sends(Effects1) ++ Rest, handshake, Keys, byte_size(?DCID)
+    ),
+    ?assertEqual([8, 11, 15, 20], [Type || {Type, _} <- ?TC:deframe_all(Flight)]).
+
+%% The congestion window is full, and holds back a datagram that both spaces
+%% had filled: only the ACK in it goes, and what they had to send waits. The
+%% client's first Handshake packet makes room, and the last piece follows.
+shared_datagram_held_back_by_the_window_loses_nothing_test() ->
+    #{
+        state := State1,
+        effects := Effects1,
+        client := Client,
+        crypto := Crypto,
+        offsets := Offsets
+    } = flight_out([binary:copy(~"c", 12500)]),
+    %% Every Initial of 1200 bytes allows 3600 more (RFC 9000 §8.1).
+    {Sent, State2} = lists:foldl(
+        fun(PN, {Acc, S}) ->
+            {S1, Effects} = ?M:handle_datagram(
+                ?NOW + PN, ?PEER, initial_frames(PN, [ping]), S
+            ),
+            {Acc ++ Effects, S1}
+        end,
+        {Effects1, State1},
+        [1, 2, 3, 4]
+    ),
+    {State3, Held} = ?M:handle_datagram(?NOW + 300, ?PEER, initial_frames(5, [ping]), State2),
+    ?assertMatch([{ack, 5, _, _, _, _}], initial_frames_sent(Held)),
+    ?assertEqual([], Offsets(Held)),
+    Last = length(Offsets(Sent)) - 1,
+    {_, Rest} = ?M:handle_datagram(
+        ?NOW + 340, ?PEER, Client(0, [{ack, Last, 0, Last, [], undefined}, ping]), State3
+    ),
+    ?assertNotEqual([], Offsets(Rest)),
+    ?assertEqual(
+        [8, 11, 15, 20], [Type || {Type, _} <- ?TC:deframe_all(Crypto(Sent ++ Rest))]
+    ).
+
+%% The answer to an Initial packet that brings nothing is an ACK, and a
+%% datagram of an ACK is not filled up to 1200 bytes (RFC 9000 §14.1).
+initial_ack_alone_is_a_small_datagram_test() ->
+    {State0, Ctx} = new_conn([~"leaf-cert-der"], #{}),
+    {Hello, _} = client_hello_datagram(Ctx, #{}),
+    {State1, _} = ?M:handle_datagram(?NOW, ?PEER, Hello, State0),
+    Ping = ?TC:seal(
+        initial, 1, roadrunner_quic_keys:initial_client(?DCID), [ping], ?DCID, ?SCID
+    ),
+    {_, Effects} = ?M:handle_datagram(?NOW + 1, ?PEER, Ping, State1),
+    [Ack] = sends(Effects),
+    ?assert(byte_size(Ack) < 100),
+    ?assertMatch(
+        [{ack, 1, _, 1, [], undefined}],
+        ?TC:frames(
+            [Ack],
+            initial,
+            #{initial => roadrunner_quic_keys:initial_server(?DCID)},
+            byte_size(?DCID)
         )
     ).
 
@@ -5446,22 +5573,42 @@ local_error_transmits_connection_close_test() ->
         Frames
     ).
 
-undersized_initial_close_is_suppressed_test() ->
-    %% A close that would breach the §8.1 3x budget for an undersized (spoofed
-    %% or non-conformant) peer Initial is dropped, so the server is never an
-    %% amplification reflector. The connection still closes and the owner still
-    %% learns via {closed, _}, but nothing is sent back.
+undersized_initial_close_is_no_amplifier_test() ->
+    %% The close for an undersized (spoofed or non-conformant) peer Initial is
+    %% not padded, so it stays under three times that datagram (RFC 9000 §8.1).
     {State0, _Ctx} = new_conn([~"leaf-cert-der"]),
-    CloseFrame = iolist_to_binary(
-        roadrunner_quic_frame:encode({connection_close, application, 7, undefined, <<>>})
-    ),
-    Tiny = ?TC:seal_raw(
-        initial, 0, roadrunner_quic_keys:initial_client(?DCID), CloseFrame, ?DCID, ?SCID
-    ),
+    Tiny = forbidden_initial(0),
     {State1, Effects} = ?M:handle_datagram(?NOW, ?PEER, Tiny, with_owner(State0)),
     ?assertEqual(closed, ?M:phase(State1)),
     ?assertEqual([{emit, self(), {closed, {local, protocol_violation}}}], emits(Effects)),
-    ?assertEqual([], sends(Effects)).
+    [Close] = sends(Effects),
+    ?assert(byte_size(Close) =< 3 * byte_size(Tiny)).
+
+close_past_the_anti_amplification_budget_is_suppressed_test() ->
+    %% The flight has spent three times what the client sent, and the forged
+    %% Initial that closes the connection comes from another address, so it
+    %% adds nothing to that (RFC 9000 §8.1): the close is dropped. The
+    %% connection still closes and the owner still learns via {closed, _}.
+    {State0, Ctx} = new_conn([binary:copy(~"c", 4000)], #{}),
+    {Hello, _} = client_hello_datagram(Ctx),
+    {State1, Effects1} = ?M:handle_datagram(?NOW, ?PEER, Hello, with_owner(State0)),
+    ?assert(3 * byte_size(Hello) - iolist_size(sends(Effects1)) < 40),
+    {State2, Effects2} = ?M:handle_datagram(
+        ?NOW, {{127, 0, 0, 1}, 9}, forbidden_initial(1), State1
+    ),
+    ?assertEqual(closed, ?M:phase(State2)),
+    ?assertEqual([{emit, self(), {closed, {local, protocol_violation}}}], emits(Effects2)),
+    ?assertEqual([], sends(Effects2)).
+
+%% A client Initial of the least size with a frame it may not hold (RFC 9000
+%% §12.5).
+forbidden_initial(PN) ->
+    CloseFrame = iolist_to_binary(
+        roadrunner_quic_frame:encode({connection_close, application, 7, undefined, <<>>})
+    ),
+    ?TC:seal_raw(
+        initial, PN, roadrunner_quic_keys:initial_client(?DCID), CloseFrame, ?DCID, ?SCID
+    ).
 
 coalesced_initial_error_then_handshake_does_not_crash_test() ->
     %% A datagram coalescing an Initial-level error (a 0x1d at Initial) with a
