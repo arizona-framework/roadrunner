@@ -63,23 +63,27 @@ acceptor_processes_carry_listener_name_and_index_label_test_() ->
         end,
         fun(Name) -> ok = roadrunner_listener:stop(Name) end, fun(Name) ->
             {"acceptor pool labels include listener name + 1-based index", fun() ->
-                ListenerPid = whereis(Name),
-                {links, Links} = process_info(ListenerPid, links),
-                Labels = [proc_lib:get_label(P) || P <- Links, is_pid(P)],
-                AcceptorLabels = lists:sort([
-                    L
-                 || L <- Labels, is_tuple(L), element(1, L) =:= roadrunner_acceptor
-                ]),
                 ?assertEqual(
                     [
                         {roadrunner_acceptor, Name, 1},
                         {roadrunner_acceptor, Name, 2},
                         {roadrunner_acceptor, Name, 3}
                     ],
-                    AcceptorLabels
+                    lists:sort([await_label(A) || A <- acceptor_pids(Name)])
                 )
             end}
         end}.
+
+%% An acceptor sets its label as the first thing it does, but the listener does
+%% not wait for that.
+await_label(Pid) ->
+    case proc_lib:get_label(Pid) of
+        undefined ->
+            true = erlang:yield(),
+            await_label(Pid);
+        Label ->
+            Label
+    end.
 
 conn_process_carries_listener_name_and_peer_label_test_() ->
     {setup,
@@ -466,17 +470,11 @@ conn_pids(Name) ->
         element(2, L) =:= Name
     ].
 
-%% The acceptors are the listener's links labelled `roadrunner_acceptor`.
+%% The listener's own list of its acceptors, the last field of its state. One
+%% that has just started may not have its label yet.
 acceptor_pids(Name) ->
-    {links, Links} = process_info(whereis(Name), links),
-    [
-        P
-     || P <- Links,
-        is_pid(P),
-        L <- [proc_lib:get_label(P)],
-        is_tuple(L),
-        element(1, L) =:= roadrunner_acceptor
-    ].
+    State = sys:get_state(Name),
+    element(tuple_size(State), State).
 
 %% Poll the live-connection counter until it reads `Expected`; the slot
 %% release runs after the accept_error event, so the first read can race it.

@@ -222,16 +222,11 @@ opts(Port) ->
 published(Name) ->
     [K || {{_, N} = K, _} <- persistent_term:get(), N =:= Name].
 
-%% One of the listener's linked acceptors.
+%% One of the listener's acceptors, from the last field of its state: by its
+%% label it is only found once it has run.
 acceptor(ListenerPid) ->
-    {links, Links} = process_info(ListenerPid, links),
-    hd([P || P <- Links, is_pid(P), acceptor_label(P)]).
-
-acceptor_label(Pid) ->
-    case proc_lib:get_label(Pid) of
-        {roadrunner_acceptor, _, _} -> true;
-        _ -> false
-    end.
+    State = sys:get_state(ListenerPid),
+    hd(element(tuple_size(State), State)).
 
 %% The QUIC pool a listener links to.
 quic_pool(ListenerPid) ->
