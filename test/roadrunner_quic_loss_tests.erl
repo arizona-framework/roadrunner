@@ -479,6 +479,49 @@ send_run(First, Last, Loss) ->
         lists:seq(First, Last)
     ).
 
+%% RFC 9002 §3: the round trip is the path's, so one space takes another's
+%% estimate, its first sample's time with it, and nothing else: the probe
+%% timeout still counts from its own packets, with its own max_ack_delay.
+share_rtt_test() ->
+    Initial = ?M:on_packet_sent(0, 100, true, d0, 0, ?M:new(true)),
+    {Known, _, _} = ?M:on_ack_received({ack, 0, 0, 0, []}, 40, Initial),
+    Fresh = ?M:on_packet_sent(7, 100, true, d7, 30, ?M:new(false)),
+    ?assertEqual(30 + 333 + 4 * 166 + 25, ?M:pto_deadline(Fresh)),
+    Shared = ?M:share_rtt(Known, Fresh),
+    ?assertEqual({40, 20, 40, 40}, {
+        ?M:smoothed_rtt(Shared), ?M:rtt_var(Shared), ?M:min_rtt(Shared), ?M:latest_rtt(Shared)
+    }),
+    ?assert(?M:has_rtt_sample(Shared)),
+    ?assertEqual(30 + 40 + 4 * 20 + 25, ?M:pto_deadline(Shared)),
+    ?assertEqual(100, ?M:bytes_in_flight(Shared)),
+    ?assertEqual(undefined, ?M:largest_acked(Shared)),
+    %% The backoff of its own probe timeouts stays.
+    ?assertEqual(
+        30 + 2 * (40 + 4 * 20 + 25),
+        ?M:pto_deadline(?M:share_rtt(Known, ?M:on_pto_expired(Fresh)))
+    ),
+    %% Its next sample goes into the shared estimate, not into a fresh one.
+    {Next, _, _} = ?M:on_ack_received({ack, 7, 0, 0, []}, 90, Shared),
+    ?assertEqual((7 * 40 + 60) div 8, ?M:smoothed_rtt(Next)).
+
+%% RFC 9002 §7.6.2: persistent congestion counts from the first sample, which
+%% may be another space's: packets lost at 50 and 500 ms, three times 145 ms
+%% and more apart, were both sent after the one at 40.
+share_rtt_keeps_the_time_of_the_first_sample_test() ->
+    Initial = ?M:on_packet_sent(0, 100, true, d0, 0, ?M:new(true)),
+    {Known, _, _} = ?M:on_ack_received({ack, 0, 0, 0, []}, 40, Initial),
+    Persistent = fun(Loss) ->
+        Sent = lists:foldl(
+            fun({PN, At}, L) -> ?M:on_packet_sent(PN, 100, true, PN, At, L) end,
+            Loss,
+            [{0, 50}, {1, 500}, {2, 510}, {3, 510}, {4, 510}]
+        ),
+        {Acked, [4, 3, 2], [1, 0]} = ?M:on_ack_received({ack, 4, 0, 2, []}, 550, Sent),
+        (?M:cc_signal(Acked))#quic_cc_signal.persistent_congestion
+    end,
+    ?assert(Persistent(?M:share_rtt(Known, ?M:new(false)))),
+    ?assertNot(Persistent(?M:new(false))).
+
 %% RFC 9000 §9.4: on a new path every RTT estimate starts over from the
 %% initial value, and a packet sent before the reset (on the old path) gives
 %% no sample, while one sent after it does.

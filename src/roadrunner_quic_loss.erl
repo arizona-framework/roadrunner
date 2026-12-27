@@ -29,11 +29,13 @@
     detect_lost/2,
     loss_time/1,
     update_rtt/3,
+    share_rtt/2,
     reset_rtt/2,
     set_ack_delay/3,
     get_pto/1,
     pto_period/1,
     pto_deadline/1,
+    last_asked_at/1,
     on_pto_expired/1,
     oldest_ack_eliciting/1,
     unacked_since/1,
@@ -393,6 +395,32 @@ update_rtt(
         smoothed_rtt = (7 * SRtt + Adjusted) div 8
     }.
 
+-doc """
+Take the RTT estimate of `From`, the loss state of another packet number
+space of the same connection: the round trip is the path's, not a space's
+(RFC 9002 §3), so what one space learned of it holds for all.
+""".
+-spec share_rtt(From :: t(), t()) -> t().
+share_rtt(
+    #loss{
+        latest_rtt = LatestRtt,
+        smoothed_rtt = SRtt,
+        rtt_var = RttVar,
+        min_rtt = MinRtt,
+        has_sample = HasSample,
+        first_rtt_sample_at = FirstAt
+    },
+    Loss
+) ->
+    Loss#loss{
+        latest_rtt = LatestRtt,
+        smoothed_rtt = SRtt,
+        rtt_var = RttVar,
+        min_rtt = MinRtt,
+        has_sample = HasSample,
+        first_rtt_sample_at = FirstAt
+    }.
+
 %% The ACK delay an RTT sample takes off: none in a handshake space, whose
 %% ACKs are immediate (RFC 9000 §13.2.1, RFC 9002 §5.3), else at most
 %% max_ack_delay.
@@ -468,6 +496,14 @@ pto_deadline(#loss{bytes_in_flight = 0}) ->
     undefined;
 pto_deadline(#loss{last_ack_eliciting_at = At} = Loss) ->
     At + get_pto(Loss).
+
+-doc """
+When the last packet that asks for an ACK was sent, or `undefined` when none
+of them is in flight.
+""".
+-spec last_asked_at(t()) -> non_neg_integer() | undefined.
+last_asked_at(#loss{bytes_in_flight = 0}) -> undefined;
+last_asked_at(#loss{last_ack_eliciting_at = At}) -> At.
 
 -doc """
 The caller data of the oldest unacknowledged ack-eliciting packet, which a

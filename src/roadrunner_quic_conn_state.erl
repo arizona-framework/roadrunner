@@ -197,6 +197,10 @@
 %% The ACK Delay field's scale: microseconds shifted right by the default
 %% ack_delay_exponent of 3, since none is advertised (RFC 9000 §18.2).
 -define(ACK_DELAY_EXPONENT, 3).
+%% How long after our handshake flight a client's asking has it sent again
+%% (`asked_again/5`), in milliseconds, and how often at most.
+-define(ASKED_WAIT, 20).
+-define(MAX_ASKED, 3).
 %% The longest a closed connection stays to absorb late packets, in
 %% milliseconds: three PTOs of a path with a round trip of about a second.
 -define(MAX_DRAIN, 10000).
@@ -259,7 +263,10 @@
     %% on them would make the next append copy them all.
     crypto_need = 0 :: non_neg_integer(),
     %% Frames to (re)send: losses to retransmit, plus queued control frames.
-    pending = [] :: [roadrunner_quic_frame:frame()]
+    pending = [] :: [roadrunner_quic_frame:frame()],
+    %% How often the client's asking in this space had the handshake flight
+    %% sent again (`asked_again/5`).
+    asked = 0 :: 0..?MAX_ASKED
 }).
 
 %% What the connection decides once, when it is created, and never
@@ -1697,15 +1704,17 @@ process_packet(
     Now, #quic_decoded{level = Level, pn = PN, frames = Frames}, #state{spaces = Spaces} = State
 ) ->
     case Spaces of
-        #{Level := #space{ack = Ack}} ->
+        #{Level := #space{ack = Ack, crypto = Crypto}} ->
             case roadrunner_quic_ack:received(PN, Ack) of
                 false ->
+                    CryptoBefore = roadrunner_quic_stream:recv_offset(Crypto),
                     State0 = restart_idle(Now, State#state{eliciting_sent = false}),
                     State1 = on_path(Now, Level, PN, Frames, validate_on_handshake(Level, State0)),
                     State2 = lists:foldl(
                         fun(Frame, S) -> process_frame(Now, Level, Frame, S) end, State1, Frames
                     ),
-                    record_received(Now, Level, PN, Frames, State2);
+                    State3 = record_received(Now, Level, PN, Frames, State2),
+                    asked_again(Now, Level, Frames, CryptoBefore, State3);
                 true ->
                     %% A copy of a packet already processed, which an attacker
                     %% on the path can replay: discarded, now that it is
@@ -1716,6 +1725,75 @@ process_packet(
         #{} ->
             %% A packet for a discarded space (e.g. a late Initial); ignore.
             State
+    end.
+
+%% The client asks for an ACK while our handshake flight waits for its own,
+%% and brings no more of a handshake message than the `CryptoBefore` bytes we
+%% had: in an Initial packet, so it has not read our ServerHello, as it moves
+%% on to Handshake packets once it has (RFC 9001 §4.9.1), or in a Handshake
+%% packet, so it misses some of the rest, or its Finished would be here. A
+%% datagram of the flight was lost, or takes longer than the client waits. So
+%% what is unacknowledged of it goes out again now, not only with the probe
+%% timeout, a whole second for a path whose round trip is not known yet (RFC
+%% 9002 §6.2.3), and ?MAX_ASKED times at most (`asked_wait/2`).
+-spec asked_again(
+    integer(), level(), [roadrunner_quic_frame:frame()], non_neg_integer(), t()
+) -> t().
+asked_again(Now, Level, Frames, CryptoBefore, #state{phase = handshaking} = State) ->
+    #space{loss = Loss, crypto = Crypto, asked = Asked} = space(Level, State),
+    case
+        roadrunner_quic_send:ack_eliciting(Frames) andalso
+            Asked < ?MAX_ASKED andalso
+            waited(asked_wait(Level, Asked), Now, roadrunner_quic_loss:last_asked_at(Loss)) andalso
+            roadrunner_quic_stream:recv_offset(Crypto) =:= CryptoBefore
+    of
+        true ->
+            case lists:foldl(fun resend_flight/2, State, handshake_levels(Level)) of
+                State ->
+                    State;
+                Resent ->
+                    Space = space(Level, Resent),
+                    put_space(Level, Space#space{asked = Asked + 1}, Resent)
+            end;
+        false ->
+            State
+    end;
+asked_again(_Now, _Level, _Frames, _CryptoBefore, State) ->
+    State.
+
+%% How long after the flight last went out the client's asking counts. It may
+%% ask many times in a few milliseconds, and what it sent in Initial packets
+%% before the flight could reach it says nothing. A Handshake packet shows
+%% that it has read the ServerHello, so the first of them counts at once.
+-spec asked_wait(level(), non_neg_integer()) -> non_neg_integer().
+asked_wait(initial, Asked) -> ?ASKED_WAIT bsl Asked;
+asked_wait(handshake, 0) -> 0;
+asked_wait(handshake, Asked) -> ?ASKED_WAIT bsl (Asked - 1).
+
+-spec waited(non_neg_integer(), integer(), integer() | undefined) -> boolean().
+waited(_Wait, _Now, undefined) -> false;
+waited(Wait, Now, SentAt) -> Now - SentAt >= Wait.
+
+%% A client that asks in Initial packets can use none of the flight yet.
+-spec handshake_levels(initial | handshake) -> [initial | handshake].
+handshake_levels(initial) -> [initial, handshake];
+handshake_levels(handshake) -> [handshake].
+
+%% Queue all of a handshake space's CRYPTO data that is unacknowledged, as its
+%% probe timeout would, whose backoff is left as it is. Not behind copies that
+%% are on their way out already, and not ahead of data that has never been
+%% sent: the anti-amplification limit held that back, and what it allows now
+%% that the client sent more (RFC 9000 §8.1) goes to the rest of the flight.
+-spec resend_flight(initial | handshake, t()) -> t().
+resend_flight(Level, State) ->
+    #space{loss = Loss, crypto = Crypto, pending = Pending} = Space = space(Level, State),
+    case
+        Pending =:= [] andalso
+            roadrunner_quic_stream:unsent(Crypto) =:= 0 andalso
+            roadrunner_quic_loss:bytes_in_flight(Loss) > 0
+    of
+        true -> put_space(Level, probe(Level, Space, State), State);
+        false -> State
     end.
 
 %% Restart the idle timer (RFC 9000 §10.1).
@@ -2978,12 +3056,18 @@ connection_keys(Aead, Secret, Direction) ->
 %% The application space opens when its keys install, after the ClientHello
 %% brought the peer's transport parameters: it times its probes and reads
 %% ACK delays by the peer's max_ack_delay and ack_delay_exponent (RFC 9000
-%% §18.2), the defaults when absent. Initial and Handshake open at birth.
+%% §18.2), the defaults when absent. Initial and Handshake open at birth. It
+%% takes over what a HelloRetryRequest may have taught of the path's round
+%% trip (`share_rtt/2`).
 -spec ensure_space(level(), t()) -> t().
 ensure_space(application, #state{spaces = #{application := _}} = State) ->
     State;
-ensure_space(application, #state{spaces = Spaces, peer_params = PeerParams} = State) ->
-    State#state{spaces = Spaces#{application => new_space(peer_loss(PeerParams))}};
+ensure_space(
+    application,
+    #state{spaces = #{initial := #space{loss = Known}} = Spaces, peer_params = PeerParams} = State
+) ->
+    Loss = roadrunner_quic_loss:share_rtt(Known, peer_loss(PeerParams)),
+    State#state{spaces = Spaces#{application => new_space(Loss)}};
 ensure_space(_Level, State) ->
     State.
 
@@ -3063,7 +3147,7 @@ apply_ack(Now, Level, Ack, Space, #state{cc = Cc} = State) ->
         {Loss, Acked, Lost} ->
             Signal = roadrunner_quic_loss:cc_signal(Loss),
             Cc1 = apply_cc_signal(Signal, Now, total_bytes_in_flight(State), Cc),
-            put_space(
+            State1 = put_space(
                 Level,
                 Space#space{
                     loss = Loss,
@@ -3071,8 +3155,25 @@ apply_ack(Now, Level, Ack, Space, #state{cc = Cc} = State) ->
                     pending = lists:reverse(retransmittable(Lost, State), Space#space.pending)
                 },
                 State#state{cc = Cc1}
-            )
+            ),
+            share_rtt(Loss, State1)
     end.
+
+%% One RTT estimate serves the whole path (RFC 9002 §3): what an ACK in one
+%% packet number space taught holds in the others, so the packets that follow
+%% it do not wait for a probe timeout made for an unknown path, a second. Once
+%% the handshake is confirmed there is one space left, and nothing to do.
+-spec share_rtt(roadrunner_quic_loss:t(), t()) -> t().
+share_rtt(_Loss, #state{spaces = Spaces} = State) when map_size(Spaces) =:= 1 ->
+    State;
+share_rtt(Loss, #state{spaces = Spaces} = State) ->
+    State#state{
+        spaces =
+            #{
+                Level => Space#space{loss = roadrunner_quic_loss:share_rtt(Loss, SpaceLoss)}
+             || Level := #space{loss = SpaceLoss} = Space <- Spaces
+            }
+    }.
 
 %% Feed the loss layer's congestion signal to NewReno in the RFC 9002 Appendix
 %% A.7 order: react to any loss first (a congestion event, Appendix B.8, then
@@ -4618,7 +4719,8 @@ on_pto(Now, Level, #state{probes = Probes, cc = Cc} = State) ->
 %% keeps sending. A PING when no data is among it (`answerable/1`).
 -spec probe(level(), #space{}, t()) -> #space{}.
 probe(Level, #space{pending = [], loss = Loss} = Space, State) ->
-    Space#space{pending = answerable(retransmittable(probe_data(Level, Loss), State))};
+    Resend = each_byte_once(Level, retransmittable(probe_data(Level, Loss), State)),
+    Space#space{pending = answerable(Resend)};
 probe(_Level, #space{pending = Pending} = Space, _State) ->
     Space#space{pending = answerable(Pending)}.
 
@@ -4645,6 +4747,33 @@ draws_ack(_Frame) -> false.
 -spec probe_data(level(), roadrunner_quic_loss:t()) -> [term()].
 probe_data(application, Loss) -> roadrunner_quic_loss:oldest_ack_eliciting(Loss);
 probe_data(_Handshake, Loss) -> roadrunner_quic_loss:unacked_ack_eliciting(Loss).
+
+%% A handshake flight that went out more than once is in flight in as many
+%% copies (RFC 9002 §7.5), and each would go out again. One of every byte is
+%% enough, and that is all: a PING has nothing to send again.
+-spec each_byte_once(level(), [roadrunner_quic_frame:frame()]) ->
+    [roadrunner_quic_frame:frame()].
+each_byte_once(application, Frames) ->
+    Frames;
+each_byte_once(_Handshake, Frames) ->
+    uncovered([Frame || {crypto, _, _} = Frame <- lists:usort(Frames)], 0).
+
+%% The CRYPTO frames, in the order of their offsets, without what the ones
+%% before them, up to `Covered`, hold already.
+-spec uncovered([roadrunner_quic_frame:frame()], non_neg_integer()) ->
+    [roadrunner_quic_frame:frame()].
+uncovered([{crypto, Offset, Data} = Frame | Rest], Covered) ->
+    case Offset + byte_size(Data) of
+        End when End =< Covered ->
+            uncovered(Rest, Covered);
+        End when Offset >= Covered ->
+            [Frame | uncovered(Rest, End)];
+        End ->
+            Part = binary:part(Data, Covered - Offset, End - Covered),
+            [{crypto, Covered, Part} | uncovered(Rest, End)]
+    end;
+uncovered([], _Covered) ->
+    [].
 
 %% Arm ONE timer at the nearest deadline: the earliest per-space probe timeout
 %% (across spaces with ack-eliciting bytes in flight) or the always-present

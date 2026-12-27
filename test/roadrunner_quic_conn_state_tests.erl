@@ -152,6 +152,64 @@ p256_handshake_reaches_connected_test() ->
         ?TC:parse_server_hello(Body)
     ).
 
+%% RFC 9002 §3: the round trip is the path's. The client acknowledges the
+%% ServerHello 40 ms after it went out, and the probe timeouts of the rest of
+%% the flight and of the first 1-RTT packets are made of that: 40 + 4 * 20,
+%% and the 25 ms a client may hold back a 1-RTT ACK. Until then it is the
+%% second for an unknown path.
+round_trip_of_the_handshake_holds_for_every_space_test() ->
+    {State0, #{client_priv := ClientPriv} = Ctx} = new_conn([~"leaf-cert-der"], #{}),
+    {Hello, HelloFramed} = client_hello_datagram(Ctx),
+    {State1, Effects1} = ?M:handle_datagram(?NOW, ?PEER, Hello, State0),
+    ?assertEqual([?NOW + 333 + 4 * 166], probe_timeouts(Effects1)),
+    {State2, Effects2} = ?M:handle_datagram(
+        ?NOW + 40, ?PEER, initial_frames(1, [{ack, 0, 0, 0, [], undefined}]), State1
+    ),
+    ?assertEqual([?NOW + 40 + 4 * 20], probe_timeouts(Effects2)),
+    #{state2 := State3, effects2 := Effects3} =
+        finish_handshake(State2, Effects1, HelloFramed, ClientPriv),
+    ?assertEqual(connected, ?M:phase(State3)),
+    ?assertEqual([?NOW + 40 + 4 * 20 + 25], probe_timeouts(Effects3)).
+
+%% So does the one a HelloRetryRequest took, for the space that opens with the
+%% second ClientHello too.
+round_trip_of_a_hello_retry_request_is_kept_test() ->
+    {State0, #{client_priv := ClientPriv} = Ctx} = new_conn([~"leaf-cert-der"]),
+    {Hello1, Hello2} = hellos_around_a_retry(Ctx),
+    {State1, Effects1} = ?M:handle_datagram(?NOW, ?PEER, initial_datagram(0, 0, Hello1), State0),
+    Answer = [{ack, 0, 0, 0, [], undefined}, {crypto, byte_size(Hello1), Hello2}],
+    {State2, Effects2} = ?M:handle_datagram(
+        ?NOW + 40, ?PEER, initial_frames(1, Answer), State1
+    ),
+    ?assertEqual([?NOW + 40 + 40 + 4 * 20], probe_timeouts(Effects2)),
+    Retry = ?TC:crypto_bytes(
+        sends(Effects1),
+        initial,
+        #{initial => roadrunner_quic_keys:initial_server(?DCID)},
+        byte_size(?DCID)
+    ),
+    #{effects2 := Effects3} = finish_handshake(
+        State2, Effects2, transcript_with_a_retry(Hello1, Retry, Hello2), ClientPriv
+    ),
+    ?assertEqual([?NOW + 40 + 4 * 20 + 25], probe_timeouts(Effects3)).
+
+probe_timeouts(Effects) ->
+    [At || {arm_timer, pto, At} <- Effects].
+
+%% The ClientHello of a client that lists x25519 but sends no key share, and
+%% the one that follows the HelloRetryRequest.
+hellos_around_a_retry(#{scheme := Scheme, client_pub := ClientPub}) ->
+    Hello = #{scheme => Scheme, groups => [?GROUP_X25519], client_scid => ?CLIENT_SCID},
+    {
+        ?TC:client_hello_framed(Hello#{key_shares => []}),
+        ?TC:client_hello_framed(Hello#{key_shares => [{?GROUP_X25519, ClientPub}]})
+    }.
+
+%% RFC 8446 §4.4.1: the first of them is its hash there.
+transcript_with_a_retry(Hello1, Retry, Hello2) ->
+    Digest = crypto:hash(sha256, Hello1),
+    [<<254, (byte_size(Digest)):24, Digest/binary>>, Retry, Hello2].
+
 %% A client that lists x25519 but sends no key share gets a HelloRetryRequest
 %% as the only Initial CRYPTO data (RFC 8446 §4.1.4, RFC 9001 §4.7), and the
 %% connection keeps handshaking. Its second ClientHello follows in the Initial
@@ -1378,6 +1436,258 @@ handshake_pto_probe_resends_the_whole_flight_test() ->
     Resent = [{Off, byte_size(D)} || {crypto, Off, D} <- hs_frames(sends(Effects3), Keys)],
     ?assertEqual(Flight, lists:max([Off + Len || {Off, Len} <- Resent])),
     ?assertEqual(Flight, lists:sum([Len || {_, Len} <- Resent])).
+
+%% RFC 9002 §6.2.3. The datagram with the ServerHello is lost: the client
+%% cannot read the rest of the flight, and asks for an ACK in Initial packets.
+%% The first that says anything, 20 ms after the flight, has all of it sent
+%% again, each byte once, and so have the first ones 40 ms and 80 ms after
+%% the last time. Then it is up to the probe timeout.
+handshake_flight_goes_out_again_as_the_client_asks_test() ->
+    {State0, Ctx} = new_conn([~"leaf-cert-der"], #{}),
+    #{client_priv := ClientPriv} = Ctx,
+    {Hello, HelloFramed} = client_hello_datagram(Ctx),
+    {State1, Effects1} = ?M:handle_datagram(?NOW, ?PEER, Hello, State0),
+    #{sh_framed := ServerHello, flight := Flight, aead := Aead, server_hs_secret := HsSecret} =
+        finish_handshake(State1, Effects1, HelloFramed, ClientPriv),
+    Keys = #{
+        initial => roadrunner_quic_keys:initial_server(?DCID),
+        handshake => roadrunner_quic_keys:traffic_keys(Aead, HsSecret)
+    },
+    Sent = fun(Effects) ->
+        [
+            iolist_to_binary([
+                Data
+             || {crypto, _, Data} <- lists:sort(
+                    ?TC:frames(sends(Effects), Level, Keys, byte_size(?DCID))
+                )
+            ])
+         || Level <- [initial, handshake]
+        ]
+    end,
+    ?assertEqual([ServerHello, Flight], Sent(Effects1)),
+    Ask = fun(After, {PN, S}) ->
+        {S1, Effects} = ?M:handle_datagram(
+            ?NOW + After, ?PEER, initial_frames(PN, [ping]), S
+        ),
+        {Sent(Effects), {PN + 1, S1}}
+    end,
+    {Answers, {_, Last}} = lists:mapfoldl(
+        Ask, {1, State1}, [1, 19, 20, 21, 59, 60, 139, 140, 300, 900]
+    ),
+    None = [<<>>, <<>>],
+    All = [ServerHello, Flight],
+    ?assertEqual([None, None, All, None, None, All, None, All, None, None], Answers),
+    {_, Probe} = ?M:handle_timeout(?NOW + 5000, pto, Last),
+    ?assertEqual(All, Sent(Probe)).
+
+%% The ServerHello arrives and the rest does not, and the ACK of it is lost
+%% too, so the round trip is not known. The client's first PING in a
+%% Handshake packet has that rest sent again at once.
+rest_of_the_flight_goes_out_again_as_the_client_asks_test() ->
+    {State0, Ctx} = new_conn([~"leaf-cert-der"], #{}),
+    #{client_priv := ClientPriv} = Ctx,
+    {Hello, HelloFramed} = client_hello_datagram(Ctx),
+    {State1, Effects1} = ?M:handle_datagram(?NOW, ?PEER, Hello, State0),
+    #{
+        flight := Flight,
+        aead := Aead,
+        server_hs_secret := HsSecret,
+        client_hs_secret := ClientHsSecret,
+        cf_framed := Finished
+    } = finish_handshake(State1, Effects1, HelloFramed, ClientPriv),
+    Keys = #{handshake => roadrunner_quic_keys:traffic_keys(Aead, HsSecret)},
+    Client = fun(After, PN, Frames, S) ->
+        Datagram = ?TC:seal(
+            handshake,
+            PN,
+            roadrunner_quic_keys:traffic_keys(Aead, ClientHsSecret),
+            Frames,
+            ?DCID,
+            ?SCID
+        ),
+        {S1, Effects} = ?M:handle_datagram(?NOW + After, ?PEER, Datagram, S),
+        {
+            iolist_to_binary([
+                Data
+             || {crypto, _, Data} <- lists:sort(hs_frames(sends(Effects), Keys))
+            ]),
+            S1
+        }
+    end,
+    {Answers, {_, Last}} = lists:mapfoldl(
+        fun(After, {PN, S}) ->
+            {Sent, S1} = Client(After, PN, [ping], S),
+            {Sent, {PN + 1, S1}}
+        end,
+        {0, State1},
+        [5, 6, 24, 25, 64, 65, 200, 900]
+    ),
+    ?assertEqual([Flight, <<>>, <<>>, Flight, <<>>, Flight, <<>>, <<>>], Answers),
+    {<<>>, Done} = Client(901, 8, [{crypto, 0, Finished}], Last),
+    ?assertEqual(connected, ?M:phase(Done)),
+    %% Its Finished is no question, though it asks for an ACK.
+    ?assertMatch({<<>>, _}, Client(5, 0, [{crypto, 0, Finished}], State1)).
+
+%% A client that repeats its ClientHello asks as well. An ACK alone does not.
+only_a_question_has_the_flight_sent_again_test() ->
+    Crypto = fun(Effects) ->
+        [F || {crypto, _, _} = F <- initial_frames_sent(Effects)]
+    end,
+    {State0, Ctx} = new_conn([~"leaf-cert-der"], #{}),
+    {_, HelloFramed} = client_hello_datagram(Ctx),
+    {State1, Effects1} = ?M:handle_datagram(
+        ?NOW, ?PEER, initial_datagram(0, 0, HelloFramed), State0
+    ),
+    [_] = ServerHello = Crypto(Effects1),
+    {_, Repeated} = ?M:handle_datagram(
+        ?NOW + 300, ?PEER, initial_datagram(1, 0, HelloFramed), State1
+    ),
+    ?assertEqual(ServerHello, Crypto(Repeated)),
+    %% The ACK of a packet of ours that held no more than an ACK.
+    {State2, _} = ?M:handle_datagram(?NOW + 1, ?PEER, initial_frames(1, [ping]), State1),
+    {_, Quiet} = ?M:handle_datagram(
+        ?NOW + 300, ?PEER, initial_frames(2, [{ack, 1, 0, 0, [], undefined}]), State2
+    ),
+    ?assertEqual([], Crypto(Quiet)).
+
+%% The HelloRetryRequest is lost: the first ClientHello again has it sent
+%% again, 20 ms after it, and it leaves nothing behind for the flight, which
+%% is still to come. The second ClientHello is no question, though the
+%% HelloRetryRequest is not acknowledged yet, nor is a first piece of it.
+lost_hello_retry_request_goes_out_again_test() ->
+    {State0, #{client_priv := ClientPriv} = Ctx} = new_conn([~"leaf-cert-der"], #{}),
+    {Hello1, Hello2} = hellos_around_a_retry(Ctx),
+    {State1, Effects1} = ?M:handle_datagram(?NOW, ?PEER, initial_datagram(0, 0, Hello1), State0),
+    [{crypto, 0, Retry}, {ack, 0, _, _, _, _}] = lists:sort(initial_frames_sent(Effects1)),
+    {State2, Effects2} = ?M:handle_datagram(
+        ?NOW + 20, ?PEER, initial_datagram(1, 0, Hello1), State1
+    ),
+    ?assertMatch(
+        [{crypto, 0, Retry}, {ack, 1, _, _, _, _}], lists:sort(initial_frames_sent(Effects2))
+    ),
+    <<Piece:100/binary, Rest/binary>> = Hello2,
+    {State2a, Effects2a} = ?M:handle_datagram(
+        ?NOW + 300, ?PEER, initial_datagram(2, byte_size(Hello1), Piece), State2
+    ),
+    ?assertMatch([{ack, 2, _, _, _, _}], initial_frames_sent(Effects2a)),
+    {State3, Effects3} = ?M:handle_datagram(
+        ?NOW + 301, ?PEER, initial_datagram(3, byte_size(Hello1) + 100, Rest), State2a
+    ),
+    [{crypto, Offset, _}, {ack, 3, _, _, _, _}] = lists:sort(initial_frames_sent(Effects3)),
+    ?assertEqual(byte_size(Retry), Offset),
+    #{aead := Aead, server_hs_secret := HsSecret} =
+        finish_handshake(
+            State3, Effects3, transcript_with_a_retry(Hello1, Retry, Hello2), ClientPriv
+        ),
+    Keys = #{handshake => roadrunner_quic_keys:traffic_keys(Aead, HsSecret)},
+    ?assertMatch([{crypto, 0, _}], hs_frames(sends(Effects3), Keys)).
+
+initial_frames_sent(Effects) ->
+    ?TC:frames(
+        sends(Effects),
+        initial,
+        #{initial => roadrunner_quic_keys:initial_server(?DCID)},
+        byte_size(?DCID)
+    ).
+
+%% Two probe timeouts have the flight on its way in three copies. Each probe
+%% sent every byte once: its four messages, whole.
+handshake_probe_sends_each_byte_once_test() ->
+    #{state := State, client := Client, crypto := Crypto} = flight_out([binary:copy(~"c", 2000)]),
+    {State1, _} = ?M:handle_datagram(?NOW, ?PEER, Client(0, [ping]), State),
+    {State2, First} = ?M:handle_timeout(?NOW + 5000, pto, State1),
+    {_, Second} = ?M:handle_timeout(?NOW + 10000, pto, State2),
+    ?assertEqual([8, 11, 15, 20], [Type || {Type, _} <- ?TC:deframe_all(Crypto(First))]),
+    ?assertEqual(Crypto(First), Crypto(Second)).
+
+%% A flight too large for the anti-amplification limit (RFC 9000 §8.1): what
+%% the client's question allows more goes to the part that has never been
+%% sent, and the copies wait for the next question.
+unsent_part_of_the_flight_goes_before_copies_test() ->
+    #{state := State1, effects := Effects1, offsets := Offsets} =
+        flight_out([binary:copy(~"c", 4000)]),
+    [{0, _} | _] = Offsets(Effects1),
+    {Last, Size} = lists:last(Offsets(Effects1)),
+    {State2, Effects2} = ?M:handle_datagram(
+        ?NOW + 300, ?PEER, initial_frames(1, [ping]), State1
+    ),
+    ?assertMatch([{Start, _} | _] when Start =:= Last + Size, Offsets(Effects2)),
+    {_, Effects3} = ?M:handle_datagram(?NOW + 400, ?PEER, initial_frames(2, [ping]), State2),
+    ?assertMatch([{0, _} | _], Offsets(Effects3)).
+
+%% Copies are data like any other: the client's asking has no more of them sent
+%% than the congestion window has room for (RFC 9002 §7), and none once it is
+%% full. A probe timeout still sends (§7.5).
+copies_of_the_flight_stay_within_the_window_test() ->
+    #{state := State1, effects := Effects1, client := Client, offsets := Offsets} =
+        flight_out([binary:copy(~"c", 6000)]),
+    Ask = fun(PN, After, State) ->
+        ?M:handle_datagram(?NOW + After, ?PEER, Client(PN, [ping]), State)
+    end,
+    {State2, Rest} = Ask(0, 1, State1),
+    {State3, Copies} = Ask(1, 30, State2),
+    {State4, Late} = Ask(2, 60, State3),
+    %% All but the ServerHello's, which the first Handshake packet settled.
+    InFlight = tl(sends(Effects1)) ++ sends(Rest) ++ sends(Copies),
+    ?assert(iolist_size(InFlight) < 12000 + 1200),
+    ?assertNotEqual([], Offsets(Copies)),
+    ?assertEqual([], Offsets(Late)),
+    {_, Probe} = ?M:handle_timeout(?NOW + 5000, pto, State4),
+    ?assertNotEqual([], Offsets(Probe)).
+
+%% Three packets that ask in one datagram are one question: two more, 20 and
+%% 40 ms after the answer before, are still answered, and that was the last.
+questions_in_one_datagram_count_once_test() ->
+    #{state := State, client := Client, crypto := Crypto} = flight_out([~"leaf-cert-der"]),
+    Three = iolist_to_binary([Client(PN, [ping]) || PN <- [0, 1, 2]]),
+    {State1, Effects1} = ?M:handle_datagram(?NOW + 100, ?PEER, Three, State),
+    Flight = Crypto(Effects1),
+    ?assertEqual([8, 11, 15, 20], [Type || {Type, _} <- ?TC:deframe_all(Flight)]),
+    {Answers, _} = lists:mapfoldl(
+        fun({PN, After}, S) ->
+            {S1, Effects} = ?M:handle_datagram(?NOW + After, ?PEER, Client(PN, [ping]), S),
+            {Crypto(Effects), S1}
+        end,
+        State1,
+        [{3, 120}, {4, 160}, {5, 900}]
+    ),
+    ?assertEqual([Flight, Flight, <<>>], Answers).
+
+%% The probe timeout counts from the flight's last copy, and what the client
+%% asked for does not back it off: the time for an unknown path, 333 + 4 * 166.
+asking_leaves_the_probe_timeout_as_it_was_test() ->
+    #{state := State} = flight_out([~"leaf-cert-der"]),
+    {_, Effects} = ?M:handle_datagram(?NOW + 20, ?PEER, initial_frames(1, [ping]), State),
+    ?assertEqual([?NOW + 20 + 997], probe_timeouts(Effects)).
+
+%% A connection whose handshake flight for these certificates just went out at
+%% ?NOW, for a ClientHello of 1200 bytes. `client` seals a client Handshake
+%% packet, and `crypto` and `offsets` read the Handshake CRYPTO data of
+%% effects: its bytes in order, and the offset and size of each piece.
+flight_out(CertChain) ->
+    {State0, #{client_priv := ClientPriv} = Ctx} = new_conn(CertChain, #{}),
+    {Hello, HelloFramed} = client_hello_datagram(Ctx),
+    {State1, Effects1} = ?M:handle_datagram(?NOW, ?PEER, Hello, State0),
+    #{aead := Aead, server_hs_secret := HsSecret, client_hs_secret := ClientHsSecret} =
+        finish_handshake(State1, Effects1, HelloFramed, ClientPriv),
+    Keys = #{handshake => roadrunner_quic_keys:traffic_keys(Aead, HsSecret)},
+    ClientKeys = roadrunner_quic_keys:traffic_keys(Aead, ClientHsSecret),
+    #{
+        state => State1,
+        effects => Effects1,
+        client => fun(PN, Frames) ->
+            ?TC:seal(handshake, PN, ClientKeys, Frames, ?DCID, ?SCID)
+        end,
+        crypto => fun(Effects) ->
+            ?TC:crypto_bytes(sends(Effects), handshake, Keys, byte_size(?DCID))
+        end,
+        offsets => fun(Effects) ->
+            lists:sort([
+                {Offset, byte_size(Data)}
+             || {crypto, Offset, Data} <- hs_frames(sends(Effects), Keys)
+            ])
+        end
+    }.
 
 hs_frames(Datagrams, Keys) ->
     ?TC:frames(Datagrams, handshake, Keys, byte_size(?DCID)).
@@ -5953,14 +6263,11 @@ client_hello_datagram(#{scheme := Scheme, client_pub := ClientPub}, HelloOpts) -
 %% A client Initial carrying `Bytes` at CRYPTO `Offset`, with packet number
 %% `PN`.
 initial_datagram(PN, Offset, Bytes) ->
-    ?TC:seal(
-        initial,
-        PN,
-        roadrunner_quic_keys:initial_client(?DCID),
-        [{crypto, Offset, Bytes}],
-        ?DCID,
-        ?SCID
-    ).
+    initial_frames(PN, [{crypto, Offset, Bytes}]).
+
+%% One carrying any frames.
+initial_frames(PN, Frames) ->
+    ?TC:seal(initial, PN, roadrunner_quic_keys:initial_client(?DCID), Frames, ?DCID, ?SCID).
 
 sends(Effects) ->
     [Datagram || {send, Datagram} <- Effects].
