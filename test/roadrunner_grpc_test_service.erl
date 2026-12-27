@@ -12,7 +12,7 @@
 -export([active_sum/1, active_chat/1, mixed_sum/1, notify/2]).
 -export([read_sum/1, read_watch/2, read_watch_late/2]).
 -export([request/2, rich_fail/2, rich_fail_after/2]).
--export([hold_reply/2, big/2, sent_and_reply/2]).
+-export([hold_reply/2, big/2, sent_and_reply/2, big_header_sent/2]).
 
 name() -> ~"test.Echo".
 
@@ -38,6 +38,7 @@ rpcs() ->
         ~"StaleSend" => rpc(stale_send, server_stream),
         ~"BadName" => rpc(bad_name, unary),
         ~"BigHeader" => rpc(big_header, unary),
+        ~"BigHeaderSent" => rpc(big_header_sent, server_stream),
         ~"UnsafeHeader" => rpc(unsafe_header, server_stream),
         ~"UnsafeFail" => rpc(unsafe_fail, unary),
         ~"Busy" => rpc(busy, unary),
@@ -184,6 +185,11 @@ bad_name(~"good", Stream) ->
 %% A header too big for a client that limits its header lists.
 big_header(_Request, Stream) ->
     {reply, ~"", roadrunner_grpc:set_headers([{~"x-big", binary:copy(~"a", 500)}], Stream)}.
+
+%% The same ahead of a message the method sends itself.
+big_header_sent(Request, Stream) ->
+    {reply, Response, Stream1} = big_header(Request, Stream),
+    {ok, roadrunner_grpc:send(Response, Stream1)}.
 
 %% A trailer too big for a client that limits its header lists.
 big_trailer(_Request, Stream) ->
