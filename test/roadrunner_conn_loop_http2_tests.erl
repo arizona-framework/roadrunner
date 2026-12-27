@@ -59,8 +59,9 @@ all_test_() ->
         fun loop_response_filters_otp_messages/0,
         fun loop_response_worker_stops_when_conn_dies/0,
         fun loop_response_worker_stops_on_stream_reset/0,
-        fun sendfile_empty_emits_empty_data/0,
-        fun sendfile_small_file_emits_single_data_frame/0,
+        fun sendfile_empty_emits_headers_alone/0,
+        fun sendfile_small_file_goes_out_in_one_write/0,
+        fun sendfile_small_file_waiting_for_the_client_holds_no_slot/0,
         fun sendfile_multi_frame_chunks_at_max_frame_size/0,
         fun sendfile_offset_and_length_window/0,
         fun sendfile_missing_file_resets_stream/0,
@@ -1390,26 +1391,51 @@ loop_response_worker_stops_on_stream_reset() ->
     true = unregister(roadrunner_h2_loop_observer),
     cleanup(Pid, Ref).
 
-sendfile_empty_emits_empty_data() ->
-    %% Length=0: file is opened but never read. The base clause of
-    %% sendfile_loop emits Send(<<>>, fin) → empty DATA with END_STREAM.
+sendfile_empty_emits_headers_alone() ->
+    %% Length=0: the file is not even opened, and the HEADERS end the stream.
     {Pid, Ref} = run_stream_request(~"/sendfile"),
-    Frames = collect_response_frames(),
-    ?assertEqual([{headers, 1, false}, {data, 1, true, ~""}], Frames),
+    ?assertEqual([{headers, 1, true}], collect_response_frames()),
     cleanup(Pid, Ref).
 
-sendfile_small_file_emits_single_data_frame() ->
-    %% 100-byte file fits in a single DATA frame.
+sendfile_small_file_goes_out_in_one_write() ->
+    %% 100-byte file: one DATA frame, right behind the HEADERS.
     Path = "/tmp/rr_h2_sf_small.bin",
     Body = binary:copy(<<"x">>, 100),
     ok = file:write_file(Path, Body),
     try
         {Pid, Ref} = run_stream_request(~"/sendfile/small"),
-        Frames = collect_response_frames(),
-        ?assertEqual(
-            [{headers, 1, false}, {data, 1, true, Body}],
-            Frames
+        ?assertEqual([[{headers, 1, false}, {data, 1, true, Body}]], response_writes()),
+        cleanup(Pid, Ref)
+    after
+        _ = file:delete(Path)
+    end.
+
+sendfile_small_file_waiting_for_the_client_holds_no_slot() ->
+    %% The connection has the whole response, so the worker is done while
+    %% most of it waits for the client's window: the one slot there is
+    %% serves the next request.
+    Path = "/tmp/rr_h2_sf_small.bin",
+    Body = binary:copy(~"x", 100),
+    ok = file:write_file(Path, Body),
+    Inflight = counters:new(1, []),
+    Window = iolist_to_binary(roadrunner_http2_frame:encode({settings, 0, [{4, 10}]})),
+    try
+        {Pid, Ref} = run_stream_request(
+            ~"/sendfile/small",
+            Window,
+            roadrunner_test_proto_opts:with_slot_keeper(#{
+                max_concurrent_requests => 1, inflight_counter => Inflight
+            })
         ),
+        ?assertEqual(
+            [{headers, 1, false}, {data, 1, false, binary:copy(~"x", 10)}],
+            collect_response_frames()
+        ),
+        serve_recv(Pid, complete_get_headers(3, ~"/empty")),
+        ?assertMatch([{headers, 3, _} | _], collect_response_frames()),
+        More = iolist_to_binary(roadrunner_http2_frame:encode({window_update, 1, 90})),
+        serve_recv(Pid, More),
+        ?assertEqual([{data, 1, true, binary:copy(~"x", 90)}], collect_response_frames()),
         cleanup(Pid, Ref)
     after
         _ = file:delete(Path)
@@ -6656,6 +6682,20 @@ run_stream_request(Path, PrefaceSettings, ExtraOpts) ->
     ),
     serve_recv(Pid, Hf),
     {Pid, Ref}.
+
+%% The response frames of each write that has any, up to the one that ends
+%% the stream.
+response_writes() ->
+    receive
+        {roadrunner_fake_send, _Pid, Data} ->
+            Bin = iolist_to_binary(Data),
+            case {parse_frames(Bin), ends_stream(Bin)} of
+                {[], false} -> response_writes();
+                {Frames, false} -> [Frames | response_writes()];
+                {Frames, true} -> [Frames]
+            end
+    after 5000 -> error(no_response)
+    end.
 
 %% Pull every `roadrunner_fake_send` payload off the mailbox until
 %% there's a 50 ms quiet period, then parse the concatenated bytes

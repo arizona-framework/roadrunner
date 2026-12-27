@@ -314,13 +314,31 @@ emit(ConnPid, StreamId, Handler, {loop, Status, Headers, State}) when
 emit(ConnPid, StreamId, _Handler, {sendfile, Status, Headers, {File, Offset, Length}}) when
     is_integer(Status), Status >= 100, Status =< 599
 ->
-    %% h2 has no kernel sendfile path. Wrap the file-read loop in a
-    %% stream_fun so the existing streaming machinery handles
-    %% HEADERS, DATA framing, MAX_FRAME_SIZE chunking, and per-stream
-    %% / conn-level flow control. The file is opened and positioned
-    %% before the HEADERS, so a failure there crashes the worker with
-    %% nothing sent and the conn process RST_STREAM-s the stream; a read
-    %% failing after them crashes it the same way, mid-response.
+    %% A small part goes out as any whole response does: one message for the
+    %% headers and the data, and nothing to wait for. A file that cannot be
+    %% read crashes the worker with nothing sent, and the conn process
+    %% RST_STREAM-s the stream.
+    ok =
+        case roadrunner_transport:small_part(File, Offset, Length) of
+            {ok, Part} -> send_response(ConnPid, StreamId, Status, Headers, Part);
+            large -> send_large_part(ConnPid, StreamId, Status, Headers, {File, Offset, Length})
+        end,
+    Status.
+
+%% h2 has no kernel sendfile path. Wrap the file-read loop in a stream_fun so
+%% the existing streaming machinery handles HEADERS, DATA framing,
+%% MAX_FRAME_SIZE chunking, and per-stream / conn-level flow control. The file
+%% is opened and positioned before the HEADERS, so a failure there crashes the
+%% worker with nothing sent as well; a read failing after them crashes it the
+%% same way, mid-response.
+-spec send_large_part(
+    pid(),
+    pos_integer(),
+    roadrunner_http:status(),
+    roadrunner_http:headers(),
+    roadrunner_handler:sendfile_spec()
+) -> ok.
+send_large_part(ConnPid, StreamId, Status, Headers, {File, Offset, Length}) ->
     {ok, IoDev} = file:open(File, [read, raw, binary]),
     try
         {ok, _} = file:position(IoDev, Offset),
@@ -328,8 +346,7 @@ emit(ConnPid, StreamId, _Handler, {sendfile, Status, Headers, {File, Offset, Len
         ok = roadrunner_http2_stream_response:run(ConnPid, StreamId, Status, Headers, Fun)
     after
         _ = file:close(IoDev)
-    end,
-    Status.
+    end.
 
 %% File-read block per worker->conn round-trip. Decoupled from the
 %% wire frame size: the conn (`send_data_chunks/8`) splits each block
@@ -342,8 +359,6 @@ emit(ConnPid, StreamId, _Handler, {sendfile, Status, Headers, {File, Offset, Len
 %% without sending more per round-trip (the window caps each send).
 -define(SENDFILE_READ_BLOCK, 4 * 16384).
 
-sendfile_loop(_IoDev, 0, Send) ->
-    Send(<<>>, fin);
 sendfile_loop(IoDev, Remaining, Send) ->
     Want = min(Remaining, ?SENDFILE_READ_BLOCK),
     {ok, Bin} = file:read(IoDev, Want),

@@ -50,6 +50,30 @@ sendfile_loop_sends_all_chunks_on_success_test() ->
     ?assertEqual(200000, lists:sum([Size || {Size, _Flag} <- Sends])),
     ?assertEqual([fin], [Flag || {_Size, Flag} <- Sends, Flag =:= fin]).
 
+%% A small file goes out as any whole response does: headers, data and FIN in
+%% one message, which the worker does not wait on.
+small_file_is_sent_whole_test() ->
+    Path = "/tmp/rr_sendfile_small_test.bin",
+    Part = binary:copy(~"x", 16384),
+    ok = file:write_file(Path, Part),
+    Fields = [{~":status", ~"200"}],
+    ?assertEqual(
+        ok,
+        roadrunner_http3_stream_worker:send_sendfile(self(), 0, Fields, {Path, 0, 16384})
+    ),
+    ok = file:delete(Path),
+    receive
+        {quic_send_final, 0, Frames} ->
+            ?assertEqual(
+                iolist_to_binary([
+                    roadrunner_quic_h3_frame:encode_headers(roadrunner_qpack:encode(Fields)),
+                    roadrunner_quic_h3_frame:encode_data(Part)
+                ]),
+                iolist_to_binary(Frames)
+            )
+    after 0 -> error(not_sent)
+    end.
+
 %% Each test tags its sends with its own reference, so a `sent` message left
 %% in the test process's mailbox by another eunit module is never counted.
 count_sent(Tag, N) ->

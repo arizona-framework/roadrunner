@@ -155,8 +155,8 @@ handle(#{target := ~"/loop"} = Req) ->
     true = register(roadrunner_h2_loop_test, self()),
     {{loop, 200, [{~"content-type", ~"text/event-stream"}], 0}, Req};
 handle(#{target := ~"/sendfile"} = Req) ->
-    %% Empty-length: file is opened but never read. Exercises the
-    %% sendfile_loop/3 base case (`Send(<<>>, fin)`).
+    %% Empty-length: the file is not opened, and the response has no
+    %% body.
     {{sendfile, 200, [], {"/dev/null", 0, 0}}, Req};
 handle(#{target := ~"/sendfile/small"} = Req) ->
     %% 100-byte body, single DATA frame with END_STREAM.

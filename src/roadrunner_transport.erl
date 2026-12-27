@@ -40,7 +40,8 @@
 %% server-side stapling at the time of writing.
 
 %% The largest part of a file that is read and sent with the response's head
-%% (`send_file/5`). It is held in memory until the client has taken it.
+%% (`send_file/5`, `small_part/3`). It is held in memory until the client has
+%% taken it.
 -define(SMALL_FILE, 16384).
 
 %% The most one send hands the socket when sends are sliced (`send/2`).
@@ -81,6 +82,7 @@
     listen_queue/2,
     sendfile/4,
     send_file/5,
+    small_part/3,
     setopts/2,
     messages/1,
     message_socket/1,
@@ -718,6 +720,24 @@ send_file(Sock, Head, Filename, Offset, Length) ->
         ok ?= send(Sock, Head, 0),
         sendfile(Sock, Filename, Offset, Length)
     end.
+
+-doc """
+`Length` bytes of a file from `Offset` on, if they are few enough to go out
+with the response's head as `send_file/5` has it, for a protocol that writes
+its own frames. `large` when they are not, and an error when the file cannot
+be read or ends too early.
+""".
+-spec small_part(file:filename_all(), non_neg_integer(), non_neg_integer()) ->
+    {ok, binary()} | large | {error, term()}.
+small_part(_Filename, _Offset, 0) ->
+    {ok, ~""};
+small_part(Filename, Offset, Length) when Length =< ?SMALL_FILE ->
+    case read_part(Filename, Offset, Length) of
+        {ok, Part} when byte_size(Part) < Length -> {error, short_read};
+        Result -> Result
+    end;
+small_part(_Filename, _Offset, _Length) ->
+    large.
 
 %% `Length` bytes of a file from `Offset` on, or as many as it has.
 -spec read_part(file:filename_all(), non_neg_integer(), pos_integer()) ->
