@@ -31,7 +31,8 @@ response, and nothing of the body is taken for a request.
     body_waiting_in_the_mailbox_over_tls_is_not_the_next_request/1,
     request_kept_unread_reads_nothing_of_the_next/1,
     request_read_again_gives_nothing/1,
-    body_read_whole_keeps_the_connection/1
+    body_read_whole_keeps_the_connection/1,
+    body_that_keeps_coming_ends_at_the_deadline/1
 ]).
 -export([handle/1]).
 
@@ -61,7 +62,8 @@ all() ->
         body_waiting_in_the_mailbox_over_tls_is_not_the_next_request,
         request_kept_unread_reads_nothing_of_the_next,
         request_read_again_gives_nothing,
-        body_read_whole_keeps_the_connection
+        body_read_whole_keeps_the_connection,
+        body_that_keeps_coming_ends_at_the_deadline
     ].
 
 init_per_testcase(body_waiting_in_the_mailbox_over_tls_is_not_the_next_request, Config) ->
@@ -76,6 +78,10 @@ init_per_testcase(Case, Config) when
     %% last: they wait in the connection's mailbox, its socket passive again.
     start(#{protocols => [{http1, #{active => 2}}]}),
     Config;
+init_per_testcase(body_that_keeps_coming_ends_at_the_deadline, Config) ->
+    %% Only the deadline can end the read.
+    start(#{request_timeout => 200, max_content_length => 1 bsl 40}),
+    Config;
 init_per_testcase(_Case, Config) ->
     start(#{}),
     Config.
@@ -84,12 +90,15 @@ start(Opts) ->
     true = register(?MODULE, self()),
     {ok, _} = roadrunner_listener:start_link(
         failed_body_read,
-        Opts#{
-            port => 0,
-            routes => ?MODULE,
-            body_buffering => manual,
-            max_content_length => ?MAX
-        }
+        maps:merge(
+            #{
+                port => 0,
+                routes => ?MODULE,
+                body_buffering => manual,
+                max_content_length => ?MAX
+            },
+            Opts
+        )
     ),
     ok.
 
@@ -465,6 +474,24 @@ read_chunks(Req) ->
     case roadrunner_req:read_body_chunked(Req) of
         {more, _Bytes, Req2} -> read_chunks(Req2);
         Last -> Last
+    end.
+
+body_that_keeps_coming_ends_at_the_deadline(_Config) ->
+    %% The client sends 1-byte chunks for as long as it can, faster than they
+    %% are read, so more of the body always waits.
+    Sock = post(~"/all", ~"1\r\na\r\n"),
+    Client = spawn_link(fun() -> send_until_closed(Sock, binary:copy(~"1\r\na\r\n", 10000)) end),
+    ok = failed(~"/all", request_timeout),
+    Ref = monitor(process, Client),
+    receive
+        {'DOWN', Ref, process, Client, _} -> ok
+    after 5000 -> error(still_connected)
+    end.
+
+send_until_closed(Sock, Bytes) ->
+    case gen_tcp:send(Sock, Bytes) of
+        ok -> send_until_closed(Sock, Bytes);
+        {error, _} -> ok
     end.
 
 post(Path, Body) ->
