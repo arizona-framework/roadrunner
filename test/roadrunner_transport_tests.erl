@@ -29,6 +29,33 @@ default_tls_opts_pins_security_keys_test() ->
         lists:keyfind(alpn_preferred_protocols, 1, Opts)
     ).
 
+max_handshake_size_by_client_certs_test_() ->
+    %% 16 KB, and 64 KB where a client may be asked for its certificate. What
+    %% `ssl` will not take as an option is left for it to refuse.
+    {ok, _} = application:ensure_all_started(ssl),
+    Peer = {verify, verify_peer},
+    Sni = fun(Hosts) -> [{sni_hosts, Hosts}] end,
+    [
+        ?_assertEqual([Size], [
+            N
+         || {max_handshake_size, N} <- roadrunner_transport:build_tls_opts([http1], UserOpts)
+        ])
+     || {Size, UserOpts} <- [
+            {16384, []},
+            {16384, [{verify, verify_none}]},
+            {65536, [Peer]},
+            {65536, [Peer, {fail_if_no_peer_cert, false}]},
+            {16384, Sni([{"a.test", [{certfile, "a.pem"}]}, {"b.test", []}])},
+            {65536, Sni([{"a.test", []}, {"b.test", [Peer]}])},
+            {65536, [{sni_fun, fun(_Host) -> undefined end}]},
+            {16384, Sni(none)},
+            {16384, Sni([none, {"a.test", none}])},
+            {50000, [{max_handshake_size, 50000}]},
+            {50000, [Peer, {max_handshake_size, 50000}]},
+            {50000, [{max_handshake_size, 50000}, Peer]}
+        ]
+    ].
+
 default_tls_opts_ciphers_are_aead_pfs_only_test() ->
     {ok, _} = application:ensure_all_started(ssl),
     {ciphers, Ciphers} = lists:keyfind(ciphers, 1, roadrunner_transport:default_tls_opts()),
