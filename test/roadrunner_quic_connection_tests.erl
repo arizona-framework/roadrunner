@@ -23,6 +23,10 @@ shell_test_() ->
         fun large_response_goes_out_in_steps/1,
         fun waiting_responses_go_out_together/1,
         fun large_response_does_not_wait_for_others/1,
+        fun waiting_datagrams_are_answered_together/1,
+        fun a_batch_has_a_limit/1,
+        fun datagram_from_another_address_is_answered_there/1,
+        fun handshake_ends_before_what_waits_behind_it/1,
         fun peer_close_terminates_shell/1,
         fun peername_round_trip/1,
         fun migration_follows_new_address/1,
@@ -305,6 +309,110 @@ streams_by_datagram(Socket, ServerApSecret) ->
         Frames <- [?TC:frames([Datagram], application, Keys, byte_size(?DCID))],
         [_ | _] = Streams <- [[Sid || {stream, Sid, _, _, _} <- Frames]]
     ].
+%% Datagrams that wait in the mailbox are processed before anything is sent,
+%% so the first ACK covers them all, not the first two.
+waiting_datagrams_are_answered_together(
+    #{shell := Shell, peer := Peer, client := ClientSocket, ctx := Ctx}
+) ->
+    fun() ->
+        {ClientApSecret, ServerApSecret} = do_handshake(Shell, Peer, ClientSocket, Ctx),
+        _HandshakeDone = recv_all(ClientSocket),
+        ok = queue(Shell, [
+            {Peer, app_datagram([ping], PN, ClientApSecret)}
+         || PN <- lists:seq(0, 4)
+        ]),
+        ?assertMatch([{ack, 4, _, 4, [], _} | _], acks(ClientSocket, ServerApSecret))
+    end.
+
+%% 16 at most: the acknowledgment of the first ones does not wait for all the
+%% others.
+a_batch_has_a_limit(#{shell := Shell, peer := Peer, client := ClientSocket, ctx := Ctx}) ->
+    fun() ->
+        {ClientApSecret, ServerApSecret} = do_handshake(Shell, Peer, ClientSocket, Ctx),
+        _HandshakeDone = recv_all(ClientSocket),
+        Counted = counted(Shell, fun() ->
+            ok = queue(Shell, [
+                {Peer, app_datagram([ping], PN, ClientApSecret)}
+             || PN <- lists:seq(0, 19)
+            ])
+        end),
+        ?assertMatch(
+            [{ack, 15, _, 15, [], _}, {ack, 19, _, 19, [], _} | _],
+            acks(ClientSocket, ServerApSecret)
+        ),
+        ?assertMatch([16, 4 | _], Counted)
+    end.
+
+%% RFC 9000 §8.2.2: a PATH_CHALLENGE is answered on the path it came by, so one
+%% that waits among the client's own datagrams is not answered with them.
+datagram_from_another_address_is_answered_there(
+    #{shell := Shell, peer := Peer, client := ClientSocket, ctx := Ctx}
+) ->
+    fun() ->
+        {ClientApSecret, ServerApSecret} = do_handshake(Shell, Peer, ClientSocket, Ctx),
+        _HandshakeDone = recv_all(ClientSocket),
+        {ok, OtherSocket} = roadrunner_quic_socket:open(0),
+        {ok, {_Ip, OtherPort}} = roadrunner_quic_socket:sockname(OtherSocket),
+        Other = {{127, 0, 0, 1}, OtherPort},
+        %% A spare connection id, which the answer is addressed with.
+        Spare = {new_connection_id, 1, 0, <<21:64>>, <<1:128>>},
+        ok = queue(Shell, [
+            {Peer, app_datagram([Spare], 0, ClientApSecret)},
+            {Other, app_datagram([{path_challenge, ~"12345678"}], 1, ClientApSecret)},
+            {Peer, app_datagram([ping], 2, ClientApSecret)}
+        ]),
+        Responses = fun(Socket) ->
+            [Data || {path_response, Data} <- app_frames(recv_all(Socket), ServerApSecret)]
+        end,
+        ?assertEqual([~"12345678"], Responses(OtherSocket)),
+        ?assertEqual([], Responses(ClientSocket)),
+        ok = roadrunner_quic_socket:close(OtherSocket)
+    end.
+
+%% A request and a close that wait behind the client's Finished are not taken
+%% together with it: the owner hears of the handshake, then of the request,
+%% then of the close.
+handshake_ends_before_what_waits_behind_it(
+    #{shell := Shell, peer := Peer, client := ClientSocket, ctx := Ctx}
+) ->
+    fun() ->
+        Shell ! {quic_call, self(), make_ref(), {set_owner, self()}},
+        {Finished, ClientApSecret} = client_finished(Shell, Peer, ClientSocket, Ctx),
+        Close = {connection_close, transport, 0, 0, <<>>},
+        ok = queue(Shell, [
+            {Peer, Finished},
+            {Peer, app_datagram([{stream, 0, 0, ~"hi", true}], 0, ClientApSecret)},
+            {Peer, app_datagram([Close], 1, ClientApSecret)}
+        ]),
+        ?assertEqual(
+            [{connected, ~"h3"}, {stream_data, 0, ~"hi", true}],
+            events_until_closed(Shell)
+        )
+    end.
+
+%% What the owner hears before the connection's `{closed, _}`.
+events_until_closed(Shell) ->
+    receive
+        {quic, Shell, {closed, {peer, 0}}} -> [];
+        {quic, Shell, Event} -> [Event | events_until_closed(Shell)]
+    after 1000 ->
+        erlang:error(no_closed_event)
+    end.
+
+%% Have `Datagrams` wait in the shell's mailbox, all of them before it takes
+%% the first.
+queue(Shell, Datagrams) ->
+    true = erlang:suspend_process(Shell),
+    _ = [Shell ! {quic_datagram, From, Datagram} || {From, Datagram} <- Datagrams],
+    true = erlang:resume_process(Shell),
+    ok.
+
+acks(Socket, ServerApSecret) ->
+    [Ack || {ack, _, _, _, _, _} = Ack <- app_frames(recv_all(Socket), ServerApSecret)].
+
+app_frames(Datagrams, ServerApSecret) ->
+    Keys = #{application => roadrunner_quic_keys:traffic_keys(aes_128_gcm, ServerApSecret)},
+    ?TC:frames(Datagrams, application, Keys, byte_size(?DCID)).
 
 %% A peer CONNECTION_CLOSE emits {closed, _} to the owner immediately, lingers in
 %% draining for ~3x PTO (RFC 9000 §10.2), then terminates the shell cleanly (a
@@ -585,9 +693,19 @@ client_hello(#{scheme := Scheme, client_pub := ClientPub}) ->
 
 %% Drive the shell to `connected`: feed the ClientHello, derive the schedule
 %% from the server's flight, then feed the client Finished. The shell sends
-%% HANDSHAKE_DONE (left on the socket for the caller). Returns the server
-%% application secret for decoding the 1-RTT reply.
+%% HANDSHAKE_DONE (left on the socket for the caller). Returns both
+%% application secrets, the server's for decoding the 1-RTT reply.
 do_handshake(Shell, Peer, ClientSocket, Ctx) ->
+    {Finished, ClientApSecret, ServerApSecret} = finished_datagram(Shell, Peer, ClientSocket, Ctx),
+    Shell ! {quic_datagram, Peer, Finished},
+    {ClientApSecret, ServerApSecret}.
+
+%% The same up to the client Finished, returned rather than fed.
+client_finished(Shell, Peer, ClientSocket, Ctx) ->
+    {Finished, ClientApSecret, _} = finished_datagram(Shell, Peer, ClientSocket, Ctx),
+    {Finished, ClientApSecret}.
+
+finished_datagram(Shell, Peer, ClientSocket, Ctx) ->
     #{client_priv := ClientPriv} = Ctx,
     {InitialDatagram, ClientHelloFramed} = client_hello(Ctx),
     Shell ! {quic_datagram, Peer, InitialDatagram},
@@ -630,7 +748,6 @@ do_handshake(Shell, Peer, ClientSocket, Ctx) ->
         ?DCID,
         ?SCID
     ),
-    Shell ! {quic_datagram, Peer, FinishedDatagram},
     MasterSecret = roadrunner_quic_tls_crypto:master_secret(sha256, HandshakeSecret),
     ServerApSecret = roadrunner_quic_tls_crypto:traffic_secret(
         sha256, server, application, MasterSecret, FinishedHash
@@ -638,7 +755,7 @@ do_handshake(Shell, Peer, ClientSocket, Ctx) ->
     ClientApSecret = roadrunner_quic_tls_crypto:traffic_secret(
         sha256, client, application, MasterSecret, FinishedHash
     ),
-    {ClientApSecret, ServerApSecret}.
+    {FinishedDatagram, ClientApSecret, ServerApSecret}.
 
 %% Collect the datagrams the shell sends, from the first one, which may take its
 %% time on a busy machine, until a quiet gap (no in-test loss, so the whole

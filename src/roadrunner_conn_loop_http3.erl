@@ -20,8 +20,8 @@
 %% process:
 %%
 %%   {quic, Conn, {connected, Alpn}}            handshake complete
-%%   {quic, Conn, {stream_opened, StreamId}}    peer opened a stream
 %%   {quic, Conn, {stream_data, StreamId, Bin, Fin}}
+%%                                              the first of a stream opens it
 %%   {quic, Conn, {stream_reset, StreamId, ErrorCode}}
 %%   {quic, Conn, {stop_sending, StreamId, ErrorCode}}
 %%   {quic, Conn, {stream_released, StreamId}}  the last word on a stream
@@ -514,8 +514,6 @@ wait(#h3{cfg = #h3_cfg{conn = Conn, busy = Busy, hibernate_after = HibernateAfte
     receive
         {quic, Conn, {connected, _Info}} ->
             next(send_control_stream(State));
-        {quic, Conn, {stream_opened, _StreamId}} ->
-            loop(State);
         {quic, Conn, {stream_data, StreamId, Data, Fin}} ->
             next(handle_stream_data(State, StreamId, Data, Fin));
         {quic, Conn, {mark, Mark}} ->

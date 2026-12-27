@@ -108,6 +108,7 @@
     settings/9,
     new/7,
     handle_datagram/4,
+    handle_datagrams/4,
     handle_timeout/3,
     handle_call/5,
     handle_send/7,
@@ -376,6 +377,9 @@
     rx_dcid = <<>> :: binary(),
     rx_peer :: address(),
     rx_size = 0 :: non_neg_integer(),
+    %% The bytes in flight when it came. When several are handled together, those
+    %% when the first of them did.
+    rx_in_flight = 0 :: non_neg_integer(),
     %% The address non-probing packets go to: the client's handshake address
     %% until it migrates (RFC 9000 §9.3).
     peer :: address(),
@@ -637,7 +641,6 @@
 %% graceful close going out once every response was sent.
 -type event() ::
     {connected, binary()}
-    | {stream_opened, non_neg_integer()}
     | {stream_data, non_neg_integer(), binary(), boolean()}
     | {stream_reset, non_neg_integer(), non_neg_integer()}
     | {stop_sending, non_neg_integer(), non_neg_integer()}
@@ -913,11 +916,56 @@ send pass. Returns the new state and the effects to perform, led by
 `{migrate, NewPeer}` when the datagram moved the connection to a new path.
 """.
 -spec handle_datagram(integer(), address(), binary(), t()) -> {t(), [effect()]}.
-handle_datagram(Now, Peer, Datagram, State0) ->
+handle_datagram(Now, Peer, Datagram, State) ->
+    handle_datagrams(Now, Peer, [Datagram], State).
+
+-doc """
+`handle_datagram/4` for datagrams that came one after another: all are
+processed, in order, before one send pass answers them (RFC 9000 §13.2.2: a
+receiver may process the packets it has before it acknowledges them). One with
+a PATH_CHALLENGE has the pass right behind it, as only the latest of those is
+answered (`answer_challenge/2`). More than one is for an established
+connection, and from its own address `Peer`, where the pass answers them; a
+close among them ends the connection there, the ones behind it ignored.
+""".
+-spec handle_datagrams(integer(), address(), [binary(), ...], t()) -> {t(), [effect()]}.
+handle_datagrams(Now, Peer, Datagrams, #state{peer = Current} = State) ->
+    {State1, Effects} = answer_datagrams(Now, Peer, Datagrams, State),
+    {State1, peer_effects(Current, State1, Effects)}.
+
+-spec answer_datagrams(integer(), address(), [binary(), ...], t()) -> {t(), [effect()]}.
+answer_datagrams(Now, Peer, Datagrams, #state{phase = Before} = State) ->
+    InFlight = total_bytes_in_flight(State),
+    case receive_datagrams(Now, Peer, InFlight, Datagrams, State) of
+        {State1, []} ->
+            finish_datagram(Now, Before, State1);
+        {State1, Rest} ->
+            {State2, Effects} = finish_datagram(Now, Before, State1),
+            {State3, More} = answer_datagrams(Now, Peer, Rest, State2),
+            %% A pass that was to go on does so with the next one. Its
+            %% `send_on` in between would send packets built after `More`
+            %% ahead of it, and out of order they count as lost.
+            {State3, lists:delete(send_on, Effects) ++ More}
+    end.
+
+%% Process the datagrams up to one that leaves a packet to send on a path of
+%% its own (`path_out`). Returns those behind it too.
+-spec receive_datagrams(integer(), address(), non_neg_integer(), [binary(), ...], t()) ->
+    {t(), [binary()]}.
+receive_datagrams(Now, Peer, InFlight, [Datagram | Rest], State) ->
+    case receive_datagram(Now, Peer, InFlight, Datagram, State) of
+        #state{path_out = []} = State1 when Rest =/= [] ->
+            receive_datagrams(Now, Peer, InFlight, Rest, State1);
+        State1 ->
+            {State1, Rest}
+    end.
+
+-spec receive_datagram(integer(), address(), non_neg_integer(), binary(), t()) -> t().
+receive_datagram(Now, Peer, InFlight, Datagram, State0) ->
     #state{
         amp = Amp,
         recv_keys = RecvKeys,
-        phase = Before,
+        phase = Phase,
         peer = Current,
         probe_path = Probe
     } = State = expire_previous_keys(Now, State0),
@@ -933,26 +981,27 @@ handle_datagram(Now, Peer, Datagram, State0) ->
                     amp = roadrunner_quic_amp:received(Size, Amp),
                     rx_dcid = DCID,
                     rx_peer = Peer,
-                    rx_size = Size
+                    rx_size = Size,
+                    rx_in_flight = InFlight
                 };
             _ ->
                 State#state{
                     probe_path = probe_received(Peer, Size, Probe),
                     rx_dcid = DCID,
                     rx_peer = Peer,
-                    rx_size = Size
+                    rx_size = Size,
+                    rx_in_flight = InFlight
                 }
         end,
     Outcomes = roadrunner_quic_recv:datagram(
-        Datagram, ?SCID_LEN, open_keys(Before, RecvKeys), largest_map(State1)
+        Datagram, ?SCID_LEN, open_keys(Phase, RecvKeys), largest_map(State1)
     ),
     State2 =
         case undecrypted(Outcomes) andalso is_stateless_reset(Datagram, State1) of
             true -> process_stateless_reset(State1);
             false -> lists:foldl(fun(O, S) -> process_outcome(Now, O, S) end, State1, Outcomes)
         end,
-    {State3, Effects} = finish_datagram(Now, Before, release_held(Now, State2)),
-    {State3, peer_effects(Current, State3, Effects)}.
+    release_held(Now, State2).
 
 %% Whether a datagram's first packet failed to decrypt, or it held none: the
 %% case in which a datagram MUST be checked for a stateless reset (RFC 9000
@@ -1654,9 +1703,9 @@ watch_conn_held(Now, #state{conn_flow = ConnFlow} = State) ->
         _ -> State
     end.
 
-%% Look up a stream for sending, or create it without announcing. Sends go to
-%% the server's own streams or to existing client request streams, never to a
-%% peer stream the owner has not already seen via {stream_opened, _}.
+%% Look up a stream for sending, or create it. Sends go to the server's own
+%% streams or to existing client request streams, never to a peer stream the
+%% owner has not heard of yet.
 -spec stream_for_send(non_neg_integer(), t()) ->
     {roadrunner_quic_stream:t(), roadrunner_quic_flow:t(), t()}.
 stream_for_send(
@@ -3204,14 +3253,14 @@ process_ack(Now, Level, {ack, Largest, _, _, _, _} = Ack, State) ->
     end.
 
 -spec apply_ack(integer(), level(), tuple(), #space{}, t()) -> t().
-apply_ack(Now, Level, Ack, Space, #state{cc = Cc} = State) ->
+apply_ack(Now, Level, Ack, Space, #state{cc = Cc, rx_in_flight = InFlight} = State) ->
     case roadrunner_quic_loss:on_ack_received(Ack, Now, Space#space.loss) of
         {error, negative_ack_range} ->
             %% RFC 9000 §19.3.1: a range reaching below packet number 0.
             connection_fatal(Level, frame_encoding_error, State);
         {Loss, Acked, Lost} ->
             Signal = roadrunner_quic_loss:cc_signal(Loss),
-            Cc1 = apply_cc_signal(Signal, Now, total_bytes_in_flight(State), Cc),
+            Cc1 = apply_cc_signal(Signal, Now, InFlight, Cc),
             State1 = put_space(
                 Level,
                 Space#space{
@@ -3247,7 +3296,9 @@ share_rtt(Loss, #state{spaces = Spaces} = State) ->
 %% acknowledges and reveals loss holds the window for the packets sent before
 %% the new recovery period, while persistent congestion ends recovery so the
 %% same ACK grows the collapsed window in slow start. `InFlight` counts the
-%% acknowledged packets.
+%% acknowledged packets, and those of the ACKs that came together with this
+%% one: nothing was sent between them, so what they took out of the window
+%% does not mean that it is too large for what there is to send.
 -spec apply_cc_signal(
     roadrunner_quic_loss:cc_signal(), integer(), non_neg_integer(), roadrunner_quic_cc_newreno:t()
 ) ->
@@ -3286,11 +3337,10 @@ apply_cc_signal(
 %% final-size violation, or that stream-state error is a peer-reachable
 %% connection error: it closes the connection gracefully via connection_fatal/2
 %% ({closed, {local, Reason}}), not a crash (transmitting a CONNECTION_CLOSE to
-%% the peer is a later slice). Emits {stream_opened, Sid} on a peer stream's
-%% first frame and {stream_data, Sid,
-%% Bin, Fin} (including the FIN-only {<<>>, true}). The bytes this delivers in
-%% order earn the peer fresh credit (MAX_DATA / MAX_STREAM_DATA) once they
-%% are consumed (`delivered/7`).
+%% the peer is a later slice). Emits {stream_data, Sid, Bin, Fin} (including
+%% the FIN-only {<<>>, true}), the first the owner hears of a stream. The bytes
+%% this delivers in order earn the peer fresh credit (MAX_DATA /
+%% MAX_STREAM_DATA) once they are consumed (`delivered/7`).
 -spec process_stream(non_neg_integer(), non_neg_integer(), binary(), boolean(), t()) -> t().
 process_stream(Sid, _Offset, _Data, _Fin, State) when Sid rem 4 =:= 1; Sid rem 4 =:= 3 ->
     connection_fatal(application, stream_state_error, State);
@@ -3648,11 +3698,11 @@ send_close(
     end.
 
 %% Look up a peer stream and return `{ok, Stream, Flow, State}`: an existing
-%% entry, or a fresh one for a genuinely new id (announced with
-%% {stream_opened, Sid}). A first frame of a new id advances the per-type
-%% high-water; an id at or below the high-water that is no longer tracked was
-%% opened and pruned, so `closed` is returned and the frame ignored (RFC 9000
-%% §3). Server-initiated ids never reach here (rejected upstream).
+%% entry, or a fresh one for a genuinely new id. A first frame of a new id
+%% advances the per-type high-water; an id at or below the high-water that is no
+%% longer tracked was opened and pruned, so `closed` is returned and the frame
+%% ignored (RFC 9000 §3). Server-initiated ids never reach here (rejected
+%% upstream).
 -spec ensure_stream(non_neg_integer(), t()) ->
     {ok, roadrunner_quic_stream:t(), roadrunner_quic_flow:t(), t()} | closed.
 ensure_stream(Sid, #state{streams = Streams, skipped = Skipped} = State) ->
@@ -3676,8 +3726,8 @@ opened_before(Sid, #state{bidi_opened = Opened}) when Sid rem 4 =:= 0 ->
 opened_before(Sid, #state{uni_opened = Opened}) ->
     Sid div 4 < Opened.
 
-%% Create a fresh peer stream, advance the per-type high-water past its ordinal,
-%% and announce it with {stream_opened, Sid}.
+%% Create a fresh peer stream and advance the per-type high-water past its
+%% ordinal.
 -spec open_stream(non_neg_integer(), t()) ->
     {ok, roadrunner_quic_stream:t(), roadrunner_quic_flow:t(), t()}.
 open_stream(
@@ -3688,7 +3738,7 @@ open_stream(
     Flow = roadrunner_quic_flow:new(
         stream_recv_window(Sid, TP), peer_stream_send_window(Sid, PeerParams)
     ),
-    {ok, Stream, Flow, emit({stream_opened, Sid}, bump_opened(Sid, State))}.
+    {ok, Stream, Flow, bump_opened(Sid, State)}.
 
 %% The send window for a stream the server writes to: the limit the client
 %% advertised for that stream type (RFC 9000 §18.2; absent -> 0). A

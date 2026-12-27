@@ -13,8 +13,9 @@
 %% so the shell never reads it. The listener reads the socket and routes
 %% each datagram to the owning connection as a `{quic_datagram, Peer,
 %% Bytes}` message; the shell only sends on the socket. Every message drives
-%% one conn_state entry point (final writes that wait here together share one,
-%% `gather_finals/3`), and the returned effects are performed here:
+%% one conn_state entry point (datagrams and final writes that wait here
+%% together share one, `waiting_datagrams/2` and `gather_finals/3`), and the
+%% returned effects are performed here:
 %% `{send, Datagram}` goes out the socket to the peer, `send_on` comes back to
 %% the core for the packets that follow the ones just sent, `{arm_timer, Kind,
 %% AtMs}` sets the one deadline the core wants, and `{register_cid, CID}` /
@@ -73,6 +74,13 @@
 %% long for the others.
 -define(GATHERED_FINALS, 65536).
 -define(LEAST_FINAL, 1024).
+
+%% The most datagrams processed before one send pass answers them: enough to
+%% spare a busy connection most of its passes, few enough that the client's
+%% acknowledgment and the other messages waiting here are not held up long.
+-define(MAX_BATCH, 16).
+
+-type address() :: {inet:ip_address(), inet:port_number()}.
 
 -record(shell, {
     socket :: roadrunner_quic_socket:socket(),
@@ -209,10 +217,11 @@ loop(#shell{hibernate_after = HibernateAfter} = State) ->
             continue(perform(Effects, Now, State#shell{conn = Conn}));
         {quic_datagram, Peer, Datagram} ->
             Now = erlang:monotonic_time(millisecond),
-            {Conn, Effects} = roadrunner_quic_conn_state:handle_datagram(
-                Now, Peer, Datagram, State#shell.conn
+            Datagrams = [Datagram | waiting_datagrams(Peer, State)],
+            {Conn, Effects} = roadrunner_quic_conn_state:handle_datagrams(
+                Now, Peer, Datagrams, State#shell.conn
             ),
-            continue(perform(Effects, Now, State#shell{conn = Conn}));
+            continue(length(Datagrams), perform(Effects, Now, State#shell{conn = Conn}));
         {timeout, TRef, ?MODULE} ->
             continue(fire_timer(TRef, State));
         roadrunner_check_heap ->
@@ -248,6 +257,31 @@ waiting_finals(Room) when Room > 0 ->
     end;
 waiting_finals(_Room) ->
     [].
+
+%% The datagrams that wait here behind one from `Peer`, to be answered
+%% together with it: a busy connection then sends one acknowledgment, and
+%% arms its timer once, for all of them. Only once it is established, so the
+%% end of the handshake and what follows a close are each handled as they
+%% come, and only from the client's own address, as what a datagram from
+%% another one asks for goes out on the path it came by (RFC 9000 §8.2.2).
+-spec waiting_datagrams(address(), #shell{}) -> [binary()].
+waiting_datagrams(Peer, #shell{peer = Peer, conn = Conn}) ->
+    case roadrunner_quic_conn_state:phase(Conn) of
+        connected -> waiting_from(Peer, ?MAX_BATCH - 1);
+        _ -> []
+    end;
+waiting_datagrams(_Peer, _State) ->
+    [].
+
+-spec waiting_from(address(), non_neg_integer()) -> [binary()].
+waiting_from(_Peer, 0) ->
+    [];
+waiting_from(Peer, Max) ->
+    receive
+        {quic_datagram, Peer, Datagram} -> [Datagram | waiting_from(Peer, Max - 1)]
+    after 0 ->
+        []
+    end.
 
 %% Resume the loop, or exit normally once the pure core has moved to the
 %% `closed` phase. proc_lib treats a normal return as a clean process exit,
