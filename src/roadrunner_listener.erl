@@ -1389,10 +1389,16 @@ HTTP/3 listener tunables (under `{http3, ThisMap}` in `protocols`).
 - `listeners` — number of reuseport listener processes in the QUIC
   pool (`1..1024`). They bind the same UDP port and share one
   connection registry; the kernel spreads inbound datagrams across
-  them, so inbound demux parallelizes across cores. Default 8.
-  `1` disables pooling (a single listener, no `SO_REUSEPORT`). Where a
-  port cannot be shared the pool is one listener, whatever the value,
-  and FreeBSD needs the listener option `reuseport` for more than one.
+  them, so inbound demux parallelizes across cores. Default 8, enough
+  for about 16 cores. On a larger server that runs at its limit, try
+  one for two cores: requests and uploads then wait less for the
+  listener they fall to. More than that costs each small request a
+  little more CPU. The listeners share what may wait for their
+  connections (see "HTTP/3 framing limits" in
+  [Resource limits](resource_limits.md)). `1` disables pooling (a
+  single listener, no `SO_REUSEPORT`). Where a port cannot be shared
+  the pool is one listener, whatever the value, and FreeBSD needs the
+  listener option `reuseport` for more than one.
 - `max_header_block` — cap on the encoded request field section (the
   HEADERS block); over-cap answers `431`. Default `16384`. The h3
   counterpart to the `{http1, ...}` / `{http2, ...}` `max_header_block`

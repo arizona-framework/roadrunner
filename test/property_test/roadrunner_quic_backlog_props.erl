@@ -43,7 +43,7 @@ prop_limits() ->
         non_empty(list(op())),
         begin
             Conns = #{N => {pid(), ?M:new(), []} || N <- lists:seq(1, ?CONNS)},
-            {Result, Left} = run(Ops, ?M:crowd(?WINDOW), Conns),
+            {Result, Left} = run(Ops, ?M:crowd(?WINDOW, 1), Conns),
             _ = [exit(Pid, kill) || {Pid, _, _} <- maps:values(Left)],
             Result
         end

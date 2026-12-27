@@ -497,7 +497,7 @@ datagrams_count_until_they_are_taken(#{
         end,
         %% The handshake's own datagrams came by themselves here, uncounted.
         Before = atomics:get(Backlog, 1),
-        Crowd = roadrunner_quic_backlog:crowd(1048576),
+        Crowd = roadrunner_quic_backlog:crowd(1048576, 1),
         Come = fun(Datagram) ->
             ok = roadrunner_quic_backlog:admit(byte_size(Datagram), Shell, Backlog, Crowd),
             ?assert(atomics:get(Backlog, 1) >= Before + byte_size(Datagram)),

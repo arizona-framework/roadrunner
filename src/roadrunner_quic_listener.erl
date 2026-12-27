@@ -145,6 +145,10 @@
     %% Counts the datagrams dropped because too much waited for their
     %% connection already.
     dropped_datagrams => atomics:atomics_ref(),
+    %% How many listeners the pool has, this one included, as they share what
+    %% may wait for their connections (`roadrunner_quic_backlog:crowd/2`); 1
+    %% by default.
+    listeners => pos_integer(),
     %% Handed to each connection's process (`t:roadrunner_quic_connection:opts/0`).
     conn_opts => roadrunner_quic_connection:opts()
 }.
@@ -310,7 +314,8 @@ init(
                 accept_gate = maps:get(accept_gate, Opts, undefined),
                 unvalidated_budget = maps:get(unvalidated_budget, Opts, undefined),
                 crowd = roadrunner_quic_backlog:crowd(
-                    roadrunner_quic_transport_params:initial_max_data(TransportParams)
+                    roadrunner_quic_transport_params:initial_max_data(TransportParams),
+                    maps:get(listeners, Opts, 1)
                 ),
                 dropped_datagrams = maps:get(dropped_datagrams, Opts, atomics:new(1, [])),
                 conn_opts = maps:get(conn_opts, Opts, #{})
