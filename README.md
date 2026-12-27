@@ -673,6 +673,8 @@ I also accept coffees ☕
 Contributions are welcome! Please see [CONTRIBUTING.md](https://github.com/arizona-framework/roadrunner/blob/main/CONTRIBUTING.md) for development setup,
 testing guidelines, and contribution workflow.
 
+Who decides what, and how to become a maintainer, is in [GOVERNANCE.md](https://github.com/arizona-framework/roadrunner/blob/main/GOVERNANCE.md).
+
 ### Contributors
 
 <a href="https://github.com/arizona-framework/roadrunner/graphs/contributors">
