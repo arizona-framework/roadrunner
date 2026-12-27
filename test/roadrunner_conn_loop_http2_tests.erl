@@ -192,6 +192,7 @@ all_test_() ->
         fun max_frame_size_too_large_protocol_error/0,
         fun initial_window_size_change_overflows_flow_control_error/0,
         fun content_length_mismatch_rst_stream/0,
+        fun body_among_other_frames_holds_its_bytes/0,
         fun oversized_body_413_then_rst/0,
         fun stream_window_overflow_returns_conn_window/0,
         fun request_trailers_dispatched/0,
@@ -5453,6 +5454,36 @@ content_length_mismatch_rst_stream() ->
     serve_recv(ConnPid, Data),
     Out = expect_send(),
     ?assertMatch(<<_:24, 3, _/binary>>, Out),
+    cleanup(Pid, Ref).
+
+body_among_other_frames_holds_its_bytes() ->
+    %% 20 pieces of a body, each in a read of its own with 48 KB of frames
+    %% that serve nothing. Held as views of their reads they would keep all
+    %% 20 alive, near 1 MB for 12,000 bytes.
+    {Pid, Ref, ConnPid} = post_handshake_conn(),
+    {Block, _} = roadrunner_http2_hpack:encode(
+        [
+            {~":method", ~"POST"},
+            {~":scheme", ~"https"},
+            {~":authority", ~"x"},
+            {~":path", ~"/"}
+        ],
+        roadrunner_http2_hpack:new_encoder(4096)
+    ),
+    serve_recv(ConnPid, roadrunner_http2_frame:encode({headers, 1, 16#04, undefined, Block})),
+    Data = roadrunner_http2_frame:encode({data, 1, 0, binary:copy(~"x", 600)}),
+    Unknown = <<16384:24, 16#77, 0, 0:32, 0:(16384 * 8)>>,
+    [serve_recv(ConnPid, [Data, Unknown, Unknown, Unknown]) || _ <- lists:seq(1, 20)],
+    %% The ACK says that all of it was handled.
+    serve_recv(ConnPid, roadrunner_http2_frame:encode({ping, 0, ~"handled!"})),
+    ?assertEqual(
+        {ok, {ping, 1, ~"handled!"}, <<>>}, roadrunner_http2_frame:parse(expect_send(), 16384)
+    ),
+    true = garbage_collect(ConnPid),
+    {binary, Binaries} = process_info(ConnPid, binary),
+    Held = lists:sum([Size || {_Id, Size, _Refc} <- lists:usort(Binaries)]),
+    ?assert(Held >= 12000, Held),
+    ?assert(Held < 100000, Held),
     cleanup(Pid, Ref).
 
 stream_window_overflow_returns_conn_window() ->

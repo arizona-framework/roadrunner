@@ -484,6 +484,26 @@ own_body_leaves_gathered_payloads_test() ->
     [[] | Same] = roadrunner_http:own_body(Body, 100, 8),
     ?assertEqual(binary:referenced_byte_size(Gathered), binary:referenced_byte_size(Same)).
 
+hold_body_gathers_small_views_test() ->
+    %% 600 bytes of a read of 80,000 are copied, however often such a piece
+    %% comes; 10,000 bytes of it, an eighth, stay a view, as does a piece
+    %% that is all of its read.
+    Read = binary:copy(~"x", 80000),
+    Small = binary:part(Read, 0, 600),
+    Eighth = binary:part(Read, 0, 10000),
+    Whole = binary:copy(~"y", 600),
+    Hold = fun(Payload, Body) -> roadrunner_http:hold_body(Body, Payload) end,
+    [[] | One] = Hold(Small, []),
+    ?assertEqual({600, 600}, {byte_size(One), binary:referenced_byte_size(One)}),
+    [[] | Gathered] = lists:foldl(Hold, [], lists:duplicate(50, Small)),
+    ?assertEqual(binary:part(Read, 0, 30000), Gathered),
+    ?assert(binary:referenced_byte_size(Gathered) < 80000),
+    ?assertEqual([[[] | Small], Eighth], lists:foldl(Hold, [], [Small, Eighth])),
+    [[], Kept] = Hold(Eighth, []),
+    ?assertEqual(80000, binary:referenced_byte_size(Kept)),
+    ?assertEqual([[], Whole], Hold(Whole, [])),
+    ?assertEqual([[] | ~""], Hold(~"", [])).
+
 valid_method_test_() ->
     %% HTTP/2 and HTTP/3 take any RFC 9110 token, extension methods and
     %% lowercase included, and nothing that could end a request line.

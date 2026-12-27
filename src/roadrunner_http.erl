@@ -58,6 +58,7 @@ accessors that operate on it.
     body_length_fits/3,
     append_body/2,
     append_body/3,
+    hold_body/2,
     own_body/3,
     build_request/7
 ]).
@@ -84,7 +85,7 @@ accessors that operate on it.
 -define(GATHER_BELOW, 512).
 
 %% The gathered payloads are the tail of the list, which iodata allows.
--dialyzer({no_improper_lists, [append_body/2, own_body/3]}).
+-dialyzer({no_improper_lists, [append_body/2, gather_body/2, own_body/3]}).
 
 -doc "Header fields as `{Name, Value}` pairs, in order. Request names are lowercase.".
 -type headers() :: [{Name :: binary(), Value :: binary()}].
@@ -866,6 +867,26 @@ append_body([Before | Gathered], Payload) when is_binary(Gathered) ->
     [Before | <<Gathered/binary, Payload/binary>>];
 append_body(Body, Payload) ->
     [Body | Payload].
+
+%% `append_body/2` for a payload that is a view of the read it came in, and
+%% keeps all of it alive: one that is less than an eighth of it is gathered,
+%% however long, which copies it. The read may hold little else of this body,
+%% but DATA of other streams or frames that serve nothing, so a body kept as
+%% views could hold many times its size. This way it holds at most about 8
+%% times.
+-doc false.
+-spec hold_body(iolist(), binary()) -> iolist().
+hold_body(Body, Payload) ->
+    case binary:referenced_byte_size(Payload) > 8 * byte_size(Payload) of
+        true -> gather_body(Body, Payload);
+        false -> append_body(Body, Payload)
+    end.
+
+-spec gather_body(iolist(), binary()) -> iolist().
+gather_body([Before | Gathered], Payload) when is_binary(Gathered) ->
+    [Before | <<Gathered/binary, Payload/binary>>];
+gather_body(Body, Payload) ->
+    [Body | binary:copy(Payload)].
 
 %% A body whose last `Size` bytes are copied out of what they came in, each
 %% payload of them less than one in `Times` of it (`roadrunner_bin:own/2`).

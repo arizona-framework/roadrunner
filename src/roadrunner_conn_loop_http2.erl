@@ -286,8 +286,9 @@
     end_headers :: boolean(),
     end_stream_seen :: boolean(),
     headers :: undefined | roadrunner_http:headers(),
-    %% The DATA payloads received, small ones gathered
-    %% (`roadrunner_http:append_body/2`).
+    %% The DATA payloads received, small ones gathered, as are those that
+    %% are a small part of the read they came in
+    %% (`roadrunner_http:hold_body/2`).
     body = [] :: iolist(),
     %% Cumulative byte count of received DATA payload, used to
     %% validate against the request's `content-length` header at
@@ -2375,7 +2376,7 @@ on_data(StreamId, Flags, Payload, FlowLen, #loop{streams = Streams} = State) ->
                             body_over_cap(StreamId, Stream, NewLen, EndStream, FlowLen, State);
                         BodyCap ->
                             Stream1 = Stream#stream{
-                                body = roadrunner_http:append_body(Body, Payload),
+                                body = roadrunner_http:hold_body(Body, Payload),
                                 body_len = NewLen,
                                 body_cap = BodyCap,
                                 end_stream_seen = EndStream,
