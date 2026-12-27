@@ -6,6 +6,7 @@ picks what the handler does with the body:
 - `read`: read it all and answer with its size (413 with the reason when
   the read fails)
 - `reject`: answer 401 without reading it
+- `{reject, Pid}`: the same, telling `Pid` where it runs, `{rejecting, _}`
 - `has_body`: answer with `roadrunner_req:has_body/1`, before any read
 - `pieces` / `chunks`: read it 4 bytes at a time / chunk by chunk and answer
   `Count:Total`
@@ -62,6 +63,9 @@ behave(has_body, Req) ->
     {roadrunner_resp:text(200, atom_to_binary(roadrunner_req:has_body(Req))), Req};
 behave(reject, Req) ->
     {roadrunner_resp:text(401, ~"no"), Req};
+behave({reject, Pid}, Req) ->
+    Pid ! {rejecting, self()},
+    behave(reject, Req);
 behave(stream_echo, Req) ->
     Fun = fun(Send) ->
         {ok, Body, _} = roadrunner_req:read_body(Req),

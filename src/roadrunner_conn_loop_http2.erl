@@ -3632,14 +3632,22 @@ flush_pending_data(#loop{streams = Streams} = State, StreamId) ->
 %% queued body is fully sent: nothing else will retire it, since the
 %% worker's `DOWN` has come and gone. A stream that still has a worker,
 %% or still has bytes queued, stays. When the listener is draining, the
-%% last stream to go lets the conn exit.
+%% last stream to go lets the conn exit. A client still sending the body of
+%% a request answered early (manual mode) is asked to stop with
+%% RST_STREAM(NO_ERROR), as `finish_stream/3` does for a response nothing held
+%% back, and what it sent before it sees that is ignored.
 -spec retire_drained(#loop{}, stream_id()) -> #loop{}.
 retire_drained(#loop{streams = Streams} = State, StreamId) ->
     case Streams of
-        #{StreamId := #stream{worker_ref = undefined, pending_sends = Pending}} ->
-            case queue:is_empty(Pending) of
-                true -> maybe_exit_when_drained(remove_stream(State, StreamId));
-                false -> State
+        #{StreamId := #stream{worker_ref = undefined, pending_sends = Pending} = Stream} ->
+            case {queue:is_empty(Pending), Stream} of
+                {true, #stream{end_stream_seen = true}} ->
+                    maybe_exit_when_drained(remove_stream(State, StreamId));
+                {true, _} ->
+                    _ = send_rst_stream(State, StreamId, no_error),
+                    maybe_exit_when_drained(remove_reset_stream(State, StreamId));
+                {false, _} ->
+                    State
             end;
         #{} ->
             State
