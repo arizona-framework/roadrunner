@@ -33,6 +33,8 @@ clients send as they connect, upload and read never do.
     data_past_a_reset_stream_window_closes/1,
     resets_of_requests_with_no_handler_close/1,
     refused_requests_close/1,
+    malformed_requests_close/1,
+    malformed_requests_close_in_manual_mode/1,
     a_trickled_response_buys_few_frames/1,
     byte_sized_data_on_a_reset_stream_is_charged_a_frame/1,
     header_blocks_on_a_reset_stream_flood_closes/1,
@@ -88,6 +90,8 @@ all() ->
         data_past_a_reset_stream_window_closes,
         resets_of_requests_with_no_handler_close,
         refused_requests_close,
+        malformed_requests_close,
+        malformed_requests_close_in_manual_mode,
         a_trickled_response_buys_few_frames,
         byte_sized_data_on_a_reset_stream_is_charged_a_frame,
         header_blocks_on_a_reset_stream_flood_closes,
@@ -119,6 +123,7 @@ init_per_testcase(Case, Config) ->
     {ok, _} = roadrunner_listener:start_link(?MODULE, #{
         port => 0,
         protocols => [{http2, http2_opts(Case)}],
+        body_buffering => body_buffering(Case),
         routes => [
             {~"/", roadrunner_h2_test_handler},
             {~"/stream/large", roadrunner_h2_test_handler},
@@ -130,6 +135,9 @@ init_per_testcase(Case, Config) ->
 
 end_per_testcase(_Case, _Config) ->
     ok = roadrunner_listener:stop(?MODULE).
+
+body_buffering(malformed_requests_close_in_manual_mode) -> manual;
+body_buffering(_Case) -> auto.
 
 http2_opts(default_policy_closes_a_flood) ->
     #{};
@@ -293,6 +301,36 @@ refused_requests_close(Config) ->
     ),
     {Last, C2} = get_frame(C1, 4 * ?MAX - 1),
     flood_frames(C2, Frames, Last).
+
+malformed_requests_close(Config) ->
+    %% A malformed request is reset with nothing run for it, whatever is
+    %% wrong with it: a field missing, a body other than its content-length
+    %% declares, or one with a content-length that is no number, whose client
+    %% waits for a 100.
+    [
+        malformed_flood(Config, Fields, Flags)
+     || {Fields, Flags} <- [
+            {[{~":method", ~"GET"}, {~":scheme", ~"http"}, {~":authority", ~"x"}], 16#05},
+            {fields(~"POST", ~"/") ++ [{~"content-length", ~"5"}], 16#05},
+            {
+                fields(~"POST", ~"/") ++ [{~"expect", ~"100-continue"}, {~"content-length", ~"x"}],
+                16#04
+            }
+        ]
+    ].
+
+malformed_requests_close_in_manual_mode(Config) ->
+    %% The handler would have read the body itself: none starts.
+    malformed_flood(Config, fields(~"POST", ~"/") ++ [{~"content-length", ~"x"}], 16#04).
+
+malformed_flood(Config, Fields, Flags) ->
+    {Frames, C} = lists:mapfoldl(
+        fun(StreamId, C0) -> headers_frame(C0, StreamId, Fields, Flags) end,
+        open(Config),
+        lists:seq(1, 2 * (2 * ?MAX - 1), 2)
+    ),
+    {Last, C1} = headers_frame(C, 4 * ?MAX - 1, Fields, Flags),
+    flood_frames(C1, Frames, Last).
 
 updates_that_open_a_window_data_waits_on_are_not_counted(Config) ->
     %% A WINDOW_UPDATE that opens a stream's window while the server holds
@@ -535,6 +573,13 @@ post_and_reset(#{enc := Enc} = C, StreamId) ->
         roadrunner_http2_frame:encode({rst_stream, StreamId, cancel})
     ],
     {Frames, C#{enc := Enc1, last := StreamId}}.
+
+%% The HEADERS frame that opens `StreamId` with `Fields`.
+headers_frame(#{enc := Enc} = C, StreamId, Fields, Flags) ->
+    {Block, Enc1} = roadrunner_http2_hpack:encode(Fields, Enc),
+    {roadrunner_http2_frame:encode({headers, StreamId, Flags, undefined, Block}), C#{
+        enc := Enc1, last := StreamId
+    }}.
 
 %% The frame of a GET the server refuses: the last stream it took stays.
 get_frame(#{enc := Enc} = C, StreamId) ->

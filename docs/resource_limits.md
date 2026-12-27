@@ -305,7 +305,7 @@ Some frames make the server work without serving anything (RFC 9113
 PRIORITY, frames of an unknown type, DATA frames that carry nothing and
 do not end their stream, PING ACKs the server did not ask for, RST_STREAM or DATA frames on a stream already
 closed, a request reset while no handler runs for it, a request the
-server refuses, and header blocks on a stream the server reset. DATA the
+server refuses or finds malformed, and header blocks on a stream the server reset. DATA the
 client sent on a stream before it saw the server reset it is not
 counted, up to the receive window the stream had left, as that much may
 have been on its way (each frame is charged at least 16 KB of it, so a
