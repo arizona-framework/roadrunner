@@ -1,0 +1,50 @@
+---
+# Throwaway: how much do the counts of `cost.escript count` differ between two
+# builds of the same commit, on GitHub's runners? Never merged.
+name: Cost stability
+
+"on":
+  pull_request:
+    branches:
+      - "*"
+
+concurrency:
+  group: ${{github.workflow}}-${{github.ref}}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  count:
+    name: Count (runner ${{ matrix.runner }})
+
+    runs-on: ubuntu-26.04
+
+    timeout-minutes: 15
+
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [1, 2, 3, 4, 5, 6, 7, 8]
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24
+        with:
+          version-type: strict
+          version-file: .tool-versions
+
+      - name: Build the same commit twice
+        run: |
+          git worktree add --detach ../base HEAD
+          rebar3 as test compile
+          cd ../base && rebar3 as test compile
+
+      - name: Count three times
+        run: |
+          grep -m1 "model name" /proc/cpuinfo
+          for i in 1 2 3; do
+            ./scripts/cost.escript count --base ../base
+          done
