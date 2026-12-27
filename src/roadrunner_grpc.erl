@@ -291,6 +291,9 @@ A gRPC status (gRPC's statuscodes.md), the codes 0 to 16 by name: `ok` is
     req :: roadrunner_req:request(),
     %% Request bytes read and not yet a whole message.
     buffer = <<>> :: binary(),
+    %% How long the buffer has to be before a look at it can tell more than
+    %% the last one did (`next/1`).
+    need = 0 :: non_neg_integer(),
     %% Whether the request body has ended.
     eof = false :: boolean(),
     %% Whether the message `recv/1` returned last came compressed.
@@ -1364,25 +1367,30 @@ recv(#stream{pending = {demand, Timer}, req = Req} = Stream) ->
 -spec buffered(stream()) -> {ok, term(), stream()} | {eof, stream()}.
 buffered(Stream) ->
     case next(Stream) of
-        more -> buffered(read_more(Stream));
+        {more, Stream1} -> buffered(read_more(Stream1));
         Result -> Result
     end.
 
-%% The next message the buffer holds, the end of the requests, or `more`
-%% while it holds only a part of one and the body goes on.
--spec next(stream()) -> {ok, term(), stream()} | {eof, stream()} | more.
+%% The next message the buffer holds, the end of the requests, or `{more, _}`
+%% while it holds only a part of one and the body goes on. Until the bytes
+%% that part lacks are in, the buffer is only appended to: matching on a
+%% binary makes the next append copy it, which for a large message in small
+%% DATA frames would be a copy per frame.
+-spec next(stream()) -> {ok, term(), stream()} | {eof, stream()} | {more, stream()}.
+next(#stream{eof = false, buffer = Buffer, need = Need} = Stream) when byte_size(Buffer) < Need ->
+    {more, Stream};
 next(#stream{cfg = #grpc_cfg{max_message_size = Max}, buffer = Buffer} = Stream) ->
     case roadrunner_grpc_frame:decode(Buffer, Max) of
         {ok, false, Bytes, Rest} ->
             Message = decode(Bytes, Stream),
             ok = count_received(Stream, byte_size(Bytes)),
-            {ok, Message, Stream#stream{buffer = Rest, compressed = false}};
+            {ok, Message, Stream#stream{buffer = Rest, need = 0, compressed = false}};
         {ok, true, _Bytes, _Rest} when Stream#stream.cfg#grpc_cfg.recv_encoding =:= identity ->
             abort(internal, ~"compressed message without a grpc-encoding to read it", Stream);
         {ok, true, Compressed, Rest} ->
             Message = decode(decompressed(Compressed, Stream), Stream),
             ok = count_received(Stream, byte_size(Compressed)),
-            {ok, Message, Stream#stream{buffer = Rest, compressed = true}};
+            {ok, Message, Stream#stream{buffer = Rest, need = 0, compressed = true}};
         {error, message_too_large} ->
             abort(resource_exhausted, ~"request message too large", Stream);
         {error, bad_compressed_flag} ->
@@ -1392,8 +1400,16 @@ next(#stream{cfg = #grpc_cfg{max_message_size = Max}, buffer = Buffer} = Stream)
         more when Stream#stream.eof ->
             abort(internal, ~"request message cut short", Stream);
         more ->
-            more
+            {more, Stream#stream{need = needed(Buffer)}}
     end.
+
+%% How long `Buffer`, which holds no whole message, has to be for the next
+%% look at it: the whole message once its length is known, else its 5-byte
+%% prefix, or a first byte, which may be a bad flag already.
+-spec needed(binary()) -> pos_integer().
+needed(<<_Flag, Len:32, _/binary>>) -> 5 + Len;
+needed(<<>>) -> 1;
+needed(_Partial) -> 5.
 
 -spec decompressed(binary(), stream()) -> binary().
 decompressed(
@@ -1413,11 +1429,17 @@ decode(Bytes, #stream{cfg = #grpc_cfg{codec = Codec, input = In}} = Stream) ->
         _:_ -> abort(internal, ~"request message does not decode", Stream)
     end.
 
-%% Read what the next message still lacks: the rest of its 5-byte prefix,
-%% or of the message the prefix announced.
+%% Between messages, read what has arrived, which for a small call is the
+%% whole message and the end of the requests at once; partway through one,
+%% read what it still lacks, the rest of its 5-byte prefix or of the message
+%% the prefix announced, so a large message is gathered in one read instead
+%% of growing the buffer DATA by DATA.
 -spec read_more(stream()) -> stream().
-read_more(#stream{req = Req, buffer = Buffer} = Stream) ->
-    read(read_body(Buffer, Req), Stream).
+read_more(#stream{req = Req, buffer = Buffer, need = Need} = Stream) ->
+    case byte_size(Buffer) of
+        0 -> read(roadrunner_req:read_body_chunked(Req), Stream);
+        Size -> read(roadrunner_req:read_body(Req, #{length => Need - Size}), Stream)
+    end.
 
 %% A read's bytes added to the buffer, or the call ended as the read
 %% failed.
@@ -1434,24 +1456,10 @@ read({error, content_length_too_large}, Stream) ->
 read({error, Reason}, _Stream) ->
     exit({shutdown, {grpc_recv, Reason}}).
 
-%% Between messages, read what has arrived, which for a small call is the
-%% whole message and the end of the requests at once; partway through one,
-%% read what it still lacks, so a large message is gathered in one read
-%% instead of growing the buffer DATA by DATA.
--spec read_body(binary(), roadrunner_req:request()) ->
-    {ok | more, iodata(), roadrunner_req:request()} | {error, term()}.
-read_body(<<>>, Req) ->
-    roadrunner_req:read_body_chunked(Req);
-read_body(Buffer, Req) ->
-    roadrunner_req:read_body(Req, #{length => missing(Buffer)}).
-
+%% The size and not a `<<>>` to match on, for what `next/1` says.
 -spec append(binary(), iodata()) -> binary().
-append(<<>>, Bytes) -> iolist_to_binary(Bytes);
+append(Buffer, Bytes) when byte_size(Buffer) =:= 0 -> iolist_to_binary(Bytes);
 append(Buffer, Bytes) -> <<Buffer/binary, (iolist_to_binary(Bytes))/binary>>.
-
--spec missing(binary()) -> pos_integer().
-missing(<<_Flag, Len:32, Message/binary>>) -> Len - byte_size(Message);
-missing(Partial) -> 5 - byte_size(Partial).
 
 -doc """
 Ask for the next request message without waiting for it, so the method
@@ -1501,15 +1509,19 @@ recv_async(Stream) ->
 -spec ask(stream()) -> stream().
 ask(#stream{eof = true} = Stream) ->
     ready(Stream);
-ask(#stream{cfg = #grpc_cfg{max_message_size = Max}, buffer = Buffer, req = Req} = Stream) ->
+ask(#stream{buffer = Buffer, need = Need} = Stream) when byte_size(Buffer) < Need ->
+    demand(Stream);
+ask(#stream{cfg = #grpc_cfg{max_message_size = Max}, buffer = Buffer} = Stream) ->
     case roadrunner_grpc_frame:decode(Buffer, Max) of
-        more ->
-            case roadrunner_req:demand_body(Req) of
-                demanded -> Stream#stream{pending = {demand, read_timer(Stream)}};
-                ready -> ready(Stream)
-            end;
-        _Whole ->
-            ready(Stream)
+        more -> demand(Stream#stream{need = needed(Buffer)});
+        _Whole -> ready(Stream)
+    end.
+
+-spec demand(stream()) -> stream().
+demand(#stream{req = Req} = Stream) ->
+    case roadrunner_req:demand_body(Req) of
+        demanded -> Stream#stream{pending = {demand, read_timer(Stream)}};
+        ready -> ready(Stream)
     end.
 
 %% A read with nothing to wait for still comes as a message, so the method
@@ -1561,8 +1573,10 @@ does not handle itself.
 info({?MODULE, Ref}, #stream{pending = {ready, Ref}} = Stream0) ->
     Stream = Stream0#stream{pending = undefined},
     case next(Stream) of
-        more -> arrived(read(roadrunner_req:read_body_chunked(Stream#stream.req), Stream));
-        Result -> classified(Result)
+        {more, Stream1} ->
+            arrived(read(roadrunner_req:read_body_chunked(Stream1#stream.req), Stream1));
+        Result ->
+            classified(Result)
     end;
 info({timeout, Timer, ?MODULE}, #stream{pending = {demand, Timer}, req = Req} = Stream) ->
     {error, request_timeout} = roadrunner_req:withdraw_body(Req),
@@ -1595,7 +1609,7 @@ other(Message, Stream) ->
 -spec arrived(stream()) -> info().
 arrived(Stream) ->
     case next(Stream) of
-        more -> {more, ask(Stream)};
+        {more, Stream1} -> {more, ask(Stream1)};
         Result -> classified(Result)
     end.
 
