@@ -233,7 +233,7 @@ ws_frame_out(Span, Opcode, PayloadSize) ->
     _ = dispatch(ws_frame_out, {Span, Opcode, PayloadSize}),
     ok.
 
--doc "Emit `ws_frame_rejected` when an inbound size cap is exceeded.".
+-doc "Emit `ws_frame_rejected` when an inbound limit closes a WebSocket session.".
 -spec ws_frame_rejected(
     roadrunner_event_handler:span(),
     roadrunner_event_handler:ws_reject_reason(),

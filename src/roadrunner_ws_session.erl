@@ -344,13 +344,14 @@
     %% About how many bytes `out` holds (its payloads), so its send does not
     %% measure it again (`roadrunner_transport:send/3`).
     out_size = 0 :: non_neg_integer(),
-    %% Pongs queued on `out` since the last flush. Past `?MAX_PONGS`, the
-    %% pings read before the flush are answered only by the pong for the
+    %% Pings and pongs read since the last flush, which close the session
+    %% past `?MAX_CONTROLS` (`handle_frame/3`). Past `?MAX_PONGS`, the
+    %% pings among them are answered only by the pong for the
     %% latest one (RFC 6455 §5.5.3): `pong` holds its payload until
     %% `release_pong/1` queues it last. A client that floods pings and
     %% reads nothing queues at most 17 pongs per flush, not one per ping
     %% (`queue_pong/2`).
-    pongs = 0 :: non_neg_integer(),
+    controls = 0 :: non_neg_integer(),
     pong = undefined :: binary() | undefined,
     %% The adaptive inet `buffer` (`arm_and_recv/2`): the size set now, the
     %% size the session falls back to and the cap it grows to, in one field
@@ -389,9 +390,12 @@
 %% from the deflate output; receiver appends it before inflating to
 %% terminate the deflate block.
 -define(PMD_TAIL, <<0, 0, 16#FF, 16#FF>>).
-%% The pongs a session queues between two flushes before it answers only
-%% the latest ping (`#data.pongs`).
+%% The pings and pongs a session reads between two flushes before it
+%% answers only the latest ping, and before it closes
+%% (`#data.controls`). A client that pings once a second has so many
+%% waiting at once only after its network stood still for minutes.
 -define(MAX_PONGS, 16).
+-define(MAX_CONTROLS, 256).
 
 %% The payload bytes queued on `out` that write it before the drain pass
 %% ends (`queue_reply/4`).
@@ -1988,12 +1992,18 @@ handle_frame(#{opcode := close, payload := P}, Data, _Hibernate) ->
         _ ->
             close_with(close_protocol_error(), Data)
     end;
+handle_frame(#{opcode := Op, payload := P}, #data{controls = ?MAX_CONTROLS} = Data, _Hibernate) when
+    Op =:= ping; Op =:= pong
+->
+    %% A client that sends nothing but pings or pongs, as fast as it can,
+    %% keeps the session reading them and the kernel's receive buffer full.
+    close_rejected(control_frame_flood, close_policy_violation(), byte_size(P), Data);
 handle_frame(#{opcode := ping, payload := P} = Frame, Data, Hibernate) ->
     %% The pong is the session's (RFC 6455 §5.5.2); the handler only sees
     %% the ping, if it asked to.
     control_frame(Frame, queue_pong(Data, P), Hibernate);
-handle_frame(#{opcode := pong} = Frame, Data, Hibernate) ->
-    control_frame(Frame, Data, Hibernate);
+handle_frame(#{opcode := pong} = Frame, #data{controls = N} = Data, Hibernate) ->
+    control_frame(Frame, Data#data{controls = N + 1}, Hibernate);
 handle_frame(
     #{fin := true, rsv1 := false, opcode := Op, payload := P} = Frame,
     #data{cfg = #ws_cfg{max_message_size = MaxMsg}, msg_acc = undefined, utf8_pending = Pending} =
@@ -2321,6 +2331,11 @@ close_message_too_big() ->
 close_try_again_later() ->
     <<1013:16>>.
 
+%% RFC 6455 §7.4.1 status 1008 = policy violation.
+-spec close_policy_violation() -> binary().
+close_policy_violation() ->
+    <<1008:16>>.
+
 -spec close_with(binary(), #data{}) -> finished.
 close_with(StatusBin, Data) ->
     close_with(error_reason(StatusBin), StatusBin, Data).
@@ -2635,13 +2650,16 @@ queue_reply(
 %% failure is discovered on the next receive (closed/error message),
 %% the same as the immediate-send shape it replaces.
 -spec flush_out(#data{}) -> #data{}.
-flush_out(#data{out = [], pong = undefined} = Data) ->
+flush_out(#data{out = [], pong = undefined, controls = 0} = Data) ->
     Data;
+flush_out(#data{out = [], pong = undefined} = Data) ->
+    %% Pongs only, which nothing answers.
+    Data#data{controls = 0};
 flush_out(
     #data{cfg = #ws_cfg{socket = Socket}, out = Out, out_size = OutSize, pong = undefined} = Data
 ) ->
     _ = roadrunner_transport:send(Socket, Out, OutSize),
-    Data#data{out = [], out_size = 0, pongs = 0};
+    Data#data{out = [], out_size = 0, controls = 0};
 flush_out(Data) ->
     %% A held pong goes last: a close frame, which must end the write,
     %% released it already (`queue_frame/3`).
@@ -2657,7 +2675,7 @@ flush_out(Data) ->
 %% pong and its count go in one `#data{}` update.
 -spec queue_pong(#data{}, binary()) -> #data{}.
 queue_pong(
-    #data{cfg = #ws_cfg{span = Span}, pongs = N, out = Out, out_size = OutSize} = Data, Payload
+    #data{cfg = #ws_cfg{span = Span}, controls = N, out = Out, out_size = OutSize} = Data, Payload
 ) when
     N < ?MAX_PONGS
 ->
@@ -2666,10 +2684,10 @@ queue_pong(
     Data#data{
         out = [Out | encode_outbound(Data, pong, Payload, Size)],
         out_size = OutSize + Size,
-        pongs = N + 1
+        controls = N + 1
     };
-queue_pong(Data, Payload) ->
-    Data#data{pong = Payload}.
+queue_pong(#data{controls = N} = Data, Payload) ->
+    Data#data{pong = Payload, controls = N + 1}.
 
 -spec release_pong(#data{}) -> #data{}.
 release_pong(#data{cfg = #ws_cfg{span = Span}, out = Out, out_size = OutSize, pong = Pong} = Data) ->

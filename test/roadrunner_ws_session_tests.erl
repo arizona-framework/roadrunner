@@ -2861,6 +2861,36 @@ ping_flood_cap_resets_per_write_test() ->
         echo_sends([{recv, pings(11, 30)}, {recv, pings(31, 50)}])
     ).
 
+%% A client may have 256 pings and pongs waiting at once, however often: the
+%% count starts over with each write, or once the pongs are read. One more
+%% closes the session with 1008, after the pongs queued before it, and the
+%% frames behind it are not read.
+control_frame_flood_closes_with_1008_test() ->
+    Pongs = binary:copy(pong_frame(~"p"), 256),
+    ?assertEqual(
+        {
+            [
+                <<(pongs(1, 16))/binary, (pong(256))/binary>>,
+                <<(pongs(1, 16))/binary, (pong(256))/binary>>,
+                <<(pongs(1, 16))/binary, (pong(256))/binary, 16#88, 2, 1008:16>>
+            ],
+            normal
+        },
+        ending_session(
+            roadrunner_ws_echo_handler,
+            [{recv, pings(1, 256)}, {recv, pings(1, 256)}, {recv, pings(1, 300)}],
+            []
+        )
+    ),
+    ?assertEqual(
+        {[<<16#88, 2, 1008:16>>], normal},
+        ending_session(
+            roadrunner_ws_echo_handler,
+            [{recv, Pongs}, {recv, Pongs}, {recv, <<Pongs/binary, (pings(1, 1))/binary>>}],
+            []
+        )
+    ).
+
 %% A close read after a flood ends the write, after every pong.
 ping_flood_then_close_ends_with_the_close_test() ->
     In = <<(pings(11, 30))/binary, (frame(close, <<1000:16>>))/binary>>,
@@ -2993,13 +3023,16 @@ raw_close_from_handle_info_ends_the_session_test() ->
 %% `Messages`; what it wrote, per write, and how it exited, which it
 %% must do on its own.
 control_session(Script, Messages) ->
+    ending_session(roadrunner_ws_control_handler, Script, Messages).
+
+ending_session(Handler, Script, Messages) ->
     Tag = make_ref(),
     Sink = spawn_active_sink(self(), Tag, Script),
     {ok, Pid} = start_ws_session(
         roadrunner_ws_session,
         {
             {fake, Sink},
-            roadrunner_ws_control_handler,
+            Handler,
             self(),
             ws_ctx(),
             none,
@@ -3213,7 +3246,8 @@ pongs(From, To) ->
     <<<<(pong(I))/binary>> || I <- lists:seq(From, To)>>.
 
 pong(I) ->
-    <<16#8A, 2, (integer_to_binary(I))/binary>>.
+    Payload = integer_to_binary(I),
+    <<16#8A, (byte_size(Payload)), Payload/binary>>.
 
 %% The pong goes out ahead of the frames queued with it, so a close the
 %% same read brings stays last.
@@ -3789,6 +3823,11 @@ ping_frame(Payload) ->
     Len = byte_size(Payload),
     %% Opcode 0x9 = ping, FIN=1, RSV*=0, MASK=1.
     <<16#89, (16#80 bor Len), Mask/binary, Masked/binary>>.
+
+%% A pong the session did not ask for.
+pong_frame(Payload) ->
+    <<16#89, Rest/binary>> = ping_frame(Payload),
+    <<16#8A, Rest/binary>>.
 
 %% Uncompressed text/binary/continuation fragment with explicit FIN.
 uncompressed_fragment(Opcode, Payload, Fin) ->

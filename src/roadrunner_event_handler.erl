@@ -151,8 +151,9 @@ tell listeners apart, match on the listener name the events carry.
   for the client: handler replies, automatic pongs, and the closing
   frame. A batched reply gives one event per frame.
 - `ws_frame_rejected`, `{Span, Reason, Size}`: the session is closing
-  because an inbound frame or message passed a size cap, see
-  `t:ws_reject_reason/0`. `Size` is the offending byte count.
+  because an inbound frame or message passed a size cap, or because of a
+  flood of pings or pongs, see `t:ws_reject_reason/0`. `Size` is the
+  offending byte count.
 - `grpc_call_start`, `{Req, Service, Method, Kind}`: a gRPC call to
   `Service` (its full name, `package.Service`) and `Method` starts,
   ahead of its checks and its method. `Kind` is `unary`,
@@ -320,7 +321,7 @@ Why a connection ended, as carried by `listener_conn_close`.
     | {transport, term()}.
 
 -doc """
-The size cap a WebSocket session closed for, as carried by
+The limit a WebSocket session closed for, as carried by
 `ws_frame_rejected`, with the close code it sent and what `Size` counts:
 
 - `max_frame_size`: a frame declared a payload over the cap (`1009`);
@@ -333,8 +334,11 @@ The size cap a WebSocket session closed for, as carried by
   the session's message would hold, this fragment included, is alone more
   than the whole budget; `Size` is the size the message would have
   reached with it
+- `control_frame_flood`: more than 256 pings and pongs of the client were
+  waiting at once (`1008`); `Size` is the payload of the one over
 """.
--type ws_reject_reason() :: max_frame_size | max_message_size | max_unfinished_bytes.
+-type ws_reject_reason() ::
+    max_frame_size | max_message_size | max_unfinished_bytes | control_frame_flood.
 
 -doc """
 How a gRPC call ended, as carried by `grpc_call_stop`, with the

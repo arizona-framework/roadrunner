@@ -172,11 +172,20 @@ Notes:
   pings and reads nothing has a few pongs queued per write, not one per
   ping; once the kernel holds `max_unsent_bytes` the session waits, and
   `send_timeout` closes the connection
+- a session with more than 256 pings and pongs of its client waiting at
+  once closes with code `1008`: a client that sends nothing else, as fast
+  as it can, would keep the session reading them and the kernel holding a
+  full receive buffer for it. A client that pings once a second has that
+  many waiting only after its network stood still for over four minutes.
+  Pings with large payloads fill a read before they come to 256; a client
+  that floods those and reads nothing meets `max_unsent_bytes` and
+  `send_timeout`, as above
 
-When a cap closes a connection, roadrunner emits the
-`ws_frame_rejected` event (with the cap's `reason`, `max_unfinished_bytes`
-for the budget, and the offending `size`) so oversize and flood attempts
-are visible to your event handler.
+When a limit closes a connection, roadrunner emits the
+`ws_frame_rejected` event (with the limit's `reason`,
+`max_unfinished_bytes` for the budget, `control_frame_flood` for pings and
+pongs, and the offending `size`) so oversize and flood attempts are
+visible to your event handler.
 
 ## Form body limits
 
