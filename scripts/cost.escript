@@ -13,8 +13,10 @@
 %%
 %%   ./scripts/cost.escript count [--runs N] [--base DIR] [case...]
 %%       A fixed number of requests per case: reductions, heap words
-%%       allocated and garbage collections per request, and the peak of the
-%%       binary and total memory. With `--base DIR`, another checkout built
+%%       allocated, binaries allocated and garbage collections per request,
+%%       and the peak of the binary and total memory. A binary over 64 bytes
+%%       is not on the heap: a copied body shows in the binaries, not in the
+%%       words. With `--base DIR`, another checkout built
 %%       the same way, both are run in turn and the difference is printed.
 %%
 %% Neither replaces a paired A/B for a claim about speed: counts miss native
@@ -49,7 +51,7 @@ main(["count" | Args]) ->
         arm,
         [
             io_lib:format(" ~12s", [Column])
-         || Column <- ["reductions", "words", "gcs", "peak bin MB", "peak all MB"]
+         || Column <- ["reductions", "words", "bin allocs", "gcs", "peak bin MB", "peak all MB"]
         ]
     ]),
     _ = [count(Case, Arms, Runs) || Case <- Cases],
@@ -148,19 +150,27 @@ count_cases() ->
         {h1_pipelined, h1, #{}, 40000, h1_gets(~"/", 16)},
         {h1_large, h1, #{}, 1000, h1_gets(~"/large", 1)},
         {h1_upload_4k, h1, #{}, 5000, fun(Port, N) -> (h1_bodies(N, 4096))(Port) end},
+        {h1_chunked_4k, h1, #{}, 5000, fun(Port, N) -> (h1_chunked(N, 4096))(Port) end},
         {h1_close, h1, #{}, 3000, fun h1_close/2},
+        {h1_json, h1, #{}, 5000, h1_gets(~"/encode", 1)},
         {h1_gzip, h1, #{middlewares => [roadrunner_compress]}, 5000,
             h1_gets(~"/json", 1, ~"accept-encoding: gzip\r\n")},
+        {h1_tls_hello, h2, #{}, 5000, fun h1_tls_gets/2},
         {static_4_deep, h1, static(), 5000, fun(Port, N) -> (static_gets(N, 4))(Port) end},
         {ws_echo, h1, #{}, 5000, fun ws_echo/2},
         {h2c_hello, h2c, #{}, 5000, requests(h2c, ~"GET", ~"/", [], ~"")},
         {h2c_32_streams, h2c, #{}, 16000, fun h2_streams/2},
         {h2c_upload_4k, h2c, #{}, 5000, requests(h2c, ~"POST", ~"/upload", [], x(4096))},
+        {h2c_json, h2c, #{}, 5000, requests(h2c, ~"GET", ~"/encode", [], ~"")},
+        {h2c_static, h2c, static(), 5000, requests(h2c, ~"GET", ~"/files/d/f.txt", [], ~"")},
         {h2_tls_hello, h2, #{}, 5000, requests(h2, ~"GET", ~"/", [], ~"")},
         {h3_hello, h3, #{}, 4000, requests(h3, ~"GET", ~"/", [], ~"")},
         {h3_large, h3, #{}, 50, requests(h3, ~"GET", ~"/large", [], ~"")},
         {h3_upload_4k, h3, #{}, 3000, requests(h3, ~"POST", ~"/upload", [], x(4096))},
-        {grpc_unary, h2c, grpc(), 4000, requests(h2c, ~"POST", ~"/cost.Echo/Unary", Grpc, Unary)}
+        {h3_static, h3, static(), 3000, requests(h3, ~"GET", ~"/files/d/f.txt", [], ~"")},
+        {grpc_unary, h2c, grpc(), 4000, requests(h2c, ~"POST", ~"/cost.Echo/Unary", Grpc, Unary)},
+        {grpc_10_messages, h2c, grpc(), 2000,
+            requests(h2c, ~"POST", ~"/cost.Echo/Stream", Grpc, Unary)}
     ].
 
 count({Name, Proto, Opts, N, Work}, Arms, Runs) ->
@@ -199,16 +209,35 @@ counts(Dir, Proto, Opts, N, Work) ->
     {Server, Port} = start(Dir, Proto, Opts),
     ok = Work(Port, min(N, max(?WARM_UP, N div 10))),
     {Gcs0, Words0, _} = peer:call(Server, erlang, statistics, [garbage_collection]),
+    Binaries0 = binaries(Server),
     {Reds0, _} = peer:call(Server, erlang, statistics, [exact_reductions]),
     ok = Work(Port, N),
     {Reds1, _} = peer:call(Server, erlang, statistics, [exact_reductions]),
+    Binaries1 = binaries(Server),
     {Gcs1, Words1, _} = peer:call(Server, erlang, statistics, [garbage_collection]),
     %% The memory in a pass of its own: the sampler's work would count above.
     Sampler = peer:call(Server, roadrunner_cost_handler, start_sampler, []),
     ok = Work(Port, min(N, max(?WARM_UP, N div 4))),
     {Binary, Total} = peer:call(Server, roadrunner_cost_handler, stop_sampler, [Sampler]),
     ok = peer:stop(Server),
-    [(Reds1 - Reds0) / N, (Words1 - Words0) / N, (Gcs1 - Gcs0) / N, Binary / 1.0e6, Total / 1.0e6].
+    [
+        (Reds1 - Reds0) / N,
+        (Words1 - Words0) / N,
+        (Binaries1 - Binaries0) / N,
+        (Gcs1 - Gcs0) / N,
+        Binary / 1.0e6,
+        Total / 1.0e6
+    ].
+
+%% How many binaries the node has allocated or grown since it started.
+binaries(Server) ->
+    Instances = peer:call(Server, erlang, system_info, [{allocator, binary_alloc}]),
+    lists:sum([
+        Giga * 1000000000 + Calls
+     || {instance, _, Info} <- Instances,
+        {Call, Giga, Calls} <- proplists:get_value(calls, Info),
+        Call =:= binary_alloc orelse Call =:= binary_realloc
+    ]).
 
 %% ===========================================================================
 %% Server: a node of its own, on the code of the checkout in Dir.
@@ -247,9 +276,12 @@ static() ->
     #{routes => [{~"/files/*path", roadrunner_static, #{dir => list_to_binary(docroot())}}]}.
 
 grpc() ->
-    Rpc = #{function => unary, kind => unary, input => bytes, output => bytes},
+    Unary = #{function => unary, kind => unary, input => bytes, output => bytes},
+    Stream = Unary#{function := stream, kind := server_stream},
     Service = #{
-        name => ~"cost.Echo", module => roadrunner_cost_handler, rpcs => #{~"Unary" => Rpc}
+        name => ~"cost.Echo",
+        module => roadrunner_cost_handler,
+        rpcs => #{~"Unary" => Unary, ~"Stream" => Stream}
     },
     #{body_buffering => manual, routes => roadrunner_grpc:routes(#{services => [Service]})}.
 
@@ -373,6 +405,23 @@ h1_close(Port, N) ->
         {error, closed} = gen_tcp:recv(Socket, 0, 30000),
         gen_tcp:close(Socket)
     end).
+
+h1_tls_gets(Port, N) ->
+    {ok, Socket} = ssl:connect({127, 0, 0, 1}, Port, [
+        binary,
+        {active, false},
+        {nodelay, true},
+        {verify, verify_none},
+        {alpn_advertised_protocols, [~"http/1.1"]}
+    ]),
+    Request = ~"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n",
+    ok = ssl:send(Socket, Request),
+    {ok, <<"HTTP/1.1 200", _/binary>> = First} = ssl:recv(Socket, 0, 30000),
+    repeat(N, fun() ->
+        ok = ssl:send(Socket, Request),
+        {ok, <<"HTTP/1.1 200", _/binary>>} = ssl:recv(Socket, byte_size(First), 30000)
+    end),
+    ssl:close(Socket).
 
 ws_open(Port) ->
     Socket = tcp(Port),

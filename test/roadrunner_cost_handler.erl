@@ -4,7 +4,7 @@
 %% fixed answers, so what is measured is the server's own work on the request,
 %% and a sampler of the node's memory.
 
--export([handle/1, handle_frame/2, unary/2]).
+-export([handle/1, handle_frame/2, unary/2, stream/2]).
 -export([start_sampler/0, stop_sampler/1]).
 
 handle(#{path := ~"/ws"} = Req) ->
@@ -13,6 +13,9 @@ handle(#{path := ~"/large"} = Req) ->
     {answer(binary:copy(~"x", 262144)), Req};
 handle(#{path := ~"/json"} = Req) ->
     {answer(binary:copy(~"{\"id\":1,\"name\":\"abc\"},", 60)), Req};
+handle(#{path := ~"/encode"} = Req) ->
+    Items = [#{id => Id, name => ~"abc", tags => [~"a", ~"b"]} || Id <- lists:seq(1, 60)],
+    {roadrunner_resp:json(200, Items), Req};
 handle(#{path := ~"/upload", body := Body} = Req) ->
     {answer(integer_to_binary(iolist_size(Body))), Req};
 handle(Req) ->
@@ -27,6 +30,13 @@ handle_frame(#{opcode := Opcode, payload := Payload}, State) when
 %% The gRPC method: the request back.
 unary(Message, Stream) ->
     {ok, Message, Stream}.
+
+%% The gRPC method that streams: the request back ten times.
+stream(Message, Stream) ->
+    {ok,
+        lists:foldl(
+            fun(_, Acc) -> roadrunner_grpc:send(Message, Acc) end, Stream, lists:seq(1, 10)
+        )}.
 
 answer(Body) ->
     {200, [{~"content-type", ~"text/plain"}], Body}.
