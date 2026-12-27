@@ -35,9 +35,25 @@
 %% `honor_cipher_order`, `client_renegotiation` off, AEAD-only
 %% ECDHE-or-1.3 cipher list filtered through `ssl:filter_cipher_suites/2`,
 %% and the OTP-default signature algorithms / supported groups
-%% re-asserted so we don't drift if upstream lowers standards. OCSP
+%% re-asserted so we don't drift if upstream lowers standards.
+%% `max_handshake_size` is lower than `ssl`'s own: a server reads little
+%% before a handshake is done, and `ssl` holds what a client sent of a
+%% message until all of it is there. OCSP
 %% stapling is intentionally absent — `ssl` does not support
 %% server-side stapling at the time of writing.
+
+%% The `max_handshake_size` of a TLS listener whose options set none: the most
+%% bytes a client may announce for a handshake message that takes several TLS
+%% records. A ClientHello has 0.5 to 2 KB, a few more with post-quantum keys
+%% and session tickets; one record holds 16 KB. `ssl`'s own default is 256 KB,
+%% 128 KB before OTP 29.
+-define(MAX_HANDSHAKE_SIZE, 16_384).
+%% The same where a client may be asked for its certificate: a chain usually
+%% has 2 to 8 KB, one with post-quantum signatures up to about 30 KB. Not
+%% more, as an unfinished message costs a multiple of its length: `ssl` puts
+%% it together record by record, and each step leaves a copy until the next
+%% collection.
+-define(MAX_HANDSHAKE_SIZE_WITH_CERTS, 65_536).
 
 %% The most one send carries when sends are sliced (`send_slices/2`), and
 %% where it is kept that they are (`slice_sends/1`).
@@ -638,6 +654,7 @@ default_tls_opts() ->
         {ciphers, default_ciphers()},
         {signature_algs, default_signature_algs()},
         {supported_groups, ssl:groups(default)},
+        {max_handshake_size, ?MAX_HANDSHAKE_SIZE},
         {alpn_preferred_protocols, [~"http/1.1"]}
     ].
 
@@ -645,17 +662,56 @@ default_tls_opts() ->
 Merge user-supplied `tls` opts with `default_tls_opts/0`.
 
 User values win: any 2-tuple option the caller already specified is
-kept verbatim and the corresponding default is dropped.
+kept verbatim and the corresponding default is dropped. Options that may
+ask a client for its certificate get a larger `max_handshake_size`, as a
+certificate chain can be longer than any other message a client sends.
 """.
 -spec apply_tls_defaults([ssl:tls_server_option()]) -> [ssl:tls_server_option()].
 apply_tls_defaults(UserOpts) ->
     UserKeys = [element(1, Opt) || Opt <- UserOpts, is_tuple(Opt), tuple_size(Opt) =:= 2],
     Defaults = [
         Opt
-     || {Key, _} = Opt <- default_tls_opts(),
+     || {Key, _} = Opt <- tls_defaults(UserOpts),
         not lists:member(Key, UserKeys)
     ],
     Defaults ++ UserOpts.
+
+-spec tls_defaults([ssl:tls_server_option()]) -> [ssl:tls_server_option()].
+tls_defaults(UserOpts) ->
+    case may_ask_client_cert(UserOpts) of
+        true ->
+            Size = {max_handshake_size, ?MAX_HANDSHAKE_SIZE_WITH_CERTS},
+            lists:keyreplace(max_handshake_size, 1, default_tls_opts(), Size);
+        false ->
+            default_tls_opts()
+    end.
+
+%% Whether a client may be asked for its certificate: `verify_peer` asks for
+%% it, for every server name or for one in `sni_hosts`, and
+%% `fail_if_no_peer_cert` only says what becomes of a client without one. What
+%% a `sni_fun` returns is not known before a client names a server, so it
+%% counts. One host is enough: the size has to hold before the name is known.
+-spec may_ask_client_cert([ssl:tls_server_option()]) -> boolean().
+may_ask_client_cert(TlsOpts) ->
+    lists:any(
+        fun
+            ({verify, verify_peer}) ->
+                true;
+            ({sni_fun, _Fun}) ->
+                true;
+            ({sni_hosts, Hosts}) when is_list(Hosts) ->
+                lists:any(
+                    fun
+                        ({_Host, HostOpts}) when is_list(HostOpts) -> may_ask_client_cert(HostOpts);
+                        (_) -> false
+                    end,
+                    Hosts
+                );
+            (_) ->
+                false
+        end,
+        TlsOpts
+    ).
 
 -doc """
 Build the final `tls` opts list from the listener's `protocols` atom

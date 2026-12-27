@@ -455,6 +455,11 @@ Optional middleware and timing knobs (durations in milliseconds):
   and keeps the decoded copy in it, about 12 KB per connection for two
   small certificates and close to 1 MB for the 121-certificate OS
   bundle, while a file is decoded once and shared.
+  `max_handshake_size` limits how long one handshake message of a client
+  may be. It defaults to 16 KB here, and to 64 KB on a listener that may
+  ask a client for its certificate (`{verify, verify_peer}`, also in
+  `sni_hosts`, or a `sni_fun`), where `ssl` alone would take 256 KB. Set it
+  in `tls` for clients with a longer certificate chain.
   Each TLS connection also runs in processes of `ssl`'s own, which hold
   about two thirds of what an idle TLS connection costs and which
   `hibernate_after` above does not reach. To hibernate them as well,
