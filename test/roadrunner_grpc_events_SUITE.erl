@@ -315,12 +315,20 @@ stopped(Config) ->
     ?assertMatch(#{status := unknown, message := <<>>, reason := stopped}, Md).
 
 %% Response headers over the client's SETTINGS_MAX_HEADER_LIST_SIZE are
-%% answered 500: no gRPC status either.
+%% answered 500: no gRPC status either, whether they go out with a small
+%% reply or ahead of a message the method sends.
 head_over_the_client_limit(Config) ->
-    C = roadrunner_grpc_test_client:open(?config(port, Config), [{6, 200}]),
-    {_, _, _, _} = roadrunner_grpc_test_client:call(C, 1, <<?SVC/binary, "BigHeader">>, [], [~"x"]),
-    {_, {stop, _, Md}} = ended(),
-    ?assertMatch(#{status := unknown, reason := stopped}, Md).
+    [
+        begin
+            C = roadrunner_grpc_test_client:open(?config(port, Config), [{6, 200}]),
+            {_, _, _, _} = roadrunner_grpc_test_client:call(
+                C, 1, <<?SVC/binary, Method/binary>>, [], [~"x"]
+            ),
+            {_, {stop, _, Md}} = ended(),
+            ?assertMatch(#{status := unknown, reason := stopped}, Md)
+        end
+     || Method <- [~"BigHeader", ~"BigHeaderSent"]
+    ].
 
 %% Trailers over the client's limit cannot become a status: the call
 %% raises as it ends, and its stream is reset with nothing sent.
