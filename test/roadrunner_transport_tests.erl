@@ -273,6 +273,136 @@ port_on_closed_ssl_socket_returns_error_test() ->
     ?assertMatch({error, _}, roadrunner_transport:port(S)).
 
 %% =============================================================================
+%% await_closed/2: the socket of a failed handshake, gone when it returns.
+%% =============================================================================
+
+await_closed_waits_for_a_client_that_sent_little_test_() ->
+    {timeout, 30, fun() ->
+        {Client, Sock} = pair(),
+        ok = came(Sock, Client, ~"hello"),
+        {Pid, Mon} = awaits_closed(Sock),
+        %% Both looks are over, and only the client ends the wait.
+        ok = looks(Pid),
+        ok = looks(Pid),
+        ok = gen_tcp:close(Client),
+        ok = ended(Pid, Mon)
+    end}.
+
+await_closed_closes_a_client_that_sent_much_test_() ->
+    %% The most of it is read only after the first look. The client stays.
+    {timeout, 30, fun() ->
+        {Client, Sock} = pair(),
+        ok = came(Sock, Client, ~"hello"),
+        {Pid, Mon} = awaits_closed(Sock),
+        ok = looks(Pid),
+        true = erlang:suspend_process(Pid),
+        ok = came(Sock, Client, binary:copy(~"x", 16_384)),
+        true = erlang:resume_process(Pid),
+        ok = ended(Pid, Mon),
+        ?assertEqual({error, closed}, gen_tcp:recv(Client, 0, 5000)),
+        ok = gen_tcp:close(Client)
+    end}.
+
+await_closed_closes_a_socket_left_open_test() ->
+    {ok, LSock} = gen_tcp:listen(0, []),
+    ok = roadrunner_transport:await_closed({gen_tcp, LSock}, 0),
+    ?assertMatch({error, _}, inet:port(LSock)).
+
+await_closed_when_the_tcp_socket_is_not_known_test_() ->
+    %% Then `ssl` closes it: here as the client is gone.
+    {timeout, 30, fun() ->
+        {Listen, Client, {ssl, S} = Socket} = tls_pair(),
+        ok = gen_tcp:send(Client, ~"GET / HTTP/1.1\r\n\r\n"),
+        {error, {handshake, _}} = roadrunner_transport:handshake(Socket, 5000),
+        ok = gen_tcp:close(Client),
+        ok = roadrunner_transport:await_closed({ssl, setelement(2, S, elsewhere)}, infinity),
+        ok = roadrunner_transport:close(Listen)
+    end}.
+
+tcp_socket_of_an_accepted_tls_connection_test() ->
+    {Listen, Client, Socket} = tls_pair(),
+    ?assertEqual(
+        inet:sockname(Client), inet:peername(roadrunner_transport:tcp_socket(Socket))
+    ),
+    ok = gen_tcp:close(Client),
+    ok = roadrunner_transport:close(Listen).
+
+tcp_socket_by_otp_release_test() ->
+    %% As `ssl` keeps it from OTP 28 on, on both backends, and before.
+    {ok, Port} = gen_tcp:listen(0, [{inet_backend, inet}]),
+    Socket = {'$inet', gen_tcp_socket, {self(), socket}},
+    _ = [
+        begin
+            ?assertEqual(Tcp, tcp_socket({sslsocket, Tcp, self(), self()})),
+            ?assertEqual(
+                Tcp, tcp_socket({sslsocket, {gen_tcp, Tcp, tls_gen_connection, []}, [self()]})
+            )
+        end
+     || Tcp <- [Port, Socket]
+    ],
+    ok = gen_tcp:close(Port),
+    [
+        ?assertEqual(undefined, tcp_socket(Other))
+     || Other <- [{sslsocket, self(), Socket}, #{tcp => Socket}, self()]
+    ].
+
+tcp_socket(SslSocket) ->
+    roadrunner_transport:tcp_socket({ssl, SslSocket}).
+
+%% A client and the server's end of its connection, which this process owns.
+pair() ->
+    {ok, LSock} = gen_tcp:listen(0, [binary, {active, true}]),
+    {ok, Port} = inet:port(LSock),
+    {ok, Client} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}], 1000),
+    {ok, Sock} = gen_tcp:accept(LSock),
+    ok = gen_tcp:close(LSock),
+    {Client, Sock}.
+
+%% The same over TLS, before the handshake.
+tls_pair() ->
+    {ok, _} = application:ensure_all_started(ssl),
+    {ok, Listen} = roadrunner_transport:listen_tls(0, roadrunner_test_certs:server_opts()),
+    {ok, Port} = roadrunner_transport:port(Listen),
+    {ok, Client} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}], 1000),
+    {ok, Socket} = roadrunner_transport:accept(Listen),
+    {Listen, Client, Socket}.
+
+%% The client sends `Data`, and all of it is read from the server's end.
+came(Sock, Client, Data) ->
+    ok = gen_tcp:send(Client, Data),
+    came(Sock, byte_size(Data)).
+
+came(_Sock, 0) ->
+    ok;
+came(Sock, Left) ->
+    receive
+        {tcp, Sock, Data} -> came(Sock, Left - byte_size(Data))
+    end.
+
+awaits_closed(Sock) ->
+    {Pid, Mon} = spawn_monitor(fun() ->
+        receive
+            go -> ok = roadrunner_transport:await_closed({gen_tcp, Sock}, infinity)
+        end
+    end),
+    {module, _} = code:ensure_loaded(roadrunner_transport),
+    1 = erlang:trace_pattern({roadrunner_transport, recv_count, 1}, true, [local]),
+    1 = erlang:trace(Pid, true, [call]),
+    Pid ! go,
+    {Pid, Mon}.
+
+%% Once more, at how much the client sent.
+looks(Pid) ->
+    receive
+        {trace, Pid, call, {roadrunner_transport, recv_count, _}} -> ok
+    end.
+
+ended(Pid, Mon) ->
+    receive
+        {'DOWN', Mon, process, Pid, Reason} -> ?assertEqual(normal, Reason)
+    end.
+
+%% =============================================================================
 %% Fake transport — message-driven test backend.
 %% =============================================================================
 
