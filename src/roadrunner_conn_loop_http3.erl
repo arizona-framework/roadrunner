@@ -1750,16 +1750,18 @@ open_decoder_stream(State, Instruction) ->
     ok = decoder_instruction(State, Instruction),
     State.
 
-%% Send a decoder instruction on the open decoder stream. Fire-and-forget,
-%% like the control stream's sends: a connection already closing has no use
-%% for it. Nor has one that was gone when the first insert asked for the
+%% Send a decoder instruction on the open decoder stream. The RFC sets no time
+%% for it (RFC 9204 §2.2.2), and a client that uses the dynamic table draws one
+%% with each request: so it goes out with the response, or whatever else is sent
+%% next, rather than in a packet of its own. A connection already closing has no
+%% use for it. Nor has one that was gone when the first insert asked for the
 %% stream: there is none then, and what the client sent before the end is
 %% still read, up to the `closed` event or the `'EXIT'` behind it.
 -spec decoder_instruction(#h3{}, iodata()) -> ok.
 decoder_instruction(#h3{decoder_stream_id = undefined}, _Instruction) ->
     ok;
 decoder_instruction(#h3{cfg = #h3_cfg{conn = Conn}, decoder_stream_id = StreamId}, Instruction) ->
-    send_data(Conn, StreamId, Instruction).
+    roadrunner_quic:send_later(Conn, StreamId, Instruction).
 
 %% A Section Acknowledgment (RFC 9204 §4.4.1) for a field section just
 %% decoded on `StreamId` with a non-zero Required Insert Count `Ric`, which

@@ -772,13 +772,21 @@ body_that_fills_its_chunk_is_not_copied_test() ->
 %% comes together.
 encoder_stream_in_pieces_test() ->
     Bytes = <<2, 16#3F, 16#E1, 16#1F, 16#41, $x, 1, $y, 16#C1, 2, "/a">>,
+    %% The first opens the stream, with its type. The others need no packet of
+    %% their own.
     Increments = fun(Chunks) ->
-        [Sent || {queue_data, 3, Sent} <- calls(#{}, [{2, C, false} || C <- Chunks])]
+        Told = told(#{}, [{stream_data, 2, C, false} || C <- Chunks]),
+        [
+            {How, iolist_to_binary(Sent)}
+         || {How, Sent} <- lists:append([
+                [{at_once, Sent} || {call, {queue_data, 3, Sent}} <- Told],
+                [{later, Sent} || {later, 3, Sent} <- Told]
+            ])
+        ]
     end,
-    ?assertEqual([<<16#03, 2>>], [iolist_to_binary(Sent) || Sent <- Increments([Bytes])]),
+    ?assertEqual([{at_once, <<16#03, 2>>}], Increments([Bytes])),
     ?assertEqual(
-        [<<16#03, 1>>, <<1>>],
-        [iolist_to_binary(Sent) || Sent <- Increments([<<B>> || <<B>> <= Bytes])]
+        [{at_once, <<16#03, 1>>}, {later, <<1>>}], Increments([<<B>> || <<B>> <= Bytes])
     ).
 
 %% An encoder instruction that comes in pieces costs what its bytes do,
@@ -891,6 +899,8 @@ told_by(Extra, Script) ->
 
 told_until_down(Mon) ->
     receive
+        {quic_send_later, StreamId, IoData} ->
+            [{later, StreamId, IoData} | told_until_down(Mon)];
         {quic_mark, Mark} ->
             [{mark, Mark} | told_until_down(Mon)];
         {quic_consumed, StreamId, Bytes} ->

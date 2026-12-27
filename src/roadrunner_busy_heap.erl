@@ -27,8 +27,9 @@
 %%
 %% `count/1` and `check/1` find out how busy a process is: it is while it
 %% handles ?MESSAGES messages within ?PERIOD ms, until a period in which it
-%% handles fewer. The process calls `count/1` for every message, and `check/1`
-%% when it gets the message `roadrunner_check_heap`.
+%% handles fewer. The process calls `count/1` for every message, or `count/2`
+%% for several it handles at once, and `check/1` when it gets the message
+%% `roadrunner_check_heap`.
 %%
 %% A process that is not busy keeps the garbage of what it did at first, a TLS
 %% handshake for instance, for as long as it does little. So one that calls
@@ -36,7 +37,7 @@
 %% a period later, for which it calls `settle/1`.
 
 -export([new/3, raise/2, drop/1]).
--export([counter/1, count/1, check/1]).
+-export([counter/1, count/1, count/2, check/1]).
 -export([settle_later/1, settle/1]).
 
 -export_type([heap/0, counter/0]).
@@ -153,12 +154,18 @@ counter(Heap) ->
 %% One more message handled.
 -doc false.
 -spec count(counter()) -> ok.
-count({Heap, Counts}) ->
-    case atomics:add_get(Counts, ?MISSING, 1) of
+count(Counter) ->
+    count(1, Counter).
+
+%% `Messages` more, handled at once.
+-doc false.
+-spec count(pos_integer(), counter()) -> ok.
+count(Messages, {Heap, Counts}) ->
+    case atomics:add_get(Counts, ?MISSING, Messages) of
         Missing when Missing < 0 -> ok;
         _ -> goal_reached(Heap, Counts, atomics:get(Counts, ?BUSY))
     end;
-count(undefined) ->
+count(_Messages, undefined) ->
     ok.
 
 %% As many messages as make a process busy, or as may call for more room.

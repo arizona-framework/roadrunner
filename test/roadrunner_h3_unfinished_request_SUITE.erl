@@ -725,6 +725,8 @@ step() ->
             replied(From, Ref, ok, {data, StreamId});
         {quic_call, From, Ref, {queue_data, StreamId, Bytes}} ->
             replied(From, Ref, ok, {answer, StreamId, status(Bytes)});
+        {quic_send_later, StreamId, _Bytes} when StreamId rem 4 =:= 3 ->
+            {data, StreamId};
         {quic_send_final, StreamId, Bytes} ->
             {answer, StreamId, status(Bytes)}
     after 5000 -> ct:fail(nothing_asked)

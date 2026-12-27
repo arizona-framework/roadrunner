@@ -109,9 +109,9 @@ need.
   flow's blocked transition; this remainder is the never-sent-a-byte case a
   conformant peer never produces — small
 - Pacing (RFC 9002 §7.7): a send pass puts out all that the congestion window
-  has room for in one go. The RFC asks a sender to pace, or to limit such
-  bursts to the initial window, since a burst into a slow link's buffer is
-  itself a cause of loss — medium
+  has room for as fast as it builds it, 32 packets at a time. The RFC asks a
+  sender to pace, or to limit such bursts to the initial window, since a burst
+  into a slow link's buffer is itself a cause of loss — medium
 - Congestion control that models the path, as BBR does
   (draft-ietf-ccwg-bbr): NewReno takes every lost packet for congestion, so
   on a path that loses packets at random a connection gets a small part of
@@ -159,10 +159,9 @@ Erlang process per connection, serial per-datagram decrypt), so validate server
 changes by profile-share, not headline req/s.
 
 - Per-packet AEAD + header protection (~10%) and packet assembly
-  (`build_packet/4` + `stream_data_budget/5`, ~13% together): mostly inherent
-  per-packet work. `stream_data_budget/5` re-encodes the pending ACK frames each
-  packet just to size them; caching that size across a burst is a possible
-  micro-lever — small
+  (`build_packet/4` and what sizes its frames, ~13% together): mostly inherent
+  per-packet work. `stream_room/3` encodes the ACK frame of a packet once more
+  just to size it; keeping the first encoding is a possible micro-lever — small
 - TLS session tickets / 0-RTT (RFC 8446 §2.2, RFC 9001 §4.6) for returning
   clients: a connection-setup lever only, not steady-state. Resumption skips
   the certificate and its signature, so a returning client's handshake gets

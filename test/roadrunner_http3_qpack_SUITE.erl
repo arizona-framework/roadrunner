@@ -505,6 +505,7 @@ manual_stop_sending_while_trailers_blocked(Config) ->
     ok = roadrunner_quic_test_conn:send(Conn, Encoder, third_insert(), false),
     ok = await_decoder(Conn, <<16#01>>),
     {200, ~"ok"} = request(Conn, roadrunner_qpack:encode(headers(~"/")), true),
+    ok = no_more_decoder(Conn),
     close(Conn).
 
 manual_worker_done_while_blocked(Config) ->
@@ -720,17 +721,37 @@ frames(Bytes) ->
 
 %% Read exactly `Expected` off the server's decoder stream.
 await_decoder(Conn, Expected) ->
-    await_decoder(Conn, Expected, <<>>).
+    Size = byte_size(Expected),
+    <<Next:Size/binary, Rest/binary>> = decoder_bytes(Conn, Expected, decoder_rest(Conn)),
+    ?assertEqual(Expected, Next),
+    _ = put({decoder_rest, Conn}, Rest),
+    ok.
 
-await_decoder(_Conn, Expected, Acc) when byte_size(Acc) >= byte_size(Expected) ->
-    ?assertEqual(Expected, Acc),
-    ok;
-await_decoder(Conn, Expected, Acc) ->
+decoder_bytes(_Conn, Expected, Acc) when byte_size(Acc) >= byte_size(Expected) ->
+    Acc;
+decoder_bytes(Conn, Expected, Acc) ->
     receive
         {quic_test_stream, Conn, ?DECODER_STREAM, Bin, false} ->
-            await_decoder(Conn, Expected, <<Acc/binary, Bin/binary>>)
+            decoder_bytes(Conn, Expected, <<Acc/binary, Bin/binary>>)
     after 5000 ->
         ct:fail({no_decoder_instruction, Expected, Acc})
+    end.
+
+%% What came on the decoder stream after the last instruction read. Those that
+%% wait for a response go out together, and a stream has no message boundaries.
+decoder_rest(Conn) ->
+    case get({decoder_rest, Conn}) of
+        undefined -> <<>>;
+        Rest -> Rest
+    end.
+
+%% No other instruction has come so far.
+no_more_decoder(Conn) ->
+    ?assertEqual(<<>>, decoder_rest(Conn)),
+    receive
+        {quic_test_stream, Conn, ?DECODER_STREAM, Bin, false} ->
+            ct:fail({decoder_instruction, Bin})
+    after 0 -> ok
     end.
 
 await_close_code(Conn) ->
