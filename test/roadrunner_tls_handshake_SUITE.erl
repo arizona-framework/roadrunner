@@ -9,7 +9,8 @@ where the handshake runs: a failed handshake is reported as an
 off by `tls_handshake_timeout` without ever firing `accept`, and
 parked peers do not stop other connections from being accepted. Also
 checks that a client turned away at `max_clients` leaves nothing behind,
-and that only a TLS listener starts the `ssl` application.
+that only a TLS listener starts the `ssl` application, and how long a
+client's handshake messages may be.
 
 Lives as a CT suite so every case gets its own process and its own
 listener, and a parked connection left by one case cannot leak into
@@ -26,7 +27,13 @@ the next.
     parked_handshakes_do_not_block_accepting/1,
     client_refused_at_max_clients_is_closed/1,
     tls_listener_starts_ssl/1,
-    plain_listener_leaves_ssl_stopped/1
+    plain_listener_leaves_ssl_stopped/1,
+    too_long_message_is_refused_at_its_start/1,
+    client_hello_over_several_records/1,
+    post_quantum_keys/1,
+    long_client_certificate_chain/1,
+    too_long_client_certificate_chain/1,
+    long_client_certificate_chain_for_one_server_name/1
 ]).
 
 suite() ->
@@ -39,7 +46,13 @@ all() ->
         parked_handshakes_do_not_block_accepting,
         client_refused_at_max_clients_is_closed,
         tls_listener_starts_ssl,
-        plain_listener_leaves_ssl_stopped
+        plain_listener_leaves_ssl_stopped,
+        too_long_message_is_refused_at_its_start,
+        client_hello_over_several_records,
+        post_quantum_keys,
+        long_client_certificate_chain,
+        too_long_client_certificate_chain,
+        long_client_certificate_chain_for_one_server_name
     ].
 
 init_per_testcase(Case, Config) ->
@@ -176,16 +189,118 @@ plain_listener_leaves_ssl_stopped(_Config) ->
     ),
     ?assertNot(lists:keymember(ssl, 1, application:which_applications())).
 
+too_long_message_is_refused_at_its_start(_Config) ->
+    %% The first bytes of a ClientHello announced as one byte over 16 KB: the
+    %% listener does not wait for the rest of it, which would take until the
+    %% handshake timeout, past this case's own. Behind a PROXY header too.
+    [
+        begin
+            Port = start_listener(Extra#{tls_handshake_timeout => 60000}),
+            {ok, S} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}], 1000),
+            ok = gen_tcp:send(S, [First, <<22, 3, 1, 100:16, 1, 16385:24, 3, 3, 0:94/unit:8>>]),
+            ?assertEqual({error, closed}, recv_after_alerts(S)),
+            receive
+                {accept_error, #{reason := {handshake, {tls_alert, {handshake_failure, _}}}}} -> ok
+            after 5000 -> error(no_handshake_accept_error)
+            end,
+            ok = roadrunner_listener:stop(?MODULE)
+        end
+     || {Extra, First} <- [
+            {#{}, ~""},
+            {#{proxy_protocol => true}, ~"PROXY TCP4 192.0.2.1 192.0.2.2 1111 443\r\n"}
+        ]
+    ],
+    start_listener(#{}).
+
+client_hello_over_several_records(_Config) ->
+    %% A ClientHello made long by the protocols it offers: 12 KB are fine,
+    %% 17 KB are too many, unless the listener's own `max_handshake_size`
+    %% takes them.
+    Offer = fun(N) ->
+        Long = [<<I:16, 0:253/unit:8>> || I <- lists:seq(1, N)],
+        [{alpn_advertised_protocols, Long ++ [~"http/1.1"]}]
+    end,
+    Port = start_listener(#{}),
+    ?assertEqual(answered, request(Port, Offer(48))),
+    ?assertEqual(refused, request(Port, Offer(68))),
+    ok = roadrunner_listener:stop(?MODULE),
+    Own = [{max_handshake_size, 20000} | roadrunner_test_certs:server_opts()],
+    ?assertEqual(answered, request(start_listener(#{}, Own), Offer(68))).
+
+post_quantum_keys(_Config) ->
+    %% The largest key shares there are, where OTP and OpenSSL have them (OTP
+    %% 28 and OpenSSL 3.5 on): a client sends its key for every group it names.
+    Port = start_listener(#{}),
+    Known = [G || G <- [secp384r1mlkem1024, x25519mlkem768], lists:member(G, ssl:groups())],
+    ?assertEqual(answered, request(Port, [{supported_groups, Known ++ [x25519]}])),
+    ok = roadrunner_listener:stop(?MODULE),
+    Own = [{supported_groups, Known ++ [x25519]} | roadrunner_test_certs:server_opts()],
+    [
+        ?assertEqual(answered, request(Port1, [{supported_groups, [G]}]))
+     || Port1 <- [start_listener(#{}, Own)], G <- Known
+    ].
+
+long_client_certificate_chain(_Config) ->
+    %% Seven certificates of 5 KB: longer than any other message may be.
+    {Server, Client} = roadrunner_test_certs:chained(6, 5000),
+    Port = start_listener(#{}, [{verify, verify_peer}, {fail_if_no_peer_cert, true} | Server]),
+    [?assertEqual(answered, request(Port, [V | Client])) || V <- versions()].
+
+too_long_client_certificate_chain(_Config) ->
+    %% 112 KB are over what a listener takes that asks for certificates, in
+    %% the client's second flight as in its first, and fine for one that says
+    %% so itself.
+    {Server, Client} = roadrunner_test_certs:chained(8, 14000),
+    Ask = [{verify, verify_peer}, {fail_if_no_peer_cert, true} | Server],
+    Port = start_listener(#{}, Ask),
+    [?assertEqual(refused, request(Port, [V | Client])) || V <- versions()],
+    ok = roadrunner_listener:stop(?MODULE),
+    Own = start_listener(#{}, [{max_handshake_size, 200000} | Ask]),
+    [?assertEqual(answered, request(Own, [V | Client])) || V <- versions()].
+
+long_client_certificate_chain_for_one_server_name(_Config) ->
+    %% One host asks for a certificate: its clients may send a long chain.
+    {Server, Client} = roadrunner_test_certs:chained(6, 5000),
+    Hosts = [{"certs.test", [{verify, verify_peer}, {fail_if_no_peer_cert, true} | Server]}],
+    Port = start_listener(#{}, [{sni_hosts, Hosts} | roadrunner_test_certs:server_opts()]),
+    [
+        ?assertEqual(
+            answered, request(Port, [V, {server_name_indication, "certs.test"} | Client])
+        )
+     || V <- versions()
+    ].
+
+versions() ->
+    [{versions, [V]} || V <- ['tlsv1.2', 'tlsv1.3']].
+
+%% Whether a client with these options gets an answer. With TLS 1.3 it is
+%% connected before the server has seen its certificate, so it only learns
+%% from its first read that it was refused.
+request(Port, ClientOpts) ->
+    maybe
+        {ok, Sock} ?=
+            ssl:connect(
+                {127, 0, 0, 1},
+                Port,
+                [{verify, verify_none}, binary, {active, false} | ClientOpts],
+                10000
+            ),
+        ok ?= ssl:send(Sock, ~"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+        {ok, <<"HTTP/1.1 200 OK", _/binary>>} ?= ssl:recv(Sock, 0, 10000),
+        ok = ssl:close(Sock),
+        answered
+    else
+        {error, _} -> refused
+    end.
+
 %% --- helpers ---
 
 start_listener(Extra) ->
+    start_listener(Extra, roadrunner_test_certs:server_opts()).
+
+start_listener(Extra, TlsOpts) ->
     {ok, _} = roadrunner_listener:start_link(
-        ?MODULE,
-        Extra#{
-            port => 0,
-            tls => roadrunner_test_certs:server_opts(),
-            routes => roadrunner_hello_handler
-        }
+        ?MODULE, Extra#{port => 0, tls => TlsOpts, routes => roadrunner_hello_handler}
     ),
     roadrunner_listener:port(?MODULE).
 
