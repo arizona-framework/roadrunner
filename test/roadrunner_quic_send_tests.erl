@@ -18,7 +18,7 @@
 initial_round_trip_test() ->
     Frames = [{crypto, 0, <<"server-hello-bytes">>}],
     Entries = #{initial => #quic_entry{frames = Frames, keys = initial_keys(), pn = 0}},
-    {Datagram, Sent} = ?M:datagram(Entries, ?DCID, ?SCID),
+    {Datagram, Sent} = datagram(Entries, ?DCID, ?SCID),
     ?assertEqual(1200, byte_size(Datagram)),
     ?assertEqual(
         [{ok, #quic_decoded{level = initial, pn = 0, frames = Frames}}],
@@ -32,7 +32,7 @@ initial_without_an_ack_eliciting_frame_is_not_padded_test() ->
     [
         begin
             Entries = #{initial => #quic_entry{frames = [Frame], keys = initial_keys(), pn = 2}},
-            {Datagram, [#quic_sent{length = Length}]} = ?M:datagram(Entries, ?DCID, ?SCID),
+            {Datagram, [#quic_sent{length = Length}]} = datagram(Entries, ?DCID, ?SCID),
             ?assertEqual(Length, byte_size(Datagram)),
             ?assert(Length < 100)
         end
@@ -44,7 +44,7 @@ initial_without_an_ack_eliciting_frame_is_not_padded_test() ->
 packet_size_test() ->
     Extra = fun(Level, Keys, PN, Frames) ->
         Entry = #quic_entry{frames = Frames, keys = Keys, pn = PN},
-        {_, [#quic_sent{length = Length}]} = ?M:datagram(#{Level => Entry}, ?DCID, ?SCID),
+        {_, [#quic_sent{length = Length}]} = datagram(#{Level => Entry}, ?DCID, ?SCID),
         ?M:packet_size(Level, ?DCID, ?SCID, PN, Frames) - Length
     end,
     Crypto = fun(Size) -> [{crypto, 0, binary:copy(~"x", Size)}] end,
@@ -58,7 +58,7 @@ packet_size_test() ->
 handshake_round_trip_test() ->
     Frames = [{crypto, 0, <<"encrypted-extensions-and-cert">>}],
     Entries = #{handshake => #quic_entry{frames = Frames, keys = handshake_keys(), pn = 5}},
-    {Datagram, Sent} = ?M:datagram(Entries, ?DCID, ?SCID),
+    {Datagram, Sent} = datagram(Entries, ?DCID, ?SCID),
     ?assert(byte_size(Datagram) < 1200),
     ?assertEqual(
         [{ok, #quic_decoded{level = handshake, pn = 5, frames = Frames}}],
@@ -85,7 +85,7 @@ handshake_round_trip_test() ->
 multi_byte_pn_round_trip_test() ->
     Frames = [{crypto, 0, <<"handshake-with-a-wide-packet-number">>}],
     Entries = #{handshake => #quic_entry{frames = Frames, keys = handshake_keys(), pn = 16#1234}},
-    {Datagram, Sent} = ?M:datagram(Entries, ?DCID, ?SCID),
+    {Datagram, Sent} = datagram(Entries, ?DCID, ?SCID),
     ?assertEqual(
         [{ok, #quic_decoded{level = handshake, pn = 16#1234, frames = Frames}}],
         recv(Datagram, #{handshake => handshake_keys()})
@@ -98,7 +98,7 @@ multi_byte_pn_round_trip_test() ->
 header_fields_test() ->
     Frames = [{crypto, 0, <<"handshake-crypto-payload">>}],
     Entries = #{handshake => #quic_entry{frames = Frames, keys = handshake_keys(), pn = 5}},
-    {Datagram, _} = ?M:datagram(Entries, ?DCID, ?SCID),
+    {Datagram, _} = datagram(Entries, ?DCID, ?SCID),
     <<_FirstByte, Version:32, DCIDLen, AfterDCIDLen/binary>> = Datagram,
     <<DCID:DCIDLen/binary, SCIDLen, SCID:SCIDLen/binary, _/binary>> = AfterDCIDLen,
     ?assertEqual(16#00000001, Version),
@@ -116,7 +116,7 @@ initial_with_application_rejected_test() ->
             frames = [{stream, 0, 0, <<"body">>, true}], keys = application_keys(), pn = 0
         }
     },
-    ?assertError(initial_with_application_coalesced, ?M:datagram(Entries, ?DCID, ?SCID)).
+    ?assertError(initial_with_application_coalesced, datagram(Entries, ?DCID, ?SCID)).
 
 %% A 1-RTT short-header datagram carries the explicit key phase.
 application_round_trip_test() ->
@@ -126,7 +126,7 @@ application_round_trip_test() ->
             frames = Frames, keys = application_keys(), pn = 9, key_phase = 1
         }
     },
-    {Datagram, _Sent} = ?M:datagram(Entries, ?DCID, ?SCID),
+    {Datagram, _Sent} = datagram(Entries, ?DCID, ?SCID),
     ?assert(byte_size(Datagram) < 1200),
     ?assertMatch(
         [{ok, #quic_decoded{level = application, pn = 9, frames = Frames, key_phase = 1}}],
@@ -140,7 +140,7 @@ application_round_trip_test() ->
 application_pad_to_test() ->
     Frames = [{path_response, ~"8 bytes!"}],
     Entry = #quic_entry{frames = Frames, keys = application_keys(), pn = 3, pad_to = 1200},
-    {Datagram, [#quic_sent{length = 1200}]} = ?M:datagram(#{application => Entry}, ?DCID, ?SCID),
+    {Datagram, [#quic_sent{length = 1200}]} = datagram(#{application => Entry}, ?DCID, ?SCID),
     ?assertEqual(1200, byte_size(Datagram)),
     ?assertMatch(
         [
@@ -151,8 +151,8 @@ application_pad_to_test() ->
         recv(Datagram, #{application => application_keys()})
     ),
     Small = Entry#quic_entry{pad_to = 10},
-    {Bare, _} = ?M:datagram(#{application => Small}, ?DCID, ?SCID),
-    {Unpadded, _} = ?M:datagram(#{application => Entry#quic_entry{pad_to = 0}}, ?DCID, ?SCID),
+    {Bare, _} = datagram(#{application => Small}, ?DCID, ?SCID),
+    {Unpadded, _} = datagram(#{application => Entry#quic_entry{pad_to = 0}}, ?DCID, ?SCID),
     ?assertEqual(byte_size(Unpadded), byte_size(Bare)).
 
 %% RFC 9000 §10.3: a 1-RTT packet is at least 30 bytes (22 more than the
@@ -161,9 +161,9 @@ application_pad_to_test() ->
 %% below that changes nothing.
 application_min_packet_size_test() ->
     Entry = #quic_entry{frames = [ping], keys = application_keys(), pn = 1},
-    {Datagram, _} = ?M:datagram(#{application => Entry}, <<>>, ?SCID),
+    {Datagram, _} = datagram(#{application => Entry}, <<>>, ?SCID),
     ?assertEqual(30, byte_size(Datagram)),
-    {Small, _} = ?M:datagram(#{application => Entry#quic_entry{pad_to = 10}}, <<>>, ?SCID),
+    {Small, _} = datagram(#{application => Entry#quic_entry{pad_to = 10}}, <<>>, ?SCID),
     ?assertEqual(30, byte_size(Small)),
     ?assertMatch(
         [{ok, #quic_decoded{level = application, frames = [ping]}}],
@@ -173,7 +173,7 @@ application_min_packet_size_test() ->
 application_default_key_phase_test() ->
     Frames = [{stream, 0, 0, <<"more-body-data">>, false}],
     Entries = #{application => #quic_entry{frames = Frames, keys = application_keys(), pn = 1}},
-    {Datagram, _} = ?M:datagram(Entries, ?DCID, ?SCID),
+    {Datagram, _} = datagram(Entries, ?DCID, ?SCID),
     ?assertMatch(
         [{ok, #quic_decoded{level = application, pn = 1, frames = Frames, key_phase = 0}}],
         recv(Datagram, #{application => application_keys()})
@@ -188,7 +188,7 @@ coalesced_datagram_test() ->
         initial => #quic_entry{frames = InitialFrames, keys = initial_keys(), pn = 0},
         handshake => #quic_entry{frames = HandshakeFrames, keys = handshake_keys(), pn = 0}
     },
-    {Datagram, Sent} = ?M:datagram(Entries, ?DCID, ?SCID),
+    {Datagram, Sent} = datagram(Entries, ?DCID, ?SCID),
     ?assertEqual(1200, byte_size(Datagram)),
     ?assertEqual(
         [
@@ -203,7 +203,7 @@ coalesced_datagram_test() ->
 %% sample; the PING survives and trailing PADDING frames fill the rest.
 small_packet_padded_test() ->
     Entries = #{handshake => #quic_entry{frames = [ping], keys = handshake_keys(), pn = 3}},
-    {Datagram, _} = ?M:datagram(Entries, ?DCID, ?SCID),
+    {Datagram, _} = datagram(Entries, ?DCID, ?SCID),
     [{ok, #quic_decoded{frames = Frames}}] = recv(Datagram, #{handshake => handshake_keys()}),
     ?assertEqual(ping, hd(Frames)),
     ?assert(lists:all(fun(F) -> F =:= padding end, tl(Frames))).
@@ -222,7 +222,7 @@ ack_eliciting_classification_test() ->
     [
         begin
             Entry = #quic_entry{frames = Frames, keys = handshake_keys(), pn = 1},
-            {_, [#quic_sent{ack_eliciting = AckEliciting}]} = ?M:datagram(
+            {_, [#quic_sent{ack_eliciting = AckEliciting}]} = datagram(
                 #{handshake => Entry}, ?DCID, ?SCID
             ),
             ?assertEqual(Expected, AckEliciting)
@@ -272,8 +272,13 @@ budget_datagram_size(DCID, PN, AckFrames, Sid, Offset) ->
     Budget = ?M:stream_room(DCID, PN, AckFrames) - ?M:stream_header_size(Sid, Offset),
     Frames = AckFrames ++ [{stream, Sid, Offset, <<0:(Budget * 8)>>, false}],
     Entry = #quic_entry{frames = Frames, keys = application_keys(), pn = PN},
-    {Datagram, _} = ?M:datagram(#{application => Entry}, DCID, ?SCID),
+    {Datagram, _} = datagram(#{application => Entry}, DCID, ?SCID),
     {Budget, byte_size(Datagram)}.
+
+%% A datagram as the other side gets it.
+datagram(Entries, DCID, SCID) ->
+    {Datagram, Sent} = ?M:datagram(Entries, DCID, SCID),
+    {iolist_to_binary(Datagram), Sent}.
 
 recv(Datagram, Keys) ->
     roadrunner_quic_recv:datagram(Datagram, byte_size(?DCID), Keys, #{}).

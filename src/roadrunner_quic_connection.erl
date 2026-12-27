@@ -361,7 +361,7 @@ perform([], _Now, State) ->
     State.
 
 -spec take_sends([roadrunner_quic_conn_state:effect()]) ->
-    {[binary()], [roadrunner_quic_conn_state:effect()]}.
+    {[iolist()], [roadrunner_quic_conn_state:effect()]}.
 take_sends([{send, Datagram} | Rest]) ->
     {Datagrams, Tail} = take_sends(Rest),
     {[Datagram | Datagrams], Tail};

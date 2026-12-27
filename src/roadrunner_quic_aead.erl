@@ -54,7 +54,7 @@ Seal a packet payload with the key's AEAD. `AAD` is the unprotected
 header, `PN` the full packet number; the 16-byte authentication tag is
 appended to the returned ciphertext.
 """.
--spec seal(aead_key(), binary(), non_neg_integer(), binary(), binary()) -> binary().
+-spec seal(aead_key(), binary(), non_neg_integer(), binary(), iodata()) -> binary().
 seal(Key, IV, PN, AAD, Plaintext) ->
     aead_seal(Key, nonce(IV, PN), Plaintext, AAD).
 
@@ -81,7 +81,7 @@ open(_Key, _IV, _PN, _AAD, _Sealed) ->
 %% ns -> 201 ns to open them (AES-128-GCM). Only the clauses the running
 %% OTP can use are compiled.
 -if(?OTP_RELEASE >= 28).
--spec aead_seal(aead_key(), binary(), binary(), binary()) -> binary().
+-spec aead_seal(aead_key(), binary(), iodata(), binary()) -> binary().
 aead_seal({Cipher, Key}, Nonce, Plaintext, AAD) ->
     seal_one_time(Cipher, Key, Nonce, Plaintext, AAD);
 aead_seal(State, Nonce, Plaintext, AAD) ->
@@ -93,7 +93,7 @@ aead_open({Cipher, Key}, Nonce, Sealed, AAD) ->
 aead_open(State, Nonce, Sealed, AAD) ->
     crypto:crypto_one_time_aead(State, Nonce, Sealed, AAD).
 -else.
--spec aead_seal(aead_key(), binary(), binary(), binary()) -> binary().
+-spec aead_seal(aead_key(), binary(), iodata(), binary()) -> binary().
 aead_seal({Cipher, Key}, Nonce, Plaintext, AAD) ->
     seal_one_time(Cipher, Key, Nonce, Plaintext, AAD).
 
@@ -102,7 +102,7 @@ aead_open({Cipher, Key}, Nonce, Sealed, AAD) ->
     open_one_time(Cipher, Key, Nonce, Sealed, AAD).
 -endif.
 
--spec seal_one_time(cipher(), binary(), binary(), binary(), binary()) -> binary().
+-spec seal_one_time(cipher(), binary(), binary(), iodata(), binary()) -> binary().
 seal_one_time(Cipher, Key, Nonce, Plaintext, AAD) ->
     {Ciphertext, Tag} = crypto:crypto_one_time_aead(
         Cipher, Key, Nonce, Plaintext, AAD, ?TAG_LEN, true

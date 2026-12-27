@@ -238,7 +238,7 @@ padded to 1200, satisfying the server's anti-amplification budget.
 seal(Level, PN, Keys, Frames, DCID, SCID) ->
     Entries = #{Level => #quic_entry{frames = Frames, keys = Keys, pn = PN}},
     {Datagram, _Sent} = roadrunner_quic_send:datagram(Entries, DCID, SCID),
-    fill(Level, Datagram).
+    fill(Level, iolist_to_binary(Datagram)).
 
 %% A client fills up every datagram with an Initial packet, one with an ACK
 %% alone as well (RFC 9000 §14.1). The send pipeline is a server's, which need

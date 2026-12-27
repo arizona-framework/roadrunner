@@ -9,9 +9,10 @@
 %% unprotected header is the associated data), applies header protection,
 %% and coalesces the packets into ONE UDP datagram in increasing
 %% encryption-level order (Initial, then Handshake, then 1-RTT). It returns
-%% the datagram bytes plus a per-packet record (level, packet number,
-%% length, ack-eliciting?) the connection loop feeds into loss/ACK/CC
-%% tracking.
+%% the datagram as iodata, since the cipher and the socket each gather what
+%% they get into a buffer of their own, plus a per-packet record (level,
+%% packet number, length, ack-eliciting?) the connection loop feeds into
+%% loss/ACK/CC tracking.
 %%
 %% Pure and stateless: the chosen frames, keys, and packet numbers are
 %% inputs. Frame selection, ACK generation, retransmission, packet-number
@@ -81,13 +82,13 @@ number, and for the application level the key phase and the size to pad
 to); packets are built in
 Initial, Handshake, 1-RTT order. `DCID` is the destination connection id
 (the peer's chosen source id) and `SCID` the server's source id (used by
-long headers only). Returns the datagram bytes and one sent-record per
-packet, in datagram order.
+long headers only). Returns the datagram and one sent-record per packet, in
+datagram order.
 """.
--spec datagram(#{level() => entry()}, binary(), binary()) -> {binary(), [sent()]}.
+-spec datagram(#{level() => entry()}, binary(), binary()) -> {iolist(), [sent()]}.
 datagram(Entries, DCID, SCID) ->
     {Packets, Sent} = build_levels([initial, handshake, application], Entries, DCID, SCID),
-    {pad_datagram(iolist_to_binary(Packets), Entries), Sent}.
+    {pad_datagram(Packets, Entries), Sent}.
 
 %% =============================================================================
 %% Internal
@@ -96,7 +97,7 @@ datagram(Entries, DCID, SCID) ->
 %% Build a packet for each present level in the given order; body recursion
 %% so the wires and records come out in datagram order.
 -spec build_levels([level()], #{level() => entry()}, binary(), binary()) ->
-    {[binary()], [sent()]}.
+    {[iolist()], [sent()]}.
 build_levels([], _Entries, _DCID, _SCID) ->
     {[], []};
 build_levels([Level | Rest], Entries, DCID, SCID) ->
@@ -109,9 +110,9 @@ build_levels([Level | Rest], Entries, DCID, SCID) ->
             build_levels(Rest, Entries, DCID, SCID)
     end.
 
-%% Encode + seal + header-protect one packet, returning the wire bytes and
-%% its sent-record.
--spec build_packet(level(), entry(), binary(), binary()) -> {binary(), sent()}.
+%% Encode + seal + header-protect one packet, returning its protected header
+%% and sealed payload, and its sent-record.
+-spec build_packet(level(), entry(), binary(), binary()) -> {iolist(), sent()}.
 build_packet(
     Level,
     #quic_entry{
@@ -125,22 +126,21 @@ build_packet(
     SCID
 ) ->
     PNLen = roadrunner_quic_packet:pn_length(PN),
-    Plaintext = pad_plaintext(
-        iolist_to_binary([roadrunner_quic_frame:encode(F) || F <- Frames]),
+    Plaintext = pad(
+        [roadrunner_quic_frame:encode(F) || F <- Frames],
         plaintext_floor(Level, PadTo, DCID, PNLen)
     ),
-    Header = header(Level, DCID, SCID, PN, byte_size(Plaintext) + ?TAG_LEN, KeyPhase),
+    Header = header(Level, DCID, SCID, PN, iolist_size(Plaintext) + ?TAG_LEN, KeyPhase),
     Sealed = roadrunner_quic_aead:seal(Key, IV, PN, Header, Plaintext),
     Protected = roadrunner_quic_aead:protect_header(HP, Header, Sealed, byte_size(Header) - PNLen),
-    Wire = <<Protected/binary, Sealed/binary>>,
     Record = #quic_sent{
         level = Level,
         pn = PN,
-        length = byte_size(Wire),
+        length = byte_size(Protected) + byte_size(Sealed),
         ack_eliciting = ack_eliciting(Frames),
         frames = Frames
     },
-    {Wire, Record}.
+    {[Protected, Sealed], Record}.
 
 %% The unprotected header through the packet number (the AEAD associated
 %% data). A long header's Length must count the sealed payload, so it is
@@ -170,13 +170,14 @@ plaintext_floor(application, PadTo, DCID, PNLen) ->
 plaintext_floor(_Level, _PadTo, _DCID, _PNLen) ->
     ?MIN_SAMPLE_PLAINTEXT.
 
-%% Pad a packet's plaintext to `Floor` bytes with PADDING frames (zero
-%% bytes) before it is sealed.
--spec pad_plaintext(binary(), non_neg_integer()) -> binary().
-pad_plaintext(Plaintext, Floor) when byte_size(Plaintext) >= Floor ->
-    Plaintext;
-pad_plaintext(Plaintext, Floor) ->
-    <<Plaintext/binary, 0:((Floor - byte_size(Plaintext)) * 8)>>.
+%% Pad to `Floor` bytes with zero bytes: PADDING frames in a packet's
+%% plaintext, bytes no packet has behind the packets of a datagram.
+-spec pad(iolist(), non_neg_integer()) -> iolist().
+pad(Data, Floor) ->
+    case Floor - iolist_size(Data) of
+        Missing when Missing > 0 -> [Data, <<0:(Missing * 8)>>];
+        _ -> Data
+    end.
 
 %% Pad a datagram whose Initial packet asks for an ACK to the RFC 9000 §14.1
 %% minimum with trailing zero bytes. One that only acknowledges or closes need
@@ -186,18 +187,16 @@ pad_plaintext(Plaintext, Floor) ->
 %% the trailing pad would fold into its ciphertext and the peer could not
 %% decrypt it. A server never has 1-RTT keys while still sending Initials,
 %% so this never arises; reject it rather than emit a corrupt datagram.
--spec pad_datagram(binary(), #{level() => entry()}) -> binary().
-pad_datagram(_Datagram, #{initial := _, application := _}) ->
+-spec pad_datagram(iolist(), #{level() => entry()}) -> iolist().
+pad_datagram(_Packets, #{initial := _, application := _}) ->
     error(initial_with_application_coalesced);
-pad_datagram(Datagram, #{initial := #quic_entry{frames = Frames}}) when
-    byte_size(Datagram) < ?MIN_INITIAL_DATAGRAM
-->
+pad_datagram(Packets, #{initial := #quic_entry{frames = Frames}}) ->
     case ack_eliciting(Frames) of
-        true -> <<Datagram/binary, 0:((?MIN_INITIAL_DATAGRAM - byte_size(Datagram)) * 8)>>;
-        false -> Datagram
+        true -> pad(Packets, ?MIN_INITIAL_DATAGRAM);
+        false -> Packets
     end;
-pad_datagram(Datagram, _Entries) ->
-    Datagram.
+pad_datagram(Packets, _Entries) ->
+    Packets.
 
 -doc """
 The bytes a 1-RTT datagram has for STREAM frames within the conservative

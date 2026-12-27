@@ -567,7 +567,7 @@
     %% datagram that carried it, the packets received since, and the count at
     %% which to send it again (RFC 9000 §10.2.1).
     close_resend = undefined ::
-        undefined | {Datagram :: binary(), Received :: non_neg_integer(), NextAt :: pos_integer()},
+        undefined | {Datagram :: iolist(), Received :: non_neg_integer(), NextAt :: pos_integer()},
     %% The negotiated idle timeout in ms (RFC 9000 §10.1): the minimum of our
     %% advertised max_idle_timeout and the peer's, set from our value at birth and
     %% lowered to the negotiated minimum once the ClientHello delivers the peer's.
@@ -614,7 +614,7 @@
 %% synchronous control call. `send_on` has the shell come back for the rest of a
 %% send pass (`send_on/2`) once the sends before it are out.
 -type effect() ::
-    {send, binary()}
+    {send, iolist()}
     | send_on
     | {arm_timer, atom(), integer()}
     | {emit, pid(), event()}
@@ -623,7 +623,7 @@
     | {unregister_cid, binary()}
     | {register_reset, <<_:128>>}
     | {unregister_reset, <<_:128>>}
-    | {send_to, address(), binary()}
+    | {send_to, address(), iolist()}
     | {migrate, address()}.
 
 %% Async owner notifications (conn -> owner). `stream_data` carries the
@@ -2853,7 +2853,7 @@ send_path(Now, challenge, #state{validation = #validation{sent = Sent} = V} = St
     Ack = path_ack(Now, State),
     case path_packet(Now, current, Ack ++ [{path_challenge, Data}], State) of
         {Datagram, State1} ->
-            Expanded = byte_size(Datagram) >= ?MIN_PATH_DATAGRAM,
+            Expanded = iolist_size(Datagram) >= ?MIN_PATH_DATAGRAM,
             State2 = ack_repeated(Ack, State1),
             {State2#state{validation = V#validation{sent = [{Data, Expanded} | Sent]}}, [
                 {send, Datagram} | Acc
@@ -2895,7 +2895,7 @@ ack_repeated(AckFrames, State) ->
         put_space(application, Space#space{ack = roadrunner_quic_ack:mark_ack_sent(Ack)}, State)
     ).
 
--spec path_send(path(), binary(), t()) -> effect().
+-spec path_send(path(), iolist(), t()) -> effect().
 path_send(current, Datagram, _State) ->
     {send, Datagram};
 path_send({validated, Addr, _DCID}, Datagram, _State) ->
@@ -2913,7 +2913,7 @@ path_send(probe, Datagram, #state{probe_path = {Addr, _Seq, _Amp}}) ->
 %% when the probing address has lost its client id since the packet was
 %% queued (a Retire Prior To in the same packet).
 -spec path_packet(integer(), path(), [roadrunner_quic_frame:frame()], t()) ->
-    {binary(), t()} | none.
+    {iolist(), t()} | none.
 path_packet(Now, Path, Frames, #state{cfg = #quic_cfg{scid = SCID}, sealed = Sealed} = State) ->
     case path_target(Path, State) of
         none ->
@@ -2924,12 +2924,12 @@ path_packet(Now, Path, Frames, #state{cfg = #quic_cfg{scid = SCID}, sealed = Sea
                 pad_to = path_pad(Budget, pad_keep(Path, Frames, State))
             },
             {Datagram, [Sent]} = roadrunner_quic_send:datagram(#{application => Entry}, DCID, SCID),
-            case byte_size(Datagram) =< Budget of
+            case iolist_size(Datagram) =< Budget of
                 true ->
                     State1 = put_space(
                         application, Space#space{next_pn = PN + 1}, State#state{sealed = Sealed + 1}
                     ),
-                    {Datagram, path_sent(Now, Path, Sent, byte_size(Datagram), State1)};
+                    {Datagram, path_sent(Now, Path, Sent, iolist_size(Datagram), State1)};
                 false ->
                     none
             end
@@ -3683,7 +3683,7 @@ send_close(
     Frame = {connection_close, transport, ErrorCode, 0, <<>>},
     Entry = #{Level => entry(Level, [Frame], PN, State)},
     {Datagram, _Sent} = roadrunner_quic_send:datagram(Entry, DCID, SCID),
-    case roadrunner_quic_amp:can_send(byte_size(Datagram), Amp) of
+    case roadrunner_quic_amp:can_send(iolist_size(Datagram), Amp) of
         false ->
             %% The first flight may have spent the §8.1 3x budget on a client
             %% not validated yet: a close that does not fit is dropped
@@ -3692,7 +3692,7 @@ send_close(
             %% close.
             {State, []};
         true ->
-            Amp1 = roadrunner_quic_amp:sent(byte_size(Datagram), Amp),
+            Amp1 = roadrunner_quic_amp:sent(iolist_size(Datagram), Amp),
             State1 = put_space(Level, Space#space{next_pn = PN + 1}, State#state{amp = Amp1}),
             {State1, [{send, Datagram}]}
     end.
@@ -4210,7 +4210,9 @@ drain_next(Now, Levels, WindowOpen, State, Acc) ->
             %% ACK / stream slice stays pending for the next pass.
             AckEliciting = lists:any(fun(#quic_sent{ack_eliciting = Elicit}) -> Elicit end, Sent),
             CcOk = WindowOpen orelse not AckEliciting,
-            case {roadrunner_quic_amp:can_send(byte_size(Datagram) + reserve(State), Amp), CcOk} of
+            case
+                {roadrunner_quic_amp:can_send(iolist_size(Datagram) + reserve(State), Amp), CcOk}
+            of
                 {false, _} ->
                     %% The anti-amplification limit holds the datagram back
                     %% until the client sends more (RFC 9000 §8.1). An ACK it
@@ -4225,7 +4227,7 @@ drain_next(Now, Levels, WindowOpen, State, Acc) ->
                     send_ack_only(Now, Levels, State, Acc);
                 {true, true} ->
                     Recorded = record_sent(Now, Sent, Built),
-                    Amp1 = roadrunner_quic_amp:sent(byte_size(Datagram), Amp),
+                    Amp1 = roadrunner_quic_amp:sent(iolist_size(Datagram), Amp),
                     Probes1 =
                         case AckEliciting of
                             true -> max(0, Probes - 1);
@@ -4267,10 +4269,10 @@ send_ack_only(Now, Levels, State, Acc) ->
         {Entries, Built} ->
             #state{cfg = #quic_cfg{scid = SCID}, peer_scid = DCID, amp = Amp} = State,
             {Datagram, Sent} = roadrunner_quic_send:datagram(Entries, DCID, SCID),
-            case roadrunner_quic_amp:can_send(byte_size(Datagram) + reserve(State), Amp) of
+            case roadrunner_quic_amp:can_send(iolist_size(Datagram) + reserve(State), Amp) of
                 true ->
                     Recorded = record_sent(Now, Sent, Built),
-                    Amp1 = roadrunner_quic_amp:sent(byte_size(Datagram), Amp),
+                    Amp1 = roadrunner_quic_amp:sent(iolist_size(Datagram), Amp),
                     {Recorded#state{amp = Amp1}, [{send, Datagram} | Acc]};
                 false ->
                     {State, Acc}

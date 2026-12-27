@@ -6674,7 +6674,7 @@ confidentiality_limit_closes_between_path_challenges_test() ->
         ?NOW, ?PEER2, padded_ping(0, ClientApSecret), Near
     ),
     ?assertEqual(draining, ?M:phase(Closed)),
-    Sent = [D || {send_to, _, D} <- Effects] ++ sends(Effects),
+    Sent = [iolist_to_binary(D) || {send_to, _, D} <- Effects] ++ sends(Effects),
     ?assertEqual(2, length(Sent)),
     ?assertMatch([{path_challenge, _}], path_frames(Sent, ServerApSecret)),
     ?assertEqual(
@@ -6913,7 +6913,7 @@ send_final(Sid, IoData, Now, State) ->
     ?M:handle_send_finals([{Sid, IoData}], Now, State).
 
 sends(Effects) ->
-    [Datagram || {send, Datagram} <- Effects].
+    [iolist_to_binary(Datagram) || {send, Datagram} <- Effects].
 
 is_ack({ack, _Largest, _Delay, _First, _Ranges, _Ecn}) -> true;
 is_ack(_Frame) -> false.
@@ -7015,7 +7015,7 @@ first_send(Effects) ->
 
 %% The Destination Connection ID of each 1-RTT datagram the server sent.
 short_header_dcids(Effects) ->
-    [DCID || {send, <<0:1, _:7, DCID:8/binary, _/binary>>} <- Effects].
+    [DCID || <<0:1, _:7, DCID:8/binary, _/binary>> <- sends(Effects)].
 
 %% Lose the server's first 1-RTT packet (its HANDSHAKE_DONE flight): send a
 %% later packet, acknowledge only that, and let the probe timeout declare the
@@ -7090,7 +7090,7 @@ challenge_data(Datagrams, ServerApSecret) ->
 
 %% The datagrams the server sent to an address other than the peer's.
 sends_to(Addr, Effects) ->
-    [D || {send_to, A, D} <- Effects, A =:= Addr].
+    [iolist_to_binary(D) || {send_to, A, D} <- Effects, A =:= Addr].
 
 %% Connected with a spare id from each side: the server's (sequence number
 %% 1, returned) and the client's (?CLIENT_SPARE, sequence number 1).
@@ -7130,7 +7130,7 @@ validated_move(Peer, State, ClientApSecret, ServerApSecret) ->
 phase_datagram(Frames, PN, Keys, KeyPhase) ->
     Entry = #quic_entry{frames = Frames, keys = Keys, pn = PN, key_phase = KeyPhase},
     {Datagram, _Sent} = roadrunner_quic_send:datagram(#{application => Entry}, ?DCID, ?SCID),
-    Datagram.
+    iolist_to_binary(Datagram).
 
 %% A side's 1-RTT keys after `N` key updates (RFC 9001 §6.1): the AEAD key
 %% and IV of the Nth "quic ku" generation, with the header-protection key of
