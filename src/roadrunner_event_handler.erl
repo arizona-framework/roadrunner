@@ -348,9 +348,10 @@ How a gRPC call ended, as carried by `grpc_call_stop`, with the
   `unavailable` on a drain among them
 - `cancelled`: the client cancelled the call (reset its stream) or its
   connection went away before it could read the call's status: a write
-  or read failed with it, or it was seen before a Trailers-Only status,
-  which goes out without waiting (including when `roadrunner_grpc:info/2`
-  or `cancelled/2` told the method); `Status` is `cancelled`. A
+  or read failed with it, or it was seen before a Trailers-Only status or
+  a unary reply up to 16 KB, which go out without waiting (including when
+  `roadrunner_grpc:info/2` or `cancelled/2` told the method); `Status` is
+  `cancelled`. A
   connection process that crashed or was killed is reported so too, as
   it leaves no word of why the call's stream went
 - `send_stall`: as `cancelled`, but roadrunner reset the stream itself,

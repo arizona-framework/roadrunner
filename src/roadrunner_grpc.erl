@@ -168,7 +168,13 @@ to read what the metadata leaves out: the client's certificate, the
 -export_type([opts/0, status/0, stream/0, encoding/0, info/0, details/0, reject_opts/0]).
 
 -define(MAX_MESSAGE_SIZE, 4194304).
-%% Where the call's process keeps the response's body writer once it started.
+%% The largest reply message, with its 5-byte prefix, that goes out in one
+%% write with the response's headers and status (`reply/2`): one HTTP/2 DATA
+%% frame's worth. The call does not wait for that write; a larger message is
+%% waited for, so its client's reading, or the call's deadline, ends the call.
+-define(WHOLE_REPLY, 16384).
+%% Where the call's process keeps the response's body writer once it
+%% started, or `sent` for a reply that went out whole.
 -define(SEND_KEY, {?MODULE, send}).
 %% Where it keeps the timer that cancels the call at its deadline, with
 %% when a reset counts as the deadline's (`gone/0`).
@@ -882,7 +888,7 @@ add_headers(Headers, #stream{headers = Own} = Stream) ->
 %% Run the method. A crash is logged and answered `INTERNAL`: the client
 %% gets a status, not a reset, and the log has the stack.
 -spec run(roadrunner_grpc_service:kind(), module(), atom(), stream()) ->
-    {ok, stream()} | {error, status(), binary(), stream()}.
+    {ok, stream()} | {reply, iodata(), stream()} | {error, status(), binary(), stream()}.
 run(Kind, Service, Function, Stream) ->
     try
         result(Kind, invoke(Kind, Service, Function, Stream))
@@ -918,12 +924,12 @@ run(Kind, Service, Function, Stream) ->
     end.
 
 %% What the method returned, checked against its kind; a unary or
-%% client-streaming reply is sent here, so a codec that fails on it is
+%% client-streaming reply is encoded here, so a codec that fails on it is
 %% caught like a crash.
 -spec result(roadrunner_grpc_service:kind(), term()) ->
-    {ok, stream()} | {error, status(), binary(), stream()}.
+    {ok, stream()} | {reply, iodata(), stream()} | {error, status(), binary(), stream()}.
 result(Kind, {reply, Response, #stream{} = Stream}) when Kind =:= unary; Kind =:= client_stream ->
-    {ok, send(Response, Stream)};
+    reply(Response, Stream);
 result(Kind, {ok, #stream{} = Stream}) when Kind =:= server_stream; Kind =:= bidi_stream ->
     {ok, Stream};
 result(_Kind, {error, Status, Message, #stream{} = Stream}) when is_binary(Message) ->
@@ -937,6 +943,24 @@ result(_Kind, {error, Status, Message, Details, #stream{trailers = Trailers} = S
     }};
 result(_Kind, Other) ->
     error({bad_return, Other}).
+
+%% The one message of a unary or client-streaming call. A small one is only
+%% framed, to go out with the headers and the status as the call ends
+%% (`whole/2`); a larger one, or one behind messages the method sent
+%% itself, is sent as any other.
+-spec reply(term(), stream()) -> {ok, stream()} | {reply, iodata(), stream()}.
+reply(Message, Stream) ->
+    case get(?SEND_KEY) of
+        undefined ->
+            case frame(encode(Message, Stream), Stream, #{}) of
+                [<<_Flag, Bytes:32>>, _Message] = Frame when Bytes =< ?WHOLE_REPLY - 5 ->
+                    {reply, Frame, Stream};
+                Frame ->
+                    {ok, send_frame(Frame, started(Stream))}
+            end;
+        _Started ->
+            {ok, send(Message, Stream)}
+    end.
 
 -spec invoke(roadrunner_grpc_service:kind(), module(), atom(), stream()) -> term().
 invoke(Kind, Service, Function, Stream) when Kind =:= unary; Kind =:= server_stream ->
@@ -958,11 +982,15 @@ only_request(Stream) ->
             abort(internal, ~"no request message", Stream1)
     end.
 
-%% End the call: with trailers after a response that started, else
-%% Trailers-Only, the status in the response headers.
--spec finish({ok, stream()} | {error, status(), binary(), stream()}) -> roadrunner_req:request().
+%% End the call: with trailers after a response that started or a reply that
+%% goes out whole, else Trailers-Only, the status in the response headers.
+-spec finish(
+    {ok, stream()} | {reply, iodata(), stream()} | {error, status(), binary(), stream()}
+) -> roadrunner_req:request().
 finish({ok, Stream}) ->
     ended(finish(ok, <<>>, Stream));
+finish({reply, Frame, Stream}) ->
+    ended(whole(Frame, Stream));
 finish({error, Status, Message, Stream}) ->
     ended(finish(Status, Message, Stream)).
 
@@ -1221,19 +1249,40 @@ finish(Status, Message, #stream{send = Send, req = Req} = Stream) ->
     {status_ending(Status, Message), Req}.
 
 %% A call that ends before any response: the status in the response
-%% headers, a single HEADERS frame that ends the stream. It goes one way,
-%% so a stream already reset or lost does not fail it: what the call's
-%% events report is found out first, by a call that reports them.
+%% headers, a single HEADERS frame that ends the stream.
 -spec trailers_only(status(), binary(), stream()) -> {ending(), roadrunner_req:request()}.
-trailers_only(Status, Message, #stream{cfg = #grpc_cfg{events = Events}, req = Req} = Stream) ->
-    Ending =
-        case Events andalso stream_gone(Stream) of
-            true -> gone();
-            false -> status_ending(Status, Message)
-        end,
+trailers_only(Status, Message, #stream{req = Req} = Stream) ->
+    Ending = one_way_ending(Status, Message, Stream),
     Headers = response_headers(Stream) ++ status_headers(Status, Message, Stream),
     ok = written(roadrunner_send:reply(200, Headers, <<>>, Req)),
     {Ending, Req}.
+
+%% A call that ends well with its one, small message: headers, message and
+%% status in one write.
+-spec whole(iodata(), stream()) -> {ending(), roadrunner_req:request()}.
+whole(Frame, #stream{req = Req, send_encoding = Encoding} = Stream) ->
+    Ending = one_way_ending(ok, <<>>, Stream),
+    Reply = {reply, 200, response_headers(Stream), Frame, status_headers(ok, <<>>, Stream)},
+    ok = written(roadrunner_send_writer:final(buffered, Reply, Req)),
+    ok =
+        case Ending of
+            {ok, _, _} ->
+                _ = put(?SEND_KEY, {sent, Encoding}),
+                count_sent(Stream, Frame);
+            _Gone ->
+                ok
+        end,
+    {Ending, Req}.
+
+%% How a call ends whose last write goes one way: a stream already reset or
+%% lost does not fail that write, so what the call's events report is found
+%% out ahead of it, by a call that reports them.
+-spec one_way_ending(status(), binary(), stream()) -> ending().
+one_way_ending(Status, Message, #stream{cfg = #grpc_cfg{events = Events}} = Stream) ->
+    case Events andalso stream_gone(Stream) of
+        true -> gone();
+        false -> status_ending(Status, Message)
+    end.
 
 %% A write that could not go out (the client is gone, say) stops the call.
 -spec written(ok | {error, term()}) -> ok.
@@ -1568,20 +1617,28 @@ whatever the call's compression (`set_send_compression/2`): gRPC's way to
 keep a message with a secret out of a compressed stream (BEAST/CRIME).
 """.
 -spec send(term(), stream(), #{compress => boolean()}) -> stream().
-send(Message, #stream{cfg = #grpc_cfg{codec = Codec, output = Out}} = Stream0, Opts) ->
-    Bytes = Codec:encode(Out, Message),
-    #stream{send = Send, send_encoding = Encoding} = Stream = started(Stream0),
-    Frame =
-        case {Encoding, Opts} of
-            {identity, _} ->
-                roadrunner_grpc_frame:encode(false, Bytes);
-            {_, #{compress := false}} ->
-                roadrunner_grpc_frame:encode(false, Bytes);
-            {_, _} ->
-                roadrunner_grpc_frame:encode(
-                    true, roadrunner_grpc_compress:compress(Encoding, Bytes)
-                )
-        end,
+send(Message, Stream0, Opts) ->
+    Bytes = encode(Message, Stream0),
+    Stream = started(Stream0),
+    send_frame(frame(Bytes, Stream, Opts), Stream).
+
+-spec encode(term(), stream()) -> iodata().
+encode(Message, #stream{cfg = #grpc_cfg{codec = Codec, output = Out}}) ->
+    Codec:encode(Out, Message).
+
+-spec frame(iodata(), stream(), #{compress => boolean()}) -> iodata().
+frame(Bytes, #stream{send_encoding = Encoding}, Opts) ->
+    case {Encoding, Opts} of
+        {identity, _} ->
+            roadrunner_grpc_frame:encode(false, Bytes);
+        {_, #{compress := false}} ->
+            roadrunner_grpc_frame:encode(false, Bytes);
+        {_, _} ->
+            roadrunner_grpc_frame:encode(true, roadrunner_grpc_compress:compress(Encoding, Bytes))
+    end.
+
+-spec send_frame(iodata(), stream()) -> stream().
+send_frame(Frame, #stream{send = Send} = Stream) ->
     ok = written(Send(Frame, nofin)),
     ok = count_sent(Stream, Frame),
     Stream.

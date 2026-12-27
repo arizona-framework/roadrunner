@@ -82,6 +82,19 @@
     pid(), non_neg_integer(), module(), roadrunner_handler:response()
 ) -> roadrunner_http:status().
 
+%% Send a complete response with trailers, whose body is not empty, for a
+%% `{send, ...}` fun that has all of it at once, returning the status
+%% actually sent (a 500 when its headers could not be).
+-callback send_with_trailers(
+    pid(),
+    non_neg_integer(),
+    module(),
+    roadrunner_http:status(),
+    roadrunner_http:headers(),
+    iodata(),
+    Trailers :: roadrunner_http:headers()
+) -> roadrunner_http:status().
+
 %% Send an interim 1xx on the stream, for `roadrunner_send:inform/3`.
 -callback send_interim(
     pid(), non_neg_integer(), roadrunner_http:status(), roadrunner_http:headers()
@@ -661,6 +674,12 @@ send_emit(Worker, Protocol, Conn, StreamId, Handler, HeapFloor) ->
             ok = roadrunner_conn:skip_continue(Req),
             Response = roadrunner_conn:head_response({Status, Headers, Body}, Method),
             Sent = Worker:emit_handler_response(Conn, StreamId, Handler, Response),
+            {sent(Protocol, Status, Sent), Sent, Headers};
+        ({reply, Status, Headers, Body, Trailers}, Req) ->
+            ok = roadrunner_conn:skip_continue(Req),
+            Sent = Worker:send_with_trailers(
+                Conn, StreamId, Handler, Status, Headers, Body, Trailers
+            ),
             {sent(Protocol, Status, Sent), Sent, Headers};
         ({sendfile, Status, Headers, Spec}, #{method := Method} = Req) ->
             ok = roadrunner_conn:skip_continue(Req),

@@ -41,6 +41,8 @@ call emitted.
     compressed/1,
     cancelled_before_trailers_only/1,
     gone_before_trailers_only/1,
+    cancelled_before_a_reply/1,
+    client_cancels_a_large_reply/1,
     cancelled_told_to_the_method/1,
     gone_told_to_the_method/1,
     client_resets_just_before_the_deadline/1,
@@ -53,6 +55,7 @@ call emitted.
     active_read_cancelled/1,
     active_read_drained/1,
     h3_cancelled_before_trailers_only/1,
+    h3_cancelled_before_a_reply/1,
     h3_unary/1,
     h3_streams/1,
     h3_error_status/1,
@@ -114,6 +117,8 @@ groups() ->
             compressed,
             cancelled_before_trailers_only,
             gone_before_trailers_only,
+            cancelled_before_a_reply,
+            client_cancels_a_large_reply,
             cancelled_told_to_the_method,
             gone_told_to_the_method,
             client_resets_just_before_the_deadline,
@@ -137,7 +142,8 @@ groups() ->
             h3_client_cancels,
             h3_connection_gone,
             h3_send_stall_resets,
-            h3_cancelled_before_trailers_only
+            h3_cancelled_before_trailers_only,
+            h3_cancelled_before_a_reply
         ]}
     ].
 
@@ -317,15 +323,15 @@ head_over_the_client_limit(Config) ->
     ?assertMatch(#{status := unknown, reason := stopped}, Md).
 
 %% Trailers over the client's limit cannot become a status: the call
-%% raises as it ends, and its stream is reset.
+%% raises as it ends, and its stream is reset with nothing sent.
 trailers_over_the_client_limit(Config) ->
     C = roadrunner_grpc_test_client:open(?config(port, Config), [{6, 300}]),
-    {_, [<<>>], {rst, _}, _} = roadrunner_grpc_test_client:call(
+    {_, [], {rst, _}, _} = roadrunner_grpc_test_client:call(
         C, 1, <<?SVC/binary, "BigTrailer">>, [], [~"x"]
     ),
     {_, {exception, M, Md}} = ended(),
     ?assertMatch(#{kind := exit, reason := header_list_too_large}, Md),
-    ?assertMatch(#{messages_received := 1, messages_sent := 1}, M).
+    ?assertMatch(#{messages_received := 1, messages_sent := 0}, M).
 
 %% The client resets the call while the method writes, before its
 %% deadline: its next write stops it.
@@ -468,6 +474,36 @@ cancelled_before_trailers_only(Config) ->
     end),
     {stop, _, Md} = ending(Pid),
     ?assertMatch(#{status := cancelled, reason := cancelled}, Md).
+
+%% A small reply goes out without waiting too: cancelled ahead of it, the
+%% call sent no message.
+cancelled_before_a_reply(Config) ->
+    C = hold_call(Config, ~"HoldReply"),
+    Pid = held(),
+    _ = roadrunner_grpc_test_client:reset(C, 1),
+    ok = let_go(Pid, fun
+        ({h2_stream_reset, _, _}) -> true;
+        (_) -> false
+    end),
+    {stop, M, Md} = ending(Pid),
+    ?assertMatch(#{status := cancelled, reason := cancelled}, Md),
+    ?assertMatch(#{messages_sent := 0, bytes_sent := 0}, M).
+
+%% A large reply is waited for: a client that cancels while its window
+%% holds a part of it ends the call `cancelled`.
+client_cancels_a_large_reply(Config) ->
+    Open = roadrunner_grpc_test_client:open(?config(port, Config), [{4, 20_000}]),
+    C0 = roadrunner_grpc_test_client:start(Open, 1, <<?SVC/binary, "Big">>, []),
+    C1 = data(
+        roadrunner_grpc_test_client:finish(
+            roadrunner_grpc_test_client:send(C0, 1, frame(~"100000")), 1
+        )
+    ),
+    {Pid, _Start} = started(),
+    _ = roadrunner_grpc_test_client:reset(C1, 1),
+    {stop, M, Md} = ending(Pid),
+    ?assertMatch(#{status := cancelled, reason := cancelled}, Md),
+    ?assertMatch(#{messages_sent := 0}, M).
 
 %% The connection gone before a Trailers-Only status, likewise.
 gone_before_trailers_only(Config) ->
@@ -673,6 +709,21 @@ h3_cancelled_before_trailers_only(Config) ->
     ?assertMatch(#{status := cancelled, reason := cancelled}, Md),
     _ = roadrunner_quic_test_h3:close(Conn).
 
+h3_cancelled_before_a_reply(Config) ->
+    true = register(roadrunner_grpc_held, self()),
+    Conn = h3_connect(Config),
+    StreamId = h3_start(Conn, ~"HoldReply", [], [~"x"]),
+    Pid = held(),
+    _ = roadrunner_quic_test_h3:cancel(Conn, StreamId),
+    ok = let_go(Pid, fun
+        ({roadrunner_stream_reset, _, _}) -> true;
+        (_) -> false
+    end),
+    {stop, M, Md} = ending(Pid),
+    ?assertMatch(#{status := cancelled, reason := cancelled}, Md),
+    ?assertMatch(#{messages_sent := 0}, M),
+    _ = roadrunner_quic_test_h3:close(Conn).
+
 h3_unary(Config) ->
     Conn = h3_connect(Config),
     {[_, _], _} = h3_call(Conn, ~"Unary", [], [~"hi"]),
@@ -839,8 +890,11 @@ active_chat(Config) ->
 
 %% A `Hold` call, its method waiting for this process to let it go.
 hold_call(Config) ->
+    hold_call(Config, ~"Hold").
+
+hold_call(Config, Method) ->
     true = register(roadrunner_grpc_held, self()),
-    C0 = roadrunner_grpc_test_client:start(open(Config), 1, <<?SVC/binary, "Hold">>, []),
+    C0 = roadrunner_grpc_test_client:start(open(Config), 1, <<?SVC/binary, Method/binary>>, []),
     roadrunner_grpc_test_client:finish(roadrunner_grpc_test_client:send(C0, 1, frame(~"x")), 1).
 
 %% The holding method's process, traced from here on for what it receives.

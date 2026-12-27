@@ -855,6 +855,13 @@ How a call ended is one of:
   response headers too large for the client); the status is the one a
   client reads then, `unknown` before any response and `internal` after
 
+An error status before any message, and the reply of a unary or
+client-streaming call up to 16 KB, go out without waiting for the client:
+the call ends as they are handed to the connection, and what the client
+does after that (cancel, or keep its window shut) is not reported. From
+then on `send_stall_timeout` ends a reply the client does not take, no
+longer the call's `grpc-timeout`.
+
 A request answered before its call starts emits no gRPC call events:
 an HTTP refusal (`405`, `415`, `505`, the router's `404`) or a
 middleware's `roadrunner_grpc:reject/3`. Its request events

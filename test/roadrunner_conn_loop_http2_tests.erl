@@ -140,6 +140,9 @@ all_test_() ->
         fun synthetic_send_response_after_reset/0,
         fun synthetic_send_trailers_after_reset/0,
         fun waiting_responses_share_a_write/0,
+        fun trailers_go_out_in_the_shared_write/0,
+        fun trailers_wait_for_a_held_body/0,
+        fun trailers_follow_a_body_of_several_frames/0,
         fun shared_write_ends_at_its_count/0,
         fun shared_write_ends_at_its_bytes/0,
         fun shared_write_ends_at_a_body_the_window_holds/0,
@@ -3593,7 +3596,7 @@ synthetic_send_response_after_reset() ->
     serve_recv(ConnPid, H),
     Rst = iolist_to_binary(roadrunner_http2_frame:encode({rst_stream, 1, cancel})),
     serve_recv(ConnPid, Rst),
-    ConnPid ! {h2_send_response, 1, 200, [], ~"hi", 2},
+    ConnPid ! {h2_send_response, 1, 200, [], ~"hi", 2, []},
     Ping = iolist_to_binary(roadrunner_http2_frame:encode({ping, 0, <<0:64>>})),
     serve_recv(ConnPid, Ping),
     ?assertMatch(<<_:24, 6, 1, _/binary>>, expect_send()),
@@ -3612,10 +3615,10 @@ waiting_responses_share_a_write() ->
     serve_recv(ConnPid, roadrunner_http2_frame:encode({rst_stream, 5, cancel})),
     ok = ping_roundtrip(ConnPid, 1),
     ok = queue_up(ConnPid, [
-        {h2_send_response, 1, 200, [{~"x-a", ~"1"}], ~"one", 3},
-        {h2_send_response, 3, 204, [{~"x-a", ~"1"}], ~"", 0},
-        {h2_send_response, 5, 200, [], ~"gone", 4},
-        {h2_send_response, 7, 200, [{~"x-a", ~"1"}], [~"se", ~"ven"], 5}
+        {h2_send_response, 1, 200, [{~"x-a", ~"1"}], ~"one", 3, []},
+        {h2_send_response, 3, 204, [{~"x-a", ~"1"}], ~"", 0, []},
+        {h2_send_response, 5, 200, [], ~"gone", 4, []},
+        {h2_send_response, 7, 200, [{~"x-a", ~"1"}], [~"se", ~"ven"], 5, []}
     ]),
     ?assertMatch(
         [
@@ -3628,10 +3631,61 @@ waiting_responses_share_a_write() ->
     ok = nothing_else_sent(ConnPid),
     cleanup(Pid, Ref).
 
+trailers_go_out_in_the_shared_write() ->
+    %% A response with trailers, between two without: its header block and
+    %% the trailers' take their turns at the encoder. Its stream is closed,
+    %% so one more write to it is refused.
+    {Pid, Ref, ConnPid} = responding_conn([1, 3, 5], #{}),
+    ok = queue_up(ConnPid, [
+        {h2_send_response, 1, 200, [{~"x-a", ~"1"}], ~"one", 3, []},
+        {h2_send_response, 3, 200, [{~"x-a", ~"1"}], [~"th", ~"ree"], 5, [{~"x-t", ~"9"}]},
+        {h2_send_response, 5, 200, [{~"x-a", ~"1"}, {~"x-t", ~"9"}], ~"five", 4, []}
+    ]),
+    [One, Three, Five] = responses_in(expect_send()),
+    ?assertMatch({1, [{~":status", ~"200"} | _], ~"one"}, One),
+    ?assertMatch({3, [{~":status", ~"200"} | _], ~"three", [{~"x-t", ~"9"}]}, Three),
+    ?assertMatch({5, [{~":status", ~"200"} | _], ~"five"}, Five),
+    ?assertEqual(~"9", proplists:get_value(~"x-t", element(2, Five))),
+    Late = make_ref(),
+    ConnPid ! {h2_send_data, self(), Late, 3, ~"x", 1, false},
+    receive
+        {h2_send_reset, Late, 3, peer} -> ok
+    after 1_000 -> error(no_reset)
+    end,
+    ok = nothing_else_sent(ConnPid),
+    cleanup(Pid, Ref).
+
+trailers_wait_for_a_held_body() ->
+    %% The window takes a part of the body: the trailers go out behind the
+    %% rest, and end the stream.
+    {Pid, Ref, ConnPid} = responding_conn([1], #{}),
+    serve_recv(ConnPid, roadrunner_http2_frame:encode({settings, 0, [{4, 2}]})),
+    _ = expect_send(),
+    ok = queue_up(ConnPid, [{h2_send_response, 1, 200, [], ~"long", 4, [{~"x-t", ~"9"}]}]),
+    ?assertMatch([{headers, 1, false}], parse_frames(expect_send())),
+    ?assertMatch([{data, 1, false, ~"lo"}], parse_frames(expect_send())),
+    ok = nothing_else_sent(ConnPid),
+    serve_recv(ConnPid, roadrunner_http2_frame:encode({window_update, 1, 10})),
+    ?assertMatch([{data, 1, false, ~"ng"}], parse_frames(expect_send())),
+    ?assertMatch([{headers, 1, true}], parse_frames(expect_send())),
+    ok = asked_to_stop(1),
+    ok = nothing_else_sent(ConnPid),
+    cleanup(Pid, Ref).
+
+trailers_follow_a_body_of_several_frames() ->
+    {Pid, Ref, ConnPid} = responding_conn([1], #{}),
+    Large = binary:copy(~"b", 20_000),
+    ok = queue_up(ConnPid, [{h2_send_response, 1, 200, [], Large, 20_000, [{~"x-t", ~"9"}]}]),
+    ?assertMatch([{headers, 1, false}], parse_frames(expect_send())),
+    ?assertMatch([{data, 1, false, _}, {data, 1, false, _}], parse_frames(expect_send())),
+    ?assertMatch([{headers, 1, true}], parse_frames(expect_send())),
+    ok = nothing_else_sent(ConnPid),
+    cleanup(Pid, Ref).
+
 shared_write_ends_at_its_count() ->
     Ids = lists:seq(1, 139, 2),
     {Pid, Ref, ConnPid} = responding_conn(Ids, #{}),
-    ok = queue_up(ConnPid, [{h2_send_response, Id, 204, [], ~"", 0} || Id <- Ids]),
+    ok = queue_up(ConnPid, [{h2_send_response, Id, 204, [], ~"", 0, []} || Id <- Ids]),
     First = [Id || {Id, _, _} <- responses_in(expect_send())],
     ?assertEqual(64, length(First)),
     %% The table of the encoder went on from one write to the next.
@@ -3645,7 +3699,7 @@ shared_write_ends_at_its_bytes() ->
     {Pid, Ref, ConnPid} = responding_conn(Ids, #{}),
     serve_recv(ConnPid, roadrunner_http2_frame:encode({window_update, 0, 200_000})),
     Body = binary:copy(~"b", 16384),
-    ok = queue_up(ConnPid, [{h2_send_response, Id, 200, [], Body, 16384} || Id <- Ids]),
+    ok = queue_up(ConnPid, [{h2_send_response, Id, 200, [], Body, 16384, []} || Id <- Ids]),
     ?assertEqual([1, 3, 5, 7], [Id || {data, Id, true, _} <- parse_frames(expect_send())]),
     ?assertEqual([9, 11], [Id || {data, Id, true, _} <- parse_frames(expect_send())]),
     ok = nothing_else_sent(ConnPid),
@@ -3658,9 +3712,9 @@ shared_write_ends_at_a_body_the_window_holds() ->
     serve_recv(ConnPid, roadrunner_http2_frame:encode({settings, 0, [{4, 2}]})),
     _ = expect_send(),
     ok = queue_up(ConnPid, [
-        {h2_send_response, 1, 200, [], ~"ok", 2},
-        {h2_send_response, 3, 200, [], ~"long", 4},
-        {h2_send_response, 5, 200, [], ~"ok", 2}
+        {h2_send_response, 1, 200, [], ~"ok", 2, []},
+        {h2_send_response, 3, 200, [], ~"long", 4, []},
+        {h2_send_response, 5, 200, [], ~"ok", 2, []}
     ]),
     ?assertMatch([{headers, 1, false}, {data, 1, true, ~"ok"}], parse_frames(expect_send())),
     ?assertMatch([{headers, 3, false}], parse_frames(expect_send())),
@@ -3678,9 +3732,9 @@ large_body_waits_for_its_turn() ->
     {Pid, Ref, ConnPid} = responding_conn([1, 3, 5], #{}),
     Large = binary:copy(~"b", 20_000),
     ok = queue_up(ConnPid, [
-        {h2_send_response, 1, 200, [], ~"ok", 2},
-        {h2_send_response, 3, 200, [], Large, 20_000},
-        {h2_send_response, 5, 200, [], ~"ok", 2}
+        {h2_send_response, 1, 200, [], ~"ok", 2, []},
+        {h2_send_response, 3, 200, [], Large, 20_000, []},
+        {h2_send_response, 5, 200, [], ~"ok", 2, []}
     ]),
     ?assertMatch(
         [{headers, 1, false}, {data, 1, true, _}, {headers, 5, false}, {data, 5, true, _}],
@@ -3696,9 +3750,9 @@ other_messages_wait_for_the_shared_write() ->
     {Pid, Ref, ConnPid} = responding_conn([1, 3], #{}),
     Ping = iolist_to_binary(roadrunner_http2_frame:encode({ping, 0, <<7:64>>})),
     ok = queue_up(ConnPid, [
-        {h2_send_response, 1, 200, [], ~"ok", 2},
+        {h2_send_response, 1, 200, [], ~"ok", 2, []},
         {roadrunner_fake_data, fake, Ping},
-        {h2_send_response, 3, 200, [], ~"ok", 2}
+        {h2_send_response, 3, 200, [], ~"ok", 2, []}
     ]),
     ?assertMatch([{1, _, ~"ok"}, {3, _, ~"ok"}], responses_in(expect_send())),
     ?assertMatch(<<_:24, 6, 1, 0:32, 7:64>>, expect_send()),
@@ -3709,8 +3763,8 @@ client_gone_after_its_requests_still_gets_its_answers() ->
     %% responses, which are written by then.
     {Pid, Ref, ConnPid} = responding_conn([1, 3], #{}),
     ok = queue_up(ConnPid, [
-        {h2_send_response, 1, 200, [], ~"ok", 2},
-        {h2_send_response, 3, 200, [], ~"ok", 2},
+        {h2_send_response, 1, 200, [], ~"ok", 2, []},
+        {h2_send_response, 3, 200, [], ~"ok", 2, []},
         {roadrunner_fake_closed, fake}
     ]),
     ?assertMatch([{1, _, ~"ok"}, {3, _, ~"ok"}], responses_in(expect_send())),
@@ -3738,9 +3792,9 @@ no_continue_follows_a_held_response() ->
     serve_recv(ConnPid, post_headers(3, ~"3", ~"100-continue")),
     ok = ping_roundtrip(ConnPid, 1),
     ok = queue_up(ConnPid, [
-        {h2_send_response, 1, 204, [], ~"", 0},
+        {h2_send_response, 1, 204, [], ~"", 0, []},
         {roadrunner_body_demand, self(), 3},
-        {h2_send_response, 3, 200, [], ~"hi", 2}
+        {h2_send_response, 3, 200, [], ~"hi", 2, []}
     ]),
     ?assertMatch([{headers, 1, true}], parse_frames(expect_send())),
     ?assertMatch([{headers, 3, false}], parse_frames(expect_send())),
@@ -3775,8 +3829,8 @@ asked_to_stop(StreamId) ->
 nothing_else_sent(ConnPid) ->
     ping_roundtrip(ConnPid, 99).
 
-%% The responses of the first write of a conn: id, headers and body, the
-%% header blocks decoded in turn.
+%% The responses of the first write of a conn: id, headers, body and any
+%% trailers, the header blocks decoded in turn.
 responses_in(Write) ->
     responses_in(parse_full_frames(Write), roadrunner_http2_hpack:new_decoder(4096)).
 
@@ -3787,7 +3841,13 @@ responses_in([{headers, Id, true, Block} | Rest], Dec) ->
     [{Id, Headers, ~""} | responses_in(Rest, Dec1)];
 responses_in([{headers, Id, false, Block}, {data, Id, true, Body} | Rest], Dec) ->
     {ok, Headers, Dec1} = roadrunner_http2_hpack:decode(Block, Dec),
-    [{Id, Headers, Body} | responses_in(Rest, Dec1)].
+    [{Id, Headers, Body} | responses_in(Rest, Dec1)];
+responses_in(
+    [{headers, Id, false, Block}, {data, Id, false, Body}, {headers, Id, true, Last} | Rest], Dec
+) ->
+    {ok, Headers, Dec1} = roadrunner_http2_hpack:decode(Block, Dec),
+    {ok, Trailers, Dec2} = roadrunner_http2_hpack:decode(Last, Dec1),
+    [{Id, Headers, Body, Trailers} | responses_in(Rest, Dec2)].
 
 synthetic_send_trailers_after_reset() ->
     {ok, _} = roadrunner_test_event_handler:start(),

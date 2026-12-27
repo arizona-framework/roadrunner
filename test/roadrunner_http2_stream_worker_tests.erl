@@ -85,13 +85,13 @@ handover_test_() ->
 handed_over(Body) ->
     ok = roadrunner_http2_stream_worker:send_buffered(self(), 1, 200, [], Body),
     receive
-        {h2_send_response, 1, 200, [], Data, Size} -> {Data, Size}
+        {h2_send_response, 1, 200, [], Data, Size, []} -> {Data, Size}
     after 1000 -> error(no_h2_send_response)
     end.
 
 recv_response_body(StreamId) ->
     receive
-        {h2_send_response, StreamId, _Status, _Headers, Bin, _BodyLen} ->
+        {h2_send_response, StreamId, _Status, _Headers, Bin, _BodyLen, []} ->
             Bin
     after 1000 ->
         error(no_h2_send_response)

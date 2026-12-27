@@ -33,7 +33,7 @@
 %% {h2_send_headers, Worker, Ref, StreamId, Status, Headers, EndStream}
 %% {h2_send_data,    Worker, Ref, StreamId, Data, Size, EndStream}
 %% {h2_send_trailers, Worker, Ref, StreamId, Trailers}
-%% {h2_send_response, StreamId, Status, Headers, Body, BodyLen}
+%% {h2_send_response, StreamId, Status, Headers, Body, BodyLen, Trailers}
 %% ```
 %%
 %% The worker sizes `Data` / `Body` itself (`Size` / `BodyLen` are their
@@ -264,7 +264,12 @@
 %% waiting on it, so its entry carries `undefined` for both the ack
 %% ref and the worker. The data is held as one binary (`hold_back/4`).
 -type pending_send() ::
-    {data, reference() | undefined, pid() | undefined, binary(), boolean()}.
+    {data, reference() | undefined, pid() | undefined, binary(), data_end()}.
+
+%% What follows the last of a write's DATA: more to come (`false`), nothing
+%% (`true`, the DATA carries END_STREAM), or a buffered response's trailers,
+%% which carry it.
+-type data_end() :: boolean() | {trailers, roadrunner_http:headers()}.
 
 %% An HTTP/2 stream's state, held in the conn's `streams` map by stream id.
 -record(stream, {
@@ -988,8 +993,10 @@ recv_more(
             recv_more(handle_send_data(State, From, Ref, StreamId, Data, Size, EndStream));
         {h2_send_trailers, From, Ref, StreamId, Trailers} ->
             recv_more(handle_send_trailers(State, From, Ref, StreamId, Trailers));
-        {h2_send_response, StreamId, Status, Headers, Body, BodyLen} ->
-            recv_more(handle_send_response(State, StreamId, Status, Headers, Body, BodyLen));
+        {h2_send_response, StreamId, Status, Headers, Body, BodyLen, Trailers} ->
+            recv_more(
+                handle_send_response(State, StreamId, Status, Headers, Body, BodyLen, Trailers)
+            );
         {roadrunner_body_demand, Worker, StreamId} ->
             recv_more(handle_body_demand(State, Worker, StreamId));
         {roadrunner_body_withdraw, Worker, StreamId} ->
@@ -2305,7 +2312,7 @@ refuse_request(#loop{streams = Streams} = State, StreamId, Status, Text) ->
     case window_budget(State, Stream) of
         Budget when Budget >= Len ->
             {Frames, Size, State1} = response_frames(
-                State, Stream, StreamId, Status, [{~"content-type", ~"text/plain"}], Text, Len
+                State, Stream, StreamId, Status, [{~"content-type", ~"text/plain"}], Text, Len, []
             ),
             _ = send(State1, Frames, Size),
             State1;
@@ -3031,19 +3038,20 @@ request_body(
 %% Worker → conn message handlers
 %% =============================================================================
 
-%% Buffered-response path. A response that fits (`fits/3`) is encoded, HEADERS
-%% and DATA(END_STREAM), and written together with the ones of other streams
-%% that wait in the mailbox (`gather_responses/4`): a write costs a system
-%% call, and over TLS a call to `tls_sender` and a record, however small it
-%% is. A body too big for one DATA frame, or for the current window, takes
-%% the two-step path instead (`send_response_parts/6`).
+%% Buffered-response path. A response that fits (`fits/3`) is encoded,
+%% HEADERS, DATA and the trailers of one that has them, and written together
+%% with the ones of other streams that wait in the mailbox
+%% (`gather_responses/4`): a write costs a system call, and over TLS a call
+%% to `tls_sender` and a record, however small it is. A body too big for one
+%% DATA frame, or for the current window, takes the path in parts instead
+%% (`send_response_parts/7`).
 %%
 %% This is the worker's final message for its stream and it does not
 %% wait for an ack, so nothing is sent back: a body that flow control
 %% holds is queued with no one to wake (`finish_stream/2` keeps the
 %% stream until it drains), and a response for a stream already reset
 %% or closed is dropped, its worker being gone or about to be.
-handle_send_response(State, StreamId, Status, Headers, Body, BodyLen) ->
+handle_send_response(State, StreamId, Status, Headers, Body, BodyLen, Trailers) ->
     case stream_open(State, StreamId) of
         not_open ->
             State;
@@ -3051,11 +3059,11 @@ handle_send_response(State, StreamId, Status, Headers, Body, BodyLen) ->
             case fits(State, Stream, BodyLen) of
                 true ->
                     {Frames, Size, State1} = response_frames(
-                        State, Stream, StreamId, Status, Headers, Body, BodyLen
+                        State, Stream, StreamId, Status, Headers, Body, BodyLen, Trailers
                     ),
                     gather_responses(State1, Frames, Size, 1);
                 false ->
-                    send_response_parts(State, StreamId, Status, Headers, Body, BodyLen)
+                    send_response_parts(State, StreamId, Status, Headers, Body, BodyLen, Trailers)
             end
     end.
 
@@ -3077,7 +3085,7 @@ fits(State, Stream, BodyLen) ->
 %% A response taken here passes the messages ahead of it, its own worker's
 %% too. Those it waited on were answered before it responded, a body read
 %% still asked for finds its stream closed, and a 100 Continue still owed is
-%% settled by the response itself (`send_response_parts/6`). One over a frame
+%% settled by the response itself (`send_response_parts/7`). One over a frame
 %% is left for its turn.
 -spec gather_responses(#loop{}, iodata(), non_neg_integer(), pos_integer()) -> #loop{}.
 gather_responses(State, Frames, Size, Count) when
@@ -3087,7 +3095,7 @@ gather_responses(State, Frames, Size, Count) when
     State;
 gather_responses(State, Frames, Size, Count) ->
     receive
-        {h2_send_response, StreamId, Status, Headers, Body, BodyLen} when
+        {h2_send_response, StreamId, Status, Headers, Body, BodyLen, Trailers} when
             BodyLen =< ?MAX_FRAME_SIZE
         ->
             case stream_open(State, StreamId) of
@@ -3097,12 +3105,14 @@ gather_responses(State, Frames, Size, Count) ->
                     case fits(State, Stream, BodyLen) of
                         true ->
                             {More, MoreSize, State1} = response_frames(
-                                State, Stream, StreamId, Status, Headers, Body, BodyLen
+                                State, Stream, StreamId, Status, Headers, Body, BodyLen, Trailers
                             ),
                             gather_responses(State1, [Frames | More], Size + MoreSize, Count + 1);
                         false ->
                             _ = send(State, Frames, Size),
-                            send_response_parts(State, StreamId, Status, Headers, Body, BodyLen)
+                            send_response_parts(
+                                State, StreamId, Status, Headers, Body, BodyLen, Trailers
+                            )
                     end
             end
     after 0 ->
@@ -3111,7 +3121,8 @@ gather_responses(State, Frames, Size, Count) ->
     end.
 
 %% Body too big for one frame OR window too narrow: emit HEADERS now, hand
-%% the body to `try_send_data` which fragments / queues it. The stream may
+%% the body to `try_send_data` which fragments / queues it, with the trailers
+%% that go out behind the last of it. The stream may
 %% stay open for as long as the client grants no window, so a 100 Continue
 %% still owed ends here: a body read must not send one after these HEADERS.
 -spec send_response_parts(
@@ -3120,11 +3131,17 @@ gather_responses(State, Frames, Size, Count) ->
     roadrunner_http:status(),
     roadrunner_http:headers(),
     iodata(),
-    pos_integer()
+    pos_integer(),
+    roadrunner_http:headers()
 ) -> #loop{}.
-send_response_parts(State, StreamId, Status, Headers, Body, BodyLen) ->
+send_response_parts(State, StreamId, Status, Headers, Body, BodyLen, Trailers) ->
     State1 = encode_and_send_headers(State, StreamId, Status, Headers, false),
     #{StreamId := Stream} = State1#loop.streams,
+    End =
+        case Trailers of
+            [] -> true;
+            _ -> {trailers, Trailers}
+        end,
     try_send_data(
         State1,
         Stream#stream{continue_owed = false},
@@ -3133,7 +3150,7 @@ send_response_parts(State, StreamId, Status, Headers, Body, BodyLen) ->
         undefined,
         Body,
         BodyLen,
-        true
+        End
     ).
 
 handle_send_headers(State, From, Ref, StreamId, Status, Headers, EndStream) ->
@@ -3245,7 +3262,7 @@ worker_ended(#loop{streams = Streams} = State, StreamId, Workers, _Reason) ->
 %% is on the wire (the send side is `closed`, see
 %% `close_stream_send_side/2`), or when flow control still holds part of a
 %% buffered body, which the worker hands over without waiting
-%% (`handle_send_response/6`): then the stream stays, its worker fields
+%% (`handle_send_response/7`): then the stream stays, its worker fields
 %% cleared, until a window update drains the queue and `retire_drained/2`
 %% drops it. Anything else is a response the worker left unfinished
 %% without crashing (a stream fun or loop handler calling `exit(normal)`,
@@ -3350,8 +3367,9 @@ encode_and_send_headers(
             }
     end.
 
-%% A whole response, its size and the state after it: HEADERS and, unless the body
-%% is empty, DATA, the last one with END_STREAM. Body is iodata; the frame
+%% A whole response, its size and the state after it: HEADERS, DATA unless the
+%% body is empty, and the trailers of one that has them, which comes with a
+%% body; the last frame with END_STREAM. Body is iodata; the frame
 %% encoder accepts it and the transport `writev()`s the assembled iolist so
 %% no flatten happens here. Caller has already verified that the body fits
 %% (`fits/3`), and writes the frames before it handles anything else. DATA
@@ -3366,9 +3384,10 @@ encode_and_send_headers(
     roadrunner_http:status(),
     roadrunner_http:headers(),
     iodata(),
-    non_neg_integer()
+    non_neg_integer(),
+    roadrunner_http:headers()
 ) -> {iodata(), pos_integer(), #loop{}}.
-response_frames(State, Stream, StreamId, Status, Headers, _Body, 0) ->
+response_frames(State, Stream, StreamId, Status, Headers, _Body, 0, []) ->
     %% Empty body: a single HEADERS frame with END_STREAM, same wire shape
     %% as `handle_send_headers/_, true)`.
     {HpackBlock, Enc1} = roadrunner_http2_hpack:encode(
@@ -3391,7 +3410,8 @@ response_frames(
     Status,
     Headers,
     Body,
-    BodyLen
+    BodyLen,
+    Trailers
 ) ->
     %% Names already lowercase per `roadrunner_handler:response/0` contract,
     %% CR/LF/NUL already answered with 500 by the worker.
@@ -3399,29 +3419,53 @@ response_frames(
         response_fields(State, Status, Headers), Enc
     ),
     HFrame = roadrunner_http2_frame:encode_field_block(StreamId, 16#04, HpackBlock),
-    DFrame = roadrunner_http2_frame:encode({data, StreamId, 16#01, Body}),
+    {Rest, RestSize, Count, Enc2} = body_frames(Enc1, StreamId, Body, BodyLen, Trailers),
     %% The encoder, both send windows and the closed send side land in one
     %% state update (and one stream update): this runs once per buffered
     %% response, and each `#loop{}` copy is ~50 words.
     #loop{conn_send_window = ConnW, live_streams = Live0} = State,
     #stream{send_window = SW} = Stream,
     {Closed, Live} = close_send(Stream, Live0, SW - BodyLen),
-    {[HFrame, DFrame], iolist_size(HFrame) + BodyLen, State#loop{
-        hpack_enc = Enc1,
+    {[HFrame | Rest], iolist_size(HFrame) + RestSize, State#loop{
+        hpack_enc = Enc2,
         conn_send_window = ConnW - BodyLen,
         conn_stalled_at = undefined,
         streams = Streams#{StreamId := Closed},
         live_streams = Live,
         ping_clock = undefined,
-        control_frames = control_credit(State#loop.control_frames, 2)
+        control_frames = control_credit(State#loop.control_frames, Count)
     }}.
 
-encode_and_send_trailers(#loop{hpack_enc = Enc} = State, StreamId, Trailers) ->
-    %% Trailer names already lowercase per `roadrunner_handler:response/0`;
-    %% the worker already checked them for CR/LF/NUL and stripped the
-    %% connection-specific fields (`roadrunner_http2_stream_response`).
+%% The frames of a response's body and of the trailers behind it, if any:
+%% their size, how many they are, and the encoder after them.
+-spec body_frames(
+    roadrunner_http2_hpack:context(),
+    stream_id(),
+    iodata(),
+    pos_integer(),
+    roadrunner_http:headers()
+) -> {iodata(), pos_integer(), 2..3, roadrunner_http2_hpack:context()}.
+body_frames(Enc, StreamId, Body, BodyLen, []) ->
+    {roadrunner_http2_frame:encode({data, StreamId, 16#01, Body}), BodyLen, 2, Enc};
+body_frames(Enc, StreamId, Body, BodyLen, Trailers) ->
+    {TFrame, Enc1} = trailers_frame(Enc, StreamId, Trailers),
+    DFrame = roadrunner_http2_frame:encode({data, StreamId, 0, Body}),
+    {[DFrame, TFrame], BodyLen + iolist_size(TFrame), 3, Enc1}.
+
+%% Trailer names already lowercase per `roadrunner_handler:response/0`; the
+%% worker already checked them for CR/LF/NUL and stripped the
+%% connection-specific fields.
+-spec trailers_frame(roadrunner_http2_hpack:context(), stream_id(), roadrunner_http:headers()) ->
+    {iodata(), roadrunner_http2_hpack:context()}.
+trailers_frame(Enc, StreamId, Trailers) ->
     {HpackBlock, Enc1} = roadrunner_http2_hpack:encode(Trailers, Enc),
-    Frame = roadrunner_http2_frame:encode_field_block(StreamId, 16#04 bor 16#01, HpackBlock),
+    {
+        roadrunner_http2_frame:encode_field_block(StreamId, 16#04 bor 16#01, HpackBlock),
+        Enc1
+    }.
+
+encode_and_send_trailers(#loop{hpack_enc = Enc} = State, StreamId, Trailers) ->
+    {Frame, Enc1} = trailers_frame(Enc, StreamId, Trailers),
     _ = send_frame(State, Frame),
     State1 = State#loop{hpack_enc = Enc1},
     close_stream_send_side(State1, StreamId).
@@ -3518,10 +3562,7 @@ send_data_chunks(State, Stream, StreamId, From, Ref, Data, Total, EndStream) ->
             _ = send(State, Frame, Total),
             State1 = consume_send_window(State, StreamId, Stream, Total),
             ok = ack(From, Ref),
-            if
-                EndStream -> close_stream_send_side(State1, StreamId);
-                true -> State1
-            end;
+            data_sent(State1, StreamId, EndStream);
         Sendable ->
             %% Multiple DATA frames: the body is larger than
             %% ?MAX_FRAME_SIZE and/or the window only covers `Sendable`
@@ -3533,16 +3574,13 @@ send_data_chunks(State, Stream, StreamId, From, Ref, Data, Total, EndStream) ->
             Bin = iolist_to_binary(Data),
             <<ToSend:Sendable/binary, Rest/binary>> = Bin,
             Full = Sendable =:= Total,
-            Frames = data_frames(StreamId, ToSend, EndStream andalso Full),
+            Frames = data_frames(StreamId, ToSend, EndStream =:= true andalso Full),
             _ = send(State, Frames, Sendable),
             State1 = consume_send_window(State, StreamId, Stream, Sendable),
             case Full of
                 true ->
                     ok = ack(From, Ref),
-                    if
-                        EndStream -> close_stream_send_side(State1, StreamId);
-                        true -> State1
-                    end;
+                    data_sent(State1, StreamId, EndStream);
                 false ->
                     %% Window exhausted mid-body: queue the unsent
                     %% remainder and defer the ack until a WINDOW_UPDATE
@@ -3551,6 +3589,13 @@ send_data_chunks(State, Stream, StreamId, From, Ref, Data, Total, EndStream) ->
                     hold_back(State1, StreamId, Stream1, {data, Ref, From, Rest, EndStream})
             end
     end.
+
+%% The last of a write's DATA went out: end the stream, with trailers of its
+%% own when the response has them, unless more of the body is to come.
+-spec data_sent(#loop{}, stream_id(), data_end()) -> #loop{}.
+data_sent(State, _StreamId, false) -> State;
+data_sent(State, StreamId, true) -> close_stream_send_side(State, StreamId);
+data_sent(State, StreamId, {trailers, T}) -> encode_and_send_trailers(State, StreamId, T).
 
 %% Encode `Bin` into consecutive DATA frames, each at most
 %% ?MAX_FRAME_SIZE. END_STREAM is set on the last frame only when
@@ -3607,7 +3652,7 @@ consume_send_window(
     #loop{},
     stream_id(),
     #stream{},
-    {data, reference() | undefined, pid() | undefined, iodata(), boolean()}
+    {data, reference() | undefined, pid() | undefined, iodata(), data_end()}
 ) ->
     #loop{}.
 hold_back(
@@ -3704,7 +3749,7 @@ time_left(StreamId, Left, {Ids, Min}) when Left =< 0 -> {[StreamId | Ids], Min};
 time_left(_StreamId, Left, {Ids, Min}) -> {Ids, min(Left, Min)}.
 
 %% Wake the worker blocked on a send once its data is on the wire. A
-%% buffered response's body has no worker waiting (`handle_send_response/6`).
+%% buffered response's body has no worker waiting (`handle_send_response/7`).
 -spec ack(pid() | undefined, reference() | undefined) -> ok.
 ack(undefined, _Ref) ->
     ok;

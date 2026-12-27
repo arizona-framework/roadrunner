@@ -32,9 +32,13 @@
 
 -opaque writer() :: #writer{}.
 
+%% A `reply` with trailers, whose body is not empty, is for HTTP/2 and HTTP/3
+%% alone: `roadrunner_grpc` sends a small unary reply with it.
 -type op() ::
     {inform, roadrunner_http:status(), roadrunner_http:headers()}
     | {reply, roadrunner_http:status(), roadrunner_http:headers(), iodata()}
+    | {reply, roadrunner_http:status(), roadrunner_http:headers(), iodata(),
+        Trailers :: roadrunner_http:headers()}
     | {stream, roadrunner_http:status(), roadrunner_http:headers()}
     | {sendfile, roadrunner_http:status(), roadrunner_http:headers(),
         roadrunner_handler:sendfile_spec()}

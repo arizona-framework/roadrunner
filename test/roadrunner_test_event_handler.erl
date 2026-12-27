@@ -22,6 +22,11 @@ start() ->
     Started.
 
 -spec handle_event(roadrunner_event_handler:event(), term()) -> term().
+handle_event(_Event, Ended) when element(1, Ended) =:= ok ->
+    %% The end of a request, call or connection that started under the no-op
+    %% handler, which returns `ok` for its span: one an earlier suite left
+    %% running, say. A crash here would drop every later event.
+    ok;
 handle_event(request_start, Req) ->
     StartMono = erlang:monotonic_time(),
     Metadata = request_metadata(Req),

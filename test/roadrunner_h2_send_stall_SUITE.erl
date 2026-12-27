@@ -276,7 +276,7 @@ held_small_body_is_one_binary(_Config) ->
     request(ConnPid, 1, ~"/iolist"),
     Body =
         receive
-            {trace, ConnPid, 'receive', {h2_send_response, 1, 200, _Headers, B, 2000}} -> B
+            {trace, ConnPid, 'receive', {h2_send_response, 1, 200, _Headers, B, 2000, []}} -> B
         after 5000 -> ct:fail(no_response)
         end,
     1 = erlang:trace(ConnPid, false, ['receive']),

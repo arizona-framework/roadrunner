@@ -35,7 +35,7 @@
 %% goes one way, with no ack to wait for:
 %%
 %% ```
-%% Worker → Conn: {h2_send_response, StreamId, Status, Headers, Body, BodyLen}
+%% Worker → Conn: {h2_send_response, StreamId, Status, Headers, Body, BodyLen, Trailers}
 %% ```
 %%
 %% The worker has no explicit "done" message: it is spawn_monitored, so
@@ -72,7 +72,9 @@
 -export([start/6]).
 -export([init/6]).
 %% `roadrunner_stream_worker` callbacks.
--export([send_buffered/5, emit_handler_response/4, send_interim/4, start_stream/5]).
+-export([
+    send_buffered/5, emit_handler_response/4, send_with_trailers/7, send_interim/4, start_stream/5
+]).
 %% For the conn, which builds the section it sends with it.
 -export([field_section/3]).
 %% For the trailers `roadrunner_http2_stream_response` sends.
@@ -222,8 +224,34 @@ over_peer_limit(ConnPid, StreamId, Handler, Size, Limit) ->
         },
         Limit
     ),
-    ok = send_response(ConnPid, StreamId, 500, Headers, ~"Internal Server Error"),
+    ok = send_response(ConnPid, StreamId, 500, Headers, ~"Internal Server Error", []),
     500.
+
+%% A complete response with trailers, for a `{send, ...}` fun that has all of
+%% it at once: one message to the conn, where its headers, body and trailers
+%% each sent on their own take three and wait for each. Answered 500 instead
+%% when the headers are over the client's limit; trailers over it end the
+%% worker with nothing sent (`check_trailers/1`).
+-doc false.
+-spec send_with_trailers(
+    pid(),
+    pos_integer(),
+    module(),
+    roadrunner_http:status(),
+    roadrunner_http:headers(),
+    iodata(),
+    roadrunner_http:headers()
+) -> roadrunner_http:status().
+send_with_trailers(ConnPid, StreamId, Handler, Status, Headers, Body, Trailers) ->
+    WireTrailers = roadrunner_http:strip_connection_specific_fields_safe(Trailers),
+    case peer_overflow(Status, Headers) of
+        none ->
+            ok = check_trailers(WireTrailers),
+            ok = send_response(ConnPid, StreamId, Status, Headers, Body, WireTrailers),
+            Status;
+        {Size, Limit} ->
+            over_peer_limit(ConnPid, StreamId, Handler, Size, Limit)
+    end.
 
 %% An interim 1xx for `roadrunner_send:inform/3`: a HEADERS frame without
 %% END_STREAM, the final response's HEADERS to follow (RFC 9113 §8.1). Not
@@ -292,7 +320,7 @@ status_headers({Status, Headers, _Body}) -> {Status, Headers}.
 emit(ConnPid, StreamId, _Handler, {Status, Headers, Body}) when
     is_integer(Status), Status >= 200, Status =< 599
 ->
-    ok = send_response(ConnPid, StreamId, Status, Headers, Body),
+    ok = send_response(ConnPid, StreamId, Status, Headers, Body, []),
     Status;
 emit(ConnPid, StreamId, _Handler, {stream, Status, Headers, Fun}) when
     is_integer(Status), Status >= 100, Status =< 599, is_function(Fun, 1)
@@ -320,7 +348,7 @@ emit(ConnPid, StreamId, _Handler, {sendfile, Status, Headers, {File, Offset, Len
     %% RST_STREAM-s the stream.
     ok =
         case roadrunner_transport:small_part(File, Offset, Length) of
-            {ok, Part} -> send_response(ConnPid, StreamId, Status, Headers, Part);
+            {ok, Part} -> send_response(ConnPid, StreamId, Status, Headers, Part, []);
             large -> send_large_part(ConnPid, StreamId, Status, Headers, {File, Offset, Length})
         end,
     Status.
@@ -396,7 +424,7 @@ emit_501(ConnPid, StreamId) ->
 %% This is the path of the worker's own answers (404, 405, 413, 500,
 %% 501), checked against the client's header limit here; a handler's
 %% response is checked before it gets this far and goes straight to
-%% `send_response/5`. The conn's own answers (413, 431, 429, 503, the
+%% `send_response/6`. The conn's own answers (413, 431, 429, 503, the
 %% interim 100) are not checked: only a worker holds the limit, and their
 %% few fixed fields come to under 200 bytes.
 -doc false.
@@ -405,7 +433,7 @@ emit_501(ConnPid, StreamId) ->
 ) -> ok.
 send_buffered(ConnPid, StreamId, Status, Headers, Body) ->
     ok = check_own_answer(Status, Headers),
-    send_response(ConnPid, StreamId, Status, Headers, Body).
+    send_response(ConnPid, StreamId, Status, Headers, Body, []).
 
 %% A client whose header limit is under even the server's own short answers
 %% can be told nothing: exit, so the conn resets the stream. The client
@@ -419,11 +447,16 @@ check_own_answer(Status, Headers) ->
     end.
 
 -spec send_response(
-    pid(), non_neg_integer(), roadrunner_http:status(), roadrunner_http:headers(), iodata()
+    pid(),
+    non_neg_integer(),
+    roadrunner_http:status(),
+    roadrunner_http:headers(),
+    iodata(),
+    Trailers :: roadrunner_http:headers()
 ) -> ok.
-send_response(ConnPid, StreamId, Status, Headers, Body) ->
+send_response(ConnPid, StreamId, Status, Headers, Body, Trailers) ->
     {Data, Size} = handover(Body),
-    _ = (ConnPid ! {h2_send_response, StreamId, Status, Headers, Data, Size}),
+    _ = (ConnPid ! {h2_send_response, StreamId, Status, Headers, Data, Size, Trailers}),
     ok.
 
 %% The body as the conn gets it, with its size. A message copies an
