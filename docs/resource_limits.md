@@ -1490,19 +1490,23 @@ An HTTP/3 connection itself runs in two processes, one for QUIC and one for
 HTTP/3. Both keep their state from message to message and leave garbage with
 each, and on the heap the emulator picks they collected about once a
 message. So while a connection is busy each of them works on a larger heap,
-from 54 to 230 KB for QUIC and from 13 to 88 KB for HTTP/3, or up to the same
-`max` if that is less. How large depends on what it does: the room beyond what
-is alive grows with the square root of that and of the work of the last
-second. So a connection with little to do takes little, and only as many can
-take a lot as the server has the CPU to serve. A process with more than half
-of its most alive stays on the heap the emulator gives it. A connection is
-busy from 64 messages within a second on, which is about 25 small requests,
-and only once its client has finished the handshake. After the first second
-with fewer messages it collects and gives that heap back. With 64
+from 54 KB for QUIC and 13 KB for HTTP/3 up to the same `max` (363 KB by
+default), or 950 and 88 KB if that is less. How large depends on what it does:
+the room beyond what is alive grows with the square root of that and of the
+work of the last second. So a connection with little to do takes little, and
+only as many can take a lot as the server has the CPU to serve. A process with
+more than half of its most alive stays on the heap the emulator gives it. A
+connection is busy from 64 messages within a second on, which is about 25
+small requests, and only once its client has finished the handshake. After the
+first second with fewer messages it collects and gives that heap back. With 64
 connections, each asking for one small response at a time, that took about
 15% less CPU per request, and about 29% less for responses of 256 KB. A
 connection with 30 requests a second held about 80 KB instead of 89, and a
 quiet one about 25 KB instead of 78.
+
+A server that sends many larger responses at once over few connections gains
+from a larger `max`: with 64 files of about 16 KB on their way on each of 8
+connections, 950 KB took about 14% less CPU per file than the default.
 
 A WebSocket session keeps a floor too, learned from its `handle_info/2`
 calls, where a server push is usually built: a message from another

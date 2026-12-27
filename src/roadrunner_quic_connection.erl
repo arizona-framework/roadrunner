@@ -54,9 +54,11 @@
 -export_type([opts/0]).
 
 %% The least and the most heap of this process while its connection is busy, in
-%% words (`roadrunner_busy_heap`): 54 and 230 KB, steps of the emulator's
-%% heap-size ladder. One with a hundred requests open keeps thousands of words.
--define(BUSY_HEAP, {6772, 28690}).
+%% words (`roadrunner_busy_heap`): 54 and 950 KB, steps of the emulator's
+%% heap-size ladder. One with a hundred requests open keeps thousands of words,
+%% and one with many large responses on their way about twenty thousand. The
+%% listener's `max` is the lower one of the two by default, at 363 KB.
+-define(BUSY_HEAP, {6772, 121536}).
 
 %% What the connection's process does about its own memory.
 -type opts() :: #{

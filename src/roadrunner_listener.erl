@@ -862,9 +862,11 @@ Optional middleware and timing knobs (durations in milliseconds):
   16th stream starts at half the floor and lowers it to that if it did
   not collect. A streamed or file response teaches the floor only what
   happened before its body started. The two processes of an HTTP/3
-  connection work on a larger heap themselves while it is busy: 54 to 230 KB
-  for the QUIC one and 13 to 88 KB for the HTTP/3 one, more the more they
-  do, up to `max`. It is busy from 64 messages within a second on, about 25
+  connection work on a larger heap themselves while it is busy: from 54 KB
+  for the QUIC one and 13 KB for the HTTP/3 one, more the more they do, up to
+  `max`, or 950 and 88 KB if that is less. A larger `max` saves CPU on a
+  server that sends many large responses at once on few HTTP/3 connections.
+  It is busy from 64 messages within a second on, about 25
   small requests, and gives that heap back after the first second with fewer.
   With a `max_heap_size` set, in `opts`
   or as the emulator's default, the floor is off for every protocol,
