@@ -83,6 +83,7 @@
     send_file/5,
     setopts/2,
     messages/1,
+    message_socket/1,
     passive_message/1,
     default_tls_opts/0,
     apply_tls_defaults/1,
@@ -825,13 +826,12 @@ the socket to `[{active, once}]`:
 
 ```erlang
 {Data, Closed, Error} = roadrunner_transport:messages(Socket),
-%% in handle_event/4:
-handle_event(info, Msg, State, Data0) ->
-    case Msg of
-        {Data, _Sock, Bytes}    -> ... ;   %% bytes arrived
-        {Closed, _Sock}         -> ... ;   %% peer closed
-        {Error, _Sock, _Reason} -> ...     %% transport error
-    end.
+Sock = roadrunner_transport:message_socket(Socket),
+receive
+    {Data, Sock, Bytes} -> ... ;   %% bytes arrived
+    {Closed, Sock} -> ... ;        %% peer closed
+    {Error, Sock, Reason} -> ...   %% transport error
+end.
 ```
 
 Tag conventions:
@@ -844,6 +844,17 @@ Tag conventions:
 messages({gen_tcp, _}) -> {tcp, tcp_closed, tcp_error};
 messages({ssl, _}) -> {ssl, ssl_closed, ssl_error};
 messages({fake, _}) -> {roadrunner_fake_data, roadrunner_fake_closed, roadrunner_fake_error}.
+
+-doc """
+Return the socket as this transport's messages carry it, their second
+element. Match it when receiving them (`messages/1`, `passive_message/1`):
+handler code runs in the connection's process and may have sockets of its
+own there, whose messages have the same tags.
+""".
+-spec message_socket(socket()) -> term().
+message_socket({gen_tcp, Socket}) -> Socket;
+message_socket({ssl, Socket}) -> Socket;
+message_socket({fake, _}) -> fake.
 
 -doc """
 Return the tag of the message this transport sends when an

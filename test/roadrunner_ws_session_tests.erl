@@ -422,7 +422,7 @@ ws_hibernate_after_parks_idle_session_and_wakes_on_frame_test() ->
     Pid ! socket_ready,
     %% Idle past the window — parked without any handler cooperation.
     ?assert(is_hibernating(Pid, 1000)),
-    Pid ! {roadrunner_fake_data, undefined, frame(text, ~"hi")},
+    Pid ! {roadrunner_fake_data, fake, frame(text, ~"hi")},
     Sent = iolist_to_binary(collect_sends(Tag, 200)),
     ?assertNotEqual(nomatch, binary:match(Sent, ~"hi")),
     %% ...and it parks again after the next idle window.
@@ -2599,7 +2599,7 @@ large_frame_in_pieces_with_active_n_test() ->
     Sink = spawn_active_sink(self(), Tag, []),
     {ok, Pid} = start_echo_session(Sink, ws_proto_opts_with(#{ws_active => 100})),
     Pid ! socket_ready,
-    [Pid ! {roadrunner_fake_data, undefined, P} || P <- cut(frame16(text, Text), 1000)],
+    [Pid ! {roadrunner_fake_data, fake, P} || P <- cut(frame16(text, Text), 1000)],
     ?assertEqual([{16#81, Text}], echoes(iolist_to_binary(collect_sends(Tag, 200)))),
     Sink ! stop,
     ok = stop_ws_session(Pid).
@@ -3312,7 +3312,7 @@ a_large_message_is_not_kept_by_an_idle_session_test_() ->
                 Pid ! socket_ready,
                 receive
                     {roadrunner_fake_setopts, Pid, _} ->
-                        Pid ! {roadrunner_fake_data, self(), Bytes}
+                        Pid ! {roadrunner_fake_data, fake, Bytes}
                 after 2000 -> error(not_armed)
                 end,
                 %% Armed again: the message was handled.
@@ -3348,7 +3348,7 @@ hibernating_after_a_large_message_drops_its_collection_test() ->
     ),
     Pid ! socket_ready,
     receive
-        {roadrunner_fake_setopts, Pid, _} -> Pid ! {roadrunner_fake_data, self(), Frame}
+        {roadrunner_fake_setopts, Pid, _} -> Pid ! {roadrunner_fake_data, fake, Frame}
     after 2000 -> error(not_armed)
     end,
     %% Armed again: the message was handled.
@@ -3369,9 +3369,9 @@ hibernating_drops_a_collection_that_is_already_due_test_() ->
         Pid = start_gate_session(),
         ok = armed(Pid),
         1 = erlang:trace(Pid, true, ['receive']),
-        Pid ! {roadrunner_fake_data, self(), frame64(binary, binary:copy(~"b", 100000))},
+        Pid ! {roadrunner_fake_data, fake, frame64(binary, binary:copy(~"b", 100000))},
         ok = armed(Pid),
-        Pid ! {roadrunner_fake_data, self(), frame(text, ~"wait")},
+        Pid ! {roadrunner_fake_data, fake, frame(text, ~"wait")},
         ok = waiting(Pid),
         receive
             {trace, Pid, 'receive', {timeout, _, ws_collect}} -> ok
@@ -3390,9 +3390,9 @@ hibernating_when_the_handler_took_the_due_collection_test_() ->
         Pid = start_gate_session(),
         ok = armed(Pid),
         1 = erlang:trace(Pid, true, ['receive']),
-        Pid ! {roadrunner_fake_data, self(), frame64(binary, binary:copy(~"b", 100000))},
+        Pid ! {roadrunner_fake_data, fake, frame64(binary, binary:copy(~"b", 100000))},
         ok = armed(Pid),
-        Pid ! {roadrunner_fake_data, self(), frame(text, ~"flush")},
+        Pid ! {roadrunner_fake_data, fake, frame(text, ~"flush")},
         ok = waiting(Pid),
         receive
             {trace, Pid, 'receive', {timeout, _, ws_collect}} -> ok
@@ -3401,7 +3401,7 @@ hibernating_when_the_handler_took_the_due_collection_test_() ->
         Pid ! go,
         ok = armed(Pid),
         ?assertNotEqual({current_function, {roadrunner_ws_session, recv_loop, 1}}, parked(Pid)),
-        Pid ! {roadrunner_fake_data, self(), frame(text, ~"wait")},
+        Pid ! {roadrunner_fake_data, fake, frame(text, ~"wait")},
         ?assertEqual(ok, waiting(Pid)),
         Pid ! go,
         ok = armed(Pid),
@@ -3416,7 +3416,7 @@ large_messages_in_a_row_share_one_collection_test() ->
     ok = armed(Pid),
     Large = frame64(binary, binary:copy(~"b", 100000)),
     Wait = frame(text, ~"wait"),
-    Pid ! {roadrunner_fake_data, self(), iolist_to_binary([Large, Wait, Large, Wait])},
+    Pid ! {roadrunner_fake_data, fake, iolist_to_binary([Large, Wait, Large, Wait])},
     ok = waiting(Pid),
     First = collect_timer(Pid),
     Pid ! go,
@@ -3708,7 +3708,7 @@ scripted_events_sink_loop(Logger, Tag, Script) ->
             Logger ! {evt, Tag, {setopts, Opts}},
             case {lists:keymember(active, 1, Opts), Script} of
                 {true, [{recv, Bytes} | Rest]} ->
-                    ConnPid ! {roadrunner_fake_data, self(), Bytes},
+                    ConnPid ! {roadrunner_fake_data, fake, Bytes},
                     scripted_events_sink_loop(Logger, Tag, Rest);
                 _ ->
                     scripted_events_sink_loop(Logger, Tag, Script)
@@ -3990,13 +3990,13 @@ active_sink_loop(Logger, Tag, Script) ->
         {roadrunner_fake_setopts, ConnPid, _Opts} ->
             case Script of
                 [{recv, Bytes} | Rest] ->
-                    ConnPid ! {roadrunner_fake_data, self(), Bytes},
+                    ConnPid ! {roadrunner_fake_data, fake, Bytes},
                     active_sink_loop(Logger, Tag, Rest);
                 [{error, closed} | Rest] ->
-                    ConnPid ! {roadrunner_fake_closed, self()},
+                    ConnPid ! {roadrunner_fake_closed, fake},
                     active_sink_loop(Logger, Tag, Rest);
                 [{error, Reason} | Rest] ->
-                    ConnPid ! {roadrunner_fake_error, self(), Reason},
+                    ConnPid ! {roadrunner_fake_error, fake, Reason},
                     active_sink_loop(Logger, Tag, Rest);
                 [] ->
                     %% No more script — leave the session armed and
@@ -4514,7 +4514,7 @@ passive_rearm_on_a_closed_socket_ends_session_test() ->
     receive
         {'DOWN', SinkRef, process, Sink, _} -> ok
     end,
-    Pid ! {roadrunner_fake_passive, Sink},
+    Pid ! {roadrunner_fake_passive, fake},
     ok = await_normal_down(Ref, Pid).
 
 sys_terminate_ends_session_through_finish_test() ->
