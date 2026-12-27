@@ -60,6 +60,13 @@
 %% collection.
 -define(MAX_HANDSHAKE_SIZE_WITH_CERTS, 65_536).
 
+%% A client that sent more bytes than this when its handshake fails is closed
+%% at once (`await_closed/2`). All that a client sends of a handshake fits,
+%% unless its certificates are very long.
+-define(MOST_SENT, 16_384).
+%% When `await_closed/2` looks again at how much that is.
+-define(LOOK_AGAIN_MS, 100).
+
 %% The most one send hands the socket when sends are sliced (`send/2`).
 -define(SEND_SLICE, 262144).
 %% Linux's `TCP_INFO` (11) at the TCP level (6), as far as `listen_queue/2`
@@ -88,6 +95,7 @@
     refuse/1,
     close_sent/2,
     await_closed/2,
+    tcp_socket/1,
     shutdown/2,
     peername/1,
     sockname/1,
@@ -524,23 +532,57 @@ getopts({gen_tcp, S}, Opts) -> inet:getopts(S, Opts);
 getopts({ssl, S}, Opts) -> ssl:getopts(S, Opts).
 
 -doc """
-Wait until `ssl` has closed a socket whose handshake failed
-(`handshake/2`, `handshake/3`): it sends its alert, then holds the socket
-until the client closes its side, for at most 5 s. A socket upgraded from
-plain TCP that is still open after `Timeout` ms is closed here.
+Wait until a socket whose handshake failed (`handshake/2`, `handshake/3`)
+is closed. `ssl` sends its alert, then holds the socket until the client
+closes its side, for at most 5 s, so that the client gets to read it. A
+client that sent more than 16 KB is not given that time: its socket is closed
+here at once, as is one that is still open after `Timeout` ms.
 """.
 -spec await_closed(net_socket(), timeout()) -> ok.
-await_closed({ssl, _S} = Socket, _Timeout) ->
-    %% The call is answered as the closing connection process ends.
-    close(Socket);
-await_closed({gen_tcp, S}, Timeout) ->
-    Mon = inet:monitor(S),
-    receive
-        {'DOWN', Mon, _Type, _S, _Reason} -> ok
-    after Timeout -> ok
-    end,
+await_closed(Socket, Timeout) ->
+    ok = end_tcp(tcp_socket(Socket), Timeout),
+    %% On TLS this is answered as `ssl`'s process for the connection ends.
+    close(Socket).
+
+-spec end_tcp(gen_tcp:socket() | undefined, timeout()) -> ok.
+end_tcp(undefined, _Timeout) ->
+    ok;
+end_tcp(Tcp, Timeout) ->
+    Mon = inet:monitor(Tcp),
+    ok = await_end(Tcp, Mon, [?LOOK_AGAIN_MS, Timeout]),
     _ = inet:cancel_monitor(Mon),
-    close({gen_tcp, S}).
+    close({gen_tcp, Tcp}).
+
+%% Two looks at how much the client sent, as the last of it may still be read
+%% after the first.
+-spec await_end(gen_tcp:socket(), reference(), [timeout()]) -> ok.
+await_end(_Tcp, _Mon, []) ->
+    ok;
+await_end(Tcp, Mon, [Wait | Waits]) ->
+    case recv_count({gen_tcp, Tcp}) of
+        {ok, Sent} when Sent > ?MOST_SENT ->
+            ok;
+        _LittleOrClosed ->
+            receive
+                {'DOWN', Mon, _Type, _Tcp, _Reason} -> ok
+            after Wait -> await_end(Tcp, Mon, Waits)
+            end
+    end.
+
+%% The TCP socket under a TLS one. `ssl` has no call that tells it: it is the
+%% second element of its record, before OTP 28 in a tuple there. `undefined`
+%% should a later release keep it elsewhere. Exported for unit coverage of
+%% every shape; not part of any public API.
+-doc false.
+-spec tcp_socket(net_socket()) -> gen_tcp:socket() | undefined.
+tcp_socket({gen_tcp, S}) ->
+    S;
+tcp_socket({ssl, {sslsocket, {gen_tcp, Tcp, _ConnectionCb, _Trackers}, _Pids}}) ->
+    Tcp;
+tcp_socket({ssl, S}) when is_port(element(2, S)); element(1, element(2, S)) =:= '$inet' ->
+    element(2, S);
+tcp_socket({ssl, _S}) ->
+    undefined.
 
 -doc """
 Shut the socket down for writing, reading, or both, as `gen_tcp:shutdown/2`

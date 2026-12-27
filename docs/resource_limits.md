@@ -587,8 +587,8 @@ it stops, so a client cannot leave a large response unread and open
 another connection in its place; a drain waits for such a client too, up
 to its deadline. On TLS a close then waits up to 5 s for the client to
 close its side, and as long again when the close alert finds no room, and
-so does a failed handshake; a connection closed by a drain does not wait
-for that. Two things are not
+so does a failed handshake, unless the client sent more than 16 KB by then;
+a connection closed by a drain does not wait for that. Two things are not
 counted: what the kernel's own send buffer still holds once the socket is
 closed, and, on TLS, a socket whose close alert is still queued after
 those waits. Both go when the client reads them, or when `send_timeout`
