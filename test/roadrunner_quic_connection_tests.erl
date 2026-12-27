@@ -1,6 +1,7 @@
 -module(roadrunner_quic_connection_tests).
 
 -include_lib("eunit/include/eunit.hrl").
+-include("../include/roadrunner_quic.hrl").
 
 -define(CONN, roadrunner_quic_connection).
 -define(TC, roadrunner_quic_test_client).
@@ -19,6 +20,9 @@ shell_test_() ->
         fun handshake_completes/1,
         fun issued_connection_id_routes_to_shell/1,
         fun send_data_round_trip/1,
+        fun large_response_goes_out_in_steps/1,
+        fun waiting_responses_go_out_together/1,
+        fun large_response_does_not_wait_for_others/1,
         fun peer_close_terminates_shell/1,
         fun peername_round_trip/1,
         fun migration_follows_new_address/1,
@@ -150,6 +154,157 @@ send_data_round_trip(#{shell := Shell, peer := Peer, client := ClientSocket, ctx
         ),
         ?assert(lists:member({stream, 0, 0, ~"hello", true}, Frames))
     end.
+
+%% As the client's acknowledgments open the congestion window, more and more of
+%% a large response goes out for each: 32 packets to the socket at a time, and
+%% all of it without another message.
+large_response_goes_out_in_steps(
+    #{shell := Shell, peer := Peer, client := ClientSocket, ctx := Ctx}
+) ->
+    {timeout, 20, fun() ->
+        {ClientApSecret, ServerApSecret} = do_handshake(Shell, Peer, ClientSocket, Ctx),
+        Shell !
+            {quic_datagram, Peer, app_datagram([{stream, 0, 0, ~"r", true}], 0, ClientApSecret)},
+        _HandshakeDone = recv_all(ClientSocket),
+        MFA = {roadrunner_quic_socket, send_batch, 4},
+        1 = erlang:trace_pattern(MFA, true, []),
+        1 = erlang:trace(Shell, true, [call]),
+        Shell ! {quic_send_final, 0, binary:copy(~"x", 300000)},
+        Received = acknowledging(1, Shell, Peer, ClientSocket, ClientApSecret, ServerApSecret),
+        ?assertEqual(300000, Received),
+        true = still_running(Shell),
+        1 = erlang:trace(Shell, false, [call]),
+        _ = erlang:trace_pattern(MFA, false, []),
+        Delivered = erlang:trace_delivered(Shell),
+        receive
+            {trace_delivered, Shell, Delivered} -> ok
+        end,
+        ?assertEqual(32, lists:max(batches(Shell)))
+    end}.
+
+%% The bytes of the response that reach a client that acknowledges all it gets.
+acknowledging(PN, Shell, Peer, ClientSocket, ClientApSecret, ServerApSecret) ->
+    Keys = #{application => roadrunner_quic_keys:traffic_keys(aes_128_gcm, ServerApSecret)},
+    Packets = [
+        Packet
+     || Datagram <- recv_all(ClientSocket),
+        {ok, Packet} <- roadrunner_quic_recv:datagram(Datagram, byte_size(?DCID), Keys, #{})
+    ],
+    Frames = lists:append([Packet || #quic_decoded{frames = Packet} <- Packets]),
+    Bytes = lists:sum([byte_size(Data) || {stream, 0, _, Data, _} <- Frames]),
+    case [Fin || {stream, 0, _, _, true = Fin} <- Frames] of
+        [] ->
+            Largest = lists:max([N || #quic_decoded{pn = N} <- Packets]),
+            Ack = [{ack, Largest, 0, Largest, [], undefined}],
+            Shell ! {quic_datagram, Peer, app_datagram(Ack, PN, ClientApSecret)},
+            Bytes +
+                acknowledging(PN + 1, Shell, Peer, ClientSocket, ClientApSecret, ServerApSecret);
+        [true] ->
+            Bytes
+    end.
+
+batches(Shell) ->
+    receive
+        {trace, Shell, call, {_, _, [_Socket, _Ip, _Port, Datagrams]}} ->
+            [length(Datagrams) | batches(Shell)]
+    after 0 -> []
+    end.
+
+%% Final writes that wait in the mailbox share a send pass, 64 at most: the
+%% first ones do not wait for all the others.
+waiting_responses_go_out_together(
+    #{shell := Shell, peer := Peer, client := ClientSocket, ctx := Ctx}
+) ->
+    fun() ->
+        ServerApSecret = with_requests(70, Shell, Peer, ClientSocket, Ctx),
+        Counted = counted(Shell, fun() ->
+            ok = queue_finals(Shell, [{4 * N, ~"x"} || N <- lists:seq(0, 69)])
+        end),
+        ?assertEqual(
+            [[4 * N || N <- lists:seq(0, 63)], [4 * N || N <- lists:seq(64, 69)]],
+            streams_by_datagram(ClientSocket, ServerApSecret)
+        ),
+        ?assertEqual([64, 6], Counted)
+    end.
+
+%% Nor does one that is large. Its last packet has room for the next one, which
+%% is not there yet when it goes out.
+large_response_does_not_wait_for_others(
+    #{shell := Shell, peer := Peer, client := ClientSocket, ctx := Ctx}
+) ->
+    fun() ->
+        ServerApSecret = with_requests(3, Shell, Peer, ClientSocket, Ctx),
+        MFA = {roadrunner_quic_conn_state, handle_send_finals, 3},
+        1 = erlang:trace_pattern(MFA, true, []),
+        1 = erlang:trace(Shell, true, [call]),
+        Large = binary:copy(~"x", 65536),
+        ok = queue_finals(Shell, [{0, ~"a"}, {4, Large}, {8, ~"b"}]),
+        [First | _] = streams_by_datagram(ClientSocket, ServerApSecret),
+        ?assertEqual([0, 4], First),
+        Together = fun() ->
+            receive
+                {trace, Shell, call, {_, _, [Finals | _]}} -> [Sid || {Sid, _} <- Finals]
+            after 1000 -> error(no_send)
+            end
+        end,
+        ?assertEqual([[0, 4], [8]], [Together(), Together()]),
+        _ = erlang:trace_pattern(MFA, false, []),
+        ok
+    end.
+
+%% A client that has finished its handshake and made `N` requests. Returns the
+%% server's secret for what comes back.
+with_requests(N, Shell, Peer, ClientSocket, Ctx) ->
+    {ClientApSecret, ServerApSecret} = do_handshake(Shell, Peer, ClientSocket, Ctx),
+    Requests = [{stream, 4 * I, 0, ~"r", true} || I <- lists:seq(0, N - 1)],
+    Shell ! {quic_datagram, Peer, app_datagram(Requests, 0, ClientApSecret)},
+    _HandshakeDone = recv_all(ClientSocket),
+    ServerApSecret.
+
+%% How many messages the shell counts at a time (`roadrunner_busy_heap`) while
+%% it handles those `Fun` sends it.
+counted(Shell, Fun) ->
+    MFA = {roadrunner_busy_heap, count, 2},
+    {module, _} = code:ensure_loaded(roadrunner_busy_heap),
+    1 = erlang:trace_pattern(MFA, true, [local]),
+    1 = erlang:trace(Shell, true, [call]),
+    Fun(),
+    true = still_running(Shell),
+    1 = erlang:trace(Shell, false, [call]),
+    _ = erlang:trace_pattern(MFA, false, [local]),
+    Delivered = erlang:trace_delivered(Shell),
+    receive
+        {trace_delivered, Shell, Delivered} -> calls(Shell)
+    end.
+
+calls(Shell) ->
+    receive
+        {trace, Shell, call, {_, _, [Messages | _]}} -> [Messages | calls(Shell)]
+    after 0 -> []
+    end.
+
+app_datagram(Frames, PN, ClientApSecret) ->
+    Keys = roadrunner_quic_keys:traffic_keys(aes_128_gcm, ClientApSecret),
+    ?TC:seal(application, PN, Keys, Frames, ?DCID, ?SCID).
+
+%% Have the final writes wait in the shell's mailbox, all of them before it
+%% takes the first.
+queue_finals(Shell, Finals) ->
+    true = erlang:suspend_process(Shell),
+    _ = [Shell ! {quic_send_final, Sid, IoData} || {Sid, IoData} <- Finals],
+    true = erlang:resume_process(Shell),
+    ok.
+
+%% The streams with a frame in each 1-RTT datagram that comes, but for those
+%% that hold none (an ACK, a MAX_STREAMS).
+streams_by_datagram(Socket, ServerApSecret) ->
+    Keys = #{application => roadrunner_quic_keys:traffic_keys(aes_128_gcm, ServerApSecret)},
+    [
+        Streams
+     || Datagram <- recv_all(Socket),
+        Frames <- [?TC:frames([Datagram], application, Keys, byte_size(?DCID))],
+        [_ | _] = Streams <- [[Sid || {stream, Sid, _, _, _} <- Frames]]
+    ].
 
 %% A peer CONNECTION_CLOSE emits {closed, _} to the owner immediately, lingers in
 %% draining for ~3x PTO (RFC 9000 §10.2), then terminates the shell cleanly (a
@@ -485,11 +640,15 @@ do_handshake(Shell, Peer, ClientSocket, Ctx) ->
     ),
     {ClientApSecret, ServerApSecret}.
 
-%% Collect datagrams the shell sent until a quiet gap (no in-test loss, so
-%% the whole flight arrives back to back).
+%% Collect the datagrams the shell sends, from the first one, which may take its
+%% time on a busy machine, until a quiet gap (no in-test loss, so the whole
+%% flight arrives back to back).
 recv_all(Socket) ->
-    case roadrunner_quic_socket:recv(Socket, 200) of
-        {ok, _Peer, Data} -> [Data | recv_all(Socket)];
+    recv_all(Socket, 2000).
+
+recv_all(Socket, Wait) ->
+    case roadrunner_quic_socket:recv(Socket, Wait) of
+        {ok, _Peer, Data} -> [Data | recv_all(Socket, 200)];
         {error, timeout} -> []
     end.
 

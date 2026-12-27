@@ -13,8 +13,10 @@
 %% so the shell never reads it. The listener reads the socket and routes
 %% each datagram to the owning connection as a `{quic_datagram, Peer,
 %% Bytes}` message; the shell only sends on the socket. Every message drives
-%% one conn_state entry point, and the returned effects are performed here:
-%% `{send, Datagram}` goes out the socket to the peer, `{arm_timer, Kind,
+%% one conn_state entry point (final writes that wait here together share one,
+%% `gather_finals/3`), and the returned effects are performed here:
+%% `{send, Datagram}` goes out the socket to the peer, `send_on` comes back to
+%% the core for the packets that follow the ones just sent, `{arm_timer, Kind,
 %% AtMs}` sets the one deadline the core wants, and `{register_cid, CID}` /
 %% `{unregister_cid, CID}` route a connection id the core issued to this
 %% process in the registry, or stop routing one the peer retired (RFC 9000
@@ -65,6 +67,12 @@
     %% never does.
     hibernate_after => timeout()
 }.
+
+%% How many bytes of final writes are gathered for one send pass, each counted
+%% as ?LEAST_FINAL at the least, so 64 writes at most: the first does not wait
+%% long for the others.
+-define(GATHERED_FINALS, 65536).
+-define(LEAST_FINAL, 1024).
 
 -record(shell, {
     socket :: roadrunner_quic_socket:socket(),
@@ -173,7 +181,19 @@ loop(#shell{hibernate_after = HibernateAfter} = State) ->
             continue(perform(Effects, Now, State#shell{conn = Conn}));
         {quic_send_final, Sid, IoData} ->
             Now = erlang:monotonic_time(millisecond),
-            {Conn, Effects} = roadrunner_quic_conn_state:handle_send_final(
+            %% Another one can only wait with more than one request open.
+            Finals =
+                case roadrunner_quic_conn_state:open_requests(State#shell.conn) of
+                    Open when Open > 1 -> gather_finals(Sid, IoData, ?GATHERED_FINALS);
+                    _ -> [{Sid, IoData}]
+                end,
+            {Conn, Effects} = roadrunner_quic_conn_state:handle_send_finals(
+                Finals, Now, State#shell.conn
+            ),
+            continue(length(Finals), perform(Effects, Now, State#shell{conn = Conn}));
+        {quic_send_later, Sid, IoData} ->
+            Now = erlang:monotonic_time(millisecond),
+            {Conn, Effects} = roadrunner_quic_conn_state:handle_send_later(
                 Sid, IoData, Now, State#shell.conn
             ),
             continue(perform(Effects, Now, State#shell{conn = Conn}));
@@ -208,6 +228,27 @@ loop(#shell{hibernate_after = HibernateAfter} = State) ->
         proc_lib:hibernate(?MODULE, loop, [State])
     end.
 
+%% A final write and those that wait here behind it, up to `Room` bytes, to go
+%% out together: a busy client's small responses then share packets, sends and
+%% ACKs. They may be taken ahead of what else waits. Most of that comes from
+%% other processes, so this is an order it could have come in as well, and the
+%% owner's own final writes depend on none of the messages it sent before them
+%% without waiting for an answer.
+-spec gather_finals(non_neg_integer(), iodata(), integer()) ->
+    [{non_neg_integer(), iodata()}, ...].
+gather_finals(Sid, IoData, Room) ->
+    [{Sid, IoData} | waiting_finals(Room - max(?LEAST_FINAL, iolist_size(IoData)))].
+
+-spec waiting_finals(integer()) -> [{non_neg_integer(), iodata()}].
+waiting_finals(Room) when Room > 0 ->
+    receive
+        {quic_send_final, Sid, IoData} -> gather_finals(Sid, IoData, Room)
+    after 0 ->
+        []
+    end;
+waiting_finals(_Room) ->
+    [].
+
 %% Resume the loop, or exit normally once the pure core has moved to the
 %% `closed` phase. proc_lib treats a normal return as a clean process exit,
 %% and the owner already knows of the close: it made it, or heard the
@@ -215,7 +256,12 @@ loop(#shell{hibernate_after = HibernateAfter} = State) ->
 %% left is the connection's routing rows: it removes its own, so the
 %% listener reaps a normal exit without scanning the registry.
 -spec continue(#shell{}) -> ok | no_return().
-continue(#shell{conn = Conn, registry = Registry} = State) ->
+continue(State) ->
+    continue(1, State).
+
+%% The same after `Messages` handled at once.
+-spec continue(pos_integer(), #shell{}) -> ok | no_return().
+continue(Messages, #shell{conn = Conn, registry = Registry} = State) ->
     case roadrunner_quic_conn_state:phase(Conn) of
         closed ->
             ok = roadrunner_quic_cid_registry:remove_all(
@@ -225,7 +271,7 @@ continue(#shell{conn = Conn, registry = Registry} = State) ->
                 Registry, roadrunner_quic_conn_state:reset_routes(Conn), self()
             );
         connected ->
-            ok = roadrunner_busy_heap:count(State#shell.busy),
+            ok = roadrunner_busy_heap:count(Messages, State#shell.busy),
             loop(State);
         _ ->
             %% No heap for a client that may not be at the address it names,
@@ -261,6 +307,11 @@ perform([{send, _} | _] = Effects, Now, #shell{socket = Socket, peer = {Ip, Port
     {Datagrams, Rest} = take_sends(Effects),
     ok = roadrunner_quic_socket:send_batch(Socket, Ip, Port, Datagrams),
     perform(Rest, Now, State);
+perform([send_on | Rest], Now, #shell{conn = Conn0} = State) ->
+    %% The clock has moved on while the packets before were built.
+    SentOn = erlang:monotonic_time(millisecond),
+    {Conn, Effects} = roadrunner_quic_conn_state:send_on(SentOn, Conn0),
+    perform(Rest, Now, perform(Effects, SentOn, State#shell{conn = Conn}));
 perform([Effect | Rest], Now, State) ->
     perform(Rest, Now, perform_effect(Effect, Now, State));
 perform([], _Now, State) ->

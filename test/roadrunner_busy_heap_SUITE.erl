@@ -26,6 +26,7 @@ with little to do lets a period pass.
     busy_process_keeps_a_larger_heap/1,
     heap_grows_within_a_period/1,
     first_messages_stand_for_the_period/1,
+    messages_handled_at_once_all_count/1,
     process_with_little_to_do_keeps_its_heap/1,
     process_without_a_heap_to_give_counts_nothing/1,
     process_settles_unless_it_is_busy/1,
@@ -66,6 +67,7 @@ all() ->
         busy_process_keeps_a_larger_heap,
         heap_grows_within_a_period,
         first_messages_stand_for_the_period,
+        messages_handled_at_once_all_count,
         process_with_little_to_do_keeps_its_heap,
         process_without_a_heap_to_give_counts_nothing,
         process_settles_unless_it_is_busy,
@@ -298,6 +300,22 @@ first_messages_stand_for_the_period(_Config) ->
             Sized = min_heap_size(),
             ok = ?M:drop(Heap),
             Sized =:= rounded(?KEPT + 5656)
+        end),
+        kept(Kept)
+    end).
+
+%% Handled together they are no fewer: one short of enough does nothing, and
+%% the next ones take the count past it.
+messages_handled_at_once_all_count(_Config) ->
+    in_process([], fun() ->
+        Kept = words(?KEPT),
+        Counter = ?M:counter(heap()),
+        Base = min_heap_size(),
+        ok = until(fun() ->
+            ok = ?M:count(?MESSAGES - 1, Counter),
+            ?assertEqual(Base, min_heap_size()),
+            ok = ?M:count(?MESSAGES, Counter),
+            min_heap_size() > Base
         end),
         kept(Kept)
     end).

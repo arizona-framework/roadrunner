@@ -111,11 +111,14 @@
     handle_timeout/3,
     handle_call/5,
     handle_send/7,
-    handle_send_final/4,
+    handle_send_finals/3,
+    handle_send_later/4,
     handle_consumed/4,
     handle_mark/3,
+    send_on/2,
     peername/1,
     phase/1,
+    open_requests/1,
     routes/1,
     reset_routes/1
 ]).
@@ -148,6 +151,9 @@
 %% one stream: far over the QPACK instructions, interim answers and GOAWAY of
 %% a connection whose peer grants credit at all.
 -define(MAX_QUEUED_UNSENT, 65536).
+%% The unsent bytes of one stream behind which a write that is not urgent does
+%% not wait: they fill a packet, so none would be saved.
+-define(MAX_LATER, 1000).
 -define(SCID_LEN, 8).
 %% The most connection ids the server keeps active per connection, however
 %% many the client accepts (RFC 9000 §5.1.1 lets an endpoint limit them):
@@ -180,6 +186,16 @@
 %% a header and a tag of their own. One with a ServerHello and an ACK is far
 %% smaller, about 200 bytes itself.
 -define(MAX_SHARING_INITIAL, 1000).
+%% The most packets a send pass builds before those go out and it goes on
+%% (`send_on/2`). The congestion window can have room for hundreds. Handed over
+%% together they reach the client all at once, more than its receive buffer may
+%% have room for, and like this about as fast as they are built.
+-define(MAX_BURST, 32).
+%% The least room in a packet that is worth another STREAM frame: its header
+%% takes up to 19 bytes, and what does not fit goes on in the next packet.
+-define(MIN_STREAM_ROOM, 64).
+%% The most bytes a DATA_BLOCKED and a STREAM_DATA_BLOCKED frame take together.
+-define(BLOCKED_FRAMES, 26).
 %% CRYPTO bytes held per level ahead of what TLS has consumed. RFC 9000 §7.5
 %% asks for at least 4096; a client's handshake messages (its ClientHello
 %% and Finished) fit far inside this.
@@ -457,6 +473,11 @@
     %% per-pass work is O(streams-with-pending-data); a fully-terminal stream
     %% leaves both this set and `streams` (pruned in `put_stream`).
     sendable = [] :: ordsets:ordset(non_neg_integer()),
+    %% How many more packets the send pass builds before those go out.
+    burst = ?MAX_BURST :: non_neg_integer(),
+    %% When a write that waits for a packet to ride in goes out at the latest,
+    %% set while there is one (`handle_send_later/4`).
+    later_at = undefined :: integer() | undefined,
     %% When to look for responses the client's credit has held back for the
     %% whole of `#quic_cfg.send_stall`, set while one is held (`watch_held/2`).
     stall_at = undefined :: integer() | undefined,
@@ -586,9 +607,11 @@
 %% returns (negative on the BEAM), so an `arm_timer` deadline is `integer()`.
 %% `{emit, Owner, Event}` is an async owner notification (the shell does
 %% `Owner ! {quic, self(), Event}`); `{reply, To, Ref, Result}` answers a
-%% synchronous control call.
+%% synchronous control call. `send_on` has the shell come back for the rest of a
+%% send pass (`send_on/2`) once the sends before it are out.
 -type effect() ::
     {send, binary()}
+    | send_on
     | {arm_timer, atom(), integer()}
     | {emit, pid(), event()}
     | {reply, pid(), reference(), term()}
@@ -848,6 +871,11 @@ peername(#state{peer = Peer}) ->
 -spec phase(t()) -> phase().
 phase(#state{phase = Phase}) ->
     Phase.
+
+-doc "The client's requests that are not over yet, answered and read to their end.".
+-spec open_requests(t()) -> non_neg_integer().
+open_requests(#state{bidi_opened = Opened, bidi_closed = Closed}) ->
+    Opened - Closed.
 
 -doc """
 The connection ids that route datagrams to this connection: the client's
@@ -1496,18 +1524,50 @@ handle_send(From, Ref, Sid, IoData, Fin, Now, State) ->
     end.
 
 -doc """
-Buffer a stream's final write, with its FIN, and run a send pass: the shell
-forwards `{quic_send_final, Sid, IoData}` here. Unlike `handle_send/7` it is
-never answered, so it never parks: the writer (a stream worker's buffered
-response) has nothing left to send, and the connection owns the bytes from
-here, including any that flow control holds back. Dropped on a draining
+Buffer the final writes of one stream or more, each with its FIN, and run one
+send pass for all of them, so small ones share packets (`take_streams/4`): the
+shell forwards `{quic_send_final, Sid, IoData}` here. Unlike `handle_send/7`
+they are never answered, so they never park: the writer (a stream worker's
+buffered response) has nothing left to send, and the connection owns the bytes
+from here, including any that flow control holds back. Dropped on a draining
 connection, which sends no application data (RFC 9000 §10.2.2).
 """.
--spec handle_send_final(non_neg_integer(), iodata(), integer(), t()) -> {t(), [effect()]}.
-handle_send_final(_Sid, _IoData, _Now, #state{phase = draining} = State) ->
+-spec handle_send_finals([{non_neg_integer(), iodata()}, ...], integer(), t()) ->
+    {t(), [effect()]}.
+handle_send_finals(_Finals, _Now, #state{phase = draining} = State) ->
     {State, []};
-handle_send_final(Sid, IoData, Now, State) ->
-    send_pass(Now, enqueue_send(Sid, IoData, true, Now, State)).
+handle_send_finals(Finals, Now, State) ->
+    send_pass(Now, enqueue_finals(Finals, Now, State)).
+
+-spec enqueue_finals([{non_neg_integer(), iodata()}], integer(), t()) -> t().
+enqueue_finals([{Sid, IoData} | Rest], Now, State) ->
+    enqueue_finals(Rest, Now, enqueue_send(Sid, IoData, true, Now, State));
+enqueue_finals([], _Now, State) ->
+    State.
+
+-doc """
+Buffer a write of the owner's that is not urgent, without a send pass: it goes
+out with what is sent next, and as a delayed ACK does, after ?ACK_DELAY ms at
+the latest (`ack_deadline/1`). Behind ?MAX_LATER bytes it goes at once. The
+shell forwards `{quic_send_later, Sid, IoData}` here, which is never answered.
+A connection with more than ?MAX_QUEUED_UNSENT bytes waiting is closed, as in
+`handle_call/5` for `queue_data`: its peer grants no credit for them, or has us
+write them much faster than it acknowledges.
+""".
+-spec handle_send_later(non_neg_integer(), iodata(), integer(), t()) -> {t(), [effect()]}.
+handle_send_later(_Sid, _IoData, _Now, #state{phase = draining} = State) ->
+    {State, []};
+handle_send_later(Sid, IoData, Now, #state{phase = Before, later_at = LaterAt} = State) ->
+    case unsent(Sid, State) of
+        Unsent when Unsent > ?MAX_QUEUED_UNSENT ->
+            finish_datagram(Now, Before, connection_fatal(application, internal_error, State));
+        Unsent when Unsent >= ?MAX_LATER ->
+            send_pass(Now, enqueue_send(Sid, IoData, false, Now, State));
+        _ ->
+            State1 = enqueue_send(Sid, IoData, false, Now, State),
+            State2 = State1#state{later_at = min_defined(LaterAt, Now + ?ACK_DELAY)},
+            {State2, timer_effects(State2)}
+    end.
 
 %% Decide a send's reply: park (withhold) it iff the stream is still present,
 %% not abandoned, and did not fully drain this pass — mirroring
@@ -3794,7 +3854,19 @@ emit_unreleased(Event, Stream, State) ->
 %% Outbound send pass
 %% =============================================================================
 
+-doc """
+Go on with a send pass that stopped after ?MAX_BURST packets, for the `send_on`
+effect that comes behind them.
+""".
+-spec send_on(integer(), t()) -> {t(), [effect()]}.
+send_on(Now, #state{phase = Phase} = State) when Phase =:= connected; Phase =:= handshaking ->
+    send_pass(Now, State);
+send_on(_Now, State) ->
+    {State, []}.
+
 -spec send_pass(integer(), t()) -> {t(), [effect()]}.
+send_pass(Now, #state{later_at = At} = State) when is_integer(At) ->
+    send_pass(Now, State#state{later_at = undefined});
 send_pass(Now, #state{phase = Before} = State) ->
     case drain_granted(Now, State) of
         {#state{phase = Before} = State1, RevSends} ->
@@ -3827,12 +3899,13 @@ send_pass(Now, #state{phase = Before} = State) ->
 %% this pass puts out may close its stream here too. Its credit then waits
 %% for the next pass, which the peer's ACK of that FIN brings, unless the
 %% peer has no credit left: then it goes out now, in a packet of its own, so
-%% a client using all its streams is not held up for an ACK delay.
+%% a client using all its streams is not held up for an ACK delay. A pass that
+%% is to go on (`send_on/2`) begins with it anyway.
 -spec drain_granted(integer(), t()) -> {t(), [effect()]}.
 drain_granted(Now, State0) ->
     {State1, RevSends} = drain_send(Now, grant_max_streams_bidi(State0), []),
     case State1 of
-        #state{bidi_opened = Max, max_streams_bidi = Max} ->
+        #state{bidi_opened = Max, max_streams_bidi = Max, burst = Burst} when Burst > 0 ->
             case grant_max_streams_bidi(State1) of
                 #state{max_streams_bidi = Max} -> {State1, RevSends};
                 State2 -> drain_send(Now, State2, RevSends)
@@ -3846,7 +3919,11 @@ drain_granted(Now, State0) ->
 %% CONNECTION_CLOSE with its drain timer and the `{closed, drained}` that
 %% tells the owner the close happened. The parked replies are all released
 %% by then: a parked stream holds unsent bytes, so it holds the close too.
+%% After as many packets as go out at once there may be more to send, and the
+%% pass goes on.
 -spec pass_tail(integer(), t()) -> {t(), [effect()]}.
+pass_tail(_Now, #state{burst = 0} = State) ->
+    {State, [send_on]};
 pass_tail(_Now, #state{close_when_done = undefined} = State) ->
     {State, timer_effects(State)};
 pass_tail(Now, #state{close_when_done = {ErrorCode, Reason}, owner = Owner} = State) ->
@@ -3993,16 +4070,16 @@ release_all(Result, #state{parked = Parked} = State) ->
     Effects = [{reply, From, Ref, Result} || {From, Ref} <- maps:values(Parked)],
     {State#state{parked = #{}}, Effects}.
 
-%% Build and send one datagram per iteration until nothing is pending or
-%% the anti-amplification budget blocks; roll back the built state if the
-%% datagram cannot be sent. Returns the send effects newest-first (the caller
-%% reverses them and adds the timer effect).
+%% Build and send one datagram per iteration until nothing is pending, the
+%% anti-amplification budget blocks, or ?MAX_BURST are built; roll back the
+%% built state if the datagram cannot be sent. Returns the send effects
+%% newest-first (the caller reverses them and adds the timer effect).
 -spec drain_send(integer(), t(), [effect()]) -> {t(), [effect()]}.
 drain_send(Now, #state{phase = Phase, path_out = Out} = State0, Acc0) ->
     %% The present encryption levels are invariant across a send burst (spaces
     %% are added or discarded only on the receive path), so resolve them once
     %% here rather than on every packet built in the loop.
-    case send_paths(Now, Out, State0#state{path_out = []}, Acc0) of
+    case send_paths(Now, Out, State0#state{path_out = [], burst = ?MAX_BURST}, Acc0) of
         {#state{phase = Phase} = State, Acc} ->
             drain_send(Now, present_levels(State), State, Acc);
         Closed ->
@@ -4041,30 +4118,48 @@ window_open(#state{cc = Cc} = State) ->
     roadrunner_quic_cc_newreno:can_send(total_bytes_in_flight(State), Cc).
 
 -spec drain_send(integer(), [level()], t(), [effect()]) -> {t(), [effect()]}.
+drain_send(_Now, _Levels, #state{burst = 0} = State, Acc) ->
+    {State, Acc};
 drain_send(Now, Levels, #state{sealed = Sealed, phase = Phase} = State0, Acc) ->
     case key_limit(Sealed, Now, State0) of
         #state{phase = Phase} = State -> drain_built(Now, Levels, State, Acc);
         Closed -> {Closed, Acc}
     end.
 
+%% The congestion window holds back every packet that asks for an ACK (RFC 9002
+%% §7), all but the probes a probe timeout queued (§7.5). So with the window
+%% full none is built, only to be dropped: what it would carry stays queued for
+%% a later pass. On a path not validated yet it is built even so, as the
+%% anti-amplification limit has to be asked about it first: no timer may be
+%% armed for a datagram that one holds back (`earliest_deadline/1`).
 -spec drain_built(integer(), [level()], t(), [effect()]) -> {t(), [effect()]}.
-drain_built(Now, Levels, State, Acc) ->
+drain_built(Now, Levels, #state{amp = Amp, probes = Probes} = State, Acc) ->
+    WindowOpen = Probes > 0 orelse window_open(State),
+    case WindowOpen orelse roadrunner_quic_amp:budget(Amp) =/= infinity of
+        true -> drain_next(Now, Levels, WindowOpen, State, Acc);
+        false -> send_ack_only(Now, Levels, State, Acc)
+    end.
+
+-spec drain_next(integer(), [level()], boolean(), t(), [effect()]) -> {t(), [effect()]}.
+drain_next(Now, Levels, WindowOpen, State, Acc) ->
     case build_first(Levels, Now, State) of
         none ->
             {State, Acc};
         {Entries, Built} ->
             #state{
-                cfg = #quic_cfg{scid = SCID}, peer_scid = DCID, amp = Amp, probes = Probes
+                cfg = #quic_cfg{scid = SCID},
+                peer_scid = DCID,
+                amp = Amp,
+                probes = Probes,
+                burst = Burst
             } = State,
             {Datagram, Sent} = roadrunner_quic_send:datagram(Entries, DCID, SCID),
             %% Gate ack-eliciting datagrams on the congestion window (RFC 9002
             %% §7); ACK-only datagrams are not congestion-controlled and always
-            %% pass, and so do the probes a probe timeout queued (§7.5). On a
-            %% block, return the pre-build State so the consumed ACK / stream
-            %% slice stays pending for the next pass.
+            %% pass. On a block, return the pre-build State so the consumed
+            %% ACK / stream slice stays pending for the next pass.
             AckEliciting = lists:any(fun(#quic_sent{ack_eliciting = Elicit}) -> Elicit end, Sent),
-            CcOk =
-                not AckEliciting orelse Probes > 0 orelse window_open(State),
+            CcOk = WindowOpen orelse not AckEliciting,
             case {roadrunner_quic_amp:can_send(byte_size(Datagram) + reserve(State), Amp), CcOk} of
                 {false, _} ->
                     %% The anti-amplification limit holds the datagram back
@@ -4077,9 +4172,6 @@ drain_built(Now, Levels, State, Acc) ->
                         Now, Levels, State#state{amp = roadrunner_quic_amp:block(Amp)}, Acc
                     );
                 {true, false} ->
-                    %% The window holds the data back, but not an ACK riding
-                    %% with it: send that alone, or a peer waiting on it and a
-                    %% probe timeout waiting behind its deadline both stall.
                     send_ack_only(Now, Levels, State, Acc);
                 {true, true} ->
                     Recorded = record_sent(Now, Sent, Built),
@@ -4092,7 +4184,7 @@ drain_built(Now, Levels, State, Acc) ->
                     drain_send(
                         Now,
                         Levels,
-                        Recorded#state{amp = Amp1, probes = Probes1},
+                        Recorded#state{amp = Amp1, probes = Probes1, burst = Burst - 1},
                         [{send, Datagram} | Acc]
                     )
             end
@@ -4114,7 +4206,9 @@ reserve(#state{}) ->
 %% The ACK-only packet for the first level with an ACK due, sent while the
 %% congestion window (RFC 9002 §7: ACK-only packets are not congestion
 %% controlled) or the anti-amplification limit holds back the data it would
-%% have carried. The limit still bounds the ACK alone (RFC 9000 §8.1 MUST).
+%% have carried: without it a peer waiting on it and a probe timeout waiting
+%% behind its deadline both stall. The limit still bounds the ACK alone (RFC
+%% 9000 §8.1 MUST).
 -spec send_ack_only(integer(), [level()], t(), [effect()]) -> {t(), [effect()]}.
 send_ack_only(Now, Levels, State, Acc) ->
     case build_ack_only(Levels, Now, State) of
@@ -4291,7 +4385,7 @@ ack_due(_Level, _Now, _Space) ->
 -spec build_data(integer(), [roadrunner_quic_frame:frame()], boolean(), #space{}, t()) ->
     none | {roadrunner_quic_send:entry(), t()}.
 build_data(Now, AckFrames, AckDue, #space{next_pn = PN} = Space, State) ->
-    {StreamFrames, State1} = take_stream(Now, AckFrames, PN, State),
+    {StreamFrames, State1} = take_streams(Now, AckFrames, PN, State),
     case {StreamFrames, AckDue} of
         {[], false} ->
             %% No data, and no ACK, or one that may still wait: send nothing.
@@ -4319,62 +4413,81 @@ build_crypto(Level, AckFrames, Room, Space, State) ->
 prepend_ack([], Frames) -> Frames;
 prepend_ack([Ack], Frames) -> [Ack | Frames].
 
-%% Pull ONE outbound STREAM frame from the lowest-id stream that has data or a
-%% FIN to send and the credit to send it, skipping streams blocked by send
-%% flow control (a buffered-but-unsendable stream yields `nothing`; a pending
-%% FIN-only frame costs no credit and is always emitted). The slice is bounded
-%% by the connection and per-stream send windows and by the room left in the
-%% datagram after the header, the same-packet ACK, the STREAM frame header, and
-%% the AEAD tag (so the datagram fills the 1200-byte path limit without
-%% exceeding it); the bytes are accounted against both windows. The same-packet
-%% ACK frames and the packet number size the per-datagram room.
--spec take_stream(integer(), [roadrunner_quic_frame:frame()], non_neg_integer(), t()) ->
+%% The STREAM frames of one packet, which goes out behind `AckFrames` with
+%% number `PN`: of the lowest-id stream that has data or a FIN to send and the
+%% credit to send it, and if that leaves room, of the ones after it. So small
+%% responses share a packet, and with it a header, an encryption and an ACK,
+%% rather than each having one of its own. No more streams share it than fill
+%% it (RFC 9000 §13), as its loss holds up every one of them. Streams blocked
+%% by send flow control are skipped (a buffered-but-unsendable stream yields
+%% `nothing`; a pending FIN-only frame costs no credit and is always emitted).
+-spec take_streams(integer(), [roadrunner_quic_frame:frame()], non_neg_integer(), t()) ->
     {[roadrunner_quic_frame:frame()], t()}.
-take_stream(Now, AckFrames, PN, #state{sendable = Sendable} = State) ->
+take_streams(_Now, _AckFrames, _PN, #state{sendable = []} = State) ->
+    {[], State};
+take_streams(Now, AckFrames, PN, #state{sendable = Sendable, peer_scid = DCID} = State) ->
     %% Only streams with pending send data are candidates, already ascending;
     %% finished/drained streams never enter the walk (see `put_stream/4`).
-    take_stream(Sendable, Now, AckFrames, PN, State).
+    fill_packet(
+        Sendable, Now, roadrunner_quic_send:stream_room(DCID, PN, AckFrames), [], State
+    ).
 
--spec take_stream(
-    [non_neg_integer()], integer(), [roadrunner_quic_frame:frame()], non_neg_integer(), t()
-) ->
+%% A slice is bounded by the connection and per-stream send windows and by
+%% the `Room` left in the datagram, which so fills the 1200-byte path limit
+%% without exceeding it; the bytes are accounted against both windows. The
+%% frames so far are in `Acc`, the last one first.
+-spec fill_packet([non_neg_integer()], integer(), integer(), [roadrunner_quic_frame:frame()], t()) ->
     {[roadrunner_quic_frame:frame()], t()}.
-take_stream([], _Now, _AckFrames, _PN, State) ->
-    {[], State};
-take_stream(
-    [Sid | Rest],
-    Now,
-    AckFrames,
-    PN,
-    #state{streams = Streams, conn_flow = ConnFlow, peer_scid = DCID} = State
-) ->
+fill_packet(
+    [Sid | Rest], Now, Room, Acc, #state{streams = Streams, conn_flow = ConnFlow} = State
+) when Room >= ?MIN_STREAM_ROOM ->
     #{Sid := {Stream0, StreamFlow0}} = Streams,
-    Offset0 = roadrunner_quic_stream:send_offset(Stream0),
-    Budget = lists:min([
-        roadrunner_quic_send:stream_data_budget(DCID, PN, AckFrames, Sid, Offset0),
-        roadrunner_quic_flow:send_window(ConnFlow),
-        roadrunner_quic_flow:send_window(StreamFlow0)
-    ]),
-    case roadrunner_quic_stream:next_frame(Budget, Stream0) of
+    Header = roadrunner_quic_send:stream_header_size(
+        Sid, roadrunner_quic_stream:send_offset(Stream0)
+    ),
+    Window = min(
+        roadrunner_quic_flow:send_window(ConnFlow), roadrunner_quic_flow:send_window(StreamFlow0)
+    ),
+    case roadrunner_quic_stream:next_frame(slice_limit(Window, Room - Header), Stream0) of
         nothing ->
-            take_stream(Rest, Now, AckFrames, PN, State);
+            fill_packet(Rest, Now, Room, Acc, State);
         {Offset, Data, Fin, Stream1} ->
             Size = byte_size(Data),
             {ConnResult, ConnFlow1} = roadrunner_quic_flow:on_data_sent(Size, Now, ConnFlow),
             {StreamResult, StreamFlow1} = roadrunner_quic_flow:on_data_sent(Size, Now, StreamFlow0),
             State1 = put_stream(Sid, Stream1, StreamFlow1, State#state{conn_flow = ConnFlow1}),
+            Frame = {stream, Sid, Offset, Data, Fin},
             case blocked_frames(Sid, ConnResult, ConnFlow1, StreamResult, StreamFlow1) of
-                [] -> {[{stream, Sid, Offset, Data, Fin}], State1};
-                Blocked -> {[{stream, Sid, Offset, Data, Fin} | Blocked], watch_held(Now, State1)}
+                [] ->
+                    fill_packet(Rest, Now, Room - Header - Size, [Frame | Acc], State1);
+                Blocked ->
+                    Left = Room - Header - Size - ?BLOCKED_FRAMES,
+                    fill_packet(
+                        Rest,
+                        Now,
+                        Left,
+                        lists:reverse(Blocked, [Frame | Acc]),
+                        watch_held(Now, State1)
+                    )
             end
-    end.
+    end;
+fill_packet(_Sids, _Now, _Room, [_] = Frames, State) ->
+    {Frames, State};
+fill_packet(_Sids, _Now, _Room, Acc, State) ->
+    {lists:reverse(Acc), State}.
+
+%% The most data of a stream with `Window` bytes of credit that `Room` bytes
+%% hold, together with the frames that say the credit is used up if it is.
+-spec slice_limit(non_neg_integer(), pos_integer()) -> non_neg_integer().
+slice_limit(Window, Room) when Window > Room -> Room;
+slice_limit(Window, Room) -> min(Window, Room - ?BLOCKED_FRAMES).
 
 %% RFC 9000 §4.1 / §19.12-13: when a send exhausts the connection- or
 %% stream-level limit, ride a DATA_BLOCKED / STREAM_DATA_BLOCKED along in the
-%% same packet (the stream frame was capped by the window, so the datagram has
-%% room) so the peer learns to grant more credit; the Limit is the value we
-%% hit. The flow reports the blocked transition once per limit (it clears on
-%% the matching MAX_DATA / MAX_STREAM_DATA), so this never repeats for a limit.
+%% same packet (`slice_limit/2` leaves the room) so the peer learns to grant
+%% more credit; the Limit is the value we hit. The flow reports the blocked
+%% transition once per limit (it clears on the matching MAX_DATA /
+%% MAX_STREAM_DATA), so this never repeats for a limit.
 -spec blocked_frames(
     non_neg_integer(),
     ok | blocked,
@@ -4607,7 +4720,8 @@ handle_timeout(Now, path, #state{peer = Peer} = State) ->
     {State1, Effects} = path_timeout(Now, State),
     {State1, peer_effects(Peer, State1, Effects)};
 handle_timeout(Now, ack, State) ->
-    %% A delayed ACK's wait ran out with no packet to carry it: send it now.
+    %% The wait of a delayed ACK, or of a write that waits as it does, ran out
+    %% with no packet to carry it: send it now.
     send_pass(Now, State);
 handle_timeout(_Now, drain, State) ->
     %% The drain window elapsed (RFC 9000 §10.2): become closed so the shell
@@ -4890,10 +5004,11 @@ path_or(#validation{next_at = PathAt}, {_TimedKind, TimedAt}) when PathAt =< Tim
 path_or(_Validation, Timed) ->
     Timed.
 
-%% When a delayed 1-RTT ACK must go out, or `undefined` with none waiting.
+%% When a delayed 1-RTT ACK must go out, or a write that waits as it does, or
+%% `undefined` with none waiting.
 -spec ack_deadline(t()) -> integer() | undefined.
-ack_deadline(#state{spaces = #{application := #space{ack = Ack}}}) ->
-    roadrunner_quic_ack:ack_deadline(Ack, ?ACK_DELAY);
+ack_deadline(#state{later_at = LaterAt, spaces = #{application := #space{ack = Ack}}}) ->
+    min_defined(LaterAt, roadrunner_quic_ack:ack_deadline(Ack, ?ACK_DELAY));
 ack_deadline(#state{}) ->
     undefined.
 
@@ -4901,6 +5016,11 @@ ack_deadline(#state{}) ->
 %% congestion window bounds (RFC 9002 §B.2 keeps one count per connection). A
 %% discarded space leaves the map, so its in-flight cannot count stale.
 -spec total_bytes_in_flight(t()) -> non_neg_integer().
+total_bytes_in_flight(#state{spaces = #{application := #space{loss = Loss}} = Spaces}) when
+    map_size(Spaces) =:= 1
+->
+    %% The only one left after the handshake: every send pass asks.
+    roadrunner_quic_loss:bytes_in_flight(Loss);
 total_bytes_in_flight(#state{spaces = Spaces}) ->
     maps:fold(
         fun(_Level, #space{loss = Loss}, Total) ->

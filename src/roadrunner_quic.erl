@@ -26,6 +26,7 @@
     open_unidirectional_stream/1,
     send_data/4,
     queue_data/3,
+    send_later/3,
     send_final/3,
     reset_stream/3,
     release_stream/2,
@@ -89,6 +90,16 @@ it. The bytes are dropped on a connection already closing.
 -spec queue_data(pid(), non_neg_integer(), iodata()) -> ok.
 queue_data(Conn, StreamId, IoData) ->
     call(Conn, {queue_data, StreamId, IoData}).
+
+-doc """
+Write stream data that is not urgent, one way: it goes out with whatever the
+connection sends next, and within a few milliseconds if that is nothing, so it
+seldom takes a packet of its own. For the connection's owner, as `queue_data/3`.
+""".
+-spec send_later(pid(), non_neg_integer(), iodata()) -> ok.
+send_later(Conn, StreamId, IoData) ->
+    _ = Conn ! {quic_send_later, StreamId, IoData},
+    ok.
 
 -doc """
 Write a stream's last data (an iolist of h3 frames) and finish it, one way:

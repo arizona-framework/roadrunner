@@ -2476,6 +2476,45 @@ amplification_blocked_ack_arms_no_timer_test() ->
     ?assertNotEqual([], sends(Effects3)),
     ?assertNotEqual([], [F || {ack, _, _, _, _, _} = F <- sent_app_frames(Effects3, ServerApSecret)]).
 
+%% The same while the congestion window is full, and nothing of the held back
+%% data is built any more: a client that moves with too few bytes for an ACK
+%% there, and says no more, leaves no timer due at once, again and again. The
+%% connection ends at its idle timeout.
+moved_with_a_full_window_test() ->
+    {State, ClientApSecret, _ServerApSecret} = connect_owned(),
+    Request = to_scid([{stream, 0, 0, ~"r", true}], 0, ClientApSecret),
+    {State1, _} = ?M:handle_datagram(?NOW, ?PEER, Request, State),
+    {State2, _} = send_final(0, binary:copy(~"x", 100000), ?NOW, State1),
+    Silent = lists:foldl(
+        fun(PN, S) ->
+            {S1, Effects} = ?M:handle_datagram(
+                ?NOW, ?PEER2, to_scid([ping], PN, ClientApSecret), S
+            ),
+            %% Neither a probe (RFC 9002 §6.2.2.1) nor the delayed ACK.
+            ?assertMatch([{path, _}], timers(Effects)),
+            S1
+        end,
+        State2,
+        [1, 2]
+    ),
+    ?assertEqual(closed, fire_timers(100, {path, ?NOW}, Silent)).
+
+timers(Effects) ->
+    [{Kind, At} || {arm_timer, Kind, At} <- Effects].
+
+%% Fire a silent client's timers as they come due, `Left` at most: the phase
+%% the connection is in then.
+fire_timers(Left, {Kind, At}, State) ->
+    case ?M:handle_timeout(At, Kind, State) of
+        {State1, Effects} when Left > 0 ->
+            case timers(Effects) of
+                [Next] -> fire_timers(Left - 1, Next, State1);
+                [] -> ?M:phase(State1)
+            end;
+        {State1, _} ->
+            ?M:phase(State1)
+    end.
+
 return_to_validated_path_skips_validation_test() ->
     %% RFC 9000 §9.3: back on the last validated path the connection skips
     %% validation, sending at once without an anti-amplification limit.
@@ -3786,7 +3825,7 @@ marks_of_a_stream_that_is_gone_test() ->
     Open = app_datagram([{stream, 0, 0, binary:copy(~"b", 600), false}], 0, ClientApSecret),
     {State1, Effects} = ?M:handle_datagram(?NOW, ?PEER, Open, State0),
     ?assertEqual([{0, 600}, {connection, 600}], marks(Effects)),
-    {State2, _} = ?M:handle_send_final(0, ~"done", ?NOW, State1),
+    {State2, _} = send_final(0, ~"done", ?NOW, State1),
     End = app_datagram([{stream, 0, 600, <<>>, true}], 1, ClientApSecret),
     {State3, _} = ?M:handle_datagram(?NOW, ?PEER, End, State2),
     ?assertEqual({State3, []}, ?M:handle_mark({0, 600}, ?NOW, State3)),
@@ -4020,7 +4059,7 @@ reset_of_a_complete_response_sends_nothing_test() ->
     {State, ClientApSecret, ServerApSecret} = connect_owned(),
     Request = app_datagram([{stream, 0, 0, ~"req", true}], 0, ClientApSecret),
     {State1, _} = ?M:handle_datagram(?NOW, ?PEER, Request, State),
-    {State2, _} = ?M:handle_send_final(0, binary:copy(~"x", 100000), ?NOW, State1),
+    {State2, _} = send_final(0, binary:copy(~"x", 100000), ?NOW, State1),
     {_, Effects} = ?M:handle_call(self(), make_ref(), {reset_stream, 0, 7}, ?NOW, State2),
     ?assertEqual(
         [], [F || {reset_stream, _, _, _} = F <- sent_app_frames(Effects, ServerApSecret)]
@@ -4033,7 +4072,7 @@ reset_of_a_queued_response_the_peer_reset_ends_it_test() ->
     {State, ClientApSecret, ServerApSecret} = connect_owned(),
     Request = app_datagram([{stream, 0, 0, ~"req", true}], 0, ClientApSecret),
     {State1, _} = ?M:handle_datagram(?NOW, ?PEER, Request, State),
-    {State2, Sent} = ?M:handle_send_final(0, binary:copy(~"x", 100000), ?NOW, State1),
+    {State2, Sent} = send_final(0, binary:copy(~"x", 100000), ?NOW, State1),
     %% The peer acknowledges what was sent, so the congestion window lets
     %% the next frame out, and resets its side.
     Reset = app_datagram(
@@ -4400,6 +4439,281 @@ ack_goes_out_alone_when_window_blocks_data_test() ->
     ?assert(lists:any(fun is_ack/1, Frames)),
     ?assertEqual([], [F || {stream, _, _, _, _} = F <- Frames]).
 
+%% What the full window holds back is not even built: a pass with nothing else
+%% to send protects no packet, and one with a due ACK only that.
+full_window_builds_no_packet_test() ->
+    {State, ClientApSecret, _ServerApSecret} = connect_owned(),
+    {State1, _} = open_requests([0, 4], 0, State, ClientApSecret),
+    {{State2, Sent}, First} = protected(fun() ->
+        send_final(0, binary:copy(~"x", 100000), ?NOW, State1)
+    end),
+    ?assertEqual(length(sends(Sent)), First),
+    ?assertMatch(
+        {{_, [{arm_timer, _, _}]}, 0},
+        protected(fun() -> send_final(4, ~"response", ?NOW, State2) end)
+    ),
+    [Ping1, Ping2] = [app_datagram([ping], PN, ClientApSecret) || PN <- [2, 3]],
+    {{State3, _}, 0} = protected(fun() -> ?M:handle_datagram(?NOW, ?PEER, Ping1, State2) end),
+    ?assertMatch(
+        {{_, [{send, _} | _]}, 1},
+        protected(fun() -> ?M:handle_datagram(?NOW, ?PEER, Ping2, State3) end)
+    ).
+
+%% With room for hundreds of packets in the congestion window, a pass hands over
+%% 32 at a time, and goes on once they are out until the window is full.
+wide_window_goes_out_in_steps_test() ->
+    {State, PN, ClientApSecret, ServerApSecret} = widened(),
+    Window = ?M:cwnd(State),
+    {State1, _} = open_requests([4], PN, State, ClientApSecret),
+    {_, Steps} = all_steps(
+        send_final(4, binary:copy(~"x", 2 * Window), ?NOW, State1)
+    ),
+    [Last | Full] = lists:reverse([sends(Step) || Step <- Steps]),
+    ?assert(length(Full) > 2),
+    ?assertEqual([32], lists:usort([length(Step) || Step <- Full])),
+    ?assert(length(Last) < 32),
+    ?assert(iolist_size([Last | Full]) >= Window),
+    %% Not a byte is left out in between.
+    ?assert(
+        lists:foldl(
+            fun({stream, 4, Offset, Data, false}, Offset) -> Offset + byte_size(Data) end,
+            0,
+            lists:append([sent_stream_frames(Step, ServerApSecret) || Step <- Steps])
+        ) > 0
+    ).
+
+%% From one packet fewer to one more than go out at once: after exactly as many
+%% there is nothing left to go on with.
+pass_of_one_step_test() ->
+    {State, PN, ClientApSecret, _ServerApSecret} = widened(),
+    {State1, _} = open_requests([4], PN, State, ClientApSecret),
+    Counts = [
+        begin
+            {_, Steps} = all_steps(send_final(4, binary:copy(~"x", Size), ?NOW, State1)),
+            [length(sends(Step)) || Step <- Steps]
+        end
+     || Size <- lists:seq(35800, 38200, 200)
+    ],
+    ?assertEqual([[31], [32, 0], [32, 1]], lists:usort(Counts)).
+
+%% A response that ends in a step earns the client credit for a stream more. It
+%% goes out with the next step, not with 32 packets more in this one.
+credit_for_streams_goes_out_with_the_next_step_test() ->
+    {State, PN, ClientApSecret, ServerApSecret} = widened(),
+    {State1, _} = open_requests([4, 8, 12], PN, State, ClientApSecret),
+    {State2, Steps} = all_steps(
+        send_final(12, binary:copy(~"x", 500000), ?NOW, State1)
+    ),
+    %% It waits for the window, and goes ahead of the large one then.
+    {State3, [Waits]} = all_steps(send_final(4, ~"small", ?NOW, State2)),
+    ?assertEqual([], sends(Waits)),
+    Largest = largest_app_pn(lists:append(Steps), ServerApSecret),
+    Ack = app_datagram([{ack, Largest, 0, Largest, [], undefined}], PN + 3, ClientApSecret),
+    {_, [First, Second | _]} = all_steps(?M:handle_datagram(?NOW, ?PEER, Ack, State3)),
+    ?assertEqual([32, 32], [length(sends(Step)) || Step <- [First, Second]]),
+    ?assertMatch([{stream, 4, 0, ~"small", true} | _], sent_stream_frames(First, ServerApSecret)),
+    Credit = fun(Step) ->
+        [Max || {max_streams, bidi, Max} <- sent_app_frames(Step, ServerApSecret)]
+    end,
+    ?assertEqual([[], [5]], [Credit(Step) || Step <- [First, Second]]).
+
+%% Nothing more goes out on a connection that closed meanwhile.
+send_on_after_a_close_test() ->
+    {State, ClientApSecret, _ServerApSecret} = connect_owned(),
+    Close = app_datagram([{connection_close, application, 0, undefined, <<>>}], 0, ClientApSecret),
+    {Closed, _} = ?M:handle_datagram(?NOW, ?PEER, Close, State),
+    ?assertEqual(draining, ?M:phase(Closed)),
+    ?assertEqual({Closed, []}, ?M:send_on(?NOW, Closed)).
+
+%% A connection that has answered a request on stream 0, acknowledged window by
+%% window, so that the next response finds a wide one, and the number of the
+%% client's next packet.
+widened() ->
+    {State, ClientApSecret, ServerApSecret} = connect_owned(),
+    {State1, _} = open_requests([0], 0, State, ClientApSecret),
+    Sent = send_final(0, binary:copy(~"x", 200000), ?NOW, State1),
+    {State2, PN} = acknowledged(all_steps(Sent), 1, ClientApSecret, ServerApSecret),
+    {State2, PN, ClientApSecret, ServerApSecret}.
+
+acknowledged({State, Steps}, PN, ClientApSecret, ServerApSecret) ->
+    case lists:append(Steps) of
+        [{send, _} | _] = Effects ->
+            Largest = largest_app_pn(Effects, ServerApSecret),
+            Ack = app_datagram([{ack, Largest, 0, Largest, [], undefined}], PN, ClientApSecret),
+            Next = all_steps(?M:handle_datagram(?NOW, ?PEER, Ack, State)),
+            acknowledged(Next, PN + 1, ClientApSecret, ServerApSecret);
+        _ ->
+            {State, PN}
+    end.
+
+%% The effects of a send pass, and of the steps it goes on with.
+all_steps({State, Effects}) ->
+    case lists:member(send_on, Effects) of
+        true ->
+            {State1, More} = all_steps(?M:send_on(?NOW, State)),
+            {State1, [Effects | More]};
+        false ->
+            {State, [Effects]}
+    end.
+
+%% Small responses go out in one packet, in the order of their streams. The
+%% requests are over with them.
+small_responses_share_a_packet_test() ->
+    {State, ClientApSecret, ServerApSecret} = connect_owned(),
+    ?assertEqual(0, ?M:open_requests(State)),
+    {State1, _} = open_requests([0, 4], 0, State, ClientApSecret),
+    ?assertEqual(2, ?M:open_requests(State1)),
+    {State2, Effects} = ?M:handle_send_finals([{4, ~"b"}, {0, ~"a"}], ?NOW, State1),
+    ?assertEqual(0, ?M:open_requests(State2)),
+    ?assertMatch([_], sends(Effects)),
+    ?assertEqual(
+        [{stream, 0, 0, ~"a", true}, {stream, 4, 0, ~"b", true}],
+        sent_stream_frames(Effects, ServerApSecret)
+    ).
+
+%% What a small response leaves of its packet goes to the next stream, up to
+%% the limit of 1200 bytes, but not for a slice hardly longer than its header.
+packet_is_filled_with_the_next_stream_test() ->
+    {State, ClientApSecret, ServerApSecret} = connect_owned(),
+    {State1, _} = open_requests([0, 4], 0, State, ClientApSecret),
+    Sent = fun(Size) ->
+        {_, Effects} = ?M:handle_send_finals(
+            [{0, binary:copy(~"a", Size)}, {4, binary:copy(~"b", 3000)}], ?NOW, State1
+        ),
+        [First | _] = Datagrams = sends(Effects),
+        ?assertEqual(
+            #{0 => Size, 4 => 3000}, delivered(sent_stream_frames(Effects, ServerApSecret))
+        ),
+        {length(Datagrams), byte_size(First), [
+            Sid
+         || {stream, Sid, _, _, _} <- sent_stream_frames([{send, First}], ServerApSecret)
+        ]}
+    end,
+    ?assertEqual({3, 1200, [0, 4]}, Sent(300)),
+    ?assertMatch({4, _, [0]}, Sent(1120)).
+
+%% A stream that waits for credit of its own does not hold up the ones behind
+%% it, in the same packet either.
+packet_goes_on_past_a_stream_without_credit_test() ->
+    {State, ClientApSecret, ServerApSecret} = connect_owned(
+        #{}, #{transport_params => [{initial_max_stream_data_bidi_local, 100}]}
+    ),
+    {State1, _} = open_requests([0, 4], 0, State, ClientApSecret),
+    {_, Effects} = ?M:handle_send_finals(
+        [{0, binary:copy(~"a", 300)}, {4, ~"b"}], ?NOW, State1
+    ),
+    ?assertMatch([_], sends(Effects)),
+    ?assertEqual(
+        [
+            {stream, 0, 0, binary:copy(~"a", 100), false},
+            {stream_data_blocked, 0, 100},
+            {stream, 4, 0, ~"b", true}
+        ],
+        [F || F <- sent_app_frames(Effects, ServerApSecret), not is_ack(F)]
+    ).
+
+%% No datagram is larger than 1200 bytes (RFC 9000 §14), whatever the
+%% responses' sizes, and wherever the client's credit ends: the frame that says
+%% so needs room as well.
+datagrams_stay_within_the_path_limit_test_() ->
+    {timeout, 60, fun() ->
+        Sizes = [0, 1, 63, 64, 500, 1100, 1140, 1165, 1170, 2400],
+        [
+            begin
+                {State, ClientApSecret, ServerApSecret} = connect_owned(
+                    #{}, #{transport_params => [{Limit, Credit}]}
+                ),
+                {State1, _} = open_requests([0, 4, 8], 0, State, ClientApSecret),
+                {_, Effects} = ?M:handle_send_finals(
+                    [{Sid, binary:copy(~"x", Size)} || {Sid, Size} <- [{0, A}, {4, B}, {8, 40}]],
+                    ?NOW,
+                    State1
+                ),
+                ?assertEqual([], [D || D <- sends(Effects), byte_size(D) > 1200]),
+                Sent = delivered(sent_stream_frames(Effects, ServerApSecret)),
+                ?assertEqual(credited(Limit, Credit, [{0, A}, {4, B}, {8, 40}]), Sent)
+            end
+         || Limit <- [initial_max_data, initial_max_stream_data_bidi_local],
+            Credit <- lists:seq(1130, 1180, 7) ++ [1300, 3000, 100000],
+            A <- Sizes,
+            B <- [40, 1150]
+        ]
+    end}.
+
+%% A lost packet brings the frames of all its streams again.
+lost_shared_packet_is_sent_again_whole_test() ->
+    {State, ClientApSecret, ServerApSecret} = connect_owned(),
+    {State1, _} = open_requests([0, 4], 0, State, ClientApSecret),
+    {State2, Effects} = ?M:handle_send_finals([{0, ~"a"}, {4, ~"b"}], ?NOW, State1),
+    Lost = sent_stream_frames(Effects, ServerApSecret),
+    ?assertMatch([_, _], Lost),
+    PN = largest_app_pn(Effects, ServerApSecret),
+    %% Three packets behind it are acknowledged (RFC 9002 §6.1.1).
+    State3 = lists:foldl(
+        fun(Sid, S0) ->
+            {S1, _} = open_requests([Sid], Sid, S0, ClientApSecret),
+            {S2, _} = send_final(Sid, ~"later", ?NOW, S1),
+            S2
+        end,
+        State2,
+        [8, 12, 16]
+    ),
+    Ack = {ack, PN + 3, 0, 2, [], undefined},
+    {_, Again} = ?M:handle_datagram(
+        ?NOW + 1, ?PEER, app_datagram([Ack], 100, ClientApSecret), State3
+    ),
+    ?assertEqual(Lost, lists:sort(sent_stream_frames(Again, ServerApSecret))).
+
+%% The bytes of each stream among STREAM frames, each byte sent once.
+delivered(Frames) ->
+    lists:foldl(
+        fun({stream, Sid, Offset, Data, _Fin}, Acc) ->
+            ?assertEqual(Offset, maps:get(Sid, Acc, 0)),
+            Acc#{Sid => Offset + byte_size(Data)}
+        end,
+        #{},
+        Frames
+    ).
+
+%% What the client's credit lets out of the responses, in order. An empty one
+%% is a FIN alone, which needs none.
+credited(initial_max_stream_data_bidi_local, Credit, Responses) ->
+    #{Sid => min(Size, Credit) || {Sid, Size} <- Responses};
+credited(initial_max_data, _Credit, []) ->
+    #{};
+credited(initial_max_data, Credit, [{Sid, Size} | Rest]) ->
+    Sent = min(Size, Credit),
+    Left = credited(initial_max_data, Credit - Sent, Rest),
+    case Sent > 0 orelse Size =:= 0 of
+        true -> Left#{Sid => Sent};
+        false -> Left
+    end.
+
+%% What `Fun` returns, and how many datagrams it protected.
+protected(Fun) ->
+    MFA = {roadrunner_quic_send, datagram, 3},
+    {module, _} = code:ensure_loaded(roadrunner_quic_send),
+    Test = self(),
+    Tracer = spawn_link(fun() -> count_calls(Test, 0) end),
+    1 = erlang:trace_pattern(MFA, true, []),
+    1 = erlang:trace(Test, true, [call, {tracer, Tracer}]),
+    Result = Fun(),
+    1 = erlang:trace(Test, false, [call]),
+    _ = erlang:trace_pattern(MFA, false, []),
+    Delivered = erlang:trace_delivered(Test),
+    receive
+        {trace_delivered, Test, Delivered} -> Tracer ! stop
+    end,
+    receive
+        {Tracer, Calls} -> {Result, Calls}
+    end.
+
+count_calls(Test, N) ->
+    receive
+        {trace, Test, call, _} -> count_calls(Test, N + 1);
+        stop -> Test ! {self(), N}
+    end.
+
 %% A MAX_STREAM_DATA that overtakes its stream's first STREAM frame opens the
 %% stream (RFC 9000 §3.2) and its credit counts: dropped, the response would
 %% wait for it for good.
@@ -4413,7 +4727,7 @@ early_max_stream_data_opens_the_stream_test() ->
     Request = app_datagram([{stream, 4, 0, ~"req", true}], 1, ClientApSecret),
     {State2, E2} = ?M:handle_datagram(?NOW, ?PEER, Request, State1),
     ?assertEqual([{emit, self(), {stream_data, 4, ~"req", true}}], emits(E2)),
-    {_State3, E3} = ?M:handle_send_final(4, ~"response", ?NOW, State2),
+    {_State3, E3} = send_final(4, ~"response", ?NOW, State2),
     ?assertEqual([{stream, 4, 0, ~"response", true}], sent_stream_frames(E3, ServerApSecret)).
 
 %% One that comes after its stream is done, and one for a stream the server
@@ -4421,7 +4735,7 @@ early_max_stream_data_opens_the_stream_test() ->
 late_max_stream_data_ignored_test() ->
     {State, ClientApSecret, _ServerApSecret} = connect_owned(),
     {State1, _} = open_requests([0], 0, State, ClientApSecret),
-    {State2, _} = ?M:handle_send_final(0, ~"ok", ?NOW, State1),
+    {State2, _} = send_final(0, ~"ok", ?NOW, State1),
     {State3, _} = ?M:handle_call(self(), make_ref(), open_uni, ?NOW, State2),
     Late = [{max_stream_data, 0, 100}, {stop_sending, 0, 7}, {max_stream_data, 3, 100}],
     {State4, Effects} = ?M:handle_datagram(
@@ -4568,6 +4882,63 @@ queued_data_without_end_closes_the_connection_test() ->
     ?assert(lists:member({emit, self(), {closed, {local, internal_error}}}, Effects)),
     ?assertEqual(draining, ?M:phase(Closed)).
 
+%% A write that is not urgent waits for the next packet, and shares it.
+later_write_goes_out_with_the_response_test() ->
+    {State, ClientApSecret, ServerApSecret} = connect_owned(),
+    {State1, _} = open_requests([4], 0, State, ClientApSecret),
+    {State2, E2} = ?M:handle_send_later(3, ~"one", ?NOW + 1, State1),
+    %% The request's own ACK is due first.
+    ?assertEqual([{arm_timer, ack, ?NOW + 20}], E2),
+    {State3, E3} = ?M:handle_send_later(3, ~"two", ?NOW + 2, State2),
+    ?assertEqual([{arm_timer, ack, ?NOW + 20}], E3),
+    {_, E4} = send_final(4, ~"response", ?NOW + 3, State3),
+    ?assertMatch([_], sends(E4)),
+    ?assertEqual(
+        [{stream, 3, 0, ~"onetwo", false}, {stream, 4, 0, ~"response", true}],
+        sent_stream_frames(E4, ServerApSecret)
+    ),
+    ?assertEqual([], [At || {arm_timer, ack, At} <- E4]).
+
+%% With nothing to go out with, it goes alone after 20 ms, counted from the
+%% first one.
+later_write_waits_20_ms_at_most_test() ->
+    {State, _ClientApSecret, ServerApSecret} = connect_owned(),
+    {State1, E1} = ?M:handle_send_later(3, ~"one", ?NOW, State),
+    ?assertEqual([{arm_timer, ack, ?NOW + 20}], E1),
+    {State2, E2} = ?M:handle_send_later(3, ~"two", ?NOW + 15, State1),
+    ?assertEqual([{arm_timer, ack, ?NOW + 20}], E2),
+    {State3, E3} = ?M:handle_timeout(?NOW + 20, ack, State2),
+    ?assertEqual([{stream, 3, 0, ~"onetwo", false}], sent_stream_frames(E3, ServerApSecret)),
+    ?assertEqual([], [At || {arm_timer, ack, At} <- E3]),
+    {_, E4} = ?M:handle_send_later(3, ~"three", ?NOW + 30, State3),
+    ?assertEqual([{arm_timer, ack, ?NOW + 50}], E4).
+
+%% Once they fill a packet it would save none to wait on: the next one sends
+%% them all, and the one after it waits again.
+later_writes_that_fill_a_packet_go_at_once_test() ->
+    {State, _ClientApSecret, ServerApSecret} = connect_owned(),
+    {State1, E1} = ?M:handle_send_later(3, binary:copy(~"x", 999), ?NOW, State),
+    {State2, E2} = ?M:handle_send_later(3, ~"x", ?NOW, State1),
+    ?assertEqual([], sends(E1 ++ E2)),
+    {State3, E3} = ?M:handle_send_later(3, ~"x", ?NOW, State2),
+    ?assertEqual(
+        [{stream, 3, 0, binary:copy(~"x", 1001), false}], sent_stream_frames(E3, ServerApSecret)
+    ),
+    {_, E4} = ?M:handle_send_later(3, ~"y", ?NOW, State3),
+    ?assertEqual([], sends(E4)).
+
+%% As for the owner's other writes: a peer that grants no credit for them is
+%% closed, and a connection that closes sends none.
+later_writes_have_a_limit_test() ->
+    {State, _, _} = connect_owned(
+        #{}, #{transport_params => [{initial_max_stream_data_uni, 0}]}
+    ),
+    {Full, _} = ?M:handle_send_later(11, binary:copy(~"x", 65537), ?NOW, State),
+    ?assertEqual(connected, ?M:phase(Full)),
+    {Closed, Effects} = ?M:handle_send_later(11, ~"y", ?NOW, Full),
+    ?assert(lists:member({emit, self(), {closed, {local, internal_error}}}, Effects)),
+    ?assertEqual({Closed, []}, ?M:handle_send_later(11, ~"z", ?NOW, Closed)).
+
 %% --- a response the client grants no credit for (`send_stall`) ---
 
 -define(STALL, 1000).
@@ -4616,7 +4987,7 @@ client(Settings, StreamCredit, ConnCredit, Sids) ->
 respond(Sid, Size, After, Client) ->
     step(
         After,
-        fun(Now, State) -> ?M:handle_send_final(Sid, binary:copy(~"x", Size), Now, State) end,
+        fun(Now, State) -> send_final(Sid, binary:copy(~"x", Size), Now, State) end,
         Client
     ).
 
@@ -5128,7 +5499,7 @@ parked_reply_kept_while_still_draining_test() ->
 send_final_never_replies_test() ->
     {State, _ClientApSecret, ServerApSecret} = connect_owned(),
     Payload = binary:copy(~"x", 100000),
-    {State1, Effects} = ?M:handle_send_final(0, Payload, ?NOW, State),
+    {State1, Effects} = send_final(0, Payload, ?NOW, State),
     ?assertEqual([], [R || {reply, _, _, _} = R <- Effects]),
     ?assertNotEqual([], sent_stream_frames(Effects, ServerApSecret)),
     ?assertEqual(connected, ?M:phase(State1)).
@@ -5136,7 +5507,7 @@ send_final_never_replies_test() ->
 %% The final write finishes the stream: a small one goes out with its FIN.
 send_final_carries_fin_test() ->
     {State, _ClientApSecret, ServerApSecret} = connect_owned(),
-    {_State1, Effects} = ?M:handle_send_final(0, ~"resp", ?NOW, State),
+    {_State1, Effects} = send_final(0, ~"resp", ?NOW, State),
     ?assertMatch([{stream, 0, 0, ~"resp", true}], sent_stream_frames(Effects, ServerApSecret)).
 
 %% A draining connection sends no application data (RFC 9000 §10.2.2): the
@@ -5147,7 +5518,7 @@ send_final_dropped_while_draining_test() ->
         [{connection_close, application, 9, undefined, <<>>}], 0, ClientApSecret
     ),
     {State1, _} = ?M:handle_datagram(?NOW, ?PEER, Close, State),
-    ?assertEqual({State1, []}, ?M:handle_send_final(0, ~"resp", ?NOW, State1)).
+    ?assertEqual({State1, []}, send_final(0, ~"resp", ?NOW, State1)).
 
 %% With nothing owed, a graceful close goes out at once, and the owner hears
 %% {closed, drained} since it did not close the connection itself.
@@ -5187,7 +5558,7 @@ close_when_done_waits_for_the_response_test() ->
     ),
     ?assertEqual(connected, ?M:phase(State3)),
     ?assertEqual([], close_frames(E3, ServerApSecret)),
-    {State4, E4} = ?M:handle_send_final(0, ~"resp", ?NOW, State3),
+    {State4, E4} = send_final(0, ~"resp", ?NOW, State3),
     ?assertMatch([{stream, 0, 0, ~"resp", true}], sent_stream_frames(E4, ServerApSecret)),
     ?assertEqual(connected, ?M:phase(State4)),
     ?assertEqual([], close_frames(E4, ServerApSecret)),
@@ -5215,7 +5586,7 @@ close_when_done_resends_a_lost_response_test() ->
     {State2, _} = ?M:handle_call(
         self(), make_ref(), {close_when_done, 16#0100, ~""}, ?NOW, State1
     ),
-    {State3, E3} = ?M:handle_send_final(0, ~"resp", ?NOW, State2),
+    {State3, E3} = send_final(0, ~"resp", ?NOW, State2),
     Lost = largest_app_pn(E3, ServerApSecret),
     %% The probe timeout finds nothing acknowledged and resends the
     %% response, still holding the close.
@@ -5289,7 +5660,7 @@ early_stop_sending_opens_and_resets_the_stream_test() ->
         [{emit, self(), {stream_opened, 8}}, {emit, self(), {stop_sending, 8, 7}}], emits(Effects)
     ),
     ?assert(lists:member({reset_stream, 8, 7, 0}, sent_app_frames(Effects, ServerApSecret))),
-    {_State2, E2} = ?M:handle_send_final(8, ~"unwanted", ?NOW, State1),
+    {_State2, E2} = send_final(8, ~"unwanted", ?NOW, State1),
     ?assertEqual([], sent_stream_frames(E2, ServerApSecret)).
 
 %% RFC 9000 §19.5 / §19.10: STOP_SENDING or MAX_STREAM_DATA naming a stream
@@ -6432,6 +6803,9 @@ initial_datagram(PN, Offset, Bytes) ->
 initial_frames(PN, Frames) ->
     ?TC:seal(initial, PN, roadrunner_quic_keys:initial_client(?DCID), Frames, ?DCID, ?SCID).
 
+send_final(Sid, IoData, Now, State) ->
+    ?M:handle_send_finals([{Sid, IoData}], Now, State).
+
 sends(Effects) ->
     [Datagram || {send, Datagram} <- Effects].
 
@@ -6754,7 +7128,7 @@ held_response_closing() ->
     {State, ClientApSecret, ServerApSecret} = connect_owned(),
     Request = app_datagram([{stream, 0, 0, ~"req", true}], 0, ClientApSecret),
     {State1, _} = ?M:handle_datagram(?NOW, ?PEER, Request, State),
-    {State2, Sent} = ?M:handle_send_final(0, binary:copy(~"x", 100000), ?NOW, State1),
+    {State2, Sent} = send_final(0, binary:copy(~"x", 100000), ?NOW, State1),
     {State3, Effects} = ?M:handle_call(
         self(), make_ref(), {close_when_done, 16#0100, ~""}, ?NOW, State2
     ),

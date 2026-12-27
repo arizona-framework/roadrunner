@@ -238,14 +238,14 @@ ack_eliciting_classification_test() ->
 %% With the minimal overhead (8-byte DCID, 1-byte packet number, stream 0 at
 %% offset 0, no same-packet ACK), the budgeted slice plus its framing exactly
 %% fills the 1200-byte datagram.
-stream_data_budget_fills_to_limit_test() ->
+stream_room_fills_to_limit_test() ->
     {Budget, Size} = budget_datagram_size(?DCID, 0, [], 0, 0),
     ?assertEqual(1170, Budget),
     ?assertEqual(1200, Size).
 
 %% Across a same-packet ACK, wide stream id / offset / packet number, and a
 %% zero-length DCID, the budgeted slice never pushes the datagram past 1200.
-stream_data_budget_never_exceeds_limit_test() ->
+stream_room_never_exceeds_limit_test() ->
     Cases = [
         {?DCID, 0, [{ack, 5, 0, 3, [], undefined}], 0, 0},
         {?DCID, 16#1234, [], 100000, 1000000},
@@ -269,7 +269,7 @@ stream_data_budget_never_exceeds_limit_test() ->
 %% (preceded by any same-packet ACK), returning the budget and the datagram
 %% size for the fits-within-1200 assertions.
 budget_datagram_size(DCID, PN, AckFrames, Sid, Offset) ->
-    Budget = ?M:stream_data_budget(DCID, PN, AckFrames, Sid, Offset),
+    Budget = ?M:stream_room(DCID, PN, AckFrames) - ?M:stream_header_size(Sid, Offset),
     Frames = AckFrames ++ [{stream, Sid, Offset, <<0:(Budget * 8)>>, false}],
     Entry = #quic_entry{frames = Frames, keys = application_keys(), pn = PN},
     {Datagram, _} = ?M:datagram(#{application => Entry}, DCID, ?SCID),

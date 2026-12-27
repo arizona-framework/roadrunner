@@ -37,6 +37,18 @@ queue_data_round_trips_test() ->
     ?assertEqual(ok, ?M:queue_data(Conn, 4, ~"frames")),
     ?assertEqual({queue_data, 4, ~"frames"}, recv_request()).
 
+%% Nothing is answered, so a connection that is gone is no matter either.
+send_later_is_one_way_test() ->
+    ?assertEqual(ok, ?M:send_later(self(), 4, ~"frames")),
+    receive
+        {quic_send_later, 4, ~"frames"} -> ok
+    end,
+    {Gone, Ref} = spawn_monitor(fun() -> ok end),
+    receive
+        {'DOWN', Ref, process, Gone, _} -> ok
+    end,
+    ?assertEqual(ok, ?M:send_later(Gone, 4, ~"frames")).
+
 reset_stream_round_trips_test() ->
     Conn = replier(ok),
     ?assertEqual(ok, ?M:reset_stream(Conn, 0, 16#0100)),
