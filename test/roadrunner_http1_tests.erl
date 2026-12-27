@@ -1893,3 +1893,84 @@ parse_chunk_part_test() ->
     ?assertEqual(
         {error, bad_chunk_size}, roadrunner_http1:parse_chunk_part(~"x\r\n", L, infinity, 0)
     ).
+
+%% --- parse_head_again/2 ---
+
+head_in_pieces_parses_like_the_whole_test() ->
+    %% However two cuts split them, requests parse to the same as whole: the
+    %% last piece that completes a head is parsed, the pieces before it only
+    %% where that is due.
+    lists:foreach(
+        fun(Bytes) ->
+            Whole = roadrunner_http1:parse_request(Bytes),
+            Size = byte_size(Bytes),
+            [
+                ?assertEqual(Whole, parse_pieces(Bytes, [A, B, Size]))
+             || A <- lists:seq(1, Size - 2), B <- lists:seq(A + 1, Size - 1)
+            ]
+        end,
+        [
+            ~"GET / HTTP/1.1\r\nHost: x\r\n\r\n",
+            ~"\r\nGET /a?b HTTP/1.1\r\nHost: x\r\nX-Y: z\r\n\r\n",
+            ~"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n\r\n\r\n",
+            ~"GET / HTTP/1.1\r\nHost x\r\n\r\n",
+            ~"GET / HTTP/1.1\r\n\r\n"
+        ]
+    ).
+
+head_past_a_limit_is_refused_on_the_way_test() ->
+    %% One byte at a time and no end in sight: refused within a KB of the
+    %% limit it passes.
+    Limits = {8192, 8192, 10240, 100},
+    lists:foreach(
+        fun({Start, Fill, Limit, Reason}) ->
+            {Refused, {error, Reason}} = drip(Start, Fill, Limits),
+            ?assert(Refused > Limit),
+            ?assert(Refused =< Limit + byte_size(Start) + 1024)
+        end,
+        [
+            {~"GET /", ~"a", 8192, request_line_too_long},
+            {~"GET / HTTP/1.1\r\nHost: x\r\nX: ", ~"a", 8192, header_too_long}
+        ]
+    ).
+
+head_is_parsed_again_at_its_end_and_each_kb_test() ->
+    Again = fun roadrunner_http1:parse_head_again/2,
+    ?assertNot(Again(~"GET / HTTP/1.1\r\nHost: x\r\n", 1)),
+    ?assertNot(Again(~"GET / HTTP/1.1\r\nHost: x\r\n\r", 1)),
+    ?assert(Again(~"GET / HTTP/1.1\r\nHost: x\r\n\r\n", 1)),
+    ?assert(Again(~"GET / HTTP/1.1\r\nHost: x\r\n\r\nGET / HT", 10)),
+    ?assertNot(Again(binary:copy(~"a", 1023), 1)),
+    ?assert(Again(binary:copy(~"a", 1024), 1)),
+    ?assertNot(Again(binary:copy(~"a", 1025), 1)),
+    ?assert(Again(binary:copy(~"a", 3000), 1500)).
+
+%% The parse of `Bytes` cut at `Ends`, as the connection does it: the first
+%% piece always, later ones where they may complete the head.
+parse_pieces(Bytes, [First | Ends]) ->
+    parse_pieces(Bytes, First, Ends, parse_to(Bytes, First)).
+
+parse_pieces(Bytes, Last, [End | Ends], {more, _}) ->
+    Read = binary:part(Bytes, 0, End),
+    case roadrunner_http1:parse_head_again(Read, End - Last) of
+        true -> parse_pieces(Bytes, End, Ends, parse_to(Bytes, End));
+        false -> parse_pieces(Bytes, End, Ends, {more, undefined})
+    end;
+parse_pieces(Bytes, Last, _Ends, {ok, Req, Rest}) ->
+    %% What comes after the head stays, whole.
+    {ok, Req, <<Rest/binary, (binary:part(Bytes, Last, byte_size(Bytes) - Last))/binary>>};
+parse_pieces(_Bytes, _Last, _Ends, Result) ->
+    Result.
+
+parse_to(Bytes, End) ->
+    roadrunner_http1:parse_request(binary:part(Bytes, 0, End)).
+
+drip(Read0, Fill, Limits) ->
+    Read = <<Read0/binary, Fill/binary>>,
+    case
+        roadrunner_http1:parse_head_again(Read, byte_size(Fill)) andalso
+            roadrunner_http1:parse_request(Read, Limits)
+    of
+        {error, _} = Error -> {byte_size(Read), Error};
+        _NotYet -> drip(Read, Fill, Limits)
+    end.

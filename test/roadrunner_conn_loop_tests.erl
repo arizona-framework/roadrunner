@@ -558,6 +558,50 @@ partial_request_then_remainder_parses_test() ->
     ?assertMatch(<<"HTTP/1.1 200", _/binary>>, Sent),
     Sink ! stop.
 
+head_a_byte_at_a_time_then_a_pipelined_request_test() ->
+    %% Each byte of the head is a read of its own, and the one that ends it
+    %% brings the next request along: both are answered, read passively and
+    %% by message (`hibernate_after`) alike.
+    Req = ~"GET / HTTP/1.1\r\nHost: x\r\n\r\n",
+    <<Head:(byte_size(Req) - 1)/binary, Last/binary>> = Req,
+    Script =
+        [{passive, {ok, <<Byte>>}} || <<Byte>> <= Head] ++
+            [{passive, {ok, <<Last/binary, Req/binary>>}}],
+    lists:foreach(
+        fun(Fields) ->
+            Sent = sent_for(Script, Fields#{
+                dispatch =>
+                    {handler, roadrunner_keepalive_handler,
+                        fun roadrunner_keepalive_handler:handle/1, undefined},
+                max_keep_alive_requests => 2
+            }),
+            ?assertEqual(3, length(binary:split(Sent, ~"HTTP/1.1 200", [global])))
+        end,
+        [#{}, #{hibernate_after => 5000}]
+    ).
+
+head_in_pieces_past_the_request_line_limit_answers_414_test() ->
+    %% The limit holds on the way, with no end of the head in sight.
+    Script = [
+        {passive, {ok, ~"GET /"}} | lists:duplicate(100, {passive, {ok, binary:copy(~"a", 100)}})
+    ],
+    ?assertMatch(<<"HTTP/1.1 414", _/binary>>, sent_for(Script, #{})).
+
+%% What a connection that reads `Script` sends until it ends.
+sent_for(Script, Fields) ->
+    Tag = make_ref(),
+    Sink = spawn_scripted_sink(self(), Tag, Script),
+    {ok, Pid} = roadrunner_conn_loop:start({fake, Sink}, fake_opts(head_in_pieces, Fields)),
+    Ref = monitor(process, Pid),
+    Pid ! shoot,
+    receive
+        {'DOWN', Ref, process, Pid, normal} -> ok
+    after 5000 -> error(no_normal_exit)
+    end,
+    Sent = iolist_to_binary(collect_sends(Tag, 100)),
+    Sink ! stop,
+    Sent.
+
 setopts_on_dead_socket_exits_silently_test() ->
     %% A dead sink causes `roadrunner_transport:setopts/2` to return
     %% `{error, einval}` (the fake transport mirrors real-socket

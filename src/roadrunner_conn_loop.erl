@@ -1139,12 +1139,13 @@ recv_passive(
                     NewBytes = PhaseBytes + byte_size(Bytes),
                     case roadrunner_conn:rate_ok(Now - PhaseStart, NewBytes, MinRate) of
                         true ->
-                            handle_request_bytes(
+                            more_request_bytes(
                                 S#loop_state{
                                     buffered = roadrunner_bin:append(Buf, Bytes),
                                     recv_phase_bytes = NewBytes,
                                     recv_phase_start = PhaseStart
                                 },
+                                byte_size(Bytes),
                                 Deadline
                             );
                         false ->
@@ -1243,11 +1244,12 @@ recv_active(
                 0 ->
                     handle_request_bytes(anchored(S, Buf, Bytes), Deadline);
                 _ ->
-                    handle_request_bytes(
+                    more_request_bytes(
                         S#loop_state{
                             buffered = roadrunner_bin:append(Buf, Bytes),
                             recv_phase_bytes = PhaseBytes + byte_size(Bytes)
                         },
+                        byte_size(Bytes),
                         Deadline
                     )
             end;
@@ -1321,6 +1323,15 @@ timeout_response(#loop_state{cfg = #h1_cfg{socket = Socket}, phase = first}) ->
     ok;
 timeout_response(#loop_state{phase = keep_alive}) ->
     ok.
+
+%% `New` more bytes of a head that did not parse yet: parse it again if they
+%% may complete it (`roadrunner_http1:parse_head_again/2`), else read on.
+-spec more_request_bytes(#loop_state{}, pos_integer(), integer()) -> no_return().
+more_request_bytes(#loop_state{buffered = Buf} = S, New, Deadline) ->
+    case roadrunner_http1:parse_head_again(Buf, New) of
+        true -> handle_request_bytes(S, Deadline);
+        false -> recv_request_bytes(S, Deadline)
+    end.
 
 %% Try parsing the accumulated buffer. On `{more, _}` we re-arm and
 %% wait for more bytes; on `{ok, Req, Rest}` we've parsed a full
