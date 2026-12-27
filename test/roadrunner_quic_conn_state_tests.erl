@@ -2260,7 +2260,6 @@ released_held_packet_does_not_migrate_test() ->
     ?assertMatch(
         [
             {emit, _, {connected, _}},
-            {emit, _, {stream_opened, 0}},
             {emit, _, {stream_data, 0, _, _}}
         ],
         emits(Effects)
@@ -2533,7 +2532,7 @@ peer_changed_precedes_stream_events_test() ->
     Request = to_scid([{stream, 0, 0, ~"hello", true}], 0, ClientApSecret),
     {_State1, Effects} = ?M:handle_datagram(?NOW, ?PEER2, Request, State),
     ?assertMatch(
-        [{emit, _, {peer_changed, ?PEER2}}, {emit, _, {stream_opened, 0}} | _], emits(Effects)
+        [{emit, _, {peer_changed, ?PEER2}}, {emit, _, {stream_data, 0, _, _}}], emits(Effects)
     ).
 
 migration_without_owner_emits_nothing_test() ->
@@ -3189,7 +3188,7 @@ stream_data_emitted_test() ->
     Datagram = app_datagram([{stream, 0, 0, ~"hello", true}], 0, ApSecret),
     {_State1, Effects} = ?M:handle_datagram(?NOW, ?PEER, Datagram, State),
     ?assertEqual(
-        [{emit, self(), {stream_opened, 0}}, {emit, self(), {stream_data, 0, ~"hello", true}}],
+        [{emit, self(), {stream_data, 0, ~"hello", true}}],
         emits(Effects)
     ).
 
@@ -3201,7 +3200,7 @@ stream_fin_only_emitted_test() ->
         ?NOW, ?PEER, app_datagram([{stream, 0, 0, ~"hi", false}], 0, ApSecret), State
     ),
     ?assertEqual(
-        [{emit, self(), {stream_opened, 0}}, {emit, self(), {stream_data, 0, ~"hi", false}}],
+        [{emit, self(), {stream_data, 0, ~"hi", false}}],
         emits(E1)
     ),
     {_State2, E2} = ?M:handle_datagram(
@@ -3221,11 +3220,11 @@ stream_reset_emitted_test() ->
 
 out_of_order_stream_not_delivered_test() ->
     %% A gap frame (offset ahead of the read cursor) buffers without
-    %% delivering, so only stream_opened is emitted.
+    %% delivering, so the owner hears nothing yet.
     {State, ApSecret} = connected_with_owner(),
     Datagram = app_datagram([{stream, 0, 5, ~"x", false}], 0, ApSecret),
     {_State1, Effects} = ?M:handle_datagram(?NOW, ?PEER, Datagram, State),
-    ?assertEqual([{emit, self(), {stream_opened, 0}}], emits(Effects)).
+    ?assertEqual([], emits(Effects)).
 
 stream_on_server_initiated_id_closes_test() ->
     %% A peer STREAM on a server-initiated id (rem 4 == 3, a send-only stream
@@ -3595,7 +3594,7 @@ repeated_abort_frames_reach_the_owner_once_test() ->
         ?NOW, ?PEER, app_datagram(Twenty, 0, ClientApSecret), State
     ),
     ?assertEqual(
-        [{stream_opened, 4}, {stream_reset, 4, 7}, {stop_sending, 0, 8}, {stop_sending, 4, 9}],
+        [{stream_reset, 4, 7}, {stop_sending, 0, 8}, {stop_sending, 4, 9}],
         [Event || {emit, _Owner, Event} <- Effects]
     ),
     {State2, Again} = ?M:handle_datagram(
@@ -3863,6 +3862,117 @@ consumed_on_unknown_stream_test() ->
     {State, _, _} = connect_owned(#{stream_credit => on_read}),
     ?assertEqual({State, []}, ?M:handle_consumed(4, 100, ?NOW, State)).
 
+%% Datagrams handled together leave the owner the events they would one by
+%% one, in the same order, and draw one ACK for all.
+datagrams_together_match_one_by_one_test() ->
+    {State, ClientApSecret, ServerApSecret} = connect_owned(),
+    Datagrams = [
+        app_datagram(Frames, PN, ClientApSecret)
+     || {PN, Frames} <- lists:enumerate(0, [
+            [{stream, 0, 0, ~"ab", false}, {stream, 2, 0, ~"u", false}],
+            %% Out of order: held until the next one fills the gap.
+            [{stream, 0, 4, ~"ef", true}],
+            [{stream, 0, 2, ~"cd", false}, {stream, 4, 0, ~"x", true}],
+            [{reset_stream, 8, 7, 0}, {stop_sending, 0, 9}]
+        ])
+    ],
+    {OneByOne, _} = lists:mapfoldl(
+        fun(Datagram, S) ->
+            {S1, Effects} = ?M:handle_datagram(?NOW, ?PEER, Datagram, S),
+            {emits(Effects), S1}
+        end,
+        State,
+        Datagrams
+    ),
+    {State1, Together} = ?M:handle_datagrams(?NOW, ?PEER, Datagrams, State),
+    ?assertEqual(connected, ?M:phase(State1)),
+    ?assertEqual(lists:append(OneByOne), emits(Together)),
+    ?assertMatch(
+        [{ack, 3, _, 3, [], _}],
+        [Ack || {ack, _, _, _, _, _} = Ack <- sent_app_frames(Together, ServerApSecret)]
+    ).
+
+%% Nor does it cost a client that asks several times for an answer on its path,
+%% as one may get lost, all but the last (RFC 9000 §8.2.2).
+path_challenges_together_are_each_answered_test() ->
+    {State, ClientApSecret, ServerApSecret} = connect_owned(),
+    Datagrams = [
+        app_datagram([Frame], PN, ClientApSecret)
+     || {PN, Frame} <- lists:enumerate(0, [
+            ping, {path_challenge, ~"1st data"}, {path_challenge, ~"2nd data"}, ping
+        ])
+    ],
+    {State1, Effects} = ?M:handle_datagrams(?NOW, ?PEER, Datagrams, State),
+    Frames = sent_app_frames(Effects, ServerApSecret),
+    ?assertEqual([~"1st data", ~"2nd data"], [Data || {path_response, Data} <- Frames]),
+    %% The packet behind them is received as well.
+    ?assertMatch({ack, 3, _, 3, [], _}, lists:last([F || F <- Frames, is_ack(F)])),
+    ?assertEqual(connected, ?M:phase(State1)).
+
+%% The pass that answers the challenge has more to send than goes out at once:
+%% the one for the datagrams behind it goes on with that, so every packet
+%% leaves in the order it was built.
+path_challenge_together_keeps_the_packets_in_order_test() ->
+    {State, PN, ClientApSecret, ServerApSecret} = widened(),
+    {State1, _} = open_requests([4], PN, State, ClientApSecret),
+    {State2, Steps} = all_steps(send_final(4, binary:copy(~"x", 500000), ?NOW, State1)),
+    Largest = largest_app_pn(lists:append(Steps), ServerApSecret),
+    Datagrams = [
+        app_datagram([Frame], PN + N, ClientApSecret)
+     || {N, Frame} <- lists:enumerate([
+            {ack, Largest, 0, Largest, [], undefined}, {path_challenge, ~"8 bytes!"}, ping
+        ])
+    ],
+    {State3, Effects} = ?M:handle_datagrams(?NOW, ?PEER, Datagrams, State2),
+    ?assert(length(sends(Effects)) > 32),
+    {_, Sent} = performed(Effects, State3),
+    PNs = app_pns(Sent, ServerApSecret),
+    ?assertEqual(lists:seq(Largest + 1, Largest + length(PNs)), PNs).
+
+%% The sends among `Effects`, in the order the shell comes to them: it goes on
+%% with a pass where the effects say so.
+performed([send_on | Rest], State) ->
+    {State1, Effects} = ?M:send_on(?NOW, State),
+    {State2, Sent} = performed(Effects, State1),
+    {State3, More} = performed(Rest, State2),
+    {State3, Sent ++ More};
+performed([{send, _} = Send | Rest], State) ->
+    {State1, More} = performed(Rest, State),
+    {State1, [Send | More]};
+performed([_ | Rest], State) ->
+    performed(Rest, State);
+performed([], State) ->
+    {State, []}.
+
+%% ACKs that come together grow the window as much as if each had let the
+%% connection fill it again: that nothing was sent between them does not mean
+%% that there was nothing to send (RFC 9002 §7.8).
+acks_together_grow_the_window_as_one_by_one_test() ->
+    {State, ClientApSecret, ServerApSecret} = connect_owned(),
+    {State1, _} = open_requests([0], 0, State, ClientApSecret),
+    {State2, Sent} = send_final(0, binary:copy(~"x", 200000), ?NOW, State1),
+    Last = largest_app_pn(Sent, ServerApSecret),
+    Acks = [
+        app_datagram([{ack, Largest, 0, Largest, [], undefined}], 1 + N, ClientApSecret)
+     || {N, Largest} <- lists:enumerate(lists:seq(Last - 8, Last, 2))
+    ],
+    OneByOne = lists:foldl(
+        fun(Ack, S) -> element(1, ?M:handle_datagram(?NOW + 10, ?PEER, Ack, S)) end, State2, Acks
+    ),
+    {Together, _} = ?M:handle_datagrams(?NOW + 10, ?PEER, Acks, State2),
+    ?assert(?M:cwnd(OneByOne) > ?M:cwnd(State2)),
+    ?assertEqual(?M:cwnd(OneByOne), ?M:cwnd(Together)).
+
+%% A close among them ends the connection there: what comes behind is ignored,
+%% and the connection drains with one timer.
+close_among_datagrams_test() ->
+    {State, ClientApSecret, _ServerApSecret} = connect_owned(),
+    Close = app_datagram([{connection_close, transport, 0, 0, <<>>}], 0, ClientApSecret),
+    Late = app_datagram([{stream, 0, 0, ~"late", false}], 1, ClientApSecret),
+    {State1, Effects} = ?M:handle_datagrams(?NOW, ?PEER, [Close, Late], State),
+    ?assertEqual(draining, ?M:phase(State1)),
+    ?assertMatch([{arm_timer, drain, _}, {emit, _, {closed, {peer, 0}}}], Effects).
+
 stream_retransmit_does_not_re_consume_flow_test() ->
     %% Flow control is charged by the increase in the highest received offset,
     %% so resending bytes already received does not re-consume the receive
@@ -3906,7 +4016,6 @@ connected_precedes_stream_events_in_coalesced_datagram_test() ->
     ?assertEqual(
         [
             {emit, Owner, {connected, expected_info()}},
-            {emit, Owner, {stream_opened, 0}},
             {emit, Owner, {stream_data, 0, ~"hi", true}}
         ],
         emits(Effects)
@@ -4723,7 +4832,7 @@ early_max_stream_data_opens_the_stream_test() ->
     ),
     Grant = app_datagram([{max_stream_data, 4, 100}], 0, ClientApSecret),
     {State1, E1} = ?M:handle_datagram(?NOW, ?PEER, Grant, State),
-    ?assertEqual([{emit, self(), {stream_opened, 4}}], emits(E1)),
+    ?assertEqual([], emits(E1)),
     Request = app_datagram([{stream, 4, 0, ~"req", true}], 1, ClientApSecret),
     {State2, E2} = ?M:handle_datagram(?NOW, ?PEER, Request, State1),
     ?assertEqual([{emit, self(), {stream_data, 4, ~"req", true}}], emits(E2)),
@@ -4784,7 +4893,7 @@ new_stream_after_prune_opens_test() ->
     {State2, _} = ?M:handle_send(self(), make_ref(), 0, ~"r", true, ?NOW, State1),
     Req4 = app_datagram([{stream, 4, 0, ~"b", true}], 1, ClientApSecret),
     {_State3, Effects} = ?M:handle_datagram(?NOW, ?PEER, Req4, State2),
-    ?assert(lists:member({stream_opened, 4}, [E || {emit, _Owner, E} <- Effects])).
+    ?assertEqual([{stream_data, 4, ~"b", true}], [E || {emit, _Owner, E} <- Effects]).
 
 %% RFC 9000 §3.2: opening a stream opens every lower one of its type, so a
 %% request whose first packet arrives after a higher stream's (its own was
@@ -4797,12 +4906,12 @@ reordered_lower_stream_opens_test() ->
     Req0 = app_datagram([{stream, 0, 0, ~"a", true}], 1, ClientApSecret),
     {State2, Effects0} = ?M:handle_datagram(?NOW, ?PEER, Req0, State1),
     ?assertEqual(
-        [{stream_opened, 0}, {stream_data, 0, ~"a", true}], [E || {emit, _, E} <- Effects0]
+        [{stream_data, 0, ~"a", true}], [E || {emit, _, E} <- Effects0]
     ),
     Req4 = app_datagram([{stream, 4, 0, ~"b", true}], 2, ClientApSecret),
     {_State3, Effects4} = ?M:handle_datagram(?NOW, ?PEER, Req4, State2),
     ?assertEqual(
-        [{stream_opened, 4}, {stream_data, 4, ~"b", true}], [E || {emit, _, E} <- Effects4]
+        [{stream_data, 4, ~"b", true}], [E || {emit, _, E} <- Effects4]
     ).
 
 %% A late/reordered RESET_STREAM for a pruned stream is ignored as closed
@@ -5657,7 +5766,7 @@ early_stop_sending_opens_and_resets_the_stream_test() ->
     Stop = app_datagram([{stop_sending, 8, 7}], 0, ClientApSecret),
     {State1, Effects} = ?M:handle_datagram(?NOW, ?PEER, Stop, State),
     ?assertEqual(
-        [{emit, self(), {stream_opened, 8}}, {emit, self(), {stop_sending, 8, 7}}], emits(Effects)
+        [{emit, self(), {stop_sending, 8, 7}}], emits(Effects)
     ),
     ?assert(lists:member({reset_stream, 8, 7, 0}, sent_app_frames(Effects, ServerApSecret))),
     {_State2, E2} = send_final(8, ~"unwanted", ?NOW, State1),
@@ -6358,7 +6467,6 @@ early_1rtt_held_until_handshake_completes_test() ->
     ?assertEqual(
         [
             {emit, self(), {connected, expected_info()}},
-            {emit, self(), {stream_opened, 0}},
             {emit, self(), {stream_data, 0, ~"hello", true}}
         ],
         emits(Effects3)
@@ -6377,7 +6485,6 @@ coalesced_1rtt_after_finished_processed_test() ->
     ?assertEqual(
         [
             {emit, self(), {connected, expected_info()}},
-            {emit, self(), {stream_opened, 0}},
             {emit, self(), {stream_data, 0, ~"hello", true}}
         ],
         emits(Effects)
@@ -6395,7 +6502,6 @@ held_1rtt_processed_before_coalesced_test() ->
     ?assertEqual(
         [
             {emit, self(), {connected, expected_info()}},
-            {emit, self(), {stream_opened, 0}},
             {emit, self(), {stream_data, 0, ~"hel", false}},
             {emit, self(), {stream_data, 0, ~"lo", true}}
         ],
@@ -7152,14 +7258,17 @@ replies_for(Effects, Ref) ->
 %% The largest 1-RTT packet number among the server's sent datagrams, decoded
 %% with the server's application keys; used to acknowledge what is in flight.
 largest_app_pn(Effects, ServerApSecret) ->
+    lists:max(app_pns(Effects, ServerApSecret)).
+
+%% The numbers of the 1-RTT packets among them, in the order they are sent.
+app_pns(Effects, ServerApSecret) ->
     Keys = #{application => roadrunner_quic_keys:traffic_keys(aes_128_gcm, ServerApSecret)},
-    PNs = [
+    [
         PN
      || Datagram <- sends(Effects),
         {ok, #quic_decoded{level = application, pn = PN}} <-
             roadrunner_quic_recv:datagram(Datagram, byte_size(?DCID), Keys, #{})
-    ],
-    lists:max(PNs).
+    ].
 
 %% Drive send + ACK rounds until the server stops sending stream-0 data
 %% (flow-blocked): each cumulative ACK grows the congestion window and frees the
