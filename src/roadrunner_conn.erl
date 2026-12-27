@@ -47,6 +47,7 @@
     with_slot_cell/1,
     consume_body_reader/2,
     arrival_timeout/1,
+    hibernate_wait/1,
     register_for_drain/2,
     unregister_for_drain/1,
     close/3,
@@ -325,6 +326,14 @@ arrival_timeout(#proto_opts{
     request_timeout = RequestTimeout, keep_alive_timeout = KeepAliveTimeout
 }) ->
     max(RequestTimeout, max(KeepAliveTimeout, 1000)).
+
+-doc """
+How long the processes of an HTTP/3 connection wait for a message before they
+hibernate: the listener's `hibernate_after`, `infinity` when it is unset.
+""".
+-spec hibernate_wait(proto_opts()) -> timeout().
+hibernate_wait(#proto_opts{hibernate_after = 0}) -> infinity;
+hibernate_wait(#proto_opts{hibernate_after = Ms}) -> Ms.
 
 -doc """
 Remove the calling process from its listener's drain registry, paired

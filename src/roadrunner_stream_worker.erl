@@ -13,6 +13,7 @@
 -export([log_over_limit/2]).
 -export([run/7]).
 -export([conn_heap_floor/1, heap_floor/3, floor_spawn_opts/1, spawn_opts/2]).
+-export([max_heap_size_set/1]).
 -export_type([conn_heap_floor/0, floor_spawn_opts/0, heap_floor/0, peer_limit/0, reset_why/0]).
 
 %% The least header limit a client is taken to set in earnest: 8 KB, what
@@ -248,6 +249,7 @@ conn_heap_floor(#proto_opts{heap_floor = Cap, handler_spawn_opts = SpawnOpts}) -
 %% hold larger heaps, and no floor under the limit was found that keeps a
 %% collection from reaching it, so a worker the limit would let live
 %% could be killed because of the floor.
+-doc false.
 -spec max_heap_size_set([proc_lib:start_spawn_option()]) -> boolean().
 max_heap_size_set(SpawnOpts) ->
     Size =

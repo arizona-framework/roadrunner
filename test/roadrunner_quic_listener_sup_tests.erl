@@ -100,3 +100,11 @@ listener_opts_stream_credit_test() ->
     ?assertNot(maps:is_key(stream_credit, ?M:listener_opts(0, pool_opts(0), Registry, false))),
     Opts = ?M:listener_opts(0, (pool_opts(0))#{stream_credit => on_read}, Registry, false),
     ?assertEqual(on_read, maps:get(stream_credit, Opts)).
+
+%% As do the options of its connections' processes.
+listener_opts_conn_opts_test() ->
+    Registry = ?REG:new(),
+    ?assertNot(maps:is_key(conn_opts, ?M:listener_opts(0, pool_opts(0), Registry, false))),
+    ConnOpts = #{busy_heap => 1000},
+    Opts = ?M:listener_opts(0, (pool_opts(0))#{conn_opts => ConnOpts}, Registry, false),
+    ?assertEqual(ConnOpts, maps:get(conn_opts, Opts)).

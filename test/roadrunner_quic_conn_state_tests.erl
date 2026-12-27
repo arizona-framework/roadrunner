@@ -1912,6 +1912,22 @@ ack_frame_fits_a_packet_however_many_gaps_test() ->
     ?assertNotEqual([], Sizes),
     ?assert(lists:all(fun(Size) -> Size =< 1200 end, Sizes)).
 
+%% A client that never acknowledges has 128 ACK-only packets of ours remembered,
+%% and one that skips packet numbers makes each report 32 ranges: those are not
+%% kept, or they alone would be 20,000 words.
+remembered_acks_keep_no_ranges_test() ->
+    {State, ClientApSecret, _ServerApSecret} = connect_owned(),
+    Gappy = lists:foldl(
+        fun(PN, S) ->
+            Ping = app_datagram([ping], PN, ClientApSecret),
+            {S1, [{send, _} | _]} = ?M:handle_datagram(?NOW, ?PEER, Ping, S),
+            S1
+        end,
+        State,
+        lists:seq(10, 410, 2)
+    ),
+    ?assert(erts_debug:flat_size(Gappy) < erts_debug:flat_size(State) + 4000).
+
 acknowledged_ack_forgets_its_ranges_test() ->
     %% Once the peer acknowledges a packet of ours carrying an ACK frame, the
     %% packet numbers that frame acknowledged are no longer acknowledged

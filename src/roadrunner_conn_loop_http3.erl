@@ -92,6 +92,8 @@
 
 -export([start/2]).
 -export([init/2]).
+%% Re-entered when a hibernated process wakes.
+-export([wait/1]).
 %% Exported for unit testing of the pure request-stream frame folding,
 %% the pure peer-uni-stream state machine, and the QUIC close-reason
 %% mapping; not part of any public surface.
@@ -106,6 +108,11 @@
     uni_reset/1,
     closed_reason/1
 ]).
+
+%% The least and the most heap of this process while its connection is busy, in
+%% words (`roadrunner_busy_heap`): 13 and 88 KB, steps of the emulator's
+%% heap-size ladder. It keeps a few hundred words itself.
+-define(BUSY_HEAP, {1598, 10958}).
 
 %% RFC 9114 §8.1 / RFC 9204 §8.3 error codes.
 -define(H3_NO_ERROR, 16#0100).
@@ -308,7 +315,12 @@
     %% What happens to a request that arrives over the ceiling: refuse it
     %% (the default) or park it until a slot frees. Read from proto_opts
     %% alongside the two fields above.
-    overload = refuse :: roadrunner_conn:overload()
+    overload = refuse :: roadrunner_conn:overload(),
+    %% How busy the connection is, for the heap of this process.
+    busy :: roadrunner_busy_heap:counter(),
+    %% The milliseconds without a message after which this process hibernates
+    %% (`roadrunner_conn:hibernate_wait/1`).
+    hibernate_after :: timeout()
 }).
 
 -record(h3, {
@@ -477,7 +489,11 @@ run(Conn, Peer, ProtoOpts) ->
             max_concurrent_requests = MaxConcReq,
             inflight_counter = InflightCounter,
             slot_cell = SlotCell,
-            overload = Overload
+            overload = Overload,
+            busy = roadrunner_busy_heap:counter(
+                roadrunner_busy_heap:new(ProtoOpts#proto_opts.heap_floor, ?BUSY_HEAP, keep)
+            ),
+            hibernate_after = roadrunner_conn:hibernate_wait(ProtoOpts)
         },
         peer = Peer,
         qpack = roadrunner_qpack_table:new(QpackMaxTableCapacity),
@@ -486,7 +502,15 @@ run(Conn, Peer, ProtoOpts) ->
     }).
 
 -spec loop(#h3{}) -> ok.
-loop(#h3{cfg = #h3_cfg{conn = Conn}} = State) ->
+loop(#h3{cfg = #h3_cfg{busy = Busy}} = State) ->
+    ok = roadrunner_busy_heap:count(Busy),
+    wait(State).
+
+%% Without the count, for a hibernated process: the message that wakes it is
+%% counted once it is handled, as any other.
+-doc false.
+-spec wait(#h3{}) -> ok.
+wait(#h3{cfg = #h3_cfg{conn = Conn, busy = Busy, hibernate_after = HibernateAfter}} = State) ->
     receive
         {quic, Conn, {connected, _Info}} ->
             next(send_control_stream(State));
@@ -548,11 +572,19 @@ loop(#h3{cfg = #h3_cfg{conn = Conn}} = State) ->
         {roadrunner_drain, Deadline} ->
             drain(State, Deadline);
         {timeout, _TRef, tls_handshake} ->
-            handshake_timeout(State)
+            handshake_timeout(State);
+        {system, From, Req} ->
+            %% Left in the mailbox, it would end every hibernation at once.
+            roadrunner_loop_sys:handle_system(Req, From, State, fun loop/1);
+        roadrunner_check_heap ->
+            ok = roadrunner_busy_heap:check(Busy),
+            loop(State)
         %% No catch-all: like the h2 connection loop, the owner uses a
         %% selective receive. The native transport only ever sends it the
         %% `{quic, Conn, Event}` notifications matched above, so an unmatched
         %% message stays queued rather than being silently dropped.
+    after HibernateAfter ->
+        proc_lib:hibernate(?MODULE, wait, [State])
     end.
 
 %% Go on with what an event left, or end on the error it found.

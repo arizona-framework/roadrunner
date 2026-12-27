@@ -4436,13 +4436,25 @@ ack_in_phase(_Level, _Frames, State) ->
 %% The peer acknowledged packets of ours that carried ACK frames: the packet
 %% numbers those frames covered need acknowledging no more (RFC 9000
 %% §13.2.4).
--spec forget_acked_ranges([[roadrunner_quic_frame:frame()]], roadrunner_quic_ack:t()) ->
-    roadrunner_quic_ack:t().
+-spec forget_acked_ranges([kept()], roadrunner_quic_ack:t()) -> roadrunner_quic_ack:t().
 forget_acked_ranges(Acked, Ack) ->
-    case [Largest || [{ack, Largest, _, _, _, _} | Frames] <- Acked, complete_ack(Frames)] of
+    case largest_reported(Acked) of
         [] -> Ack;
         Largests -> roadrunner_quic_ack:forget_through(lists:max(Largests), Ack)
     end.
+
+-spec largest_reported([kept()]) -> [non_neg_integer()].
+largest_reported([Largest | Acked]) when is_integer(Largest) ->
+    [Largest | largest_reported(Acked)];
+largest_reported([[{ack, Largest, _, _, _, _} | Frames] | Acked]) ->
+    case complete_ack(Frames) of
+        true -> [Largest | largest_reported(Acked)];
+        false -> largest_reported(Acked)
+    end;
+largest_reported([_Frames | Acked]) ->
+    largest_reported(Acked);
+largest_reported([]) ->
+    [].
 
 %% Whether the ACK frame at the head of a packet carried every range kept: one
 %% a path challenge repeats carries its first range only (`path_ack/2`), so
@@ -4490,9 +4502,21 @@ record_one_sent(
 ) ->
     Space = space(Level, State),
     Loss = roadrunner_quic_loss:on_packet_sent(
-        PN, Len, AckEliciting, Frames, Now, Space#space.loss
+        PN, Len, AckEliciting, kept(Frames), Now, Space#space.loss
     ),
     eliciting_sent(Now, AckEliciting, put_space(Level, Space#space{loss = Loss}, State)).
+
+%% What is kept of a sent packet until it is acknowledged or lost: its frames, to
+%% send them again. An ACK-only one is never sent again, so all that is kept of
+%% it is the largest number its ACK reported, for when that one is acknowledged
+%% (`forget_acked_ranges/2`). The ranges, up to 32, would take most of the
+%% memory: a client that never acknowledges has a number of these remembered,
+%% and chooses how many ranges each has.
+-type kept() :: [roadrunner_quic_frame:frame()] | (LargestReported :: non_neg_integer()).
+
+-spec kept([roadrunner_quic_frame:frame()]) -> kept().
+kept([{ack, Largest, _Delay, _First, _Ranges, _Ecn}]) -> Largest;
+kept(Frames) -> Frames.
 
 %% The first ack-eliciting packet sent since one was processed restarts the
 %% idle timer (RFC 9000 §10.1), so new activity is not cut off by the idle
@@ -4935,20 +4959,20 @@ min_defined(undefined, B) -> B;
 min_defined(A, undefined) -> A;
 min_defined(A, B) -> min(A, B).
 
-%% Flatten the per-packet frame lists a loss returns and keep only the
-%% frames worth resending: ACK / PADDING / CONNECTION_CLOSE are regenerated
-%% fresh or terminal, never replayed (RFC 9002 §13.3), a PATH_RESPONSE
-%% answers one PATH_CHALLENGE once, on the path it arrived on (RFC 9000
-%% §13.3), a PATH_CHALLENGE goes out again from the validation timer with
+%% Flatten what was kept of the packets a loss returns to the frames worth
+%% resending: ACK / PADDING / CONNECTION_CLOSE are regenerated fresh or
+%% terminal, never replayed (RFC 9002 §13.3), a PATH_RESPONSE answers one
+%% PATH_CHALLENGE once, on the path it arrived on (RFC 9000 §13.3), a
+%% PATH_CHALLENGE goes out again from the validation timer with
 %% new data (§13.3), and a NEW_CONNECTION_ID is resent with the same
 %% sequence number only while the client has not retired that id (§13.3).
 %% `roadrunner_quic_send:ack_eliciting/1` is the single source of truth for
 %% which frames are ack-eliciting. Callers fold the result onto the existing
 %% pending list with `lists:reverse/2` (order within the flushed packet is
 %% irrelevant), so no list append is needed.
--spec retransmittable([[roadrunner_quic_frame:frame()]], t()) -> [roadrunner_quic_frame:frame()].
+-spec retransmittable([kept()], t()) -> [roadrunner_quic_frame:frame()].
 retransmittable(Lost, State) ->
-    [Frame || Frame <- lists:append(Lost), is_retransmittable(Frame, State)].
+    [Frame || [_ | _] = Frames <- Lost, Frame <- Frames, is_retransmittable(Frame, State)].
 
 -spec is_retransmittable(roadrunner_quic_frame:frame(), t()) -> boolean().
 is_retransmittable({path_response, _Data}, _State) ->

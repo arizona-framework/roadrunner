@@ -43,8 +43,28 @@
 %% {quic, self(), Event}`). The connection only ever sends to the owner
 %% asynchronously, so it never blocks on it.
 
--export([start/8]).
--export([init/8]).
+-export([start/9]).
+-export([init/9]).
+%% Re-entered when a hibernated process wakes.
+-export([loop/1]).
+
+-export_type([opts/0]).
+
+%% The least and the most heap of this process while its connection is busy, in
+%% words (`roadrunner_busy_heap`): 54 and 230 KB, steps of the emulator's
+%% heap-size ladder. One with a hundred requests open keeps thousands of words.
+-define(BUSY_HEAP, {6772, 28690}).
+
+%% What the connection's process does about its own memory.
+-type opts() :: #{
+    %% The most heap, in words, it works on while the connection is busy
+    %% (`roadrunner_busy_heap`). Unset, it never gets more than the emulator
+    %% gives it.
+    busy_heap => pos_integer() | undefined,
+    %% The milliseconds without a message after which it hibernates. Unset, it
+    %% never does.
+    hibernate_after => timeout()
+}.
 
 -record(shell, {
     socket :: roadrunner_quic_socket:socket(),
@@ -56,7 +76,10 @@
     deadline :: {atom(), integer()} | undefined,
     %% The listener's connection-id routing table, where the ids the core
     %% issues are routed to this process.
-    registry :: roadrunner_quic_cid_registry:t()
+    registry :: roadrunner_quic_cid_registry:t(),
+    %% How busy the connection is, for the heap of this process.
+    busy :: roadrunner_busy_heap:counter(),
+    hibernate_after :: timeout()
 }).
 
 %% =============================================================================
@@ -78,10 +101,11 @@ subsequent datagram.
     binary(),
     binary(),
     binary(),
-    roadrunner_quic_conn_state:validated()
+    roadrunner_quic_conn_state:validated(),
+    opts()
 ) -> {ok, pid()}.
-start(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated) ->
-    Args = [Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated],
+start(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated, Opts) ->
+    Args = [Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated, Opts],
     {ok, proc_lib:spawn_opt(?MODULE, init, Args, [])}.
 
 -doc false.
@@ -93,10 +117,11 @@ start(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated) ->
     binary(),
     binary(),
     binary(),
-    roadrunner_quic_conn_state:validated()
+    roadrunner_quic_conn_state:validated(),
+    opts()
 ) ->
     ok | no_return().
-init(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated) ->
+init(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated, Opts) ->
     proc_lib:set_label({?MODULE, Peer}),
     Now = erlang:monotonic_time(millisecond),
     loop(#shell{
@@ -107,15 +132,20 @@ init(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated) ->
         ),
         timer = undefined,
         deadline = undefined,
-        registry = Registry
+        registry = Registry,
+        busy = roadrunner_busy_heap:counter(
+            roadrunner_busy_heap:new(maps:get(busy_heap, Opts, undefined), ?BUSY_HEAP, sweep)
+        ),
+        hibernate_after = maps:get(hibernate_after, Opts, infinity)
     }).
 
 %% =============================================================================
 %% Loop
 %% =============================================================================
 
+-doc false.
 -spec loop(#shell{}) -> ok | no_return().
-loop(State) ->
+loop(#shell{hibernate_after = HibernateAfter} = State) ->
     receive
         {system, From, Req} ->
             roadrunner_loop_sys:handle_system(Req, From, State, fun loop/1);
@@ -165,8 +195,17 @@ loop(State) ->
             continue(perform(Effects, Now, State#shell{conn = Conn}));
         {timeout, TRef, ?MODULE} ->
             continue(fire_timer(TRef, State));
+        roadrunner_check_heap ->
+            ok = roadrunner_busy_heap:check(State#shell.busy),
+            loop(State);
+        roadrunner_settle_heap ->
+            ok = roadrunner_busy_heap:settle(State#shell.busy),
+            loop(State);
         _Other ->
             loop(State)
+    after HibernateAfter ->
+        %% The armed timer wakes it as any other message does.
+        proc_lib:hibernate(?MODULE, loop, [State])
     end.
 
 %% Resume the loop, or exit normally once the pure core has moved to the
@@ -185,7 +224,12 @@ continue(#shell{conn = Conn, registry = Registry} = State) ->
             roadrunner_quic_cid_registry:remove_resets(
                 Registry, roadrunner_quic_conn_state:reset_routes(Conn), self()
             );
+        connected ->
+            ok = roadrunner_busy_heap:count(State#shell.busy),
+            loop(State);
         _ ->
+            %% No heap for a client that may not be at the address it names,
+            %% nor for a connection that ends.
             loop(State)
     end.
 
@@ -231,6 +275,10 @@ take_sends(Effects) ->
     {[], Effects}.
 
 -spec perform_effect(roadrunner_quic_conn_state:effect(), integer(), #shell{}) -> #shell{}.
+perform_effect({emit, Owner, {connected, _} = Event}, _Now, State) ->
+    _ = Owner ! {quic, self(), Event},
+    ok = roadrunner_busy_heap:settle_later(State#shell.busy),
+    State;
 perform_effect({emit, Owner, Event}, _Now, State) ->
     _ = Owner ! {quic, self(), Event},
     State;

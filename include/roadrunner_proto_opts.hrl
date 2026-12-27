@@ -207,8 +207,8 @@
     %% Set only when `{http1, #{active => ...}}` is given; `undefined`, the
     %% conn picks by transport.
     http1_active = undefined :: once | 1..32767 | undefined,
-    %% Idle ms after which an HTTP/1.1 or HTTP/2 connection hibernates; `0`
-    %% (the listener's `hibernate_after` unset) never does.
+    %% Idle ms after which a connection hibernates; `0` (the listener's
+    %% `hibernate_after` unset) never does.
     hibernate_after = 0 :: non_neg_integer(),
     %% `{Idle, Max}` on a plain-TCP listener whose sockets start at
     %% `idle_recv_buffer` (`Idle`) below `recv_buffer` (`Max`): an HTTP/1.1

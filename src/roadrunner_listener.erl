@@ -805,9 +805,10 @@ Optional middleware and timing knobs (durations in milliseconds):
   the conn's heap. A `t:wait_ms/0`, `infinity` (the default) for
   never; `0` is refused rather than read as off. Pairs
   with `handler_spawn` below for a pool of mostly-idle connections;
-  waking a hibernated conn is charged to the request that wakes it. It
-  covers roadrunner's own processes only; on TLS, see `tls` for the
-  processes `ssl` runs per connection.
+  waking a hibernated conn is charged to the request that wakes it. An
+  HTTP/3 connection hibernates both of its processes, the QUIC one
+  included. It covers roadrunner's own processes only; on TLS, see `tls`
+  for the processes `ssl` runs per connection.
 - `handler_spawn`: spawn config for every handler-running process (the
   connection process and HTTP/2/3 stream workers) as a nested map with
   `opts` (`spawn_opt` / `proc_lib` options, default
@@ -857,7 +858,12 @@ Optional middleware and timing knobs (durations in milliseconds):
   it built its response raises the floor by half, up to `max`, and every
   16th stream starts at half the floor and lowers it to that if it did
   not collect. A streamed or file response teaches the floor only what
-  happened before its body started. With a `max_heap_size` set, in `opts`
+  happened before its body started. The two processes of an HTTP/3
+  connection work on a larger heap themselves while it is busy: 54 to 230 KB
+  for the QUIC one and 13 to 88 KB for the HTTP/3 one, more the more they
+  do, up to `max`. It is busy from 64 messages within a second on, about 25
+  small requests, and gives that heap back after the first second with fewer.
+  With a `max_heap_size` set, in `opts`
   or as the emulator's default, the floor is off for every protocol,
   since a raised `min_heap_size` can make a collection reach the limit.
   A WebSocket session learns its floor from its `handle_info/2` calls,
@@ -2410,7 +2416,11 @@ start_quic(Port, {Cert, CertChain, Key}, Opts, ProtoOpts, AcceptGate) ->
             %% round trip.
             unvalidated_budget => roadrunner_quic_listener:new_unvalidated_budget(
                 max(1, MaxClients div 4), HandshakeTimeout
-            )
+            ),
+            conn_opts => #{
+                busy_heap => busy_quic_heap(ProtoOpts),
+                hibernate_after => roadrunner_conn:hibernate_wait(ProtoOpts)
+            }
         },
         %% Bind the QUIC pool like the TCP socket when `ip`,
         %% `ipv6_v6only` and `reuseport` are set, so an h3 listener
@@ -2419,6 +2429,16 @@ start_quic(Port, {Cert, CertChain, Key}, Opts, ProtoOpts, AcceptGate) ->
         Res = start_quic_pool(QuicPort, with_quic_secret(Opts, PoolOptsIp)),
         ok = close_quic_claim(Claim),
         Res
+    end.
+
+%% The most heap a busy QUIC connection's process works on: `handler_spawn`'s
+%% `heap_floor` holds for it, and a `max_heap_size` there turns that off, as for
+%% every other process, though the options themselves do not reach this one.
+-spec busy_quic_heap(roadrunner_conn:proto_opts()) -> pos_integer() | undefined.
+busy_quic_heap(#proto_opts{heap_floor = HeapFloor, handler_spawn_opts = SpawnOpts}) ->
+    case roadrunner_stream_worker:max_heap_size_set(SpawnOpts) of
+        true -> undefined;
+        false -> HeapFloor
     end.
 
 %% The `{http3, #{secret := _}}` secret (validated with the rest of the

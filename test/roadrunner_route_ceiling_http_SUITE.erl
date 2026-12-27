@@ -841,7 +841,7 @@ slot_and_down_share_every_receive(_Config) ->
     ],
     {Checked, Bad} = owner_receives(),
     ?assert(lists:member({roadrunner_conn_loop_http2, recv_more, 1}, Checked)),
-    ?assert(lists:member({roadrunner_conn_loop_http3, loop, 1}, Checked)),
+    ?assert(lists:member({roadrunner_conn_loop_http3, wait, 1}, Checked)),
     ?assertEqual([], [B || {MFA, _Line, _Why} = B <- Bad, not lists:member(MFA, Allowed)]).
 
 %% The functions with a receive that could take a worker's `'DOWN'` or a
