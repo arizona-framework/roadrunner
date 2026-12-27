@@ -78,7 +78,7 @@
 %% re-enter them after wake-from-hibernate.
 -export([init_loop/2, recv_request_bytes_hib/3, sniff_recv_hib/3]).
 
-%% How long a failed TLS upgrade may take to close its socket. `ssl` takes
+%% How long `ssl` may take to close the socket of a failed handshake. It takes
 %% at most 5 s for its alert and 5 s more for the client to close.
 -define(TLS_CLOSE_TIMEOUT, 15000).
 
@@ -377,8 +377,10 @@ handshake_failed(Socket, ProtoOpts, ListenerName, Reason) ->
     %% conn_close either. `handshake/2` already closed a timed-out socket,
     %% and on any other failure (every failure, for the `handshake/3`
     %% upgrade) `ssl` closes it itself, but only once the client closed its
-    %% side or 5 s went by, and the slot is held until then: a client could
-    %% otherwise hold sockets past `max_clients` with bytes that are no TLS.
+    %% side or 5 s went by, unless it sent so much that it is closed at once
+    %% (`roadrunner_transport:await_closed/2`). The slot is held until then: a
+    %% client could otherwise hold sockets past `max_clients` with bytes that
+    %% are no TLS.
     ok = roadrunner_event:listener_accept_error(ListenerName, Reason),
     try
         roadrunner_transport:await_closed(Socket, ?TLS_CLOSE_TIMEOUT)
