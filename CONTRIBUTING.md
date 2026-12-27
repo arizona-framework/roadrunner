@@ -109,13 +109,18 @@ Both drivers' internals (worker model, latency aggregation,
 loader-as-bottleneck conditions) are documented in
 [`docs/bench_internals.md`](docs/bench_internals.md).
 
-**`scripts/cost.escript`** needs no quiet machine and checks two things about
+**`scripts/cost.escript`** needs no quiet machine and checks three things about
 the server's work:
 
 - `cost.escript growth` sends the same total work as many small inputs and as
   few large ones, and fails when the large ones cost the server more than
   twice the CPU time. Add a case when you add a path whose input a client
   can make large. CI runs it.
+- `cost.escript turns` counts how often a busy HTTP/1.1 connection goes to the
+  end of its scheduler's run queue for a request, and fails when it is more
+  than the two times it needs. CI runs it. When it fails, a connection most
+  likely receives a message that its heap has no room for: look at what
+  changed around the `receive` in `roadrunner_conn_loop`.
 - `cost.escript count` reports the reductions, heap words, binaries and
   garbage collections per request, and the peak memory. `--base DIR` compares
   with another checkout built the same way, and `--gate` fails when a request
@@ -125,7 +130,7 @@ the server's work:
   label "costs more" and re-runs the job. The script's header says what this
   check cannot see: a claim about speed still needs a paired A/B.
 
-Both need `rebar3 as test compile`; `make cost` does it all.
+All need `rebar3 as test compile`; `make cost` does it all.
 
 **`scripts/attacks.escript`** sends known attacks to a server with little
 memory and checks that it survives them, answers others meanwhile, and gives

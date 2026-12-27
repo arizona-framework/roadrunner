@@ -23,7 +23,7 @@ help:
 	@echo ""
 	@echo "  bench         scripts/bench_matrix.sh (full closed-loop matrix)"
 	@echo "  bench-quick   scripts/bench.escript --scenarios hello --duration 5 (smoke)"
-	@echo "  cost          scripts/cost.escript growth + count (what the server's work costs)"
+	@echo "  cost          scripts/cost.escript growth + turns + count (what the server's work costs)"
 	@echo "  attacks       scripts/attacks.escript (known attacks on a server with little memory)"
 	@echo "  wrk2          scripts/wrk2_bench.sh (open-loop matrix, ~2-10h)"
 	@echo "  wrk2-quick    scripts/wrk2_bench.sh --quick --scenarios hello"
@@ -85,6 +85,7 @@ bench-quick:
 cost:
 	rebar3 as test compile
 	./scripts/cost.escript growth
+	./scripts/cost.escript turns
 	./scripts/cost.escript count
 
 attacks:
