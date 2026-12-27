@@ -21,9 +21,10 @@ to be shared (`reuseport`).
 -endif.
 
 %% Where a test sets the directory the list of sockets is read from, and the
-%% system the listener takes itself to run on.
+%% system and the number of schedulers the listener takes itself to run on.
 -define(PROC, {roadrunner_port_claim, proc}).
 -define(LISTEN_OS, {roadrunner_listener, listen_os}).
+-define(SCHEDULERS, {roadrunner_listener, schedulers}).
 
 -export([suite/0, all/0, init_per_testcase/2, end_per_testcase/2]).
 -export([
@@ -32,6 +33,7 @@ to be shared (`reuseport`).
     a_held_port_is_refused/1,
     a_fixed_port_restarts_over_time_wait/1,
     a_drain_closes_every_socket/1,
+    auto_follows_the_number_of_schedulers/1,
     tls_binds_one_socket_by_default/1,
     the_socket_backend_shares_the_port/1,
     a_failed_first_bind_fails_the_start/1,
@@ -69,6 +71,7 @@ end_per_testcase(the_socket_backend_shares_the_port, Config) ->
 end_per_testcase(_Case, _Config) ->
     _ = persistent_term:erase(?PROC),
     _ = persistent_term:erase(?LISTEN_OS),
+    _ = persistent_term:erase(?SCHEDULERS),
     ok.
 
 all() ->
@@ -78,6 +81,7 @@ all() ->
         a_held_port_is_refused,
         a_fixed_port_restarts_over_time_wait,
         a_drain_closes_every_socket,
+        auto_follows_the_number_of_schedulers,
         tls_binds_one_socket_by_default,
         the_socket_backend_shares_the_port,
         a_failed_first_bind_fails_the_start,
@@ -196,9 +200,36 @@ a_drain_closes_every_socket(_Config) ->
     true = unlink(Drainer),
     ok = gen_tcp:close(Held).
 
+auto_follows_the_number_of_schedulers(_Config) ->
+    %% The acceptors are ten on each, spread over the sockets, and so is the
+    %% room for waiting clients, up to what the kernel allows one socket.
+    {ok, Limit} = file:read_file("/proc/sys/net/core/somaxconn"),
+    Somaxconn = binary_to_integer(string:trim(Limit)),
+    [
+        begin
+            ok = persistent_term:put(?SCHEDULERS, Schedulers),
+            {ok, Pid} = roadrunner_listener:start_link(
+                rr_sockets_a, opts(Opts#{num_acceptors => 10})
+            ),
+            ?assertEqual({Sockets, 10}, {length(listen_sockets(Pid)), length(acceptors(Pid))}),
+            Room = Sockets * min(10240 div Sockets, Somaxconn),
+            ?assertMatch(#{max_waiting_clients := Room}, roadrunner_listener:info(rr_sockets_a)),
+            ok = roadrunner_listener:stop(rr_sockets_a)
+        end
+     || {Schedulers, Sockets} <- [{4, 1}, {12, 2}, {24, 4}, {64, 10}],
+        Opts <- [
+            #{},
+            #{num_listen_sockets => auto},
+            %% Its sockets are plain TCP: each connection starts TLS after the
+            %% PROXY header.
+            #{proxy_protocol => true, tls => roadrunner_test_certs:server_opts()}
+        ]
+    ].
+
 tls_binds_one_socket_by_default(_Config) ->
     %% OTP keeps a TLS listener's session cache and TLS 1.3 ticket keys per
     %% listen socket, so `auto` binds one; a count is still taken as given.
+    ok = persistent_term:put(?SCHEDULERS, 64),
     Tls = #{tls => roadrunner_test_certs:server_opts()},
     {ok, One} = roadrunner_listener:start_link(rr_sockets_a, opts(Tls)),
     ?assertEqual(1, length(listen_sockets(One))),
@@ -303,6 +334,7 @@ without_proof_the_listener_binds_one_socket(_Config) ->
     %% server shares the port. One socket needs no list: the kernel refuses a
     %% second server.
     ok = persistent_term:put(?PROC, "/no/such/directory"),
+    ok = persistent_term:put(?SCHEDULERS, 64),
     process_flag(trap_exit, true),
     {ok, Pid} = roadrunner_listener:start_link(rr_sockets_a, opts(#{num_acceptors => 4})),
     ?assertEqual({1, 4}, {length(listen_sockets(Pid)), length(acceptors(Pid))}),
