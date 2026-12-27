@@ -78,6 +78,13 @@
 %% re-enter them after wake-from-hibernate.
 -export([init_loop/2, recv_request_bytes_hib/3, sniff_recv_hib/3]).
 
+%% The bytes of queued pipelined responses that have them written before
+%% the burst is over (`queue_response/3`), and what each counts toward it
+%% beside its body, for its head: about 128 responses without a body are a
+%% write too.
+-define(FLUSH_SIZE, 65536).
+-define(HEAD_SIZE, 512).
+
 %% How long `ssl` may take to close the socket of a failed handshake. It takes
 %% at most 5 s for its alert and 5 s more for the client to close.
 -define(TLS_CLOSE_TIMEOUT, 15000).
@@ -216,11 +223,13 @@
     %% on pipelined requests already sitting in `buffered`, written in
     %% ONE send by `flush_out/1` the moment the loop is about to touch
     %% the socket (next-request recv, an interim 100, a body drain, a
-    %% writer-owned response, an error send) or exit. Non-empty only
-    %% between a queued response and that next socket boundary.
+    %% writer-owned response, an error send) or exit, or once they come to
+    %% `?FLUSH_SIZE` bytes. Non-empty only between a queued response and
+    %% that next write.
     out = [] :: iodata(),
-    %% About how many bytes `out` holds (its bodies), so its send does not
-    %% measure it again (`roadrunner_transport:send/3`).
+    %% About how many bytes `out` holds (its bodies, and `?HEAD_SIZE` for
+    %% each head), so its send does not measure it again
+    %% (`roadrunner_transport:send/3`).
     out_size = 0 :: non_neg_integer()
 }).
 
@@ -2047,7 +2056,8 @@ run_pipeline(S, Handler, Req, Pipeline) ->
                 {cut, S3} ->
                     %% The file could not be sent to its end (it is shorter
                     %% than its length, or the socket failed): the client was
-                    %% told of more than it gets, so nothing can follow.
+                    %% told of more than it gets, so nothing can follow. Nor
+                    %% can it when a write within a pipelined burst failed.
                     ok = roadrunner_event:request_stop(
                         Span,
                         roadrunner_conn:response_status(Response),
@@ -2410,8 +2420,14 @@ with_close(Req, Headers) ->
 %% non-pipelined common case and touches NO loop-state (a measured
 %% ~3-4% of single-in-flight throughput was two record copies per
 %% request); the second closes out a burst by flushing the batch with
-%% its last response appended.
--spec queue_response(#loop_state{}, iodata(), non_neg_integer()) -> #loop_state{}.
+%% its last response appended. The last flushes within a burst, once the
+%% batch has come to `?FLUSH_SIZE`, so a connection never holds more than
+%% that and one response: a client that pipelines small requests for large
+%% responses and reads none of them has it wait on the socket. When that
+%% write fails nothing can follow, and the requests behind it are not
+%% answered.
+-spec queue_response(#loop_state{}, iodata(), non_neg_integer()) ->
+    #loop_state{} | {cut, #loop_state{}}.
 queue_response(
     #loop_state{cfg = #h1_cfg{socket = Socket}, buffered = <<>>, out = []} = S, Resp, Size
 ) ->
@@ -2420,9 +2436,22 @@ queue_response(
     ),
     S;
 queue_response(#loop_state{buffered = <<>>, out = Out, out_size = OutSize} = S, Resp, Size) ->
-    flush_out(S#loop_state{out = [Out | Resp], out_size = OutSize + Size});
-queue_response(#loop_state{out = Out, out_size = OutSize} = S, Resp, Size) ->
-    S#loop_state{out = [Out | Resp], out_size = OutSize + Size}.
+    flush_out(S#loop_state{out = [Out | Resp], out_size = OutSize + Size + ?HEAD_SIZE});
+queue_response(#loop_state{out = Out, out_size = OutSize} = S, Resp, Size) when
+    OutSize + Size < ?FLUSH_SIZE
+->
+    S#loop_state{out = [Out | Resp], out_size = OutSize + Size + ?HEAD_SIZE};
+queue_response(
+    #loop_state{cfg = #h1_cfg{socket = Socket}, out = Out, out_size = OutSize} = S, Resp, Size
+) ->
+    Sent = roadrunner_event:response_send(
+        roadrunner_transport:send(Socket, [Out | Resp], OutSize + Size), buffered_response
+    ),
+    S1 = S#loop_state{out = [], out_size = 0},
+    case Sent of
+        ok -> S1;
+        {error, _} -> {cut, S1}
+    end.
 
 %% Write everything queued since the last flush in ONE send and reset
 %% the accumulator. A send failure funnels through the same

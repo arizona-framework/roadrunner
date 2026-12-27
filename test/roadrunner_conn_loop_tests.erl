@@ -1442,6 +1442,53 @@ pipelined_responses_coalesce_into_one_send_test() ->
     ?assertEqual(4, length(binary:split(Sent, ~"HTTP/1.1 200", [global]))),
     Sink ! stop.
 
+%% A burst's responses are written together, but not held past 64 KB and
+%% one response: a client that pipelines small requests for large responses
+%% and reads none would have the connection hold all of them. Each head
+%% counts too. The order stays, and so does the close after the last.
+pipelined_responses_are_written_as_they_add_up_test() ->
+    Body = binary:copy(~"r", 10000),
+    ?assertEqual({[7, 7, 6], 20}, burst_writes(20, Body)),
+    ?assertEqual({[16], 16}, burst_writes(16, ~"hello")),
+    ?assertEqual({[100], 100}, burst_writes(100, ~"hello")),
+    ?assertEqual({[129, 129, 42], 300}, burst_writes(300, ~"")),
+    %% A response over the limit on its own goes out as it comes.
+    ?assertEqual({[1, 1, 1], 3}, burst_writes(3, binary:copy(~"r", 70000))).
+
+%% The responses in each write of a connection whose client sent
+%% `Requests` requests at once, the last asking to close, and how many
+%% came back in the order of their requests.
+burst_writes(Requests, Body) ->
+    Tag = make_ref(),
+    Get = fun(I, More) ->
+        [~"GET /", integer_to_binary(I), ~" HTTP/1.1\r\nHost: x\r\n", More, ~"\r\n"]
+    end,
+    Burst = iolist_to_binary([
+        [Get(I, ~"") || I <- lists:seq(1, Requests - 1)], Get(Requests, ~"Connection: close\r\n")
+    ]),
+    Sink = spawn_active_sink_once(self(), Tag, Burst),
+    Answer = fun(#{target := <<"/", I/binary>>} = Req) ->
+        {{200, [{~"x-request", I}], Body}, Req}
+    end,
+    Opts = fake_opts(burst_writes, #{
+        dispatch => {handler, roadrunner_keepalive_handler, Answer, undefined},
+        max_keep_alive_requests => infinity
+    }),
+    {ok, Pid} = roadrunner_conn_loop:start({fake, Sink}, Opts),
+    Ref = monitor(process, Pid),
+    Pid ! shoot,
+    receive
+        {'DOWN', Ref, process, Pid, normal} -> ok
+    after 5000 -> error(no_normal_exit)
+    end,
+    Writes = [iolist_to_binary(Send) || Send <- collect_sends(Tag, 200)],
+    Sink ! stop,
+    {ok, Id} = re:compile(~"x-request: ([0-9]+)"),
+    {match, Ids} = re:run(iolist_to_binary(Writes), Id, [global, {capture, all_but_first, binary}]),
+    InOrder = [integer_to_binary(I) || I <- lists:seq(1, Requests)],
+    ?assertEqual(InOrder, lists:append(Ids)),
+    {[length(binary:matches(Write, ~"HTTP/1.1 200")) || Write <- Writes], length(Ids)}.
+
 manual_mode_bodyless_pipelined_requests_coalesce_test() ->
     %% Manual body-buffering builds a body_reader for every request —
     %% for a bodyless one its framing is `none`, so the pre-drain flush
