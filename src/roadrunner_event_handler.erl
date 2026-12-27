@@ -301,7 +301,8 @@ Why a connection ended, as carried by `listener_conn_close`.
   closed with `Code` (the `GOAWAY` error atom on HTTP/2, the HTTP/3
   error code integer)
 - `{transport, Reason}`: the socket failed, with the transport's own
-  reason (a TLS alert, a reset, a QUIC close)
+  reason (a TLS alert, a reset, a QUIC close, `timeout` or `etimedout`
+  for a client that took nothing for all of `send_timeout`)
 """.
 -type close_reason() ::
     normal

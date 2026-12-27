@@ -165,6 +165,7 @@ start_shell(Socket, Peer, FirstDatagram) ->
         crypto:strong_rand_bytes(32),
         crypto:strong_rand_bytes(32),
         on_receipt,
+        infinity,
         infinity
     ),
     %% The pump routes by peer address, so the ids the connection issues are

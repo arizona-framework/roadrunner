@@ -3,7 +3,8 @@
 HTTP/3 `send_stall_timeout` over a real connection: a response that waits
 for the client's flow-control credit, with nothing sent for the whole
 timeout, is reset with `H3_REQUEST_CANCELLED`, while a client that grants
-credit in time gets all of it. The rules of the clock itself, with its time
+credit in time gets all of it. Also `send_timeout` on HTTP/3: a client that
+acknowledges nothing is dropped. The rules of both clocks, with their time
 given, are in `roadrunner_quic_conn_state_tests`.
 
 The test client grants a stream no credit past the window it starts with,
@@ -19,7 +20,8 @@ unless a case does (`grant_stream_credit/3`).
     stalled_response_is_reset/1,
     every_stalled_response_is_reset/1,
     stalled_handler_is_told_and_frees_its_slot/1,
-    credit_in_time_completes_the_response/1
+    credit_in_time_completes_the_response/1,
+    client_that_acknowledges_nothing_is_dropped/1
 ]).
 -export([handle/1]).
 
@@ -40,7 +42,8 @@ all() ->
         stalled_response_is_reset,
         every_stalled_response_is_reset,
         stalled_handler_is_told_and_frees_its_slot,
-        credit_in_time_completes_the_response
+        credit_in_time_completes_the_response,
+        client_that_acknowledges_nothing_is_dropped
     ].
 
 init_per_suite(Config) ->
@@ -124,11 +127,44 @@ credit_in_time_completes_the_response(_Config) ->
     {200, _, Body} = collect(Conn, StreamId),
     ?assertEqual(?BODY, byte_size(Body)).
 
+client_that_acknowledges_nothing_is_dropped(_Config) ->
+    %% The credit it grants is plenty, and its PINGs keep the idle timeout
+    %% away: what holds the response back is the congestion window, which only
+    %% an acknowledgment opens. With no word from it to tell how far away it
+    %% is, three probe timeouts take 3 s.
+    true = register(?TEST_NAME, self()),
+    Conn = connect(#{}, #{send_timeout => 500}, #{acks => false}),
+    Pinger = spawn_link(fun() -> ping(Conn) end),
+    _ = request(Conn, ~"/stream"),
+    receive
+        {wrote, Worker, Result} ->
+            ?assertEqual({error, closed}, Result),
+            Worker ! go
+    after 15000 -> ct:fail(response_still_held)
+    end,
+    receive
+        {quic_test_closed, Conn, Code} -> ?assertEqual(0, Code)
+    after 5000 -> ct:fail(connection_still_open)
+    end,
+    Pinger ! stop,
+    ok.
+
 %% =============================================================================
 %% Helpers
 %% =============================================================================
 
+%% A PING every 50 ms.
+ping(Conn) ->
+    _ = roadrunner_quic_test_conn:send_frames(Conn, [ping]),
+    receive
+        stop -> ok
+    after 50 -> ping(Conn)
+    end.
+
 connect(Http3Opts, Opts) ->
+    connect(Http3Opts, Opts, #{stream_window => ?WINDOW, max_streams_events => true}).
+
+connect(Http3Opts, Opts, ClientOpts) ->
     {ok, _} = roadrunner_listener:start_link(
         ?MODULE,
         maps:merge(
@@ -142,9 +178,7 @@ connect(Http3Opts, Opts) ->
         )
     ),
     {ok, Conn} = roadrunner_quic_test_h3:connect(
-        {127, 0, 0, 1},
-        roadrunner_listener:port(?MODULE),
-        #{stream_window => ?WINDOW, max_streams_events => true}
+        {127, 0, 0, 1}, roadrunner_listener:port(?MODULE), ClientOpts
     ),
     Conn.
 

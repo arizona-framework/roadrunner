@@ -105,7 +105,7 @@
 %% / sent times / the oldest unacknowledged frames, a separate follow-up.
 
 -export([
-    settings/8,
+    settings/9,
     new/7,
     handle_datagram/4,
     handle_timeout/3,
@@ -301,7 +301,10 @@
     %% How long what we have to send on a client's stream may wait for the
     %% client's credit, and the error code the stream is reset with then
     %% (`handle_timeout/3`, `stall`).
-    send_stall = infinity :: send_stall()
+    send_stall = infinity :: send_stall(),
+    %% How long the client may acknowledge nothing of what is in flight
+    %% (`handle_timeout/3`, `unacked`).
+    send_timeout = infinity :: pos_integer() | infinity
 }).
 
 -record(state, {
@@ -445,6 +448,10 @@
     %% When to look for responses the client's credit has held back for the
     %% whole of `#quic_cfg.send_stall`, set while one is held (`watch_held/2`).
     stall_at = undefined :: integer() | undefined,
+    %% When to look whether the client has acknowledged nothing for the whole
+    %% of `#quic_cfg.send_timeout`, set while anything may be in flight
+    %% (`watch_unacked/2`).
+    unacked_at = undefined :: integer() | undefined,
     %% Deferred send replies, one per stream id: a synchronous `send_data`
     %% whose bytes did not fully flush this pass (closed flow / congestion
     %% window) is parked here instead of replied, so the stream worker (and
@@ -545,7 +552,7 @@
 
 -opaque t() :: #state{}.
 
-%% What every connection of a listener shares (`settings/8`).
+%% What every connection of a listener shares (`settings/9`).
 -record(settings, {
     cert_chain :: [binary()],
     priv_key :: public_key:private_key(),
@@ -555,7 +562,8 @@
     reset_key :: binary(),
     token_key :: <<_:256>>,
     stream_credit :: on_receipt | on_read,
-    send_stall :: send_stall()
+    send_stall :: send_stall(),
+    send_timeout :: pos_integer() | infinity
 }).
 
 -opaque settings() :: #settings{}.
@@ -627,6 +635,8 @@ takes each chunk in (`on_receipt`), or as the body is read (`on_read`).
 `SendStall` is how long, in milliseconds, what the server has to send on a
 client's stream may wait for the client's flow-control credit with nothing
 sent, and the error code of the RESET_STREAM that ends it then, or `infinity`.
+`SendTimeout` is how long the client may acknowledge nothing of what is in
+flight before the connection closes, or `infinity`.
 """.
 -spec settings(
     [binary()],
@@ -636,9 +646,20 @@ sent, and the error code of the RESET_STREAM that ends it then, or `infinity`.
     binary(),
     <<_:256>>,
     on_receipt | on_read,
-    send_stall()
+    send_stall(),
+    pos_integer() | infinity
 ) -> settings().
-settings(CertChain, PrivKey, Alpn, TransportParams, ResetKey, TokenKey, StreamCredit, SendStall) ->
+settings(
+    CertChain,
+    PrivKey,
+    Alpn,
+    TransportParams,
+    ResetKey,
+    TokenKey,
+    StreamCredit,
+    SendStall,
+    SendTimeout
+) ->
     #settings{
         cert_chain = CertChain,
         priv_key = PrivKey,
@@ -647,7 +668,8 @@ settings(CertChain, PrivKey, Alpn, TransportParams, ResetKey, TokenKey, StreamCr
         reset_key = ResetKey,
         token_key = TokenKey,
         stream_credit = StreamCredit,
-        send_stall = SendStall
+        send_stall = SendStall,
+        send_timeout = SendTimeout
     }.
 
 -doc """
@@ -684,7 +706,8 @@ new(
         reset_key = ResetKey,
         token_key = TokenKey,
         stream_credit = StreamCredit,
-        send_stall = SendStall
+        send_stall = SendStall,
+        send_timeout = SendTimeout
     },
     DCID,
     SCID,
@@ -717,7 +740,8 @@ new(
             params = TransportParams,
             max_streams_uni = MaxStreamsUni,
             stream_credit = StreamCredit,
-            send_stall = SendStall
+            send_stall = SendStall,
+            send_timeout = SendTimeout
         },
         peer_scid = PeerSCID,
         cids = #{0 => SCID},
@@ -3400,6 +3424,10 @@ close_code(Reason) when
     Reason =:= connection_id_limit_error
 ->
     roadrunner_quic_error:code_int(Reason);
+close_code(send_timeout) ->
+    %% The client broke no rule: it is closed on "in the absence of any
+    %% error" (RFC 9000 §20.1).
+    roadrunner_quic_error:code_int(no_error);
 close_code(unexpected_message) ->
     %% A handshake message TLS does not expect where it arrived, such as a
     %% KeyUpdate (RFC 9001 §6: 0x010a) or an EndOfEarlyData, which QUIC
@@ -4343,8 +4371,19 @@ record_one_sent(
 %% period of the quiet before it.
 -spec eliciting_sent(integer(), boolean(), t()) -> t().
 eliciting_sent(Now, true, #state{eliciting_sent = false} = State) ->
-    restart_idle(Now, State#state{eliciting_sent = true});
+    restart_idle(Now, watch_unacked(Now, State#state{eliciting_sent = true}));
 eliciting_sent(_Now, _AckEliciting, State) ->
+    State.
+
+%% Something is on its way that the client has to acknowledge. Have the timer
+%% come to see whether it did (`handle_timeout/3`, `unacked`), unless it is to
+%% come already.
+-spec watch_unacked(integer(), t()) -> t().
+watch_unacked(
+    Now, #state{unacked_at = undefined, cfg = #quic_cfg{send_timeout = Timeout}} = State
+) when is_integer(Timeout) ->
+    State#state{unacked_at = Now + Timeout};
+watch_unacked(_Now, State) ->
     State.
 
 %% =============================================================================
@@ -4363,10 +4402,13 @@ and surfaces the terminal `{closed, _}` event to the owner. A path timeout
 or gives the validation up (RFC 9000 §8.2.4), returning to the last
 validated path (§9.3.2, led by `{migrate, Peer}`) or, with none, closing
 silently. A send stall (`stall`) resets every client stream that had something
-to send for the whole `SendStall` timeout of `settings/8`, the client granting
+to send for the whole `SendStall` timeout of `settings/9`, the client granting
 no credit for it and nothing sent, and drops what it held: a response already
 complete too, as none of it is on its way. The owner is told with `{send_stalled,
-Sid}`, and a write that waits on the stream is answered `{error, stalled}`.
+Sid}`, and a write that waits on the stream is answered `{error, stalled}`. An
+`unacked` timeout closes the connection if the client has acknowledged nothing
+of what is in flight for the whole `SendTimeout`, whatever else it sent, and
+otherwise comes back when that would be so.
 """.
 -spec handle_timeout(integer(), atom(), t()) -> {t(), [effect()]}.
 handle_timeout(Now, pto, State) ->
@@ -4387,7 +4429,7 @@ handle_timeout(Now, idle, #state{idle_since = Since, idle_timeout = IdleTimeout}
             close_silently(idle_timeout, State)
     end;
 handle_timeout(_Now, Kind, #state{phase = Phase} = State) when
-    Kind =:= ack orelse Kind =:= path orelse Kind =:= stall,
+    Kind =:= ack orelse Kind =:= path orelse Kind =:= stall orelse Kind =:= unacked,
     Phase =:= closed orelse Phase =:= draining
 ->
     %% A closing connection sends nothing more, a delayed ACK, a path
@@ -4401,6 +4443,14 @@ handle_timeout(Now, stall, State) ->
     {State2, Effects} = send_pass(Now, State1),
     {State3, Emits} = drain_emits(State2),
     {State3, Releases ++ Emits ++ Effects};
+handle_timeout(Now, unacked, State) ->
+    case unacked_deadline(State) of
+        At when is_integer(At), At =< Now ->
+            give_up(Now, State);
+        Next ->
+            State1 = State#state{unacked_at = Next},
+            {State1, timer_effects(State1)}
+    end;
 handle_timeout(Now, path, #state{peer = Peer} = State) ->
     {State1, Effects} = path_timeout(Now, State),
     {State1, peer_effects(Peer, State1, Effects)};
@@ -4412,6 +4462,38 @@ handle_timeout(_Now, drain, State) ->
     %% tears the connection down. The owner already knows of the close: it
     %% made it, or heard `{closed, _}` as the connection began to close.
     {State#state{phase = closed}, []}.
+
+%% When the client will have acknowledged nothing of what is in flight for the
+%% whole `send_timeout`, or `undefined` with nothing there. At least three
+%% probe timeouts, as for the idle timeout (RFC 9000 §10.1), as a client far
+%% away needs the time for its word to come, but ?MAX_DRAIN at most for them:
+%% the client's acknowledgments set the RTT they are made of, and late ones
+%% would stretch its own limit. A request is only ever answered with the
+%% application space there; before that the handshake has a timeout of its own.
+-spec unacked_deadline(t()) -> integer() | undefined.
+unacked_deadline(
+    #state{
+        spaces = #{application := #space{loss = Loss}}, cfg = #quic_cfg{send_timeout = Timeout}
+    } = State
+) ->
+    case roadrunner_quic_loss:unacked_since(Loss) of
+        undefined -> undefined;
+        Since -> Since + max(Timeout, min(3 * max_pto_period(State), ?MAX_DRAIN))
+    end;
+unacked_deadline(#state{}) ->
+    undefined.
+
+%% Close a connection whose client acknowledges nothing. It may be sending
+%% all the while, so the idle timeout it was promised is not up, and it is told
+%% with a CONNECTION_CLOSE (RFC 9000 §10.1), unless it is at an address not
+%% validated yet that may not be sent that much (§8.1).
+-spec give_up(integer(), t()) -> {t(), [effect()]}.
+give_up(Now, #state{phase = Before} = State) ->
+    Closing = connection_fatal(application, send_timeout, State),
+    case send_close(Closing) of
+        {_Closed, [_Close]} -> finish_datagram(Now, Before, Closing);
+        {_NotSent, []} -> close_silently(send_timeout, State)
+    end.
 
 %% The streams held back for the whole timeout, and when the first of the
 %% others will have been, `undefined` with none.
@@ -4584,16 +4666,17 @@ timer_effects(State) ->
 %% probe timeout nor a delayed ACK is armed: nothing more can be sent until
 %% the client sends again (RFC 9002 §6.2.2.1 MUST NOT arm the PTO), and that
 %% datagram runs a send pass of its own. A deadline already past would
-%% otherwise fire at once, again and again. The stall timer is, as it moves
-%% on or stops whenever it fires: a client that keeps coming from new
-%% addresses cannot hold it off.
--spec earliest_deadline(t()) -> {pto | idle | ack | path | stall, integer()}.
+%% otherwise fire at once, again and again. The two that watch the client are,
+%% as they move on or stop whenever they fire: a client that keeps coming from
+%% new addresses cannot hold them off.
+-spec earliest_deadline(t()) -> {pto | idle | ack | path | stall | unacked, integer()}.
 earliest_deadline(#state{amp = Amp} = State) ->
     earliest_deadline(roadrunner_quic_amp:blocked(Amp), State).
 
--spec earliest_deadline(boolean(), t()) -> {pto | idle | ack | path | stall, integer()}.
+-spec earliest_deadline(boolean(), t()) ->
+    {pto | idle | ack | path | stall | unacked, integer()}.
 earliest_deadline(true, #state{idle_deadline = Idle, validation = Validation} = State) ->
-    sooner(stall, State#state.stall_at, path_or(Validation, {idle, Idle}));
+    watched_or(State, path_or(Validation, {idle, Idle}));
 earliest_deadline(false, #state{idle_deadline = Idle, validation = Validation} = State) ->
     Timed =
         case earliest_pto(State) of
@@ -4601,15 +4684,20 @@ earliest_deadline(false, #state{idle_deadline = Idle, validation = Validation} =
             PtoAt when PtoAt =< Idle -> {pto, PtoAt};
             _PtoAt -> {idle, Idle}
         end,
-    Nearest = sooner(stall, State#state.stall_at, path_or(Validation, Timed)),
+    Nearest = watched_or(State, path_or(Validation, Timed)),
     case {ack_deadline(State), Nearest} of
         {AckAt, {_Kind, At}} when is_integer(AckAt), AckAt < At -> {ack, AckAt};
         _ -> Nearest
     end.
 
-%% The timer that watches the client, when one is due before the nearest.
--spec sooner(stall, integer() | undefined, {pto | idle | path, integer()}) ->
-    {pto | idle | path | stall, integer()}.
+%% The timers that watch the client, when one is due before the nearest.
+-spec watched_or(t(), {pto | idle | path, integer()}) ->
+    {pto | idle | path | stall | unacked, integer()}.
+watched_or(#state{stall_at = StallAt, unacked_at = UnackedAt}, Nearest) ->
+    sooner(unacked, UnackedAt, sooner(stall, StallAt, Nearest)).
+
+-spec sooner(stall | unacked, integer() | undefined, {pto | idle | path | stall, integer()}) ->
+    {pto | idle | path | stall | unacked, integer()}.
 sooner(Kind, At, {_NearestKind, NearestAt}) when is_integer(At), At < NearestAt -> {Kind, At};
 sooner(_Kind, _At, Nearest) -> Nearest.
 

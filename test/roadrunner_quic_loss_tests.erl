@@ -403,6 +403,25 @@ oldest_ack_eliciting_test() ->
     Mixed = ?M:on_packet_sent(2, 100, true, d2, 2, ?M:on_packet_sent(1, 100, true, d1, 1, AckOnly)),
     ?assertEqual([d1], ?M:oldest_ack_eliciting(Mixed)).
 
+unacked_since_test() ->
+    %% An ACK-only packet asks for no word.
+    Loss1 = ?M:on_packet_sent(0, 40, false, d0, 9, ?M:new(false)),
+    ?assertEqual(undefined, ?M:unacked_since(Loss1)),
+    Loss2 = ?M:on_packet_sent(1, 1200, true, d1, 10, Loss1),
+    Loss3 = ?M:on_packet_sent(2, 1200, true, d2, 20, Loss2),
+    ?assertEqual(10, ?M:unacked_since(Loss3)),
+    %% One acknowledged starts it over for the other. An ACK of nothing new
+    %% does not, nor one of the ACK-only packet.
+    {Loss4, [d1], []} = ?M:on_ack_received({ack, 1, 0, 0, [], undefined}, 30, Loss3),
+    ?assertEqual(30, ?M:unacked_since(Loss4)),
+    {Loss5, [], []} = ?M:on_ack_received({ack, 1, 0, 0, [], undefined}, 31, Loss4),
+    {Loss6, [d0], []} = ?M:on_ack_received({ack, 1, 0, 1, [], undefined}, 32, Loss5),
+    ?assertEqual(30, ?M:unacked_since(Loss6)),
+    %% With both gone nothing waits, until the next one goes out.
+    {Loss7, [d2], []} = ?M:on_ack_received({ack, 2, 0, 0, [], undefined}, 40, Loss6),
+    ?assertEqual(undefined, ?M:unacked_since(Loss7)),
+    ?assertEqual(500, ?M:unacked_since(?M:on_packet_sent(3, 1200, true, d3, 500, Loss7))).
+
 %% RFC 9002 §6.2.4: a handshake probe can carry every unacknowledged
 %% ack-eliciting packet's data, oldest first, skipping ACK-only packets.
 unacked_ack_eliciting_test() ->

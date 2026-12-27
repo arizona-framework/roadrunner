@@ -194,6 +194,9 @@
     %% `blocked_events` connect option).
     ignore_credit = false :: boolean(),
     blocked_events = false :: boolean(),
+    %% Whether the server's 1-RTT packets are acknowledged (the `acks`
+    %% connect option).
+    acks = true :: boolean(),
     %% Whether the server closed the connection (its CONNECTION_CLOSE came):
     %% no credit comes after that (RFC 9000 §10.2), so a send that would
     %% wait for it fails at once.
@@ -234,7 +237,8 @@ sends, as `{quic_test_max_streams, Conn, bidi | uni, Max}`.
 `blocked_events => true` tells the owner when a send has to wait for the
 server's flow-control credit, as `{quic_test_blocked, Conn, StreamId}`.
 `ignore_credit => true` sends stream data past the server's flow-control
-limits, as a client breaking RFC 9000 §4.1 would. `token =>
+limits, as a client breaking RFC 9000 §4.1 would. `acks => false`
+acknowledges none of the server's 1-RTT packets. `token =>
 Token` puts an address validation token in the Initial (RFC 9000 §8.1.3).
 `initial_sends => N` sends the first Initial `N` times (default 1): 0 as if
 it was lost, so the client's resend carries the handshake, 2 as a duplicate.
@@ -499,6 +503,7 @@ init(Parent, Ref, Host, Port, Opts) ->
         cid_events = maps:get(cid_events, Opts, false),
         max_streams_events = maps:get(max_streams_events, Opts, false),
         ignore_credit = maps:get(ignore_credit, Opts, false),
+        acks = maps:get(acks, Opts, true),
         blocked_events = maps:get(blocked_events, Opts, false)
     },
     case handshake(Conn) of
@@ -1213,6 +1218,8 @@ maybe_send_ack(Conn) ->
 %% Send one ACK frame covering everything received so far, or nothing if there is
 %% no ack-eliciting packet outstanding.
 -spec flush_ack(#conn{}) -> #conn{}.
+flush_ack(#conn{acks = false} = Conn) ->
+    Conn#conn{unacked = 0};
 flush_ack(#conn{ack = Ack} = Conn) ->
     case roadrunner_quic_ack:needs_ack(Ack) of
         false ->

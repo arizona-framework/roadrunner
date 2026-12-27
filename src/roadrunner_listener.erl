@@ -639,7 +639,11 @@ Optional middleware and timing knobs (durations in milliseconds):
   bytes. A file sent
   with `sendfile` (a static file without TLS) is not covered by the
   emulator, so there a client that stops reading one keeps its
-  connection open.
+  connection open. On HTTP/3 the listener does what the kernel does on
+  TCP: a connection closes once its client has acknowledged nothing of
+  what was sent for this long, whatever else it sends, and each
+  acknowledgment starts the wait over. A client that reads nothing but
+  acknowledges is held to `send_stall_timeout` there (`t:http3_opts/0`).
 - `max_unsent_bytes`: the most bytes the kernel queues for a
   connection that it has not sent yet, or `infinity` to leave it to the
   kernel. Default `65536`. A write waits while more than this is queued
@@ -2337,6 +2341,7 @@ start_quic(Port, {Cert, CertChain, Key}, Opts, ProtoOpts, AcceptGate) ->
             %% as its handler reads the body, not as the body arrives.
             stream_credit => stream_credit(ProtoOpts),
             send_stall => send_stall(ProtoOpts),
+            send_timeout => send_timeout(Opts),
             accept_gate => AcceptGate,
             %% A client whose address is not validated may hold its slot for
             %% the whole handshake timeout without being at the address it

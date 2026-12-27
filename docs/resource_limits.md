@@ -468,6 +468,15 @@ starts the wait over, so a client that grants a little credit now and
 then is not reset. The QUIC idle timeout does not end such a connection
 for as long as the client sends anything, a PING included.
 
+A client can hold responses back with credit to spare as well, by
+acknowledging nothing: the congestion window then stays shut. The listener's
+`send_timeout` (below) covers that on HTTP/3 too: a connection whose client
+has acknowledged nothing of what is on its way for that long is closed.
+Whatever it acknowledges starts the wait over, so a slow or lossy path does
+not end a connection. One whose client goes quiet in the middle of a
+response, a phone asleep for instance, does end, also when
+`keep_alive_timeout` allows more: raise both for such clients.
+
 A datagram starts a connection, and takes a `max_clients` slot, only when
 its first packet is a valid QUIC Initial: one that does not decrypt is
 dropped. The handshake it starts has `tls_handshake_timeout` to complete.
@@ -549,7 +558,7 @@ the table.
 | `recv_buffer` | 64 KB | yes | the most one read takes: every read on TLS, a plain-TCP connection once a large request body comes in, a large WebSocket frame |
 | `idle_recv_buffer` | 4 KB | yes | the read buffer a plain-TCP connection starts with, and what it holds while it waits for the next request or message |
 | `kernel_recv_buffer` | unset (the operating system sizes it) | yes | the kernel receive buffer (`SO_RCVBUF`) of every TCP connection: less kernel memory per connection, slower large uploads; see [Bounding total memory](#bounding-total-memory) |
-| `send_timeout` | 60 s | yes (`infinity` disables) | how long a write may wait for a client that takes none of it before the connection closes (responses, files, streamed chunks, WebSocket frames); on Linux 5.11+ (or 5.10.11 / 5.4.93+) the kernel's `TCP_USER_TIMEOUT`, whose wait starts over whenever the client takes more; on older Linux the emulator's as well, and elsewhere, and for a Unix domain socket, the emulator's alone, per write of at most 256 KB, which does not cover `sendfile` |
+| `send_timeout` | 60 s | yes (`infinity` disables) | how long a write may wait for a client that takes none of it before the connection closes (responses, files, streamed chunks, WebSocket frames); on Linux 5.11+ (or 5.10.11 / 5.4.93+) the kernel's `TCP_USER_TIMEOUT`, whose wait starts over whenever the client takes more; on older Linux the emulator's as well, and elsewhere, and for a Unix domain socket, the emulator's alone, per write of at most 256 KB, which does not cover `sendfile`; on HTTP/3 the listener's own, for a client that acknowledges nothing of what was sent |
 | `max_unsent_bytes` | 64 KB | yes (`infinity` disables) | the most a connection queues in the kernel that is not sent yet (`TCP_NOTSENT_LOWAT`, Linux and macOS), so a client that stops reading holds that much instead of a send buffer of megabytes |
 | `max_clients` | 16384 | yes | concurrent connection cap per listener |
 | `max_concurrent_requests` | `infinity` | yes | concurrent in-flight request cap per listener (HTTP/2 and HTTP/3, every protocol in `shed` mode) |
