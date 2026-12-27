@@ -40,7 +40,9 @@ setup() ->
     {ok, {_Ip, ClientPort}} = roadrunner_quic_socket:sockname(ClientSocket),
     Peer = {{127, 0, 0, 1}, ClientPort},
     {Registry, Settings, Ctx} = config(),
-    {ok, Shell} = ?CONN:start(ServerSocket, Registry, Settings, Peer, ?DCID, ?SCID, ?SCID, false),
+    {ok, Shell} = ?CONN:start(
+        ServerSocket, Registry, Settings, Peer, ?DCID, ?SCID, ?SCID, false, #{}
+    ),
     #{
         shell => Shell,
         peer => Peer,

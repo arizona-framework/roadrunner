@@ -140,7 +140,9 @@
     %% What the listeners of a pool may start together for clients whose
     %% address is not validated; past it a new client is sent a Retry first
     %% (RFC 9000 §8.1.2). Unset, none ever is.
-    unvalidated_budget => unvalidated_budget()
+    unvalidated_budget => unvalidated_budget(),
+    %% Handed to each connection's process (`t:roadrunner_quic_connection:opts/0`).
+    conn_opts => roadrunner_quic_connection:opts()
 }.
 
 %% A rate shared by the listeners that hold it: a connection moves the time in
@@ -171,6 +173,7 @@
     %% how many (RFC 9000 §10.3.3).
     resets = undefined :: undefined | {integer(), non_neg_integer()},
     unvalidated_budget :: unvalidated_budget() | undefined,
+    conn_opts :: roadrunner_quic_connection:opts(),
     %% The Destination Connection IDs a Retry last answered, newest first, at
     %% most ?MAX_RETRIED.
     retried = [] :: [binary()],
@@ -298,7 +301,8 @@ init(
                 settings = Settings,
                 handler = Handler,
                 accept_gate = maps:get(accept_gate, Opts, undefined),
-                unvalidated_budget = maps:get(unvalidated_budget, Opts, undefined)
+                unvalidated_budget = maps:get(unvalidated_budget, Opts, undefined),
+                conn_opts = maps:get(conn_opts, Opts, #{})
             });
         {error, Reason} ->
             proc_lib:init_ack({error, Reason}),
@@ -811,7 +815,8 @@ spawn_connection(
         ClientDCID,
         ServerSCID,
         ClientSCID,
-        Validated
+        Validated,
+        State#listener.conn_opts
     ),
     true = link(ConnPid),
     ok = roadrunner_quic_cid_registry:register_pair(Registry, ClientDCID, ServerSCID, ConnPid),

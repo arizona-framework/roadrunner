@@ -178,7 +178,8 @@ start_shell(Socket, Peer, FirstDatagram) ->
         ClientDCID,
         ServerSCID,
         ClientSCID,
-        false
+        false,
+        #{}
     ),
     true = link(Shell),
     Shell.

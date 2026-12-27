@@ -78,6 +78,8 @@
     accept_gate => roadrunner_quic_listener:accept_gate(),
     %% Shared like the gate (see `t:roadrunner_quic_listener:opts/0`).
     unvalidated_budget => roadrunner_quic_listener:unvalidated_budget(),
+    %% See `t:roadrunner_quic_listener:opts/0`.
+    conn_opts => roadrunner_quic_connection:opts(),
     %% The secret the pool's stateless reset and address validation token
     %% keys derive from (at least 32 bytes, `roadrunner_quic_cid_registry:new/1`).
     %% Unset, a random one is drawn per pool, so a restarted pool can neither
@@ -213,7 +215,14 @@ listener_opts(Port, PoolOpts, Registry, ReusePort) ->
     %% Carry these through only when the pool was started with them, so a
     %% default pool is unchanged.
     Optional = [
-        ip, ipv6_v6only, stream_credit, send_stall, send_timeout, accept_gate, unvalidated_budget
+        ip,
+        ipv6_v6only,
+        stream_credit,
+        send_stall,
+        send_timeout,
+        accept_gate,
+        unvalidated_budget,
+        conn_opts
     ],
     maps:merge(Base, maps:with(Optional, PoolOpts)).
 
