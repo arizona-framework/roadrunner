@@ -223,11 +223,11 @@ last_ack_eliciting_at(false, _Now, #loss{last_ack_eliciting_at = At}) -> At.
 
 -doc """
 Process a received ACK frame (RFC 9002 §5-§6). Classifies the tracked
-packets, updates the RTT from the largest acknowledged ack-eliciting
-packet, detects losses among the rest, and returns the new state with the
-acknowledged and lost packets' caller data (the lost data is what to
-retransmit). `{error, negative_ack_range}` rejects an ACK whose ranges
-reach below packet number 0 (RFC 9000 §19.3.1).
+packets, updates the RTT from the largest acknowledged one, detects losses
+among the rest, and returns the new state with the acknowledged and lost
+packets' caller data (the lost data is what to retransmit).
+`{error, negative_ack_range}` rejects an ACK whose ranges reach below packet
+number 0 (RFC 9000 §19.3.1).
 """.
 -spec on_ack_received(tuple(), non_neg_integer(), t()) ->
     {t(), Acked :: [term()], Lost :: [term()]} | {error, negative_ack_range}.
@@ -244,21 +244,25 @@ on_ack_received(Ack, Now, Loss) ->
             %% the front keeps the work O(packets-this-ack-resolves).
             {Resolvable, Ahead} = pop_resolvable(Loss#loss.sent, NewLargest, []),
             {Acked, Unacked} = classify(Resolvable, Ranges),
-            Loss1 = maybe_update_rtt(Loss, LargestAcked, Acked, AckDelay, Now),
+            AckedInFlight = in_flight(Acked),
+            Loss1 =
+                case AckedInFlight of
+                    [] -> Loss;
+                    _ -> maybe_update_rtt(Loss, LargestAcked, Acked, AckDelay, Now)
+                end,
             {Lost, Survivors} = split_lost(Unacked, NewLargest, Now, loss_delay(Loss1)),
-            AckedBytes = in_flight_bytes(Acked),
+            AckedBytes = lists:sum([Bytes || {_SentAt, Bytes} <- AckedInFlight]),
             LostBytes = in_flight_bytes(Lost),
             Loss2 = Loss1#loss{
                 sent = requeue(Survivors, Ahead),
                 unsolicited =
                     Loss1#loss.unsolicited - count_unsolicited(Acked) - count_unsolicited(Lost),
                 largest_acked = NewLargest,
-                pto_count = 0,
+                pto_count = pto_count_after(Acked, Loss1),
                 acked_at = acked_at(AckedBytes, Now, Loss1),
                 bytes_in_flight = max(0, Loss1#loss.bytes_in_flight - AckedBytes - LostBytes),
                 cc_signal = #quic_cc_signal{
-                    acked_bytes = AckedBytes,
-                    largest_acked_time = largest_acked_time(NewLargest, Acked),
+                    acked = AckedInFlight,
                     largest_lost_time = largest_lost_time(Lost),
                     persistent_congestion = persistent_congestion(Lost, Loss1)
                 }
@@ -272,8 +276,8 @@ acked_at(_AckedBytes, Now, _Loss) -> Now.
 
 -doc """
 The congestion-control signal from the most recent `on_ack_received/3` or
-`detect_lost/2`: a `#quic_cc_signal{}` with the acknowledged bytes and the send times of the
-largest acknowledged and latest lost ack-eliciting packets (`undefined` when
+`detect_lost/2`: a `#quic_cc_signal{}` with the acknowledged ack-eliciting
+packets, newest first, the send time of the latest lost one (`undefined` when
 none), and whether the losses establish persistent congestion (RFC 9002
 §7.6.2), for the connection's congestion controller. A `detect_lost/2` pass
 acknowledges nothing, so its signal carries only the lost time. Read it
@@ -283,14 +287,21 @@ immediately after the call that set it.
 cc_signal(#loss{cc_signal = Signal}) ->
     Signal.
 
-%% The send time of the largest acknowledged packet, the same one the RTT
-%% sample uses, or `undefined` when it is not an ack-eliciting tracked packet.
--spec largest_acked_time(non_neg_integer(), [#sent{}]) -> non_neg_integer() | undefined.
-largest_acked_time(LargestAcked, Acked) ->
-    case lists:keyfind(LargestAcked, #sent.pn, Acked) of
-        #sent{ack_eliciting = true, time_sent = Sent} -> Sent;
-        _ -> undefined
-    end.
+%% The backoff of the probe timeout is over once the ACK acknowledges anything
+%% new, not when the peer repeats an old one (RFC 9002 Appendix A.7).
+-spec pto_count_after([#sent{}], t()) -> non_neg_integer().
+pto_count_after([], #loss{pto_count = Count}) -> Count;
+pto_count_after(_NewlyAcked, _Loss) -> 0.
+
+%% The acknowledged packets that count toward bytes in flight, in order: those
+%% that asked for an ACK. The largest one is often not among them, as it may
+%% have held no more than an ACK of ours.
+-spec in_flight([#sent{}]) -> [roadrunner_quic_cc_newreno:acked()].
+in_flight(Packets) ->
+    [
+        {SentAt, Bytes}
+     || #sent{ack_eliciting = true, time_sent = SentAt, size = Bytes} <- Packets
+    ].
 
 %% The send time of the latest (largest) lost ack-eliciting packet, the
 %% congestion event's trigger time, or `undefined` when nothing was lost.
@@ -648,11 +659,12 @@ loss_delay(#loss{latest_rtt = Latest, smoothed_rtt = SRtt}) ->
     Rtt = max(Latest, SRtt),
     max(?TIME_THRESHOLD_NUM * Rtt div ?TIME_THRESHOLD_DEN, ?GRANULARITY).
 
-%% Update the RTT from the largest acknowledged packet when it is
-%% ack-eliciting (RFC 9002 §5.1) and was sent on the current path (RFC 9000
-%% §9.4); ignore the ACK otherwise. The ACK Delay field is decoded from its
-%% 2^exponent-microsecond units to milliseconds (RFC 9000 §19.3) before it
-%% reaches the millisecond RTT estimator.
+%% Update the RTT from the largest acknowledged packet, for an ACK of any
+%% packet that asked for one (RFC 9002 §5.1), when it is newly acknowledged and
+%% was sent on the current path (RFC 9000 §9.4); ignore the ACK otherwise.
+%% The ACK Delay field is decoded from its 2^exponent-microsecond units to
+%% milliseconds (RFC 9000 §19.3) before it reaches the millisecond RTT
+%% estimator.
 maybe_update_rtt(
     #loss{ack_delay_exponent = Exp, rtt_reset_at = ResetAt} = Loss,
     LargestAcked,
@@ -661,7 +673,7 @@ maybe_update_rtt(
     Now
 ) ->
     case lists:keyfind(LargestAcked, #sent.pn, Acked) of
-        #sent{ack_eliciting = true, time_sent = Sent} when ResetAt =:= undefined; Sent > ResetAt ->
+        #sent{time_sent = Sent} when ResetAt =:= undefined; Sent > ResetAt ->
             Sampled = update_rtt(Now - Sent, (AckDelay bsl Exp) div 1000, Loss),
             Sampled#loss{first_rtt_sample_at = first_rtt_sample_at(Now, Loss)};
         _ ->

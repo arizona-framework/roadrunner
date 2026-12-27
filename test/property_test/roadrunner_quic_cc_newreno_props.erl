@@ -45,10 +45,15 @@ direction_ok(congestion, Before, After) -> After =< Before;
 direction_ok(persistent, _Before, After) -> After =:= ?MINIMUM_WINDOW.
 
 op() ->
-    oneof([{acked, integer(0, 5000), integer(0, 40000)}, congestion, persistent]).
+    oneof([{acked, list(packet()), integer(0, 40000)}, congestion, persistent]).
 
-apply_op({acked, AckedBytes, InFlight}, Clock, Cc) ->
-    roadrunner_quic_cc_newreno:on_packets_acked(AckedBytes, Clock, InFlight, Cc);
+%% How many ticks before its ACK it was sent, and its bytes.
+packet() ->
+    {integer(0, 20), integer(0, 1500)}.
+
+apply_op({acked, Packets, InFlight}, Clock, Cc) ->
+    NewestFirst = [{max(0, Clock - Age), Bytes} || {Age, Bytes} <- lists:sort(Packets)],
+    roadrunner_quic_cc_newreno:on_packets_acked(NewestFirst, InFlight, Cc);
 apply_op(congestion, Clock, Cc) ->
     roadrunner_quic_cc_newreno:on_congestion_event(Clock, Clock, Cc);
 apply_op(persistent, Clock, Cc) ->
