@@ -259,7 +259,9 @@ after_alert(Result, _Client) ->
 %% A client that asked for the response and reads none of it, and its
 %% connection process, stopped where it waits for that client: as it closes
 %% on the `inet` backend, which queues what it sends, and in the send on
-%% `socket`, which does not.
+%% `socket`, which does not. In the send on `inet` too when it goes out in
+%% slices, which a listener of an earlier suite can have turned on for the
+%% node (`roadrunner_transport:slice_sends/1`).
 unread(Config) ->
     Transport = ?config(transport, Config),
     {ok, Sock} = Transport:connect(
@@ -309,7 +311,7 @@ waits_for_client(Conn, Queues) ->
     process_info(Conn, status) =:= {status, waiting} andalso
         lists:any(fun({M, F, _Arity, _Loc}) -> waits_in(M, F, Queues) end, Stack).
 
-waits_in(roadrunner_transport, F, true) -> F =:= await_sent orelse F =:= close;
+waits_in(roadrunner_transport, F, true) -> lists:member(F, [await_sent, close, send_slices]);
 waits_in(M, _F, false) -> M =:= gen_tcp_socket orelse M =:= tls_sender;
 waits_in(_M, _F, true) -> false.
 
