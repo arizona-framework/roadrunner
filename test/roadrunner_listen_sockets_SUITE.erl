@@ -488,12 +488,13 @@ http3_request(Port) ->
 listen_sockets(Pid) ->
     element(2, sys:get_state(Pid)).
 
+%% The linked processes among the listener's own list of its acceptors, the
+%% last field of its state. An acceptor sets its label only once it runs, so
+%% one that has just started may have none to find it by.
 acceptors(Pid) ->
+    State = sys:get_state(Pid),
     {links, Links} = process_info(Pid, links),
-    [A || A <- Links, is_pid(A), is_acceptor(proc_lib:get_label(A))].
-
-is_acceptor({roadrunner_acceptor, _Listener, _Index}) -> true;
-is_acceptor(_Label) -> false.
+    [A || A <- element(tuple_size(State), State), lists:member(A, Links)].
 
 free_port() ->
     {ok, Probe} = gen_tcp:listen(0, []),
