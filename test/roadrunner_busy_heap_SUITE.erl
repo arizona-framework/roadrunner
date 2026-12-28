@@ -703,16 +703,21 @@ with_http2_connection(Opts, Fun) ->
     {ok, _} = roadrunner_listener:start_link(?MODULE, Opts#{
         port => 0, protocols => [http2], routes => roadrunner_hello_handler
     }),
+    %% One of the case before may still be on its way out.
+    Others = http2_connections(),
     {ok, Conn} = roadrunner_bench_client:open(
         {127, 0, 0, 1}, roadrunner_listener:port(?MODULE), h2c
     ),
-    [Process] = [
+    [Process] = http2_connections() -- Others,
+    ok = roadrunner_bench_client:close(Fun(Conn, Process)),
+    ok = roadrunner_listener:stop(?MODULE).
+
+http2_connections() ->
+    [
         Pid
      || Pid <- processes(),
         {roadrunner_conn_loop_http2, ?MODULE, _Peer} <- [proc_lib:get_label(Pid)]
-    ],
-    ok = roadrunner_bench_client:close(Fun(Conn, Process)),
-    ok = roadrunner_listener:stop(?MODULE).
+    ].
 
 %% `N` HTTP/2 requests at once, and their answers.
 ask(N, Conn) ->
