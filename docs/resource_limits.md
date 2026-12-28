@@ -741,6 +741,33 @@ request.
 Reserve `max_concurrent_requests` as the hard backstop against peers
 that ignore the advertised limits, not as the primary bound.
 
+One kind of listener should have it from the start, with a queue: one for
+HTTP/2 or HTTP/3 whose handlers have a lot to compute, such as one that
+builds a JSON page for each request. A client can send a hundred such
+requests at once on one connection. The scheduler gives every ready process
+a turn, so all of them begin before the first is done, and each holds its
+heap meanwhile. With the queue a few run at a time, and the others wait with
+little more than their headers and body:
+
+```erlang
+#{
+    max_concurrent_requests => 32 * erlang:system_info(schedulers_online),
+    overload_mode => {queue, #{max_queued => 100_000}}
+}
+```
+
+16,000 requests for a JSON page of 8 KB, sent at once over 250 HTTP/2
+connections to a server with two schedulers, took about 190 MB instead of
+1,440 MB that way, and about half more were answered each second. Set
+`max_queued` as well: unset, no more requests wait than run, and the rest
+are refused.
+
+Leave it out where handlers spend their time waiting, for a database for
+instance. A request holds its place while it waits, so 32 slow queries for
+each scheduler would hold up everything else. A ceiling on [the heavy
+route](#a-ceiling-per-route) alone saves most of the memory too, but no
+time, as over HTTP/2 and HTTP/3 the requests to a route wait as processes.
+
 Where `max_clients` and `max_concurrent_requests` bound the listener's
 total load, `rate_limit` (off by default, the only opt-in guard here) caps
 a single **source**, so one peer cannot monopolize the server. It is a
