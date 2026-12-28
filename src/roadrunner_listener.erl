@@ -415,13 +415,10 @@ Optional middleware and timing knobs (durations in milliseconds):
   only server on the port, which the listener checks at start: see
   `reuseport`, which FreeBSD needs for more than one socket.
   A TLS listener without `proxy_protocol` binds one under `auto`: OTP
-  keeps the TLS session cache and
-  the TLS 1.3 ticket keys per listen socket, so with several sockets a
-  returning client mostly reaches another socket and cannot resume its
-  session. Give a TLS listener a count only when resumption does not
-  matter, or with TLS 1.3 stateless tickets that every socket can read:
-  `{session_tickets, stateless}` and one `{stateless_tickets_seed, Seed}`
-  in `tls`. Every socket gets at
+  keeps what a returning client needs to resume its session per listen
+  socket, so with several sockets it mostly reaches another one and makes a
+  full handshake. Give a TLS listener a count only when that does not
+  matter. Every socket gets at
   least one acceptor, so a count above `num_acceptors` raises the
   acceptor count to it, and `socket_backlog` applies to each socket.
   Where each socket has one acceptor, an acceptor whose
@@ -905,10 +902,10 @@ Optional middleware and timing knobs (durations in milliseconds):
   With required client certificates, a client whose certificate has
   expired or was revoked can go on with a TLS 1.2 session it already has.
   Set `{reuse_sessions, false}`, or allow only TLS 1.3, if that matters to
-  you. TLS 1.3 does the same once you set `session_tickets`. Then prefer
-  `stateless_with_cert` or `stateful_with_cert`: with `stateless` and
-  `stateful`, `roadrunner_req:peercert/1` finds no certificate on a
-  connection that goes on with a session.
+  you: TLS 1.3 goes on with a session only where `session_tickets` is set,
+  which it is not by default. There `roadrunner_req:peercert/1` finds no
+  certificate on a connection that goes on with one, unless the tickets are
+  of a `_with_cert` kind.
   `max_handshake_size` limits how long one handshake message of a client
   may be. It defaults to 16 KB here, and to 64 KB on a listener that may
   ask a client for its certificate (`{verify, verify_peer}`, also in
@@ -2240,8 +2237,8 @@ checked_sharing(_Sharing, _Wanted, false) -> {none, 1}.
 %% the listener takes in, while the ones not taken yet wait with their first
 %% request sent, so `auto` binds more on a larger machine
 %% (`auto_listen_sockets/2`). A TLS listener (no PROXY header first) binds one under
-%% `auto`: OTP keeps the TLS session cache and the TLS 1.3 ticket keys per
-%% listen socket, so a client could not resume its session on another one.
+%% `auto`: OTP keeps what a client needs to resume its session per listen
+%% socket, so it could not do so on another one.
 %%
 %% Where `auto` decides, the queues have room for the default backlog of
 %% every acceptor, however few sockets share them: a burst of clients that

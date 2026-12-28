@@ -994,17 +994,12 @@ are already connected need the others.
   none` turn that search off
 
 A TLS listener without `proxy_protocol` binds one socket under `auto`. OTP
-keeps the TLS session cache and the TLS 1.3 ticket keys of a TLS
-listener per listen socket, so with several sockets a returning client
-mostly reaches another socket and makes a full handshake instead of
-resuming its session. A TLS listener behind the PROXY protocol
-(`proxy_protocol => true`) follows the general rule: its sockets
-are plain TCP until each connection starts TLS, so they do not split
-the session cache. Set a count on a TLS listener only when session
-resumption does not matter, or with TLS 1.3 stateless tickets that
-every socket can read: `{session_tickets, stateless}` and one
-`{stateless_tickets_seed, Seed}` in `tls` (TLS 1.2 session IDs stay per
-socket).
+keeps what a returning client needs to resume its session per listen
+socket, so with several sockets it mostly reaches another one and makes a
+full handshake. Set a count on a TLS listener only when that does not
+matter. A TLS listener behind the PROXY protocol (`proxy_protocol => true`)
+follows the general rule: its sockets are plain TCP until each connection
+starts TLS, so they do not split the sessions.
 
 Every socket gets at least one acceptor, so a `num_listen_sockets`
 above `num_acceptors` raises the acceptor count to it. A connection the
