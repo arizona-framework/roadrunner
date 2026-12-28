@@ -158,8 +158,8 @@ jobs:
 
   # eunit + ct + the 100 % coverage gate on the primary OTP (the
   # `.tool-versions` dev/CI target). The gate sums the eunit and ct coverdata
-  # (the suite deliberately splits coverage between them), so all three steps
-  # stay in one job to share `_build/test/cover/`. Coverage is intentionally
+  # (the suite deliberately splits coverage between them), so all three
+  # run in one step to share `_build/test/cover/`. Coverage is intentionally
   # gated on this version ONLY: which lines a run reaches varies by OTP (e.g.
   # version-specific guard / library branches), so a 100 % bar across older
   # runtimes would flap; the older versions run the suite without the gate
@@ -180,28 +180,10 @@ jobs:
           build-cache-prefix: ${{ needs.cache-erlang.outputs.build-cache-prefix }}
           rebar-cache-key: ${{ needs.cache-erlang.outputs.rebar-cache-key }}
 
-      - name: Run eunit + ct (with cover)
-        run: make eunit ct
-
-      # Marks each line that no test reached and lists them on the page of the
-      # run (`scripts/missed_lines.escript`).
-      - name: Coverage gate (100 %)
-        run: make cover
-
-      - name: Upload test logs and the coverage report on failure
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Run eunit + ct with the coverage gate (100 %)
+        uses: arizona-framework/.github/.github/actions/check-coverage@bc3a43cfd29603b67baff3b4cd6b2a5e09e32f6f # main
         with:
-          name: test-logs-otp-29-${{ github.run_id }}-${{ github.run_attempt }}
-          # `last` is a link to one of the runs beside it, and `log_private` has
-          # the keys that tests made for themselves.
-          path: |
-            _build/test/logs
-            !_build/test/logs/last
-            !_build/test/logs/**/log_private/**
-            _build/test/cover/**/*.html
-          if-no-files-found: ignore
-          retention-days: 14
+          command: make eunit ct cover
 
   # The same eunit + ct suite on the older supported OTP releases, to prove
   # behaviour holds on every version the `minimum_otp_vsn` floor claims. No
@@ -237,6 +219,8 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-logs-otp-${{ matrix.otp }}-${{ github.run_id }}-${{ github.run_attempt }}
+          # `last` is a link to one of the runs beside it, and `log_private` has
+          # the keys that tests made for themselves.
           path: |
             _build/test/logs
             !_build/test/logs/last

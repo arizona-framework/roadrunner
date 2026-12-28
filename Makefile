@@ -69,8 +69,7 @@ ct:
 	rebar3 ct --cover
 
 cover:
-	rebar3 cover --verbose --min_coverage=100; gate=$$?; \
-	./scripts/missed_lines.escript; exit $$gate
+	rebar3 cover --verbose --min_coverage=100
 
 # The fast static checks, grouped for the split CI `Lint` job (erlang.yml).
 # `make precommit` stays the single local pre-push gate; CI runs `lint`,
