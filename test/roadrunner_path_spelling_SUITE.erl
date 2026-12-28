@@ -3,8 +3,8 @@
 `roadrunner_req:path/1` gives every spelling of a path as one, so a middleware
 for the whole listener that compares the start of it guards what the router
 serves (issue #761), over each protocol; `roadrunner_req:raw_path/1` gives the
-bytes as sent. Also the example in the docs of `raw_path/1`, which serves a
-page under one spelling only.
+bytes as sent. Also the two examples in the docs of `raw_path/1`, which refuse
+or redirect another spelling.
 """.
 
 -behaviour(ct_suite).
@@ -19,10 +19,11 @@ page under one spelling only.
     a_check_on_the_start_sees_every_spelling/1,
     other_paths_are_not_taken_for_it/1,
     handler_gets_both/1,
+    other_spellings_are_refused/1,
     one_spelling_is_served/1
 ]).
 %% Handler and middlewares.
--export([handle/1, guard/3, one_spelling/3]).
+-export([handle/1, guard/3, refuse_spellings/3, one_spelling/3]).
 
 suite() ->
     [{timetrap, {seconds, 30}}].
@@ -35,6 +36,7 @@ groups() ->
         a_check_on_the_start_sees_every_spelling,
         other_paths_are_not_taken_for_it,
         handler_gets_both,
+        other_spellings_are_refused,
         one_spelling_is_served
     ],
     [{Protocol, Cases} || {group, Protocol} <- all()].
@@ -54,6 +56,11 @@ init_per_group(Protocol, Config) ->
         middlewares => [fun ?MODULE:guard/3],
         routes => [{~"/admin", ?MODULE}, {~"/admin/*rest", ?MODULE}, {~"/*all", ?MODULE}]
     }),
+    {ok, _} = roadrunner:start_listener(refuse_spellings, Opts#{
+        port => 0,
+        middlewares => [fun ?MODULE:refuse_spellings/3],
+        routes => [{~"/*all", ?MODULE}]
+    }),
     {ok, _} = roadrunner:start_listener(one_spelling, Opts#{
         port => 0,
         middlewares => [fun ?MODULE:one_spelling/3],
@@ -63,6 +70,7 @@ init_per_group(Protocol, Config) ->
 
 end_per_group(_Protocol, _Config) ->
     ok = roadrunner:stop_listener(guarded),
+    ok = roadrunner:stop_listener(refuse_spellings),
     ok = roadrunner:stop_listener(one_spelling).
 
 opts(h1) -> #{};
@@ -80,7 +88,14 @@ guard(Req, Next, _State) ->
         _ -> Next(Req)
     end.
 
-%% As in the docs of `roadrunner_req:raw_path/1`.
+%% These two as in the docs of `roadrunner_req:raw_path/1`.
+refuse_spellings(Req, Next, _State) ->
+    Path = roadrunner_req:path(Req),
+    case roadrunner_req:raw_path(Req) of
+        Path -> Next(Req);
+        _ -> {roadrunner_resp:not_found(), Req}
+    end.
+
 one_spelling(Req, Next, _State) ->
     Path = roadrunner_req:path(Req),
     case lists:member(~"..", roadrunner_req:path_segments(Req)) of
@@ -136,6 +151,16 @@ handler_gets_both(Config) ->
             {~"/caf%c3%a9", ~"/caf%C3%A9"},
             {~"/img/https://cdn.example/a.png", ~"/img/https:/cdn.example/a.png"}
         ]
+    ].
+
+other_spellings_are_refused(Config) ->
+    [
+        ?assertMatch({Path, {Status, _}}, {Path, get(Config, refuse_spellings, Path)})
+     || {Status, Paths} <- [
+            {200, [~"/", ~"/admin", ~"/admin/", ~"/admin?a=//b", ~"/caf%C3%A9", ~"/a%2Fb", ~"/~a"]},
+            {404, [~"//", ~"/%61dmin", ~"/./admin", ~"//admin", ~"/a%2Bb", ~"/%7Ea", ~"/caf%c3%a9"]}
+        ],
+        Path <- Paths
     ].
 
 one_spelling_is_served(Config) ->

@@ -317,10 +317,27 @@ read an address from that is part of it: `/img/https://cdn.example/a.png` has
 lost a `/` in `path/1`. It is not one to decide access by: `/%61dmin`,
 `/./admin` and `//admin` reach the route of `/admin` too.
 
-Together with `path/1` it tells whether a client used another spelling. This
-middleware serves each page under one address only: it sends a client that
-used another one there, and refuses a `..`, which a browser would take for
-another page:
+nginx has a similar pair with `$uri` and `$request_uri`, and ASGI with `path`
+and `raw_path`.
+
+## Refusing or redirecting other spellings
+
+The two together tell whether a client used another spelling. This middleware
+answers such a request with 404:
+
+```erlang
+refuse_spellings(Req, Next, _State) ->
+    Path = roadrunner_req:path(Req),
+    case roadrunner_req:raw_path(Req) of
+        Path -> Next(Req);
+        _ -> {roadrunner_resp:not_found(), Req}
+    end.
+```
+
+Some clients send another spelling and mean no harm: a `//` from links put
+together by hand, `%7E` for `~` from older libraries. This one sends them to
+the one address of the page instead, and refuses a `..`, which a browser would
+take for another page:
 
 ```erlang
 one_spelling(Req, Next, _State) ->
@@ -339,8 +356,7 @@ with_qs(Path, ~"") -> Path;
 with_qs(Path, Qs) -> <<Path/binary, "?", Qs/binary>>.
 ```
 
-To refuse the other spellings instead, answer `roadrunner_resp:not_found()`
-there too. The idea is Zabrane's, who also reported why it is needed
+The idea to refuse them is Zabrane's, who also reported why it is needed
 ([#761](https://github.com/arizona-framework/roadrunner/issues/761)).
 """.
 -spec raw_path(request()) -> binary().
