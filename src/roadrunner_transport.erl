@@ -110,6 +110,7 @@
     open_at/2,
     filename/1,
     setopts/2,
+    arm_once/2,
     messages/1,
     message_socket/1,
     passive_message/1,
@@ -938,6 +939,34 @@ setopts({fake, Pid}, Opts) ->
             ok;
         false ->
             {error, einval}
+    end.
+
+%% `setopts/2` with `{active, once}` among the options, for a process that
+%% receives the message of that read right after. On a busy server the bytes
+%% are often there already, and their message lies beside the heap when the
+%% heap is nearly full: received with less room than it needs, it costs the
+%% process its time slice, so its work waits a whole turn longer. `held/14`
+%% has twelve values on the stack while it arms, and the words that come
+%% free as it returns are that room.
+%% No test fails without them: `./scripts/cost.escript turns` is what shows
+%% whether they still work.
+-doc false.
+-spec arm_once(socket(), [gen_tcp:option()]) -> ok | {error, term()}.
+arm_once(S, Opts) ->
+    case held(Opts, S, S, S, S, S, S, S, S, S, S, S, S, S) of
+        ok -> ok;
+        {error, Reason, _Held} -> {error, Reason}
+    end.
+
+%% The values are part of the error only so that the compiler keeps them.
+-spec held([gen_tcp:option()], S, S, S, S, S, S, S, S, S, S, S, S, S) ->
+    ok | {error, term(), [S]}
+when
+    S :: socket().
+held(Opts, Socket, A, B, C, D, E, F, G, H, I, J, K, L) ->
+    case setopts(Socket, Opts) of
+        ok -> ok;
+        {error, Reason} -> {error, Reason, [A, B, C, D, E, F, G, H, I, J, K, L]}
     end.
 
 -doc """

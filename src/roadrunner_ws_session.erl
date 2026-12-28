@@ -1802,7 +1802,7 @@ arm_once(Opts, #data{cfg = #ws_cfg{socket = Socket}} = Data0, Hibernate) ->
     %% Everything queued during the drain pass that led here goes out
     %% in one write before the park — see `flush_out/1`.
     Data = flush_out(Data0),
-    case roadrunner_transport:setopts(Socket, Opts) of
+    case roadrunner_transport:arm_once(Socket, Opts) of
         ok -> wait(Data, Hibernate);
         {error, Reason} -> exit_clean({error, Reason}, Data)
     end.

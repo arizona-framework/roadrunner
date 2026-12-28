@@ -24,16 +24,16 @@
 %%       runs are meant.
 %%
 %%   ./scripts/cost.escript turns
-%%       How often a kept-alive HTTP/1.1 connection of a busy server goes to
-%%       the end of its scheduler's run queue for a request: once after it
-%%       sent the response and once after it armed its socket. The emulator
-%%       adds one when the connection receives a message that its heap has
-%%       no room for, and that request waits half as long again. A few words
-%%       of stack in the code around the receive decide it, and no other
-%%       count shows it. It takes a heap that is nearly full as the request
-%%       comes, so the handler leaves a few words of garbage more or less
-%%       and the check goes through all fill levels. More than ?MAX_TURNS
-%%       on average fails it (exit 1).
+%%       How often a connection of a busy server goes to the end of its
+%%       scheduler's run queue for an HTTP/1.1 request or a WebSocket
+%%       message: once after it sent the answer and once after it armed its
+%%       socket. The emulator adds one when the connection receives a message
+%%       that its heap has no room for, and that request waits half as long
+%%       again. A few words of stack in the code around the receive decide
+%%       it, and no other count shows it. It takes a heap that is nearly full
+%%       as the request comes, so the handler leaves a few words of garbage
+%%       more or less and the check goes through all fill levels. More than
+%%       ?MAX_TURNS on average fails it (exit 1).
 %%
 %% What `count --gate` does not see:
 %%   - one message more per request, which is lost in the spread;
@@ -93,18 +93,14 @@ main(["growth" | Args]) ->
     end;
 main(["turns"]) ->
     ok = setup(),
-    {Server, Port} = start(project_dir(), h1, #{}),
-    Turns = turns(Server, Port),
-    ok = peer:stop(Server),
-    io:format("~nturns per request at all fill levels of the heap: ~.4f, at most ~.4f~n", [
-        Turns, ?MAX_TURNS
-    ]),
-    case Turns > ?MAX_TURNS of
-        true ->
-            io:format("a request takes more turns than it needs~n"),
-            halt(1);
-        false ->
-            ok
+    io:format("turns per request at all fill levels of the heap, at most ~.4f:~n", [?MAX_TURNS]),
+    Turns = [{Kind, turns(Kind)} || Kind <- [http1, websocket]],
+    case [Kind || {Kind, More} <- Turns, More > ?MAX_TURNS] of
+        [] ->
+            ok;
+        Failed ->
+            io:format("~ntakes more turns than it needs: ~s~n", [names(Failed)]),
+            halt(1)
     end;
 main(["count" | Args]) ->
     #{runs := Runs, names := Names} = Opts = opts(Args, #{runs => 1, names => []}),
@@ -366,9 +362,10 @@ binaries(Server) ->
 
 %% The switches are read while all is quiet, before and after, so none of the
 %% load's are missed.
-turns(Server, Port) ->
+turns(Kind) ->
+    {Server, Port} = start(project_dir(), h1, #{}),
     Clients = [
-        spawn_link(fun() -> busy_client(Port, ?BUSY_CONNS div 4) end)
+        spawn_link(fun() -> busy_client(Kind, Port, ?BUSY_CONNS div 4) end)
      || _ <- lists:seq(1, 4)
     ],
     PerConn = length(?GARBAGE) * ?EACH,
@@ -377,7 +374,10 @@ turns(Server, Port) ->
     ok = ask(Clients, PerConn),
     After = switches(Server),
     _ = [Client ! stop || Client <- Clients],
-    (After - Before) / (?BUSY_CONNS * PerConn).
+    ok = peer:stop(Server),
+    Turns = (After - Before) / (?BUSY_CONNS * PerConn),
+    io:format("~-10s ~.4f~n", [Kind, Turns]),
+    Turns.
 
 switches(Server) ->
     ok = timer:sleep(100),
@@ -396,24 +396,32 @@ ask(Clients, PerConn) ->
         Clients
     ).
 
-busy_client(Port, Conns) ->
-    Sockets = [tcp(Port) || _ <- lists:seq(1, Conns)],
+busy_client(Kind, Port, Conns) ->
+    {Open, Request, Answer} = busy_kind(Kind),
+    Sockets = [Open(Port) || _ <- lists:seq(1, Conns)],
     ok = lists:foreach(fun(Socket) -> ok = inet:setopts(Socket, [{active, true}]) end, Sockets),
     Requests = list_to_tuple([
-        iolist_to_binary([
-            ~"GET /garbage/", integer_to_binary(Words), ~" HTTP/1.1\r\nhost: localhost\r\n\r\n"
-        ])
+        Request(<<"/garbage/", (integer_to_binary(Words))/binary>>)
      || Words <- ?GARBAGE
     ]),
-    busy_loop(Sockets, Requests).
+    busy_loop(Sockets, Requests, Answer).
 
-busy_loop(Sockets, Requests) ->
+%% How to connect, what to send for a path, and how its answer begins.
+busy_kind(http1) ->
+    Request = fun(Path) -> <<"GET ", Path/binary, " HTTP/1.1\r\nhost: localhost\r\n\r\n">> end,
+    {fun tcp/1, Request, ~"HTTP/1.1 200"};
+busy_kind(websocket) ->
+    %% A final text frame; a mask of zeros leaves it as it is.
+    Request = fun(Path) -> <<16#81, 1:1, (byte_size(Path)):7, 0:32, Path/binary>> end,
+    {fun ws_open/1, Request, <<16#81, 5, "hello">>}.
+
+busy_loop(Sockets, Requests, Answer) ->
     receive
         {ask, From, PerConn} ->
             ok = lists:foreach(fun(Socket) -> ok = ask_one(Socket, PerConn, Requests) end, Sockets),
-            ok = keep_busy(maps:from_keys(Sockets, PerConn), Requests),
+            ok = keep_busy(maps:from_keys(Sockets, PerConn), Requests, Answer),
             From ! {answered, self()},
-            busy_loop(Sockets, Requests);
+            busy_loop(Sockets, Requests, Answer);
         stop ->
             lists:foreach(fun gen_tcp:close/1, Sockets)
     end.
@@ -424,17 +432,18 @@ ask_one(Socket, Left, Requests) ->
 
 %% Each connection asks again as soon as it is answered, until it was as
 %% often as `Left` says.
-keep_busy(Left, _Requests) when map_size(Left) =:= 0 ->
+keep_busy(Left, _Requests, _Answer) when map_size(Left) =:= 0 ->
     ok;
-keep_busy(Left, Requests) ->
+keep_busy(Left, Requests, Answer) ->
+    Size = byte_size(Answer),
     receive
-        {tcp, Socket, <<"HTTP/1.1 200", _/binary>>} ->
+        {tcp, Socket, <<Answer:Size/binary, _/binary>>} ->
             case Left of
                 #{Socket := 1} ->
-                    keep_busy(maps:remove(Socket, Left), Requests);
+                    keep_busy(maps:remove(Socket, Left), Requests, Answer);
                 #{Socket := N} ->
                     ok = ask_one(Socket, N - 1, Requests),
-                    keep_busy(Left#{Socket := N - 1}, Requests)
+                    keep_busy(Left#{Socket := N - 1}, Requests, Answer)
             end
     after 30000 -> error(not_answered)
     end.
