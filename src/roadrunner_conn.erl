@@ -97,6 +97,7 @@
     drain_reader/1,
     close_opts/1,
     keep_alive_decision/2,
+    says_close/1,
     send_request_timeout/1,
     send_bad_request/1,
     send_status/2,
@@ -2720,6 +2721,12 @@ req_connection_lower(Req) ->
         undefined -> ~"";
         V -> roadrunner_bin:ascii_lowercase(V)
     end.
+
+%% Whether response headers have the `close` connection option.
+-doc false.
+-spec says_close(roadrunner_http:headers()) -> boolean().
+says_close(Headers) ->
+    has_token(roadrunner_bin:ascii_lowercase(resp_connection_token(Headers)), ~"close").
 
 -spec resp_connection_token(roadrunner_http:headers()) -> binary().
 resp_connection_token(Headers) ->

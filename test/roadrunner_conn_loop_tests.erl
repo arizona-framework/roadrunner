@@ -2026,7 +2026,7 @@ sendfile_at_keep_alive_ceiling_signals_close_test() ->
     %% `max_keep_alive_requests` on an otherwise keep-alive connection must
     %% carry `Connection: close`, even though the client never asked to
     %% close. Mirrors the buffered ceiling case: `ensure_close_signaled/3`
-    %% routes both shapes through `with_close_if_last/3`.
+    %% routes both shapes through `with_close_if_closing/3`.
     Self = self(),
     Tag = make_ref(),
     Path = filename:join(["/tmp", "rr_conn_loop_sendfile_ceiling.txt"]),
