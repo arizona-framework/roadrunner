@@ -175,6 +175,8 @@ check(Op) ->
     end.
 
 -spec check_file(op()) -> ok | {error, term()}.
+check_file({sendfile, _Status, _Headers, {{cached, _File, _Bytes}, _Offset, _Length}}) ->
+    ok;
 check_file({sendfile, _Status, _Headers, {Source, Offset, Length}}) ->
     case file:read_file_info(roadrunner_transport:filename(Source), [raw]) of
         {ok, #file_info{type = regular, size = Size}} when Size < Offset + Length ->

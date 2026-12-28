@@ -1,6 +1,7 @@
 -module(roadrunner_static_tests).
 
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("kernel/include/file.hrl").
 
 %% =============================================================================
 %% Built-in static file handler — end-to-end via a real listener and tmpdir.
@@ -758,6 +759,31 @@ the_path_served_is_the_one_joined_test_() ->
             ]
         end}.
 
+a_file_that_changes_while_it_is_read_is_not_held_test() ->
+    Info = fun(Size, Mtime) -> {ok, #file_info{type = regular, size = Size, mtime = Mtime}} end,
+    Same = Info(3, 100),
+    Check = fun(Before, Read, After) ->
+        roadrunner_static:unchanged(Before, Read, After, 3, 100)
+    end,
+    ?assertEqual({ok, ~"abc"}, Check(Same, {ok, ~"abc"}, Same)),
+    Error = {error, estale},
+    [
+        ?assertEqual(changed, Check(Before, Read, After))
+     || {Before, Read, After} <- [
+            {Info(4, 100), {ok, ~"abc"}, Same},
+            {Info(3, 101), {ok, ~"abc"}, Same},
+            {{ok, #file_info{type = device, size = 3, mtime = 100}}, {ok, ~"abc"}, Same},
+            {Error, {ok, ~"abc"}, Same},
+            {Same, {ok, ~"ab"}, Same},
+            {Same, {ok, ~"abcd"}, Same},
+            {Same, eof, Same},
+            {Same, Error, Same},
+            {Same, {ok, ~"abc"}, Info(4, 100)},
+            {Same, {ok, ~"abc"}, Info(3, 101)},
+            {Same, {ok, ~"abc"}, Error}
+        ]
+    ].
+
 only_a_size_looked_up_for_the_request_is_fresh_test() ->
     %% With the metadata cache the size may be an old one, and the step that
     %% reads a fresh file has no limit.
@@ -924,6 +950,8 @@ init_route_test_() ->
                 cache_control => ~"no-cache",
                 symlink_policy => follow,
                 cache_ttl_ms => infinity,
+                cache_max_bytes => 0,
+                cache_max_file_size => 1,
                 mime_types => #{~".GLB" => ~"model/gltf-binary"}
             }),
             _ = roadrunner_static:init_route(#{
@@ -993,6 +1021,26 @@ init_route_test_() ->
                 {invalid_static_opt, symlink_policy, folow},
                 Bad(#{dir => ~"/x", symlink_policy => folow})
             )
+        end},
+        {"a bad size for the files in memory is refused", fun() ->
+            [
+                ?assertEqual({invalid_static_opt, Key, Value}, Bad(#{dir => ~"/x", Key => Value}))
+             || {Key, Value} <- [
+                    {cache_max_bytes, -1},
+                    {cache_max_bytes, infinity},
+                    {cache_max_file_size, 0},
+                    {cache_max_file_size, 1.0}
+                ]
+            ]
+        end},
+        {"a size for the cache is refused without cache_ttl_ms", fun() ->
+            [
+                ?assertEqual({missing_static_opt, cache_ttl_ms}, Bad(#{dir => ~"/x", Key => 1}))
+             || Key <- [cache_max_bytes, cache_max_file_size]
+            ],
+            _ = roadrunner_static:init_route(#{
+                dir => ~"/x", cache_ttl_ms => 0, cache_max_bytes => 1
+            })
         end},
         {"a bad cache_ttl_ms is refused", fun() ->
             ?assertEqual(
@@ -1244,45 +1292,53 @@ cache_helpers_test_() ->
             end},
             {"cache_put then cache_get within TTL returns the entry", fun() ->
                 FilePath = filename:join(Dir, "fresh.txt"),
-                ok = roadrunner_static_cache:store(
+                Gen = roadrunner_static_cache:store(
                     FilePath, 100, 1700000000, ~"etag-fresh", ~"lm-fresh", #{}, 60000
                 ),
                 ?assertEqual(
-                    {ok, 100, 1700000000, ~"etag-fresh", ~"lm-fresh", #{}},
+                    {ok, 100, 1700000000, ~"etag-fresh", ~"lm-fresh", #{}, Gen},
                     roadrunner_static_cache:lookup(FilePath)
                 )
             end},
-            {"cache_get returns miss after TTL expires", fun() ->
+            {"cache_get tells of an entry whose TTL is over until it is dropped", fun() ->
                 FilePath = filename:join(Dir, "expiring.txt"),
-                ok = roadrunner_static_cache:store(FilePath, 50, 1700000000, ~"e", ~"lm", #{}, 1),
+                _ = roadrunner_static_cache:store(FilePath, 50, 1700000000, ~"e", ~"lm", #{}, 1),
                 timer:sleep(20),
-                ?assertEqual(miss, roadrunner_static_cache:lookup(FilePath))
+                ?assertEqual(expired, roadrunner_static_cache:lookup(FilePath)),
+                ok = roadrunner_static_cache:forget_expired(FilePath),
+                ?assertEqual(miss, roadrunner_static_cache:lookup(FilePath)),
+                %% One looked up again since is kept.
+                _ = roadrunner_static_cache:store(
+                    FilePath, 50, 1700000000, ~"e", ~"lm", #{}, 60000
+                ),
+                ok = roadrunner_static_cache:forget_expired(FilePath),
+                ?assertMatch({ok, 50, _, _, _, _, _}, roadrunner_static_cache:lookup(FilePath))
             end},
             {"cache_ttl_ms => infinity entries never expire", fun() ->
                 %% No `monotonic_time + infinity` arithmetic; sleeping
                 %% past any finite TTL must still return the entry. The
                 %% siblings map carries both encodings' sizes.
                 FilePath = filename:join(Dir, "forever.txt"),
-                ok = roadrunner_static_cache:store(
+                Gen = roadrunner_static_cache:store(
                     FilePath, 42, 1700000000, ~"etag-fvr", ~"lm-fvr", #{br => 9, gz => 17}, infinity
                 ),
                 ?assertEqual(
-                    {ok, 42, 1700000000, ~"etag-fvr", ~"lm-fvr", #{br => 9, gz => 17}},
+                    {ok, 42, 1700000000, ~"etag-fvr", ~"lm-fvr", #{br => 9, gz => 17}, Gen},
                     roadrunner_static_cache:lookup(FilePath)
                 ),
                 timer:sleep(10),
                 ?assertEqual(
-                    {ok, 42, 1700000000, ~"etag-fvr", ~"lm-fvr", #{br => 9, gz => 17}},
+                    {ok, 42, 1700000000, ~"etag-fvr", ~"lm-fvr", #{br => 9, gz => 17}, Gen},
                     roadrunner_static_cache:lookup(FilePath)
                 )
             end},
             {"cache_clear/0 drops every cached entry", fun() ->
                 F1 = filename:join(Dir, "clear_a.txt"),
                 F2 = filename:join(Dir, "clear_b.txt"),
-                ok = roadrunner_static_cache:store(
+                _ = roadrunner_static_cache:store(
                     F1, 10, 1700000000, ~"e1", ~"lm1", #{}, infinity
                 ),
-                ok = roadrunner_static_cache:store(F2, 20, 1700000000, ~"e2", ~"lm2", #{}, 60000),
+                _ = roadrunner_static_cache:store(F2, 20, 1700000000, ~"e2", ~"lm2", #{}, 60000),
                 ok = roadrunner_static:cache_clear(),
                 ?assertEqual(miss, roadrunner_static_cache:lookup(F1)),
                 ?assertEqual(miss, roadrunner_static_cache:lookup(F2))
@@ -1303,7 +1359,7 @@ cache_populated_after_request_test_() ->
                 ?assertEqual(miss, roadrunner_static_cache:lookup(route_key(Dir, FilePath))),
                 _Reply = http_get(Port, ~"/static/cached.txt"),
                 ?assertMatch(
-                    {ok, _Size, _Mtime, _ETag, _LastMod, _Siblings},
+                    {ok, _Size, _Mtime, _ETag, _LastMod, _Siblings, _Gen},
                     roadrunner_static_cache:lookup(route_key(Dir, FilePath))
                 )
             end},
@@ -1413,6 +1469,10 @@ static_cache_owner_test_() ->
     {setup, fun() -> ok = start_static_cache() end, fun(_) -> ok = stop_static_cache() end, [
         {"handle_call replies ok", fun() ->
             ?assertEqual(ok, gen_server:call(roadrunner_static_cache, ping))
+        end},
+        {"another message is dropped", fun() ->
+            _ = (roadrunner_static_cache ! another),
+            ?assertEqual(ok, gen_server:call(roadrunner_static_cache, sync))
         end},
         {"handle_cast is accepted", fun() ->
             ok = gen_server:cast(roadrunner_static_cache, noop),

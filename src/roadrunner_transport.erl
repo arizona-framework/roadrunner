@@ -125,9 +125,13 @@
 
 -type socket() :: net_socket() | {fake, pid()}.
 
-%% A file to send: its name, or `{fresh, Name}` for one whose size was looked up
-%% just now (`t:roadrunner_handler:sendfile_spec/0`).
--type source() :: file:filename_all() | {fresh, file:filename_all()}.
+%% A file to send: its name, `{fresh, Name}` for one whose size was looked up
+%% just now, or `{cached, Name, Bytes}` with all of the file
+%% (`t:roadrunner_handler:sendfile_spec/0`).
+-type source() ::
+    file:filename_all()
+    | {fresh, file:filename_all()}
+    | {cached, file:filename_all(), binary()}.
 
 %% A socket on the network, not the test backend.
 -type net_socket() :: {gen_tcp, gen_tcp:socket()} | {ssl, ssl:sslsocket()}.
@@ -757,9 +761,9 @@ do_sendfile({fake, Pid}, File, Offset, Length) ->
 Send a response's `Head` and, behind it, `Length` bytes of a file from
 `Offset` on.
 
-A small part is read and goes out with the head in one write, so the client
-has both at once and the server makes fewer calls. A larger one follows the
-head through `sendfile/4`.
+A small part, or one of a file held in memory, goes out with the head in one
+write, so the client has both at once and the server makes fewer calls. A
+larger one follows the head through `sendfile/4`.
 
 A file that cannot be read or ends too early is an error, as it is there:
 the client has the head and whatever the file held.
@@ -769,6 +773,8 @@ the client has the head and whatever the file held.
 ) -> ok | {error, term()}.
 send_file(Sock, Head, _Filename, _Offset, 0) ->
     send(Sock, Head, 0);
+send_file(Sock, Head, {cached, _Filename, Bytes}, Offset, Length) ->
+    send(Sock, [Head, binary:part(Bytes, Offset, Length)], Length);
 send_file(Sock, Head, Filename, Offset, Length) when Length =< ?SMALL_FILE ->
     case read_part(Filename, Offset, Length) of
         {ok, Part} when byte_size(Part) =:= Length ->
@@ -796,6 +802,8 @@ be read or ends too early.
     {ok, binary()} | large | {error, term()}.
 small_part(_Filename, _Offset, 0) ->
     {ok, ~""};
+small_part({cached, _Filename, Bytes}, Offset, Length) ->
+    {ok, binary:part(Bytes, Offset, Length)};
 small_part(Filename, Offset, Length) when Length =< ?SMALL_FILE ->
     case read_part(Filename, Offset, Length) of
         {ok, Part} when byte_size(Part) < Length -> {error, short_read};
@@ -807,6 +815,7 @@ small_part(_Filename, _Offset, _Length) ->
 -doc false.
 -spec filename(source()) -> file:filename_all().
 filename({fresh, Filename}) -> Filename;
+filename({cached, Filename, _Bytes}) -> Filename;
 filename(Filename) -> Filename.
 
 -doc """

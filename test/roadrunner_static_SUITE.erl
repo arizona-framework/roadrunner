@@ -320,7 +320,7 @@ file_route_caches_its_metadata(Config) ->
     Port = start([{~"/", roadrunner_static, #{file => File, cache_ttl_ms => 60000}}]),
     ?assertMatch({200, _, ~"<h1>Index</h1>"}, http_get(Port, ~"/")),
     ?assertMatch(
-        {ok, 14, _, _, _, #{br := _}}, roadrunner_static_cache:lookup({File, undefined, follow})
+        {ok, 14, _, _, _, #{br := _}, _}, roadrunner_static_cache:lookup({File, undefined, follow})
     ),
     %% Served again from the cached metadata.
     ?assertMatch({200, _, ~"<h1>Index</h1>"}, http_get(Port, ~"/")),

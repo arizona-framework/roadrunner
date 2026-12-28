@@ -678,7 +678,9 @@ Notable differences:
 - Precompressed `.br` and `.gz` files next to the original are served when
   the client accepts them
 - Other options: `cache_control` (a `Cache-Control` value),
-  `symlink_policy` (directory routes only), and `cache_ttl_ms`
+  `symlink_policy` (directory routes only), and `cache_ttl_ms`, with which
+  small files are also held in memory (`cache_max_bytes`,
+  `cache_max_file_size`)
 - The content type comes from a built-in table of common web types (pages,
   scripts, styles, images, fonts, `.wasm`, media, and more); anything else is
   `application/octet-stream`. `mime_types` adds types or overrides built-in

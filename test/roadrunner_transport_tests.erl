@@ -933,6 +933,10 @@ open_at_test() ->
     %% A step on the file is only taken when there is somewhere to go.
     ?assertEqual({~"0123", []}, read_at(Path, 0)),
     ?assertMatch({~"4567", [[_, 4]]}, read_at(Path, 4)),
+    [
+        ?assertMatch({~"4567", _}, read_at(Source, 4))
+     || Source <- [{fresh, Path}, {cached, Path, ~"0123456789"}]
+    ],
     ok = file:delete(Path),
     ?assertEqual({error, enoent}, roadrunner_transport:open_at(Path, 0)).
 
