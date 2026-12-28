@@ -131,6 +131,9 @@ jobs:
       - name: Run lint (fmt-check, xref, hank, doc)
         run: make lint
 
+      - name: Check the Hex package
+        uses: arizona-framework/.github/.github/actions/check-package@cd7de4e63d5b08ad69406cc33471db7cb3029432 # main
+
   # Dialyzer on its own: it's the slowest non-test stage and fully independent,
   # so isolating it keeps a type error from hiding behind the test run and lets
   # it run parallel to Test instead of before it.
