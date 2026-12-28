@@ -24,11 +24,11 @@
 %% with more than ?FREE each (the crowd): the listener's share of ?TOGETHER,
 %% which is for all listeners of the pool. It is ?MOST_SHARE at most, what
 %% each of eight gets, and at least what one connection may have. When it is
-%% full, the crowd gets no more. Any connection may have ?FREE, whatever the others have: one in
-%% its handshake, or one that keeps up, never meets a limit. The count is the
-%% listener's own, from what it saw as it handed datagrams on, so a connection
-%% that ends has nothing to give back. It is too high once connections catch
-%% up, and made anew when it seems full.
+%% full, the crowd gets no more. Any connection may have ?FREE, whatever the
+%% others have: one in its handshake, or one that keeps up, never meets a
+%% limit. The count is the listener's own, from what it saw as it handed
+%% datagrams on, so a connection that ends has nothing to give back. It is too
+%% high once connections catch up, and made anew when it seems full.
 
 -export([new/0, crowd/2, admit/4, taken/2]).
 
