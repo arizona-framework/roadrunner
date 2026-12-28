@@ -150,9 +150,15 @@ The `{Filename, Offset, Length}` triple for a `{sendfile, _, _, _}`
 response. Bytes `[Offset, Offset+Length)` of the file are emitted
 verbatim — the handler is responsible for setting `Content-Length`
 and `Content-Type` headers on the response.
+
+`{fresh, Filename}` says that `Length` is the size of the file, looked up
+just now. A small file is then read in one step instead of being opened, read
+and closed, and that step reads all the file has: leave `fresh` out when the
+size is an older one, as the file may have grown a lot since.
+`roadrunner_static` uses it where it looks the size up for each request.
 """.
 -type sendfile_spec() :: {
-    Filename :: file:filename_all(),
+    Filename :: file:filename_all() | {fresh, file:filename_all()},
     Offset :: non_neg_integer(),
     Length :: non_neg_integer()
 }.

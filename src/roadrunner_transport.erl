@@ -107,6 +107,8 @@
     sendfile/4,
     send_file/5,
     small_part/3,
+    open_at/2,
+    filename/1,
     setopts/2,
     messages/1,
     message_socket/1,
@@ -118,9 +120,13 @@
 ]).
 -export([sendfile_result/2, emulator_send_timeout/1]).
 
--export_type([socket/0]).
+-export_type([socket/0, source/0]).
 
 -type socket() :: net_socket() | {fake, pid()}.
+
+%% A file to send: its name, or `{fresh, Name}` for one whose size was looked up
+%% just now (`t:roadrunner_handler:sendfile_spec/0`).
+-type source() :: file:filename_all() | {fresh, file:filename_all()}.
 
 %% A socket on the network, not the test backend.
 -type net_socket() :: {gen_tcp, gen_tcp:socket()} | {ssl, ssl:sslsocket()}.
@@ -718,11 +724,11 @@ chunked read+send loop (64 KiB per chunk). For `{fake, _}`:
 reads the slice and forwards it as a single `roadrunner_fake_send`
 message so unit tests see one bytes payload.
 """.
--spec sendfile(socket(), file:filename_all(), non_neg_integer(), non_neg_integer()) ->
+-spec sendfile(socket(), source(), non_neg_integer(), non_neg_integer()) ->
     ok | {error, term()}.
-sendfile(Sock, Filename, Offset, Length) ->
+sendfile(Sock, Source, Offset, Length) ->
     maybe
-        {ok, File} ?= file:open(Filename, [read, raw, binary]),
+        {ok, File} ?= file:open(filename(Source), [read, raw, binary]),
         try
             do_sendfile(Sock, File, Offset, Length)
         after
@@ -758,7 +764,7 @@ A file that cannot be read or ends too early is an error, as it is there:
 the client has the head and whatever the file held.
 """.
 -spec send_file(
-    socket(), Head :: iodata(), file:filename_all(), non_neg_integer(), non_neg_integer()
+    socket(), Head :: iodata(), source(), non_neg_integer(), non_neg_integer()
 ) -> ok | {error, term()}.
 send_file(Sock, Head, _Filename, _Offset, 0) ->
     send(Sock, Head, 0);
@@ -785,7 +791,7 @@ with the response's head as `send_file/5` has it, for a protocol that writes
 its own frames. `large` when they are not, and an error when the file cannot
 be read or ends too early.
 """.
--spec small_part(file:filename_all(), non_neg_integer(), non_neg_integer()) ->
+-spec small_part(source(), non_neg_integer(), non_neg_integer()) ->
     {ok, binary()} | large | {error, term()}.
 small_part(_Filename, _Offset, 0) ->
     {ok, ~""};
@@ -797,12 +803,50 @@ small_part(Filename, Offset, Length) when Length =< ?SMALL_FILE ->
 small_part(_Filename, _Offset, _Length) ->
     large.
 
-%% `Length` bytes of a file from `Offset` on, or as many as it has.
--spec read_part(file:filename_all(), non_neg_integer(), pos_integer()) ->
-    {ok, binary()} | {error, term()}.
-read_part(Filename, Offset, Length) ->
+-doc false.
+-spec filename(source()) -> file:filename_all().
+filename({fresh, Filename}) -> Filename;
+filename(Filename) -> Filename.
+
+-doc """
+A file opened to be read from `Offset` on. It stays open until it is closed
+or the calling process ends.
+""".
+-spec open_at(source(), non_neg_integer()) ->
+    {ok, file:io_device()} | {error, term()}.
+open_at(Source, Offset) ->
     maybe
-        {ok, File} ?= file:open(Filename, [read, raw, binary]),
+        {ok, File} ?= file:open(filename(Source), [read, raw, binary]),
+        ok = position(File, Offset),
+        {ok, File}
+    end.
+
+%% Each step on a file is a trip to one of the emulator's few file threads and
+%% back, so a part that begins where a file just opened is, at its start, as a
+%% whole file does, takes none here.
+-spec position(file:io_device(), non_neg_integer()) -> ok.
+position(_File, 0) ->
+    ok;
+position(File, Offset) ->
+    {ok, Offset} = file:position(File, Offset),
+    ok.
+
+%% `Length` bytes of a file from `Offset` on, or as many as it has. All of a
+%% file whose size was looked up just now is read in one step, one trip to the
+%% emulator's file threads instead of three (`position/2`). That step has no
+%% limit, so it is not for a size that may be old: a file replaced by a huge one
+%% would be read whole by each request. One that grew since is cut to `Length`,
+%% as a copy, so the rest is not held.
+-spec read_part(source(), non_neg_integer(), pos_integer()) ->
+    {ok, binary()} | {error, term()}.
+read_part({fresh, Filename}, 0, Length) ->
+    case file:read_file(Filename, [raw]) of
+        {ok, <<Part:Length/binary, _, _/binary>>} -> {ok, binary:copy(Part)};
+        Result -> Result
+    end;
+read_part(Source, Offset, Length) ->
+    maybe
+        {ok, File} ?= file:open(filename(Source), [read, raw, binary]),
         Read = file:pread(File, Offset, Length),
         ok = file:close(File),
         case Read of
@@ -838,7 +882,7 @@ sendfile_result(_Length, {error, _} = Err) -> Err.
     non_neg_integer()
 ) -> ok | {error, term()}.
 sendfile_chunked(SendFun, File, Offset, Length) ->
-    {ok, _} = file:position(File, {bof, Offset}),
+    ok = position(File, Offset),
     sendfile_chunked_loop(SendFun, File, Length).
 
 -spec sendfile_chunked_loop(

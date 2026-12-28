@@ -108,7 +108,8 @@ gets the whole file (`200`), as RFC 9110 §14.2 allows a server to ignore
 overlapping ranges cannot make a response larger than the file. On plain
 TCP a file over 16 KB goes out with `sendfile`, so the connection holds
 none of it in memory. A smaller one goes out with the response head in one
-write.
+write. Without the metadata cache below it is also read in one step, right
+after its size was looked up.
 
 ## Precompressed-sibling serving
 
@@ -665,7 +666,7 @@ serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, Siblings, Req) ->
         false ->
             case maybe_serve_precompressed(FilePath, ETag, LastMod, Siblings, Req) of
                 {ok, Resp} -> Resp;
-                none -> serve_with_range(FilePath, Size, ETag, LastMod, Req)
+                none -> serve_with_range(FilePath, Siblings, Size, ETag, LastMod, Req)
             end
     end.
 
@@ -688,7 +689,13 @@ maybe_serve_precompressed(FilePath, ETag, LastMod, Siblings, Req) ->
                 {Encoding, SiblingPath, SiblingSize} ->
                     {ok,
                         precompressed_response(
-                            FilePath, Encoding, SiblingPath, SiblingSize, ETag, LastMod, Req
+                            FilePath,
+                            Encoding,
+                            source(SiblingPath, Siblings),
+                            SiblingSize,
+                            ETag,
+                            LastMod,
+                            Req
                         )};
                 none ->
                     none
@@ -783,13 +790,13 @@ sibling_path(FilePath, Suffix) ->
 -spec precompressed_response(
     file:filename_all(),
     binary(),
-    file:filename_all(),
+    roadrunner_transport:source(),
     non_neg_integer(),
     binary(),
     binary(),
     roadrunner_req:request()
 ) -> roadrunner_handler:response().
-precompressed_response(OrigPath, Encoding, SiblingPath, SiblingSize, ETag, LastMod, Req) ->
+precompressed_response(OrigPath, Encoding, Sibling, SiblingSize, ETag, LastMod, Req) ->
     {sendfile, 200,
         [
             {~"content-type", content_type(OrigPath, Req)},
@@ -799,7 +806,15 @@ precompressed_response(OrigPath, Encoding, SiblingPath, SiblingSize, ETag, LastM
             {~"last-modified", LastMod},
             {~"vary", ~"Accept-Encoding"}
         ],
-        {SiblingPath, 0, SiblingSize}}.
+        {Sibling, 0, SiblingSize}}.
+
+%% The file as the connection gets it: `fresh` when its size was looked up for
+%% this request, as `Siblings` then is the route's state and not what a cache
+%% entry knew, so a small one is read in one step
+%% (`t:roadrunner_handler:sendfile_spec/0`).
+-spec source(file:filename_all(), state() | siblings()) -> roadrunner_transport:source().
+source(Path, #static{}) -> {fresh, Path};
+source(Path, _Siblings) -> Path.
 
 %% Cache hit when either:
 %% - `If-None-Match` matches the current ETag (strong validator), or
@@ -825,28 +840,34 @@ if_modified_since_satisfied(Req, Mtime) ->
 %% → fall through to a normal 200 with the full body.
 -spec serve_with_range(
     file:filename_all(),
+    state() | siblings(),
     non_neg_integer(),
     binary(),
     binary(),
     roadrunner_req:request()
 ) -> roadrunner_handler:response().
-serve_with_range(FilePath, Size, ETag, LastMod, Req) ->
+serve_with_range(FilePath, Siblings, Size, ETag, LastMod, Req) ->
     case parse_range(roadrunner_req:header_normalized(~"range", Req), Size) of
         {range, Start, End} ->
             serve_range(FilePath, Size, ETag, LastMod, Start, End, Req);
         unsatisfiable ->
             range_not_satisfiable(Size, ETag, LastMod);
         none ->
-            serve_full_file(FilePath, Size, ETag, LastMod, Req)
+            serve_full_file(FilePath, source(FilePath, Siblings), Size, ETag, LastMod, Req)
     end.
 
 %% Returns a `{sendfile, ...}` response so the conn dispatches
 %% `file:sendfile/5` (TCP) or a chunked read+send fallback (TLS) — the
 %% file body is never copied through the Erlang heap.
 -spec serve_full_file(
-    file:filename_all(), non_neg_integer(), binary(), binary(), roadrunner_req:request()
+    file:filename_all(),
+    roadrunner_transport:source(),
+    non_neg_integer(),
+    binary(),
+    binary(),
+    roadrunner_req:request()
 ) -> roadrunner_handler:response().
-serve_full_file(FilePath, Size, ETag, LastMod, Req) ->
+serve_full_file(FilePath, Source, Size, ETag, LastMod, Req) ->
     {sendfile, 200,
         [
             {~"content-type", content_type(FilePath, Req)},
@@ -854,7 +875,7 @@ serve_full_file(FilePath, Size, ETag, LastMod, Req) ->
             {~"etag", ETag},
             {~"last-modified", LastMod}
         ],
-        {FilePath, 0, Size}}.
+        {Source, 0, Size}}.
 
 %% The `Content-Type` for a file: a `file` route's, looked up once by
 %% `init_route/1`, or the extension's in a `dir` route's table.
