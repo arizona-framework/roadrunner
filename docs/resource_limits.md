@@ -1200,6 +1200,7 @@ too.
 Watch `roadrunner_listener:info/1` to see which bound is working:
 `rejected` counts connections turned away at `max_clients`,
 `waiting_clients` those the kernel holds until they are accepted,
+`dropped_clients` attempts to connect that found its queue full,
 `throttled` requests shed at `max_concurrent_requests`,
 `lingers_skipped` closes that skipped their linger at `max_lingering`,
 and `ws`'s `unfinished_rejected` WebSocket sessions closed at

@@ -1089,3 +1089,12 @@ fake_proto_opts(Handler) ->
         handler_spawn_opts => [{fullsweep_after, 0}],
         tls_handshake_timeout => 5000
     }).
+
+listen_drops_where_nobody_tells_test() ->
+    {ok, LSocket} = gen_tcp:listen(0, []),
+    ?assertEqual(
+        undefined, roadrunner_transport:listen_drops({gen_tcp, LSocket}, {unix, darwin})
+    ),
+    ok = gen_tcp:close(LSocket),
+    ?assertEqual(undefined, roadrunner_transport:listen_drops({gen_tcp, LSocket}, {unix, linux})),
+    ?assertEqual(undefined, roadrunner_transport:listen_drops({fake, self()}, {unix, linux})).

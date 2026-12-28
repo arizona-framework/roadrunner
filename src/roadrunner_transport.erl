@@ -72,6 +72,9 @@
 %% Linux's `TCP_INFO` (11) at the TCP level (6), as far as `listen_queue/2`
 %% reads it.
 -define(LISTEN_QUEUE_OPT, {raw, 6, 11, 32}).
+%% Linux's `SO_MEMINFO` (55) at the socket level (1): nine 32-bit counts, the
+%% last is what the kernel dropped (`listen_drops/2`).
+-define(LISTEN_DROPS_OPT, {raw, 1, 55, 36}).
 %% Set once a listener puts the emulator's own `send_timeout` on its
 %% sockets (`slice_sends/1`).
 -define(SLICE_KEY, {?MODULE, slice_sends}).
@@ -104,6 +107,7 @@
     recv_count/1,
     port/1,
     listen_queue/2,
+    listen_drops/2,
     sendfile/4,
     send_file/5,
     small_part/3,
@@ -716,6 +720,28 @@ listen_queue(_Socket, _OsType) ->
 listen_queue_told({ok, [{raw, _, _, <<_:24/binary, Waiting:32/native, Most:32/native>>}]}) ->
     {Waiting, Most};
 listen_queue_told(_NotTold) ->
+    undefined.
+
+-doc """
+How many connection attempts the kernel dropped at a listen socket since it
+was opened, most of all because its queue was full. `undefined` where the
+system does not tell: only Linux does. `OsType` is `os:type()`.
+""".
+-spec listen_drops(socket(), {atom(), atom()}) -> non_neg_integer() | undefined.
+listen_drops({gen_tcp, S}, {unix, linux}) ->
+    listen_drops_told(inet:getopts(S, [?LISTEN_DROPS_OPT]));
+listen_drops({ssl, S}, {unix, linux}) ->
+    listen_drops_told(ssl:getopts(S, [?LISTEN_DROPS_OPT]));
+listen_drops(_Socket, _OsType) ->
+    undefined.
+
+-spec listen_drops_told(
+    {ok, [gen_tcp:option() | gen_tcp:pktoptions_value()]} | {error, term()}
+) ->
+    non_neg_integer() | undefined.
+listen_drops_told({ok, [{raw, _, _, <<_:32/binary, Drops:32/native>>}]}) ->
+    Drops;
+listen_drops_told(_NotTold) ->
     undefined.
 
 -doc """
