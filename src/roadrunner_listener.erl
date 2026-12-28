@@ -1126,12 +1126,20 @@ under `t:http3_opts/0`.
 On TLS the list drives `alpn_preferred_protocols` for the TCP
 protocols, `h2` before `http/1.1` whatever their order here, so a
 client that speaks HTTP/2 gets it. An explicit
-`alpn_preferred_protocols` in `tls` sets another preference. On plain TCP, `[http2]` means prior-knowledge h2c (client
+`alpn_preferred_protocols` in `tls` sets another preference, and is taken as
+written: with `h2` in it a client may choose HTTP/2 although `http2` is not
+listed here. On plain TCP, `[http2]` means prior-knowledge h2c (client
 sends the h2 preface directly), and `[http1, http2]` serves both on
 one port: a connection that opens with the HTTP/2 connection preface
 (RFC 9113 §3.4) is HTTP/2, any other is HTTP/1.1. `Upgrade: h2c` is not
 offered, as RFC 9113 deprecates it; a request carrying it is served as
 HTTP/1.1.
+
+HTTP/1.1 is served only where `http1` is listed. On another listener a
+client that sends an HTTP/1.x request gets a `505` in HTTP/1.1 that says so,
+and over TLS one that offers only other protocols with ALPN is refused in
+the handshake (`no_application_protocol`). A TLS client that offers none may
+still speak HTTP/2 there, told by the connection preface.
 
 `http3` runs HTTP/3 over QUIC on the UDP port of the same number, and
 requires `tls` (QUIC mandates TLS 1.3) — listing it without `tls` is

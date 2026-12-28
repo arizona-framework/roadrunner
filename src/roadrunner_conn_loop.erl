@@ -89,6 +89,11 @@
 %% at most 5 s for its alert and 5 s more for the client to close.
 -define(TLS_CLOSE_TIMEOUT, 15000).
 
+%% What an HTTP/1.x client reads from a listener without `http1`.
+-define(NO_HTTP1,
+    ~"HTTP/1.1 is not enabled on this port. Use HTTP/2: over TLS, offer h2 with ALPN; without TLS, start with the HTTP/2 connection preface.\n"
+).
+
 %% What the connection decides once, when it is shot, and never changes:
 %% the socket, the listener options it reads per request, and what it
 %% resolved for its peer. Kept apart from `#loop_state{}` so each update
@@ -414,7 +419,7 @@ label_handshake(Socket, #proto_opts{tls_upgrade = TlsUpgrade}, ListenerName) ->
 
 %% Begin serving a connection once the peer is settled (the real client when
 %% the PROXY protocol is on). Fires the accept telemetry, refines the proc_lib
-%% label, then forks to HTTP/2 (ALPN `h2` or prior-knowledge h2c) or HTTP/1.
+%% label, then forks to HTTP/2 (ALPN `h2`, or its first bytes) or HTTP/1.
 %% `Buffered` seeds the read buffer with any bytes a coalesced segment carried
 %% after a stripped PROXY header (empty on the normal path). `FirstRead` is
 %% how the first HTTP/1.1 head is read (`read_sent/2`).
@@ -430,12 +435,11 @@ serve(Socket, ProtoOpts, ListenerName, Peer, Buffered, FirstRead) ->
     ok = roadrunner_conn:refine_conn_label(ProtoOpts, Peer),
     Scheme = roadrunner_conn:scheme(Socket),
     ConnSpan = roadrunner_event:listener_accept(ListenerName, Peer),
-    case http2_negotiated(Socket) orelse h2c_only(ProtoOpts) of
+    case http2_negotiated(Socket) of
         true ->
-            %% Either ALPN landed on `h2` (TLS listener) or the listener is in
-            %% prior-knowledge h2c mode (plain TCP with `protocols => [http2]`).
-            %% The HTTP/2 path takes over; slot release and `listener_conn_close`
-            %% happen inside the h2 module.
+            %% ALPN landed on `h2` (TLS listener). The HTTP/2 path takes over;
+            %% slot release and `listener_conn_close` happen inside the h2
+            %% module.
             roadrunner_conn_loop_http2:enter(
                 Socket, ProtoOpts, ListenerName, Peer, ConnSpan, Buffered
             );
@@ -488,25 +492,38 @@ serve(Socket, ProtoOpts, ListenerName, Peer, Buffered, FirstRead) ->
                 recv_mode = recv_mode(read_mode(Active, Socket), HibernateAfter),
                 request_slot = request_slot(ProtoOpts)
             },
-            case shares_port_with_h2c(Scheme, ProtoOpts) of
+            case told_by_first_bytes(Scheme, ProtoOpts) of
                 true ->
-                    Deadline = erlang:monotonic_time(millisecond) + RequestTimeout,
+                    %% Where only HTTP/2 can follow, a client has the time to
+                    %% open that, not the longer one for a first request.
+                    Timeout =
+                        case serves_http1(ProtoOpts) of
+                            true -> RequestTimeout;
+                            false -> roadrunner_conn_loop_http2:handshake_timeout()
+                        end,
+                    Deadline = erlang:monotonic_time(millisecond) + Timeout,
                     sniff_preface(read_sent(FirstRead, S), Deadline);
                 false ->
                     start_reading(read_sent(FirstRead, S))
             end
     end.
 
-%% True for a plain-TCP listener that serves both HTTP/1.1 and HTTP/2 on
-%% the port: each connection then picks its protocol from its first bytes
-%% (`sniff_preface/2`). A TLS connection that did not negotiate `h2` is
-%% HTTP/1.1 (RFC 9113 §3.2), and a plain-TCP `[http1]` listener reads its
-%% first request with no detour.
--spec shares_port_with_h2c(http | https, roadrunner_conn:proto_opts()) -> boolean().
-shares_port_with_h2c(http, #proto_opts{protocols = Protocols}) -> lists:member(http2, Protocols);
-shares_port_with_h2c(_Scheme, _ProtoOpts) -> false.
+%% True when a connection that did not negotiate `h2` picks its protocol from
+%% its first bytes (`sniff_preface/2`): on a plain-TCP listener that serves
+%% HTTP/2, and on any that does not serve HTTP/1.1, where another start than
+%% HTTP/2's is refused. A TLS connection without `h2` is HTTP/1.1 where that is
+%% served (RFC 9113 §3.2), and a plain-TCP `[http1]` listener reads its first
+%% request with no detour.
+-spec told_by_first_bytes(http | https, roadrunner_conn:proto_opts()) -> boolean().
+told_by_first_bytes(http, #proto_opts{protocols = Protocols}) -> lists:member(http2, Protocols);
+told_by_first_bytes(https, ProtoOpts) -> not serves_http1(ProtoOpts).
 
-%% --- protocol detection on a shared plain-TCP port ---
+-spec serves_http1(roadrunner_conn:proto_opts()) -> boolean().
+serves_http1(#proto_opts{protocols = Protocols}) -> lists:member(http1, Protocols).
+
+%% --- protocol detection from the first bytes ---
+%%
+%% On a port shared by both protocols, and on one without HTTP/1.1.
 %%
 %% A client with prior knowledge of HTTP/2 opens with the 24-byte
 %% connection preface `PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n` (RFC 9113
@@ -514,7 +531,8 @@ shares_port_with_h2c(_Scheme, _ProtoOpts) -> false.
 %% is reserved for it, RFC 7540 §11.6). The first bytes therefore decide the
 %% protocol: the whole preface hands the connection, those bytes included,
 %% to the HTTP/2 loop; bytes that leave the preface go to the HTTP/1.1
-%% loop as the start of its first request. Only a proper prefix of the
+%% loop as the start of its first request, or are refused where `http1` is
+%% not listed (`refuse_http1/2`). Only a proper prefix of the
 %% preface waits for more, so an HTTP/1.1 request is told apart at its
 %% first byte, its second for `POST`, `PUT` and `PATCH` (its fifth for a
 %% `PRI` request), and its first
@@ -533,26 +551,77 @@ shares_port_with_h2c(_Scheme, _ProtoOpts) -> false.
 %% it, and an HTTP/1.1 request carrying it is served as HTTP/1.1, which a
 %% server may do with any upgrade it does not take (RFC 9110 §7.8).
 -spec sniff_preface(#loop_state{}, integer()) -> no_return().
-sniff_preface(#loop_state{buffered = Buf} = S, Deadline) ->
+sniff_preface(#loop_state{cfg = #h1_cfg{proto_opts = ProtoOpts}, buffered = Buf} = S, Deadline) ->
     case roadrunner_conn_loop_http2:preface(Buf) of
         http1 ->
-            ok = arm_reading(S),
-            handle_request_bytes(proxy_leftover_anchored(S), Deadline);
+            case serves_http1(ProtoOpts) of
+                true ->
+                    ok = arm_reading(S),
+                    handle_request_bytes(proxy_leftover_anchored(S), Deadline);
+                false ->
+                    refuse_http1(S, Deadline)
+            end;
         http2 ->
-            #loop_state{
-                cfg = #h1_cfg{
-                    socket = Socket,
-                    proto_opts = ProtoOpts,
-                    listener_name = ListenerName,
-                    peer = Peer,
-                    conn_span = ConnSpan
-                }
-            } = S,
-            roadrunner_conn_loop_http2:enter(
-                Socket, ProtoOpts, ListenerName, Peer, ConnSpan, Buf, Deadline
-            );
+            enter_http2(S, Deadline);
         more ->
             sniff_recv(S, Deadline)
+    end.
+
+-spec enter_http2(#loop_state{}, integer()) -> no_return().
+enter_http2(
+    #loop_state{
+        cfg = #h1_cfg{
+            socket = Socket,
+            proto_opts = ProtoOpts,
+            listener_name = ListenerName,
+            peer = Peer,
+            conn_span = ConnSpan
+        },
+        buffered = Buf
+    },
+    Deadline
+) ->
+    roadrunner_conn_loop_http2:enter(
+        Socket, ProtoOpts, ListenerName, Peer, ConnSpan, Buf, Deadline
+    ).
+
+%% The first bytes are not HTTP/2's, on a listener without `http1`. An
+%% HTTP/1.x request is answered in HTTP/1.1, so whoever sent it reads why: 505,
+%% which asks for the reason and what is served instead (RFC 9110 §15.6.6).
+%% Anything else goes to the HTTP/2 loop, which ends it.
+-spec refuse_http1(#loop_state{}, integer()) -> no_return().
+refuse_http1(
+    #loop_state{
+        cfg = #h1_cfg{socket = Socket, listener_name = ListenerName, peer = Peer}, buffered = Buf
+    } = S,
+    Deadline
+) ->
+    case roadrunner_http1:parse_request_line(Buf) of
+        {more, _} ->
+            sniff_recv(S, Deadline);
+        {error, Reason} when Reason =/= not_implemented ->
+            enter_http2(S, Deadline);
+        Http1 ->
+            Body =
+                case Http1 of
+                    {ok, ~"HEAD", _, _, _} -> ~"";
+                    _ -> ?NO_HTTP1
+                end,
+            ok = roadrunner_event:request_rejected(ListenerName, Peer, http1_not_enabled),
+            _ = roadrunner_transport:send(
+                Socket,
+                roadrunner_http1:response(
+                    505,
+                    [
+                        {~"content-type", ~"text/plain; charset=utf-8"},
+                        {~"content-length", integer_to_binary(byte_size(?NO_HTTP1))},
+                        {~"connection", ~"close"}
+                    ],
+                    Body,
+                    undefined
+                )
+            ),
+            exit_lingering(S, rejected)
     end.
 
 %% A first request told apart from bytes that came in behind a PROXY
@@ -580,7 +649,7 @@ sniff_recv(S, Deadline) ->
 -spec sniff_wait(#loop_state{}, integer()) -> no_return().
 sniff_wait(
     #loop_state{
-        cfg = #h1_cfg{socket = Socket},
+        cfg = #h1_cfg{socket = Socket, proto_opts = ProtoOpts},
         buffered = Buf,
         recv_phase_bytes = PhaseBytes,
         recv_mode = Mode
@@ -611,14 +680,23 @@ sniff_wait(
             exit_normal(S, peer_closed);
         {ErrorTag, Sock, Reason} ->
             exit_normal(S, {transport, Reason});
-        {roadrunner_drain, _DrainDeadline} ->
-            exit_normal(S, drained);
+        {roadrunner_drain, _DrainDeadline} = Drain ->
+            case serves_http1(ProtoOpts) of
+                true ->
+                    exit_normal(S, drained);
+                false ->
+                    %% The HTTP/2 loop says so with a GOAWAY.
+                    _ = self() ! Drain,
+                    enter_http2(S, Deadline)
+            end;
         _Stray ->
             sniff_wait(S, Deadline)
     after min(HibernateAfter, Remaining) ->
         case Remaining =< HibernateAfter of
             true ->
-                timeout_response(S),
+                %% A client that said nothing where only HTTP/2 is served is
+                %% not told so in HTTP/1.1.
+                _ = serves_http1(ProtoOpts) andalso timeout_response(S),
                 exit_normal(S, request_timeout);
             false ->
                 S1 = reset_heap_floor(S),
@@ -928,14 +1006,6 @@ http2_negotiated(Socket) ->
         {ok, ~"h2"} -> true;
         _ -> false
     end.
-
-%% True iff this listener accepts HTTP/2 only (`protocols => [http2]`).
-%% On plain TCP this forces h2c prior-knowledge dispatch (RFC 7540
-%% §3.4). On TLS the ALPN handshake already drove the dispatch via
-%% `http2_negotiated/1`; this short-circuit is a no-op there.
--spec h2c_only(roadrunner_conn:proto_opts()) -> boolean().
-h2c_only(#proto_opts{protocols = [http2]}) -> true;
-h2c_only(_) -> false.
 
 %% --- read_request phase ---
 %%
