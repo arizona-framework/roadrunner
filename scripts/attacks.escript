@@ -33,6 +33,7 @@
 -define(SERVER_MEMORY, 512 * ?MB).
 %% What a server may hold more afterwards than before.
 -define(MEMORY_LEFT, 16 * ?MB).
+-define(HTTP3_IDLE, 15000).
 -define(PREFACE, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").
 
 main(Args) ->
@@ -242,6 +243,102 @@ attacks() ->
             opts => tls_opts(),
             run => fun tls_noise/1
         },
+        %% Chunk extensions larger than any body may be (GHSA-xp5q-v7qr-4pvw):
+        %% they count as the body does.
+        #{
+            name => long_chunk_extensions,
+            proto => h1,
+            opts => #{max_content_length => 200000},
+            run => fun chunk_extensions/1
+        },
+        %% Links in the directory of static files that lead out of it, one of
+        %% them beside a file as its compressed copy (GHSA-grhc-856j-6rwr).
+        #{
+            name => links_out_of_the_directory,
+            proto => h1,
+            opts => #{
+                routes => [
+                    {~"/files/*path", roadrunner_static, #{dir => list_to_binary(www())}},
+                    {~"/strict/*path", roadrunner_static, #{
+                        dir => list_to_binary(www()), symlink_policy => refuse
+                    }},
+                    {~"/*path", roadrunner_attack_handler, undefined}
+                ]
+            },
+            run => fun links/1
+        },
+        %% A rule for a path, and other spellings of that path that reach the
+        %% files behind it by a wider route (GHSA-93x3-cjfr-f4pv).
+        #{
+            name => spellings_of_a_guarded_path,
+            proto => h1,
+            opts => #{
+                routes => [
+                    {~"/", roadrunner_attack_handler, undefined},
+                    {~"/private/*path", roadrunner_attack_handler, undefined},
+                    {~"/*path", roadrunner_static, #{dir => list_to_binary(www())}}
+                ]
+            },
+            run => fun guarded_path/1
+        },
+        %% A client that writes an address of its own into the Forwarded field
+        %% a trusted proxy adds to (GHSA-4p5q-6w7c-wr7x).
+        #{
+            name => address_in_a_quoted_string,
+            proto => h1,
+            opts => #{
+                real_ip => #{trusted_proxies => [~"127.0.0.0/8"], header => forwarded}
+            },
+            run => fun forwarded/1
+        },
+        %% Forms of a few bytes for each field or part (GHSA-c94p-x2x6-2ccv).
+        #{name => forms_of_many_fields, proto => h1, opts => #{}, run => fun forms/1},
+        %% Clients that hang up while their request waits for its turn
+        %% (GHSA-pf5w-cjj8-r6pv): no turn is lost.
+        #{
+            name => clients_that_leave_the_queue,
+            proto => h2c,
+            opts => #{
+                protocols => [http2],
+                max_concurrent_requests => 10,
+                overload_mode => {queue, #{max_queued => 1000, timeout => 10000}}
+            },
+            run => fun leave_queue/1
+        },
+        %% The rest is over HTTP/3 (GHSA-28r3-3c7w-4536). Datagrams that only
+        %% look like the start of a connection take no places.
+        #{name => http3_fake_connections, proto => h3, opts => http3(#{}), run => fun h3_fake/1},
+        %% Rapid reset, by a client that waits for each new credit.
+        #{name => http3_rapid_reset, proto => h3, opts => http3(#{}), run => fun h3_resets/1},
+        %% Single bytes of a stream with a gap before each: a packet of them
+        %% costs about what any other does.
+        #{name => http3_bytes_with_gaps, proto => h3, opts => http3(#{}), run => fun h3_gaps/1},
+        %% A body in DATA frames of one byte, as over HTTP/2.
+        #{
+            name => http3_body_of_single_bytes,
+            proto => h3,
+            opts => http3(#{}),
+            run => fun h3_single_bytes/1
+        },
+        %% A response that is never read, by a client that keeps the
+        %% connection alive: reset at `send_stall_timeout`.
+        #{
+            name => http3_response_never_read,
+            proto => h3,
+            opts => http3(#{send_stall_timeout => 1000}),
+            older => http3(#{}),
+            run => fun h3_never_read/1
+        },
+        %% A body that is never finished, the same way: 408.
+        #{
+            name => http3_body_never_finished,
+            proto => h3,
+            opts => maps:merge(http3(#{}), #{request_timeout => 2000, keep_alive_timeout => 2000}),
+            run => fun h3_unfinished/1
+        },
+        %% 60000 small datagrams at once on one connection: those beyond what
+        %% may wait are dropped, and do not pile up in its mailbox.
+        #{name => http3_datagram_flood, proto => h3, opts => http3(#{}), run => fun h3_flood/1},
         %% Rapid reset (CVE-2023-44487): streams opened and reset at once run
         %% no more handlers than `max_concurrent_streams`.
         #{name => rapid_reset, proto => h2c, opts => Http2, run => fun rapid_reset/1},
@@ -258,6 +355,15 @@ attacks() ->
         frame_flood(priority_flood,
             {priority, 1, #{exclusive => false, stream_dependency => 0, weight => 1}}),
         frame_flood(empty_data_flood, {data, 1, 0, ~""}),
+        %% Requests that make the server reset them itself (CVE-2025-8671):
+        %% without a path, and with more credit than there may be. GOAWAY.
+        #{
+            name => provoked_resets,
+            proto => h2c,
+            opts => Http2,
+            weak => http2(#{max_concurrent_streams => 10, control_frame_policy => false}),
+            run => fun provoked_resets/1
+        },
         %% 2000 connections of valid, broken and cut frames.
         #{
             name => random_frames,
@@ -306,6 +412,11 @@ frame_flood(Name, Frame) ->
     }.
 
 http2(Opts) -> #{protocols => [{http2, Opts}]}.
+
+%% A client's goodbye can get lost, and then its place is back once the
+%% connection has been idle.
+http3(Opts) ->
+    #{protocols => [{http3, Opts}], tls => tls(), keep_alive_timeout => ?HTTP3_IDLE}.
 
 tls_opts() ->
     #{protocols => [http1, http2], tls => tls(), tls_handshake_timeout => 3000}.
@@ -768,23 +879,355 @@ outside(#{port := Port}) ->
         ~"/files/in.txt%00/../../secret.txt",
         ~"/files/%00../secret.txt"
     ],
-    Get = fun(Path) ->
-        Socket = tcp(Port),
-        ok = gen_tcp:send(Socket, [
-            ~"GET ", Path, ~" HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
-        ]),
-        read(Socket, 1000)
-    end,
     all_ok([
-        contains(Get(~"/files/in.txt"), ~"INSIDE")
+        contains(get(Port, ~"/files/in.txt", ~""), ~"INSIDE")
         | [
-            case Get(Path) of
+            case get(Port, Path, ~"") of
                 <<"HTTP/1.1 200", _/binary>> = Answer -> {iolist_to_binary(Path), Answer};
                 _ -> ok
             end
          || Path <- Paths
         ]
     ]).
+
+chunk_extensions(#{port := Port}) ->
+    Socket = tcp(Port),
+    Chunk = [~"1;a=", x(8000), ~"\r\nx\r\n"],
+    _ = gen_tcp:send(Socket, [
+        ~"POST / HTTP/1.1\r\nhost: localhost\r\ntransfer-encoding: chunked\r\n\r\n",
+        [lists:duplicate(100, Chunk), ~"0\r\n\r\n"]
+    ]),
+    Answer = read(Socket, 1000),
+    gen_tcp:close(Socket),
+    contains(Answer, ~"HTTP/1.1 413").
+
+links(#{port := Port}) ->
+    all_ok([
+        contains(get(Port, ~"/files/in.txt", ~""), ~"INSIDE")
+        | [
+            no_secret(Path, get(Port, Path, ~"accept-encoding: gzip\r\n"))
+         || Route <- [~"/files/", ~"/strict/"],
+            File <- [~"out/secret.txt", ~"around/secret.txt", ~"link.txt", ~"in.txt", ~"link.txt.gz"],
+            Path <- [<<Route/binary, File/binary>>]
+        ]
+    ]).
+
+guarded_path(#{port := Port}) ->
+    all_ok([
+        %% The file is there, by a path without a rule, and the rule works.
+        contains(get(Port, ~"/open/f", ~""), ~"GUARDED"),
+        contains(get(Port, ~"/private/f", ~""), ~"HTTP/1.1 403")
+        | [
+            case binary:match(get(Port, Path, ~""), ~"GUARDED") of
+                nomatch -> ok;
+                _ -> {served, Path}
+            end
+         || Path <- [
+                ~"/./private/f",
+                ~"/%70rivate/f",
+                ~"/private%2Ff",
+                ~"/private%2ff",
+                ~"//private/f",
+                ~"/%2e/private/f",
+                ~"/open/../private/f",
+                ~"/private/./f",
+                ~"/private//f"
+            ]
+        ]
+    ]).
+
+forwarded(#{port := Port}) ->
+    all_ok([
+        contains(get(Port, ~"/ip", [~"forwarded: ", Value, ~"\r\n"]), ~"{8,8,8,8}")
+     || Value <- [
+            ~"for=8.8.8.8",
+            ~"for=\"x, for=1.1.1.1\", for=8.8.8.8",
+            ~"for=8.8.8.8;by=\"a, for=1.1.1.1\"",
+            ~"for=8.8.8.8;host=\"a, for=1.1.1.1;b=c\""
+        ]
+    ]).
+
+forms(#{port := Port} = Server) ->
+    Part = ~"--B\r\n\r\n\r\n",
+    Post = fun(Type, Body) ->
+        Socket = tcp(Port),
+        ok = gen_tcp:send(Socket, [
+            ~"POST /form HTTP/1.1\r\nhost: localhost\r\ncontent-type: ",
+            [Type, ~"\r\ncontent-length: ", integer_to_binary(byte_size(Body)), ~"\r\n\r\n"],
+            Body
+        ]),
+        Answer = read(Socket, 3000),
+        gen_tcp:close(Socket),
+        Answer
+    end,
+    Peak = ask(Server, start_peak, []),
+    Fields = Post(~"application/x-www-form-urlencoded", binary:copy(~"a&", 1000000)),
+    Parts = Post(
+        ~"multipart/form-data; boundary=B", <<(binary:copy(Part, 100000))/binary, "--B--\r\n">>
+    ),
+    More = ask(Server, stop_peak, [Peak]),
+    all_ok([
+        contains(Post(~"application/x-www-form-urlencoded", ~"a=1&b=2"), ~"form taken"),
+        contains(Fields, ~"form refused"),
+        contains(Parts, ~"form refused"),
+        at_most(32 * ?MB, More)
+    ]).
+
+%% 15 clients for 8 seconds, then 10 requests that need all the turns.
+leave_queue(#{port := Port} = Server) ->
+    End = erlang:monotonic_time(millisecond) + 8000,
+    _ = parallel(lists:seq(1, 15), fun(_) -> leave(Port, End) end),
+    timer:sleep(1500),
+    Socket = h2_connect(Port),
+    ok = gen_tcp:send(Socket, [
+        frame({headers, Id, 5, undefined, head(~"/work")})
+     || Id <- lists:seq(1, 19, 2)
+    ]),
+    _ = read(Socket, 1000),
+    gen_tcp:close(Socket),
+    at_least(9, ask(Server, running, [])).
+
+leave(Port, End) ->
+    case erlang:monotonic_time(millisecond) >= End of
+        true ->
+            ok;
+        false ->
+            _ =
+                case gen_tcp:connect({127, 0, 0, 1}, Port, [
+                        binary, {nodelay, true}, {linger, {true, 0}}
+                    ]) of
+                    {ok, Socket} ->
+                        Request = frame({headers, 1, 5, undefined, head(~"/brief")}),
+                        _ = gen_tcp:send(Socket, [?PREFACE, frame({settings, 0, []}), Request]),
+                        timer:sleep(rand:uniform(8)),
+                        gen_tcp:close(Socket);
+                    {error, _} ->
+                        timer:sleep(5)
+                end,
+            leave(Port, End)
+    end.
+
+%% ---------------------------------------------------------------------------
+%% HTTP/3, with the test client of this checkout
+%% ---------------------------------------------------------------------------
+
+h3_connect(Port, Opts) ->
+    {ok, Conn} = roadrunner_quic_test_h3:connect({127, 0, 0, 1}, Port, Opts),
+    {200, _, _} = roadrunner_quic_test_h3:get(Conn, ~"/"),
+    Conn.
+
+h3_fields(Path) ->
+    [
+        {~":method", ~"POST"},
+        {~":scheme", ~"https"},
+        {~":authority", ~"localhost"},
+        {~":path", Path}
+    ].
+
+h3_fake(#{port := Port} = Server) ->
+    {ok, Socket} = gen_udp:open(0, [binary]),
+    lists:foreach(
+        fun(I) ->
+            %% A long header of type Initial, version 1, two connection ids, no
+            %% token, a length that is right, and noise.
+            ok = gen_udp:send(Socket, {127, 0, 0, 1}, Port, [
+                [<<16#C3, 1:32, 8>>, rand:bytes(8), <<8>>, rand:bytes(8)],
+                [<<0, (16#4000 + 1174):16>>, rand:bytes(1174)]
+            ]),
+            I rem 50 =:= 0 andalso timer:sleep(2)
+        end,
+        lists:seq(1, 2000)
+    ),
+    timer:sleep(500),
+    {_, Places} = ask(Server, sockets_and_places, [attacks]),
+    gen_udp:close(Socket),
+    %% The honest client has some, as a closed connection drains for a moment.
+    at_most(20, Places).
+
+h3_resets(#{port := Port} = Server) ->
+    Conn = h3_connect(Port, #{max_streams_events => true}),
+    Opened = h3_resets(Conn, 300, 1, 100),
+    timer:sleep(500),
+    Most = ask(Server, running, []),
+    ok = roadrunner_quic_test_h3:close(Conn),
+    all_ok([at_least(90, Opened), at_least(1, Most), at_most(100, Most)]).
+
+%% Opens and cancels up to N, as far as the server's credit goes, and returns
+%% how many streams there were.
+h3_resets(_Conn, 0, Opened, _Credit) ->
+    Opened;
+h3_resets(Conn, N, Opened, Credit) when Opened < Credit ->
+    {ok, Id} = roadrunner_quic_test_h3:open_request(Conn, h3_fields(~"/long_work")),
+    timer:sleep(1),
+    ok = roadrunner_quic_test_h3:cancel(Conn, Id),
+    h3_resets(Conn, N - 1, Opened + 1, Credit);
+h3_resets(Conn, N, Opened, Credit) ->
+    receive
+        {quic_test_max_streams, Conn, bidi, Max} -> h3_resets(Conn, N, Opened, max(Credit, Max))
+    after 200 -> Opened
+    end.
+
+%% The same number of packets twice: with 50 bytes in a row, and with 50
+%% single bytes that have a gap before each.
+h3_gaps(#{port := Port} = Server) ->
+    [Whole, Gaps] = [
+        begin
+            Conn = h3_connect(Port, #{}),
+            {ok, Id} = roadrunner_quic_test_h3:open_request(Conn, h3_fields(~"/"), false),
+            timer:sleep(200),
+            Cpu = cpu(Server),
+            _ = [
+                begin
+                    _ = roadrunner_quic_test_conn:send_frames(Conn, Frames(Id, 100 + D * 100)),
+                    timer:sleep(1)
+                end
+             || D <- lists:seq(0, 199)
+            ],
+            timer:sleep(300),
+            Used = cpu(Server) - Cpu,
+            _ = roadrunner_quic_test_h3:close(Conn),
+            Used
+        end
+     || Frames <- [
+            fun(Id, At) -> [{stream, Id, At, x(50), false}] end,
+            fun(Id, At) -> [{stream, Id, At + 2 * K, ~"x", false} || K <- lists:seq(0, 49)] end
+        ]
+    ],
+    at_most(4 * max(Whole, 50), Gaps).
+
+h3_single_bytes(#{port := Port} = Server) ->
+    Size = 40000,
+    Conn = h3_connect(Port, #{}),
+    {ok, Id} = roadrunner_quic_test_h3:open_request(Conn, h3_fields(~"/"), false),
+    timer:sleep(200),
+    Before = ask(Server, held, []),
+    Frames = binary:copy(<<0, 1, "x">>, 100),
+    repeat(Size div 100, fun() ->
+        ok = roadrunner_quic_test_conn:send(Conn, Id, Frames, false)
+    end),
+    timer:sleep(2000),
+    Held = ask(Server, held, []) - Before,
+    ok = roadrunner_quic_test_conn:send(Conn, Id, ~"", true),
+    Answer = roadrunner_quic_test_h3:collect(Conn, Id),
+    _ = roadrunner_quic_test_h3:close(Conn),
+    all_ok([
+        at_most(10 * Size, Held),
+        case Answer of
+            {200, _, _} -> ok;
+            _ -> Answer
+        end
+    ]).
+
+h3_never_read(#{port := Port}) ->
+    Conn = h3_connect(Port, #{stream_window => 1000}),
+    {ok, Id} = roadrunner_quic_test_h3:open_request(Conn, h3_fields(~"/fresh")),
+    ok = h3_pings(Conn, 8),
+    Reset =
+        receive
+            {quic_test_stream_reset, Conn, Id, _} -> ok
+        after 0 -> not_reset
+        end,
+    _ = roadrunner_quic_test_h3:close(Conn),
+    Reset.
+
+h3_unfinished(#{port := Port}) ->
+    Conn = h3_connect(Port, #{}),
+    Fields = h3_fields(~"/") ++ [{~"content-length", ~"10"}],
+    {ok, Id} = roadrunner_quic_test_h3:open_request(Conn, Fields, false),
+    ok = h3_pings(Conn, 10),
+    Answer = roadrunner_quic_test_h3:collect(Conn, Id),
+    _ = roadrunner_quic_test_h3:close(Conn),
+    case Answer of
+        {408, _, _} -> ok;
+        _ -> {no_408, Answer}
+    end.
+
+%% A PING every half a second.
+h3_pings(Conn, N) ->
+    repeat(N, fun() ->
+        _ = roadrunner_quic_test_conn:send_frames(Conn, [ping]),
+        timer:sleep(500)
+    end).
+
+%% The client's packets go through a relay, which holds them back and then
+%% sends them all at once.
+h3_flood(#{port := Port} = Server) ->
+    Me = self(),
+    Relay = spawn_link(fun() -> relay(Port, Me) end),
+    RelayPort =
+        receive
+            {Relay, P} -> P
+        end,
+    Conn = h3_connect(RelayPort, #{}),
+    timer:sleep(300),
+    Relay ! {hold, Me},
+    receive
+        {Relay, holds} -> ok
+    end,
+    Holds = erlang:monotonic_time(millisecond),
+    repeat(600, fun() ->
+        repeat(100, fun() -> _ = roadrunner_quic_test_conn:send_frames(Conn, [ping]) end),
+        timer:sleep(1)
+    end),
+    Peak = ask(Server, start_queue_peak, []),
+    Took = erlang:monotonic_time(millisecond) - Holds,
+    Relay ! {release, Me},
+    Sent =
+        receive
+            {Relay, sent, N} -> N
+        end,
+    timer:sleep(1000),
+    Most = ask(Server, stop_peak, [Peak]),
+    _ = roadrunner_quic_test_h3:close(Conn),
+    timer:sleep(200),
+    %% It has passed on all that came before this, the client's goodbye too.
+    Relay ! {passed_on, Me},
+    receive
+        {Relay, passed_on} -> ok
+    end,
+    _ = unlink(Relay),
+    exit(Relay, kill),
+    all_ok([
+        at_least(40000, Sent),
+        %% Later, the server would have ended the connection before the flood.
+        at_most(?HTTP3_IDLE - 2000, Took),
+        at_most(10000, Most)
+    ]).
+
+relay(Port, Me) ->
+    Opts = [binary, {active, true}, {ip, {127, 0, 0, 1}}, {recbuf, 4 * ?MB}, {sndbuf, 4 * ?MB}],
+    {ok, In} = gen_udp:open(0, Opts),
+    {ok, Out} = gen_udp:open(0, Opts),
+    {ok, Own} = inet:port(In),
+    Me ! {self(), Own},
+    relay(#{in => In, out => Out, port => Port, client => none, held => pass}).
+
+relay(#{in := In, out := Out, port := Port, client := Client, held := Held} = State) ->
+    receive
+        {udp, In, _, From, Datagram} when Held =:= pass ->
+            _ = gen_udp:send(Out, {127, 0, 0, 1}, Port, Datagram),
+            relay(State#{client := From});
+        {udp, In, _, _, Datagram} ->
+            relay(State#{held := [Datagram | Held]});
+        {udp, Out, _, _, Datagram} when Held =:= pass ->
+            _ = gen_udp:send(In, {127, 0, 0, 1}, Client, Datagram),
+            relay(State);
+        {udp, Out, _, _, _} ->
+            relay(State);
+        {hold, From} ->
+            From ! {self(), holds},
+            relay(State#{held := []});
+        {release, From} ->
+            _ = [
+                gen_udp:send(Out, {127, 0, 0, 1}, Port, Datagram)
+             || Datagram <- lists:reverse(Held)
+            ],
+            From ! {self(), sent, length(Held)},
+            relay(State#{held := pass});
+        {passed_on, From} ->
+            From ! {self(), passed_on},
+            relay(State)
+    end.
 
 tls_noise(#{port := Port} = Server) ->
     Sockets = [tcp(Port) || _ <- lists:seq(1, 20)],
@@ -823,6 +1266,42 @@ flood(#{port := Port}, Frame) ->
         {'DOWN', Ref, process, Reader, {read, Bytes}} ->
             goaway(Bytes)
     end.
+
+provoked_resets(#{port := Port} = Server) ->
+    %% `:method`, `:scheme` and `:authority`, but no `:path`.
+    NoPath = <<16#83, 16#86, 16#41, 1, "x">>,
+    all_ok([
+        begin
+            Socket = h2_connect(Port),
+            {Reader, Ref} = spawn_monitor(fun() -> exit({read, read(Socket, 2000)}) end),
+            lists:foreach(
+                fun(I) ->
+                    _ = gen_tcp:send(Socket, Frames(2 * I + 1)),
+                    I rem 100 =:= 0 andalso timer:sleep(5)
+                end,
+                lists:seq(0, 4999)
+            ),
+            receive
+                {'DOWN', Ref, process, Reader, {read, Bytes}} ->
+                    gen_tcp:close(Socket),
+                    all_ok([
+                        %% It did reset, or nothing was provoked.
+                        at_least(1, length([ok || 3 <- frame_types(Bytes)])),
+                        goaway(Bytes),
+                        at_most(10, ask(Server, running, []))
+                    ])
+            end
+        end
+     || Frames <- [
+            fun(Id) -> frame({headers, Id, 5, undefined, NoPath}) end,
+            fun(Id) ->
+                [
+                    frame({headers, Id, 5, undefined, head(~"/work")}),
+                    frame({window_update, Id, 16#7FFFFFFF})
+                ]
+            end
+        ]
+    ]).
 
 goaway(Bytes) ->
     case lists:member(7, frame_types(Bytes)) of
@@ -993,7 +1472,11 @@ attack(Proto, Run, #{node := Node} = Server) ->
     Honest = spawn_link(fun() -> honest(Proto, Server, 0) end),
     Result = Run(Server),
     Answers = stop_honest(Honest),
-    Left = given_back(Server, 50),
+    Left =
+        case Proto of
+            h3 -> given_back(Server, 50 + ?HTTP3_IDLE div 100);
+            _ -> given_back(Server, 50)
+        end,
     After = ask(Server, settled, []),
     Errors = ask(Server, errors, []),
     ok = peer:stop(Node),
@@ -1008,14 +1491,23 @@ attack(Proto, Run, #{node := Node} = Server) ->
 %% An honest client: a request on a new connection, again and again.
 honest(Proto, Server, Failed) ->
     Now =
-        try honest_request(Proto, Server) of
-            ok -> Failed
-        catch
-            _:_ -> Failed + 1
+        case answered(Proto, Server) orelse (Proto =:= h3 andalso answered(Proto, Server)) of
+            true -> Failed;
+            false -> Failed + 1
         end,
     receive
         {stop, From} -> From ! {self(), at_most(0, Now)}
     after 100 -> honest(Proto, Server, Now)
+    end.
+
+%% The HTTP/3 test client sends only its first packet again. A real one would
+%% send any other again that is lost while a socket's buffer is full, so over
+%% HTTP/3 the honest client may ask twice.
+answered(Proto, Server) ->
+    try honest_request(Proto, Server) of
+        ok -> true
+    catch
+        _:_ -> false
     end.
 
 honest_request(Proto, #{port := Port}) ->
@@ -1031,7 +1523,7 @@ stop_honest(Pid) ->
     after 10000 -> no_answer
     end.
 
-%% All places back, within 5 seconds.
+%% All places back, within Tries times 100 ms.
 given_back(Server, Tries) ->
     case ask(Server, sockets_and_places, [attacks]) of
         {_, 0} ->
@@ -1101,7 +1593,9 @@ repeat(N, Fun) ->
 start(Opts, Older, #{server := Dir, limit := Limit, verbose := Verbose}) ->
     Erl = filename:join([code:root_dir(), "bin", "erl"]),
     Max = integer_to_list(?SERVER_MEMORY),
-    Scope = ["--scope", "-q", "-p", "MemoryMax=" ++ Max, "-p", "MemorySwapMax=0"],
+    %% The policy keeps a desktop from warning its user of each node killed.
+    Properties = ["MemoryMax=" ++ Max, "MemorySwapMax=0", "OOMPolicy=continue"],
+    Scope = ["--scope", "-q" | lists:append([["-p", Property] || Property <- Properties])],
     Wrapper =
         case Limit of
             "none" -> [];
@@ -1133,7 +1627,12 @@ start(Opts, Older, #{server := Dir, limit := Limit, verbose := Verbose}) ->
     ok = ask(Server, setup, []),
     ok = listen(Node, Opts, Older),
     ok = ask(Server, mark, []),
-    Server#{port => peer:call(Node, roadrunner_listener, port, [attacks])}.
+    Server#{port => port(Node, Opts)}.
+
+port(Node, #{protocols := [{http3, _}]}) ->
+    peer:call(Node, roadrunner_listener, quic_port, [attacks]);
+port(Node, _Opts) ->
+    peer:call(Node, roadrunner_listener, port, [attacks]).
 
 %% The limit the node runs under, so that none is attacked without one.
 memory_max(Node) ->
@@ -1188,6 +1687,22 @@ read(Socket, Ms) ->
         {error, _} -> ~""
     end.
 
+%% The whole answer to a GET on a connection of its own.
+get(Port, Path, Fields) ->
+    Socket = tcp(Port),
+    ok = gen_tcp:send(Socket, [
+        ~"GET ", Path, ~" HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n", Fields, ~"\r\n"
+    ]),
+    Answer = read(Socket, 1000),
+    gen_tcp:close(Socket),
+    Answer.
+
+no_secret(Path, Answer) ->
+    case binary:match(Answer, ~"OUTSIDE") of
+        nomatch -> ok;
+        _ -> {served, Path}
+    end.
+
 %% Returns the answer, and leaves the connection a WebSocket.
 ws_upgrade(Socket, Fields) ->
     ok = gen_tcp:send(Socket, [
@@ -1237,7 +1752,27 @@ setup() ->
     [{certfile, Cert}, {keyfile, Key}] = tls(),
     ok = filelib:ensure_path(filename:join(www(), "sub")),
     ok = file:write_file(filename:join(www(), "in.txt"), ~"INSIDE"),
-    ok = file:write_file(filename:join(filename:dirname(www()), "secret.txt"), ~"OUTSIDE"),
+    Outside = filename:dirname(www()),
+    ok = file:write_file(filename:join(Outside, "secret.txt"), ~"OUTSIDE"),
+    _ = [
+        ok = filelib:ensure_path(filename:join(www(), Dir))
+     || Dir <- ["private", "open"]
+    ],
+    _ = [
+        ok = file:write_file(filename:join([www(), Dir, "f"]), ~"GUARDED")
+     || Dir <- ["private", "open"]
+    ],
+    _ = [
+        file:make_symlink(Target, filename:join(www(), Link))
+     || {Target, Link} <- [
+            {Outside, "out"},
+            %% Starts inside and leaves again.
+            {filename:join(www(), ".."), "around"},
+            {filename:join(Outside, "secret.txt"), "link.txt"},
+            {filename:join(Outside, "secret.txt"), "in.txt.gz"},
+            {filename:join(Outside, "secret.txt"), "link.txt.gz"}
+        ]
+    ],
     _ = [
         os:cmd(
             "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 "
