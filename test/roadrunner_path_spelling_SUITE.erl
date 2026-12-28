@@ -19,11 +19,14 @@ or redirect another spelling.
     a_check_on_the_start_sees_every_spelling/1,
     other_paths_are_not_taken_for_it/1,
     handler_gets_both/1,
+    a_start_is_written_as_path_gives_it/1,
+    a_start_has_no_slash_at_its_end/1,
     other_spellings_are_refused/1,
     one_spelling_is_served/1
 ]).
 %% Handler and middlewares.
--export([handle/1, guard/3, refuse_spellings/3, one_spelling/3]).
+-export([handle/1, guard/3, guard_start/3, guard_segment/3]).
+-export([refuse_spellings/3, one_spelling/3]).
 
 suite() ->
     [{timetrap, {seconds, 30}}].
@@ -36,6 +39,8 @@ groups() ->
         a_check_on_the_start_sees_every_spelling,
         other_paths_are_not_taken_for_it,
         handler_gets_both,
+        a_start_is_written_as_path_gives_it,
+        a_start_has_no_slash_at_its_end,
         other_spellings_are_refused,
         one_spelling_is_served
     ],
@@ -85,6 +90,20 @@ handle(Req) ->
 guard(Req, Next, _State) ->
     case roadrunner_req:path(Req) of
         <<"/admin", _/binary>> -> {roadrunner_resp:unauthorized(), Req};
+        _ -> Next(Req)
+    end.
+
+%% The same for a start of the case's own.
+guard_start(Req, Next, Start) ->
+    Size = byte_size(Start),
+    case roadrunner_req:path(Req) of
+        <<Start:Size/binary, _/binary>> -> {roadrunner_resp:unauthorized(), Req};
+        _ -> Next(Req)
+    end.
+
+guard_segment(Req, Next, Segment) ->
+    case roadrunner_req:path_segments(Req) of
+        [Segment | _] -> {roadrunner_resp:unauthorized(), Req};
         _ -> Next(Req)
     end.
 
@@ -153,6 +172,38 @@ handler_gets_both(Config) ->
         ]
     ].
 
+%% Both cases by Zabrane, in pull request #762.
+a_start_is_written_as_path_gives_it(Config) ->
+    [
+        begin
+            ?assertEqual(Start, roadrunner_req:path(#{path => Written})),
+            ?assertEqual({Written, [200, 200]}, {
+                Written, guarded_by(Config, fun ?MODULE:guard_start/3, Written, [Written, Start])
+            }),
+            ?assertEqual({Start, [401, 401]}, {
+                Start, guarded_by(Config, fun ?MODULE:guard_start/3, Start, [Written, Start])
+            })
+        end
+     || {Written, Start} <- [
+            {~"/a%2Bb", ~"/a+b"},
+            {~"/%7Eroot", ~"/~root"},
+            {~"/user%40x", ~"/user@x"},
+            {~"/caf%c3%a9", ~"/caf%C3%A9"}
+        ]
+    ],
+    %% These are written as `path/1` gives them already.
+    [
+        ?assertEqual([401], guarded_by(Config, fun ?MODULE:guard_start/3, Start, [Start]))
+     || Start <- [~"/caf%C3%A9", ~"/my%20docs"]
+    ].
+
+a_start_has_no_slash_at_its_end(Config) ->
+    Paths = [~"/admin", ~"/admin/", ~"/admin/users", ~"/administrator", ~"/other"],
+    Guarded = fun(Guard, By) -> guarded_by(Config, Guard, By, Paths) end,
+    ?assertEqual([200, 401, 401, 200, 200], Guarded(fun ?MODULE:guard_start/3, ~"/admin/")),
+    ?assertEqual([401, 401, 401, 401, 200], Guarded(fun ?MODULE:guard_start/3, ~"/admin")),
+    ?assertEqual([401, 401, 401, 200, 200], Guarded(fun ?MODULE:guard_segment/3, ~"admin")).
+
 other_spellings_are_refused(Config) ->
     [
         ?assertMatch({Path, {Status, _}}, {Path, get(Config, refuse_spellings, Path)})
@@ -188,6 +239,17 @@ one_spelling_is_served(Config) ->
     ].
 
 %% --- helpers ---
+
+%% The statuses of `Paths` with `Guard` as the listener's middleware.
+guarded_by(Config, Guard, By, Paths) ->
+    {ok, _} = roadrunner:start_listener(guarded_by, (opts(?config(protocol, Config)))#{
+        port => 0,
+        middlewares => [{Guard, By}],
+        routes => [{~"/admin/*rest", ?MODULE}, {~"/*all", ?MODULE}]
+    }),
+    Statuses = [element(1, get(Config, guarded_by, Path)) || Path <- Paths],
+    ok = roadrunner:stop_listener(guarded_by),
+    Statuses.
 
 get(Config, Listener, Path) ->
     {ok, Conn} = roadrunner_bench_client:open(

@@ -274,7 +274,8 @@ method_is(Method, #{method := M}) when is_binary(Method) ->
 
 -doc """
 Return the request's path, without the query string, in one spelling: every
-spelling the router takes for the same path gives the same here.
+spelling the router takes for the same path gives the same here, apart from a
+`/` at the end.
 
 | Sent | `path/1` |
 |---|---|
@@ -295,12 +296,32 @@ guard(Req, Next, _State) ->
     end.
 ```
 
-It does not tell which route is reached. For the router a trailing `/` makes no
-difference, but it stays here: `/admin/` is not equal to `/admin`, and both
-reach the route of `/admin`. So never compare a whole path to protect it: use
-`path_segments/1`, or attach the middleware to the route, which is simpler
-still and cannot miss one (see `m:roadrunner_router`). A `..` stays too, as it
-does for the router.
+Two things make such a check right, both pointed out by Zabrane:
+
+- **Write the start as `path/1` gives it.** Another spelling never matches, and
+  the route stays open without a warning: `/a%2Bb` is `/a+b` here, `/%7Eroot` is
+  `/~root`, `/user%40x` is `/user@x` and `/caf%c3%a9` is `/caf%C3%A9`. To see how
+  a start is written, ask in the shell:
+
+  ```erlang
+  1> roadrunner_req:path(#{path => ~"/a%2Bb"}).
+  <<"/a+b">>
+  ```
+
+- **Leave out a `/` at the end.** `<<"/admin/", _/binary>>` does not see `/admin`,
+  which the route `/admin/*rest` takes too. Without it the check sees more than
+  that route: `/administrator` starts with `/admin` as well. A check that asks
+  for a login then asks there too, which is safe. One that lets requests pass
+  without a login would let those pass too, which is not
+
+For exactly one part of an application, no more and no less, match on
+`path_segments/1`: `[~"admin" | _]` sees `/admin` and what is below it, and not
+`/administrator`. Simpler still is to attach the middleware to the routes, which
+cannot miss one (see `m:roadrunner_router`).
+
+Never compare a whole path to protect it. For the router a `/` at the end makes
+no difference, but it stays here: `/admin/` is not equal to `/admin`, and both
+reach the route of `/admin`. A `..` stays too, as it does for the router.
 
 For the bytes as the client sent them, which a signature, a proxy or an address
 inside the path needs, use `raw_path/1`.
