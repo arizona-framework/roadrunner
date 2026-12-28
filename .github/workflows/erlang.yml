@@ -213,7 +213,7 @@ jobs:
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24
         with:
           otp-version: ${{ matrix.otp }}
-          rebar3-version: "3"
+          rebar3-version: "3.28.1"
 
       - name: Compile
         run: rebar3 as test compile
@@ -252,7 +252,7 @@ jobs:
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24
         with:
           otp-version: ${{ matrix.otp }}
-          rebar3-version: "3"
+          rebar3-version: "3.28.1"
 
       - name: Compile test profile
         run: rebar3 as test compile
@@ -281,7 +281,7 @@ jobs:
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24
         with:
           otp-version: ${{ matrix.otp }}
-          rebar3-version: "3"
+          rebar3-version: "3.28.1"
 
       - name: Compile test profile
         run: rebar3 as test compile
@@ -311,7 +311,7 @@ jobs:
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24
         with:
           otp-version: ${{ matrix.otp }}
-          rebar3-version: "3"
+          rebar3-version: "3.28.1"
 
       - name: Compile test profile
         run: rebar3 as test compile
@@ -345,7 +345,7 @@ jobs:
       - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24
         with:
           otp-version: ${{ matrix.otp }}
-          rebar3-version: "3"
+          rebar3-version: "3.28.1"
 
       - name: Compile test profile
         run: rebar3 as test compile
