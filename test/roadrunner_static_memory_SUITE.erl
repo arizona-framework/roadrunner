@@ -9,6 +9,7 @@ a file many clients ask for is read once.
 -behaviour(ct_suite).
 
 -include_lib("common_test/include/ct.hrl").
+-include_lib("kernel/include/file.hrl").
 -include_lib("stdlib/include/assert.hrl").
 
 -export([suite/0, all/0, init_per_suite/1, end_per_suite/1]).
@@ -24,6 +25,7 @@ a file many clients ask for is read once.
     the_limit_holds_with_many_requests_at_once/1,
     a_file_is_read_once_for_many_requests/1,
     an_expired_file_is_looked_up_once_for_many_requests/1,
+    a_request_uses_the_lookup_it_waited_for/1,
     a_reader_that_dies_passes_its_turn_on/1,
     a_claim_from_before_a_restart_does_no_harm/1,
     the_total_can_be_asked_for_while_all_is_dropped/1,
@@ -53,6 +55,7 @@ all() ->
         the_limit_holds_with_many_requests_at_once,
         a_file_is_read_once_for_many_requests,
         an_expired_file_is_looked_up_once_for_many_requests,
+        a_request_uses_the_lookup_it_waited_for,
         a_reader_that_dies_passes_its_turn_on,
         a_claim_from_before_a_restart_does_no_harm,
         the_total_can_be_asked_for_while_all_is_dropped,
@@ -284,6 +287,36 @@ an_expired_file_is_looked_up_once_for_many_requests(Config) ->
     end),
     ?assertEqual([200], lists:usort([Status || {Status, _, _} <- Answers])),
     ?assertEqual({300, 1}, {length(Answers), Calls}).
+
+%% The case above has it only when a request asks while another one is at it,
+%% which is chance. Here this process is the other one.
+a_request_uses_the_lookup_it_waited_for(Config) ->
+    Dir = ?config(dir, Config),
+    ok = write(Dir, ~"a.txt", bytes(5_000)),
+    Key = key(Dir, ~"a.txt"),
+    {200, _, _} = direct(Dir, #{cache_ttl_ms => 1}, ~"a.txt"),
+    ok = until(fun() -> ?CACHE:lookup(Key) =:= expired end),
+    granted = ?CACHE:claim(Key),
+    {Answer, Calls} = calls_of(fresh_lookup, 3, fun() ->
+        {Pid, Ref} = spawn_monitor(fun() ->
+            exit(direct(Dir, #{cache_ttl_ms => infinity}, ~"a.txt"))
+        end),
+        ok = until(fun() ->
+            #{Key := {_, Froms}} = element(3, sys:get_state(?CACHE)),
+            length(Froms) =:= 1
+        end),
+        %% Looked up for it meanwhile, with an ETag to tell it by.
+        {ok, #file_info{size = Size, mtime = Mtime}} =
+            file:read_file_info(filename:join(Dir, ~"a.txt"), [raw, {time, posix}]),
+        _ = ?CACHE:store(Key, Size, Mtime, ~"\"waited\"", ~"then", #{}, infinity),
+        ok = ?CACHE:done(Key),
+        receive
+            {'DOWN', Ref, process, Pid, Result} -> Result
+        end
+    end),
+    {200, Headers, Body} = Answer,
+    ?assertEqual({~"\"waited\"", bytes(5_000)}, {proplists:get_value(~"etag", Headers), Body}),
+    ?assertEqual(0, Calls).
 
 a_reader_that_dies_passes_its_turn_on(_Config) ->
     Self = self(),
