@@ -54,7 +54,8 @@ is part of its segment.
 
 A middleware that reads `roadrunner_req:path/1` sees the path as the
 client spelled it, so do not decide access there by comparing it with a
-prefix: attach the middleware to the routes it protects.
+prefix: attach the middleware to the routes it protects, or match on
+`roadrunner_req:path_segments/1`, which gives the segments compared here.
 
 Routes are tried in declaration order, earlier entries win, and
 nothing is reordered by specificity. To keep that rule from failing
@@ -78,6 +79,7 @@ of trying every route in turn.
 
 -export([compile/2, compile/3, validate/1, match/3, resolve/3, init_handler_state/3]).
 -export([compile/4, ceilings/1, ceiling_key/1, compiled_ceilings/1]).
+-export([path_segments/1]).
 
 %% An internal type that `-doc false` exported functions take: hidden from
 %% the docs like those functions.
@@ -1256,12 +1258,13 @@ method_allowed(_Method, undefined) ->
 method_allowed(Method, MethodsMap) ->
     is_map_key(Method, MethodsMap).
 
-%% The segments of a request path, past its leading `/`: split on raw `/`,
-%% then percent-decoded, so every spelling of a path (`/%61dmin`, `/admin`)
+%% The segments of a request path, with its leading `/` or without: split on
+%% raw `/`, then percent-decoded, so every spelling of a path (`/%61dmin`, `/admin`)
 %% meets the same routes, and what a route captures is what it was matched
 %% on. Empty segments are dropped, `//a/` being `[a]`, and so are `.` ones,
 %% which name the directory they are in (RFC 3986 §5.2.4). A `..` is kept as
-%% it is, for the handler to refuse.
+%% it is, for the handler to refuse. `roadrunner_req:path_segments/1` hands
+%% them to middlewares, so a check there sees what is matched here.
 %%
 %% A path of up to 32 bytes is split by a byte walk: request paths are
 %% usually that short, and there the walk is 1.3-5x faster than
@@ -1269,6 +1272,7 @@ method_allowed(Method, MethodsMap) ->
 %% per-segment cost overtakes the BIF's fixed one, so a longer path takes
 %% `binary:split/3`. Only a path with a `%` or a `.` segment in it, which few
 %% have, takes the slower way of `decoded_segments/1`.
+-doc false.
 -spec path_segments(binary()) -> [binary()].
 path_segments(Path) when byte_size(Path) =< 32 ->
     short_segments(Path, Path, 0);

@@ -214,6 +214,7 @@ when there is none: no peer, or a Unix domain socket's client that
     method/1,
     method_is/2,
     path/1,
+    path_segments/1,
     qs/1,
     target_path/1,
     version/1,
@@ -277,7 +278,8 @@ If the target contains a `?` query separator, only the bytes before it
 are returned. The path is **not** percent-decoded — that's the
 router's job. It is as the client spelled it: `/%61dmin`, `/./admin` and
 `//admin` reach the route of `/admin` too, so a check on this value is
-no way to protect one (see `m:roadrunner_router`).
+no way to protect one: use `path_segments/1`, or attach the middleware to
+the route (see `m:roadrunner_router`).
 """.
 -spec path(request()) -> binary().
 path(#{path := P}) ->
@@ -287,6 +289,37 @@ path(#{path := P}) ->
 path(#{target := T}) ->
     %% Fallback for manually-built maps that carry no `path`.
     target_path(T).
+
+-doc """
+Return the segments of the request's path as the router matches them:
+percent-decoded, without empty and `.` ones.
+
+`/admin/x`, `/%61dmin/x`, `/./admin/x` and `//admin//x/` all give
+`[~"admin", ~"x"]`, and `/` gives `[]`. So a middleware for the whole
+listener can decide by path and see every spelling that reaches a route:
+
+```erlang
+guard(Req, Next, _State) ->
+    case roadrunner_req:path_segments(Req) of
+        [~"admin" | _] -> require_login(Req, Next);
+        _ -> Next(Req)
+    end.
+```
+
+Attaching the middleware to the routes it protects is simpler still, and
+cannot miss one (see `m:roadrunner_router`).
+
+As for the router, a trailing `/` makes no difference, so `/admin` and
+`/admin/` cannot be told apart, and case does: `/Admin` is another path. A
+`%2F` is part of its segment (`/admin%2Fx` gives `[~"admin/x"]`), a `..` and
+a malformed escape stay as they were sent, and none of these reaches a
+route for `/admin`. They do reach a route with a wildcard or a `:param`
+there, so a handler that builds a file name or a URL from such a segment
+has to refuse a `..` and a `/` in it, as `roadrunner_static` does.
+""".
+-spec path_segments(request()) -> [binary()].
+path_segments(Req) ->
+    roadrunner_router:path_segments(path(Req)).
 
 -doc """
 Return the raw query string portion of the request-target, without the
