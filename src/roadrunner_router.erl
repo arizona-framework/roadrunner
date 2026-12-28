@@ -3,6 +3,12 @@
 
 -define(SLASH_CP_KEY, {?MODULE, slash_cp}).
 -define(SPELLED_CP_KEY, {?MODULE, spelled_cp}).
+%% What a path segment holds unescaped (RFC 3986 §3.3).
+-define(IS_PCHAR(C),
+    ((C >= $a andalso C =< $z) orelse (C >= $@ andalso C =< $Z) orelse
+        (C >= $0 andalso C =< $;) orelse (C >= $& andalso C =< $.) orelse
+        C =:= $_ orelse C =:= $~ orelse C =:= $! orelse C =:= $$ orelse C =:= $=)
+).
 -moduledoc """
 Path → handler dispatch with parameterized segments.
 
@@ -52,10 +58,11 @@ comparison is case-sensitive. Empty and `.` segments are skipped, so
 `//admin` and `/./admin` match `/admin`. A `%2F` is not a separator: it
 is part of its segment.
 
-A middleware that reads `roadrunner_req:path/1` sees the path as the
-client spelled it, so do not decide access there by comparing it with a
-prefix: attach the middleware to the routes it protects, or match on
-`roadrunner_req:path_segments/1`, which gives the segments compared here.
+To decide access, attach the middleware to the routes it protects. One for
+the whole listener can match on `roadrunner_req:path_segments/1`, which gives
+the segments compared here, or on the start of `roadrunner_req:path/1`, which
+gives every spelling of a path as one. `roadrunner_req:raw_path/1` is the path
+as the client spelled it, so it protects nothing.
 
 Routes are tried in declaration order, earlier entries win, and
 nothing is reordered by specificity. To keep that rule from failing
@@ -79,7 +86,7 @@ of trying every route in turn.
 
 -export([compile/2, compile/3, validate/1, match/3, resolve/3, init_handler_state/3]).
 -export([compile/4, ceilings/1, ceiling_key/1, compiled_ceilings/1]).
--export([path_segments/1]).
+-export([path_segments/1, one_spelling/1]).
 
 %% An internal type that `-doc false` exported functions take: hidden from
 %% the docs like those functions.
@@ -1320,6 +1327,51 @@ decode_segment(Segment) ->
         {ok, Decoded} -> Decoded;
         {error, badarg} -> Segment
     end.
+
+%% A path in the one spelling `roadrunner_req:path/1` gives: its segments, each
+%% byte escaped that a segment cannot hold as it is (RFC 3986 §3.3), and the
+%% trailing `/` if it has one. Most paths are sent that way: a walk that finds
+%% nothing to change gives back the binary itself. What does not begin with a
+%% `/` (`*`) is no path and stays.
+-doc false.
+-spec one_spelling(binary()) -> binary().
+one_spelling(<<$/, Rest/binary>> = Path) ->
+    case is_spelled(Rest) of
+        true -> Path;
+        false -> spell(path_segments(Path), binary:last(Path))
+    end;
+one_spelling(NoPath) ->
+    NoPath.
+
+%% Whether what follows a `/` needs no change: no empty segment, none that is
+%% `.`, and only bytes that stand for themselves. A path with an escape is
+%% always spelled anew, as few have one.
+-spec is_spelled(binary()) -> boolean().
+is_spelled(<<$/, _/binary>>) -> false;
+is_spelled(<<$., $/, _/binary>>) -> false;
+is_spelled(<<$.>>) -> false;
+is_spelled(Rest) -> is_spelled_segment(Rest).
+
+-spec is_spelled_segment(binary()) -> boolean().
+is_spelled_segment(<<$/, Rest/binary>>) -> is_spelled(Rest);
+is_spelled_segment(<<C, Rest/binary>>) when ?IS_PCHAR(C) -> is_spelled_segment(Rest);
+is_spelled_segment(Rest) -> Rest =:= <<>>.
+
+-spec spell([binary()], byte()) -> binary().
+spell([], _Last) ->
+    ~"/";
+spell(Segments, $/) ->
+    <<<<$/, (spell_segment(S))/binary>> || S <- Segments ++ [<<>>]>>;
+spell(Segments, _Last) ->
+    <<<<$/, (spell_segment(S))/binary>> || S <- Segments>>.
+
+-spec spell_segment(binary()) -> binary().
+spell_segment(Segment) ->
+    <<<<(spell_byte(C))/binary>> || <<C>> <= Segment>>.
+
+-spec spell_byte(byte()) -> binary().
+spell_byte(C) when ?IS_PCHAR(C) -> <<C>>;
+spell_byte(C) -> <<$%, (binary:encode_hex(<<C>>))/binary>>.
 
 %% `-on_load` callback. Compiles the path-segment separator, and what a
 %% path that needs decoding holds (`path_segments/1`), once at

@@ -214,6 +214,7 @@ when there is none: no peer, or a Unix domain socket's client that
     method/1,
     method_is/2,
     path/1,
+    raw_path/1,
     path_segments/1,
     qs/1,
     target_path/1,
@@ -272,21 +273,82 @@ method_is(Method, #{method := M}) when is_binary(Method) ->
     Method =:= M.
 
 -doc """
-Return the path component of the request-target.
+Return the request's path, without the query string, in one spelling: every
+spelling the router takes for the same path gives the same here.
 
-If the target contains a `?` query separator, only the bytes before it
-are returned. The path is **not** percent-decoded — that's the
-router's job. It is as the client spelled it: `/%61dmin`, `/./admin` and
-`//admin` reach the route of `/admin` too, so a check on this value is
-no way to protect one: use `path_segments/1`, or attach the middleware to
-the route (see `m:roadrunner_router`).
+| Sent | `path/1` |
+|---|---|
+| `/admin`, `/%61dmin`, `/./admin`, `//admin` | `/admin` |
+| `/caf%c3%a9` | `/caf%C3%A9` |
+| `/a+b`, `/a%2Bb` | `/a+b` |
+| `/a%2fb` | `/a%2Fb` |
+
+A byte is escaped only where a path needs it, `.` and empty segments are gone,
+and a `%` that begins no escape is `%25`. So a middleware for the whole
+listener can guard a part of an application by **the start of the path**:
+
+```erlang
+guard(Req, Next, _State) ->
+    case roadrunner_req:path(Req) of
+        <<"/admin", _/binary>> -> require_login(Req, Next);
+        _ -> Next(Req)
+    end.
+```
+
+It does not tell which route is reached. For the router a trailing `/` makes no
+difference, but it stays here: `/admin/` is not equal to `/admin`, and both
+reach the route of `/admin`. So never compare a whole path to protect it: use
+`path_segments/1`, or attach the middleware to the route, which is simpler
+still and cannot miss one (see `m:roadrunner_router`). A `..` stays too, as it
+does for the router.
+
+For the bytes as the client sent them, which a signature, a proxy or an address
+inside the path needs, use `raw_path/1`.
 """.
 -spec path(request()) -> binary().
-path(#{path := P}) ->
+path(Req) ->
+    roadrunner_router:one_spelling(raw_path(Req)).
+
+-doc """
+Return the request's path as the client sent it, without the query string.
+
+It is the path to check a signature with, to pass on to another server, or to
+read an address from that is part of it: `/img/https://cdn.example/a.png` has
+lost a `/` in `path/1`. It is not one to decide access by: `/%61dmin`,
+`/./admin` and `//admin` reach the route of `/admin` too.
+
+Together with `path/1` it tells whether a client used another spelling. This
+middleware serves each page under one address only: it sends a client that
+used another one there, and refuses a `..`, which a browser would take for
+another page:
+
+```erlang
+one_spelling(Req, Next, _State) ->
+    Path = roadrunner_req:path(Req),
+    case lists:member(~"..", roadrunner_req:path_segments(Req)) of
+        true ->
+            {roadrunner_resp:not_found(), Req};
+        false ->
+            case roadrunner_req:raw_path(Req) of
+                Path -> Next(Req);
+                _ -> {roadrunner_resp:redirect(308, with_qs(Path, roadrunner_req:qs(Req))), Req}
+            end
+    end.
+
+with_qs(Path, ~"") -> Path;
+with_qs(Path, Qs) -> <<Path/binary, "?", Qs/binary>>.
+```
+
+To refuse the other spellings instead, answer `roadrunner_resp:not_found()`
+there too. The idea is Zabrane's, who also reported why it is needed
+([#761](https://github.com/arizona-framework/roadrunner/issues/761)).
+""".
+-spec raw_path(request()) -> binary().
+raw_path(#{path := P}) ->
     %% Fast path: the h1 parser and the h2/h3 request builders set the
     %% `?`-free path once.
     P;
-path(#{target := T}) ->
+raw_path(#{target := T}) ->
     %% Fallback for manually-built maps that carry no `path`.
     target_path(T).
 
@@ -319,7 +381,7 @@ has to refuse a `..` and a `/` in it, as `roadrunner_static` does.
 """.
 -spec path_segments(request()) -> [binary()].
 path_segments(Req) ->
-    roadrunner_router:path_segments(path(Req)).
+    roadrunner_router:path_segments(raw_path(Req)).
 
 -doc """
 Return the raw query string portion of the request-target, without the
