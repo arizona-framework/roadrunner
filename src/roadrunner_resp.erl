@@ -285,7 +285,9 @@ status(Code) -> status(Code, []).
 -doc """
 Empty-body response with an arbitrary status code and caller-supplied
 `Headers`, added after the content-length (which stays authoritative).
-This is the headers path for the fixed-status helpers.
+This is the headers path for the fixed-status helpers. A `304` gets no
+content-length, as only that of the `200` it stands for is allowed (RFC
+9110 §8.6).
 """.
 -spec status(roadrunner_http:status(), roadrunner_http:headers()) -> buffered_response().
 status(Code, Headers) -> empty_status(Code, Headers).
@@ -294,5 +296,7 @@ status(Code, Headers) -> empty_status(Code, Headers).
 empty_status(Status) -> empty_status(Status, []).
 
 -spec empty_status(roadrunner_http:status(), roadrunner_http:headers()) -> buffered_response().
+empty_status(304, Headers) ->
+    {304, Headers, ~""};
 empty_status(Status, Headers) ->
     {Status, [{~"content-length", ~"0"} | Headers], ~""}.

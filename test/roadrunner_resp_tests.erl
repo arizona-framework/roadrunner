@@ -163,7 +163,9 @@ internal_error_test() ->
 status_with_arbitrary_code_test() ->
     %% 418 isn't in the named shortcuts.
     ?assertEqual({418, [{~"content-length", ~"0"}], ~""}, roadrunner_resp:status(418)),
-    ?assertEqual({503, [{~"content-length", ~"0"}], ~""}, roadrunner_resp:status(503)).
+    ?assertEqual({503, [{~"content-length", ~"0"}], ~""}, roadrunner_resp:status(503)),
+    %% A 304 may only name the length of the 200 (RFC 9110 §8.6).
+    ?assertEqual({304, [], ~""}, roadrunner_resp:status(304)).
 
 status_with_headers_test() ->
     %% status/2 prepends caller headers ahead of the content-length, which
