@@ -1,7 +1,8 @@
 -module(roadrunner_busy_heap_SUITE).
 -moduledoc """
 The larger heap of a busy connection's process (`roadrunner_busy_heap`): in
-a process of the test, and in the two processes of an HTTP/3 connection.
+a process of the test, in the process of an HTTP/2 connection, and in the two
+of an HTTP/3 one.
 Whether a process is busy goes by the clock. So a case that needs a busy one
 sends messages until they came fast enough, and one that needs a process
 with little to do lets a period pass.
@@ -30,6 +31,9 @@ with little to do lets a period pass.
     process_with_little_to_do_keeps_its_heap/1,
     process_without_a_heap_to_give_counts_nothing/1,
     process_settles_unless_it_is_busy/1,
+    busy_http2_connection_works_on_a_larger_heap/1,
+    http2_connection_follows_the_heap_floor_option/1,
+    new_http2_connection_settles/1,
     busy_http3_connection_works_on_larger_heaps/1,
     http3_connection_with_much_under_way_gets_room/1,
     http3_connection_follows_the_heap_floor_option/1,
@@ -72,6 +76,9 @@ all() ->
         process_with_little_to_do_keeps_its_heap,
         process_without_a_heap_to_give_counts_nothing,
         process_settles_unless_it_is_busy,
+        busy_http2_connection_works_on_a_larger_heap,
+        http2_connection_follows_the_heap_floor_option,
+        new_http2_connection_settles,
         busy_http3_connection_works_on_larger_heaps,
         http3_connection_with_much_under_way_gets_room,
         http3_connection_follows_the_heap_floor_option,
@@ -371,6 +378,60 @@ process_settles_unless_it_is_busy(_Config) ->
     end).
 
 %% =============================================================================
+%% HTTP/2 connections
+%% =============================================================================
+
+%% The connection's process gets one, and gives it back once the client is
+%% quiet.
+busy_http2_connection_works_on_a_larger_heap(_Config) ->
+    with_http2_connection(#{}, fun(Conn, Process) ->
+        Base = min_heap_size(Process),
+        Conn1 = ask_until(fun() -> min_heap_size(Process) > Base end, 40, Conn),
+        ok = until(fun() -> min_heap_size(Process) =:= Base end),
+        ask(40, Conn1)
+    end).
+
+%% `handler_spawn`'s `heap_floor` turns it off, or limits it.
+http2_connection_follows_the_heap_floor_option(_Config) ->
+    Off = fun(Conn, Process) ->
+        Base = min_heap_size(Process),
+        Conn1 = lists:foldl(fun(_, C) -> ask(40, C) end, Conn, lists:seq(1, 10)),
+        ?assertEqual(Base, min_heap_size(Process)),
+        Conn1
+    end,
+    with_http2_connection(#{handler_spawn => #{heap_floor => false}}, Off),
+    with_http2_connection(#{handler_spawn => #{opts => [{max_heap_size, 10000000}]}}, Off),
+    %% One request at a time keeps little enough alive for so small a heap,
+    %% and its work calls for a larger one.
+    with_http2_connection(#{handler_spawn => #{heap_floor => #{max => 3000}}}, fun(Conn, Process) ->
+        Conn1 = ask_until(fun() -> min_heap_size(Process) =:= rounded(3000) end, 1, Conn),
+        lists:foldl(
+            fun(_, C) ->
+                C1 = ask(1, C),
+                ?assert(min_heap_size(Process) =< rounded(3000)),
+                C1
+            end,
+            Conn1,
+            lists:seq(1, 200)
+        )
+    end).
+
+%% What a TLS handshake and the first frames left goes a second later, also when
+%% the client asks for nothing by then.
+new_http2_connection_settles(_Config) ->
+    _ = erlang:trace(new_processes, true, ['receive', garbage_collection]),
+    with_http2_connection(#{}, fun(Conn, Process) ->
+        receive
+            {trace, Process, 'receive', roadrunner_settle_heap} -> ok
+        end,
+        receive
+            {trace, Process, gc_major_start, _} -> ok
+        end,
+        _ = erlang:trace(new_processes, false, ['receive', garbage_collection]),
+        Conn
+    end).
+
+%% =============================================================================
 %% HTTP/3 connections
 %% =============================================================================
 
@@ -634,6 +695,35 @@ until(Done) ->
     case Done() of
         true -> ok;
         false -> until(Done)
+    end.
+
+%% `Fun` with a client's connection to an HTTP/2 listener, which it returns, and
+%% the server's process for it.
+with_http2_connection(Opts, Fun) ->
+    {ok, _} = roadrunner_listener:start_link(?MODULE, Opts#{
+        port => 0, protocols => [http2], routes => roadrunner_hello_handler
+    }),
+    {ok, Conn} = roadrunner_bench_client:open(
+        {127, 0, 0, 1}, roadrunner_listener:port(?MODULE), h2c
+    ),
+    [Process] = [
+        Pid
+     || Pid <- processes(),
+        {roadrunner_conn_loop_http2, ?MODULE, _Peer} <- [proc_lib:get_label(Pid)]
+    ],
+    ok = roadrunner_bench_client:close(Fun(Conn, Process)),
+    ok = roadrunner_listener:stop(?MODULE).
+
+%% `N` HTTP/2 requests at once, and their answers.
+ask(N, Conn) ->
+    {ok, Conn1} = roadrunner_bench_client:request_many(Conn, N),
+    Conn1.
+
+ask_until(Done, N, Conn) ->
+    Conn1 = ask(N, Conn),
+    case Done() of
+        true -> Conn1;
+        false -> ask_until(Done, N, Conn1)
     end.
 
 %% `Fun` with a client's connection to an HTTP/3 listener, and the server's

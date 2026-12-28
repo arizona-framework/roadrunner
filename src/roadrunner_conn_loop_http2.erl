@@ -161,6 +161,12 @@
 -define(GATHER_BYTES, 65_536).
 -define(GATHER_RESPONSES, 64).
 
+%% The least and the most heap of this process while its connection is busy, in
+%% words (`roadrunner_busy_heap`): 21 and 230 KB, steps of the emulator's
+%% heap-size ladder. The least is the one of HTTP/1.1. With a larger one the
+%% many connections that are hardly busy would hold more than that saves them.
+-define(BUSY_HEAP, {2586, 28690}).
+
 %% Default cap on a request's assembled HEADERS+CONTINUATION block. A
 %% request over it is answered 431 on its own stream, its block still
 %% decoded (HPACK state is per connection, RFC 9113 §4.3). Overridable per
@@ -453,7 +459,9 @@
     real_ip = undefined :: roadrunner_real_ip:trust(),
     %% The heap floor this connection starts its workers at
     %% (`roadrunner_stream_worker:conn_heap_floor/1`).
-    heap_floor = undefined :: roadrunner_stream_worker:conn_heap_floor()
+    heap_floor = undefined :: roadrunner_stream_worker:conn_heap_floor(),
+    %% How busy the connection is, for the heap of this process.
+    busy = undefined :: roadrunner_busy_heap:counter()
 }).
 
 -record(loop, {
@@ -693,6 +701,9 @@ enter(Socket, ProtoOpts, ListenerName, Peer, ConnSpan, Buffered, SniffDeadline) 
         socket = Socket,
         proto_opts = ProtoOpts,
         heap_floor = roadrunner_stream_worker:conn_heap_floor(ProtoOpts),
+        busy = roadrunner_busy_heap:counter(
+            roadrunner_busy_heap:new(ProtoOpts#proto_opts.heap_floor, ?BUSY_HEAP, keep)
+        ),
         listener_name = ListenerName,
         peer = Peer,
         conn_info = roadrunner_conn:conn_info(Socket),
@@ -884,6 +895,7 @@ handshake_phase_settings(#loop{buffer = Buf} = State, Deadline) ->
             %% stream's send window to the 65535 default no matter what the
             %% client advertised — forcing extra WINDOW_UPDATE round-trips
             %% (or stalling clients that never send one) on large responses.
+            ok = roadrunner_busy_heap:settle_later(State#loop.cfg#h2_cfg.busy),
             handle_frame({settings, 0, Params}, State#loop{buffer = Rest});
         {ok, _, _} ->
             goaway_exit(State, protocol_error);
@@ -970,12 +982,14 @@ recv_more(
             msg_data = MData,
             msg_closed = MClosed,
             msg_error = MError,
-            msg_passive = MPassive
+            msg_passive = MPassive,
+            busy = Busy
         },
         buffer = Buf,
         parked = QueueMon
     } = State
 ) ->
+    ok = roadrunner_busy_heap:count(Busy),
     MSock = roadrunner_transport:message_socket(Socket),
     receive
         {MData, MSock, Bytes} ->
@@ -1034,7 +1048,13 @@ recv_more(
         {roadrunner_drain, Deadline} ->
             recv_more(start_drain(State, Deadline));
         {timeout, TRef, {?MODULE, Timer}} ->
-            recv_more(handle_timer(State, TRef, Timer))
+            recv_more(handle_timer(State, TRef, Timer));
+        roadrunner_check_heap ->
+            ok = roadrunner_busy_heap:check(Busy),
+            recv_more(State);
+        roadrunner_settle_heap ->
+            ok = roadrunner_busy_heap:settle(Busy),
+            recv_more(State)
     after recv_timeout(State) ->
         recv_idle_expired(State)
     end.
