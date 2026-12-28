@@ -593,7 +593,7 @@ the table.
 | `tls_handshake_timeout` | 5 s | yes | how long a TLS handshake may take, on HTTP/3 the QUIC handshake, before the connection closes and gives its `max_clients` slot back |
 | `keep_alive_timeout` | 60 s | yes | idle timeout between requests (on HTTP/2 and HTTP/3, of the whole connection, at least 1 s; on HTTP/2 counted from the end of the last request, whatever else the client sends; an HTTP/2 connection with a handler still at work, or a request waiting for its slot in `queue` overload mode, gets a PING instead, while on HTTP/3 the client waiting on a response keeps the connection open, as RFC 9114 §5.1 expects of it) |
 | `max_keep_alive_requests` | `infinity` | yes | requests an HTTP/1.1 connection serves before it closes |
-| `min_bytes_per_second` | 100 | yes (0 disables) | slow-loris guard on HTTP/1.1 request heads and bodies; silence counts; a body is measured over the time spent waiting for its bytes |
+| `min_bytes_per_second` | 100 | yes (0 disables) | slow-loris guard on HTTP/1.1 request heads and bodies; silence counts; a body is measured from its first byte on, over the time spent waiting for its bytes, together with its head; for that first byte a client has 10 s, or `request_timeout` when that is sooner |
 | `rate_limit` | off | opt-in | per-peer request-rate cap (`429` + `Retry-After`) |
 
 `max_clients`'s effective cap is `min(max_clients, the OS file-descriptor

@@ -628,9 +628,10 @@ included, ends the body, and every later read of it fails the same way.
 With `infinity`, a client that stops sending keeps the request, and its
 slot, until the client or its connection goes away, so set it only where
 a long, quiet body is expected. The connection's own limits still apply:
-on HTTP/1.1 the listener's `min_bytes_per_second`, as an average over the
-time spent waiting for the body, so a client that stops sending is
-closed once its average falls below it (a long, quiet body there needs
+on HTTP/1.1 the listener's `min_bytes_per_second`, which gives a client
+10 s for the first byte of its body and then holds it to an average over
+the time spent waiting for more, so one that stops sending is closed once
+its average falls below it (a long, quiet body there needs
 `min_bytes_per_second => 0`); on HTTP/2, a PING after each
 `keep_alive_timeout` of silence, the connection closing if the next one
 passes with no answer, so a client that answers the PING keeps the

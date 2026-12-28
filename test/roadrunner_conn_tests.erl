@@ -2030,7 +2030,7 @@ make_recv_reports_drain_and_spares_other_messages_test_() ->
     {spawn, fun() ->
         Deadline = erlang:monotonic_time(millisecond) + 5000,
         %% The socket is never read — the drain short-circuits ahead of it.
-        Recv = roadrunner_conn:make_recv({fake, self()}, Deadline, 0, 0),
+        Recv = roadrunner_conn:make_recv({fake, self()}, Deadline, 0, {0, 0}),
         self() ! {push, ~"for the handler"},
         self() ! {roadrunner_drain, infinity},
         ?assertEqual({error, drained}, Recv()),
@@ -2057,7 +2057,7 @@ make_recv_armed_reads_socket_messages_test_() ->
     Far = fun() -> erlang:monotonic_time(millisecond) + 5000 end,
     Armed = fun(Deadline, MinRate) ->
         ok = roadrunner_conn:armed(4),
-        roadrunner_conn:make_recv({fake, self()}, Deadline, MinRate, 0)
+        roadrunner_conn:make_recv({fake, self()}, Deadline, MinRate, {0, 0})
     end,
     [
         {spawn, fun() ->
@@ -2112,11 +2112,65 @@ make_recv_armed_reads_socket_messages_test_() ->
                 {'DOWN', Ref, process, Dead, _} -> ok
             end,
             ok = roadrunner_conn:armed(4),
-            Recv = roadrunner_conn:make_recv({fake, Dead}, Far(), 0, 0),
+            Recv = roadrunner_conn:make_recv({fake, Dead}, Far(), 0, {0, 0}),
             self() ! {roadrunner_fake_passive, fake},
             ?assertEqual({error, einval}, Recv())
         end}
     ].
+
+%% How long a silent client is waited for, with a minimum of 100 bytes a
+%% second: 10 s for the body's first byte, whatever its head's size, then as
+%% long as all bytes of the request average the minimum, at least 1 s. The
+%% wait for the first byte is not part of that. The time waited so far is set
+%% by the test, in the counter the reads share.
+make_recv_waits_longer_for_the_first_body_byte_test_() ->
+    Read = fun(Sent, WaitedMs) ->
+        ok = roadrunner_conn:armed(4),
+        Recv = roadrunner_conn:make_recv({fake, self()}, infinity, 100, Sent),
+        Counter = atomics:new(2, [{signed, false}]),
+        ok = atomics:put(Counter, 1, element(1, Sent)),
+        ok = atomics:put(Counter, 2, WaitedMs * 1000),
+        _ = put({roadrunner_conn, recv_bytes}, Counter),
+        {Recv, Counter}
+    end,
+    %% A read that may go on takes the bytes that come behind the first tick
+    %% of silence; the others end at that tick.
+    Result = fun(Sent, WaitedMs) ->
+        {Recv, _Counter} = Read(Sent, WaitedMs),
+        _ = erlang:send_after(300, self(), {roadrunner_fake_data, fake, ~"body"}),
+        Recv()
+    end,
+    [
+        {spawn, fun() -> ?assertEqual(Expected, Result(Sent, WaitedMs)) end}
+     || {Sent, WaitedMs, Expected} <- [
+            {{60, 0}, 0, {ok, ~"body"}},
+            {{60, 0}, 9000, {ok, ~"body"}},
+            {{60, 0}, 10000, {error, request_timeout}},
+            {{5000, 0}, 10000, {error, request_timeout}},
+            {{60, 1}, 0, {ok, ~"body"}},
+            {{60, 1}, 1000, {error, slow_client}},
+            {{500, 1}, 1000, {ok, ~"body"}},
+            {{500, 1}, 5000, {error, slow_client}}
+        ]
+    ] ++
+        [
+            {spawn, fun() ->
+                %% The first byte ends its wait, and the next one starts at 0.
+                {Recv, Counter} = Read({60, 0}, 9000),
+                self() ! {roadrunner_fake_data, fake, ~"b"},
+                ?assertEqual({ok, ~"b"}, Recv()),
+                ?assertEqual({61, 0}, {atomics:get(Counter, 1), atomics:get(Counter, 2)}),
+                ok = atomics:put(Counter, 2, 1000_000),
+                ?assertEqual({error, slow_client}, Recv())
+            end},
+            {spawn, fun() ->
+                %% Without a minimum rate only the deadline ends the wait.
+                ok = roadrunner_conn:armed(4),
+                Recv = roadrunner_conn:make_recv({fake, self()}, infinity, 0, {60, 0}),
+                _ = erlang:send_after(50, self(), {roadrunner_fake_data, fake, ~"body"}),
+                ?assertEqual({ok, ~"body"}, Recv())
+            end}
+        ].
 
 %% An HTTP/1.1 manual-mode reader keeps its deadline: one already passed
 %% is moved by `set_body_timeout/2` (here to never) before the read, which
@@ -2170,7 +2224,7 @@ h1_reader() ->
     roadrunner_conn:make_body_reader(
         {content_length, 4},
         <<>>,
-        roadrunner_conn:make_reader_recv({fake, self()}, 0, 0),
+        roadrunner_conn:make_reader_recv({fake, self()}, 0, {0, 0}),
         100,
         {8192, 10240, 100},
         erlang:monotonic_time(millisecond)
@@ -2208,7 +2262,7 @@ body_past_its_deadline_is_read_only_from_the_buffer_test_() ->
         roadrunner_conn:make_body_reader(
             {content_length, Length},
             ~"body",
-            roadrunner_conn:make_reader_recv(Socket, 0, 0),
+            roadrunner_conn:make_reader_recv(Socket, 0, {0, 0}),
             1000,
             {8192, 10240, 100},
             erlang:monotonic_time(millisecond)
@@ -2223,12 +2277,12 @@ body_past_its_deadline_is_read_only_from_the_buffer_test_() ->
             {error, request_timeout}, roadrunner_conn:drain_reader(Reader(20, {gen_tcp, Conn}))
         ),
         %% A handler that gave its reads no deadline still gets it all.
-        Recv = roadrunner_conn:make_reader_recv({gen_tcp, Conn}, 0, 0),
+        Recv = roadrunner_conn:make_reader_recv({gen_tcp, Conn}, 0, {0, 0}),
         ?assertEqual({ok, ~"more of the body"}, Recv(infinity))
     end}.
 
 past_recv(Socket) ->
-    roadrunner_conn:make_recv(Socket, erlang:monotonic_time(millisecond), 0, 0).
+    roadrunner_conn:make_recv(Socket, erlang:monotonic_time(millisecond), 0, {0, 0}).
 
 %% A server-side socket whose client has sent `Bytes`.
 sent(Bytes) ->
@@ -2246,7 +2300,7 @@ make_recv_disarmed_reads_queued_then_socket_test_() ->
         Sink = spawn(fun() -> script_sink(undefined, [{recv, ~"third"}]) end),
         ok = roadrunner_conn:disarmed(),
         Recv = roadrunner_conn:make_recv(
-            {fake, Sink}, erlang:monotonic_time(millisecond) + 5000, 0, 0
+            {fake, Sink}, erlang:monotonic_time(millisecond) + 5000, 0, {0, 0}
         ),
         self() ! {roadrunner_fake_data, fake, ~"first"},
         self() ! {roadrunner_fake_data, fake, ~"second"},

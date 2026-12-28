@@ -1016,47 +1016,64 @@ disarmed() ->
 %% detection.
 -define(DRAIN_CHECK_INTERVAL_MS, 100).
 
+%% Milliseconds the server waits for the first byte of a body, when the
+%% request's deadline leaves that much (`silence/3`).
+-define(FIRST_BODY_BYTE_TIMEOUT, 10_000).
+
+%% What came in of a request before its body is read (`make_recv/4`): the
+%% bytes of all of it, the head included, and those behind the head.
+-type sent() :: {Request :: non_neg_integer(), Body :: non_neg_integer()}.
+
 %% Build a recv closure with a single overall deadline plus a rolling
 %% rate check.
 %%
-%% Rate enforcement (anti-Slowloris): track the body bytes received and
-%% the time spent waiting on the socket for them, the sum of every recv's
-%% wait, the drain-check ticks included. After 1 s of such waiting,
+%% Rate enforcement (anti-Slowloris): track the request's bytes received
+%% and the time spent waiting on the socket for its body, the sum of every
+%% recv's wait, the drain-check ticks included. After 1 s of such waiting,
 %% require the bytes to average `MinRate` bytes/sec over it, otherwise
 %% return `{error, slow_client}`. Time spent between reads, by the handler
 %% before its first read or between two of them, or by a stream it is
 %% writing to, is not waiting on the client and does not count. The
 %% counters are a per-request atomics ref allocated lazily on the first
 %% recv (see `recv_byte_counter/1`), so a request with no body to read
-%% from the socket skips the allocation entirely. `Seed` is the body
-%% bytes that came in with the head (the read buffer; any pipelined bytes
-%% behind the body count too, a harmless over-count): they are the
-%% client's sending as much as what the reads bring, so a client that
-%% sent most of its body with the head and then pauses is not taken for
-%% a silent one.
+%% from the socket skips the allocation entirely.
+%%
+%% The average starts with the body's first byte. Clients that build a body
+%% after its head, or pipe one from a program, may need seconds for it, and
+%% until then hold no more than an idle connection, but for the slot of
+%% `max_concurrent_requests` a request can hold. So the wait for that byte
+%% has a limit of its own, `?FIRST_BODY_BYTE_TIMEOUT`, and ends as the
+%% request's deadline does.
+%%
+%% `Sent` is what came in before the first read. All of it counts toward
+%% the average, the head too: it is the client's sending as much as what
+%% the reads bring, so a client that sent a small first piece, or most of
+%% its body with the head, and then pauses is not taken for a silent one.
+%% Any pipelined bytes behind the body count as well, a harmless
+%% over-count.
 -doc false.
--spec make_recv(roadrunner_transport:socket(), integer(), non_neg_integer(), non_neg_integer()) ->
+-spec make_recv(roadrunner_transport:socket(), integer(), non_neg_integer(), sent()) ->
     fun(() -> {ok, binary()} | {error, request_timeout | slow_client | drained | term()}).
-make_recv(Socket, Deadline, MinRate, Seed) ->
+make_recv(Socket, Deadline, MinRate, Sent) ->
     _ = erase(?RECV_BYTES_PDKEY),
-    fun() -> recv_body_chunk(Socket, Deadline, MinRate, Seed) end.
+    fun() -> recv_body_chunk(Socket, Deadline, MinRate, Sent) end.
 
 %% `make_recv/4` for a manual-mode body reader, which keeps its deadline
 %% itself (`roadrunner_req:set_body_timeout/2` moves it) and hands it to
 %% each read.
 -doc false.
--spec make_reader_recv(roadrunner_transport:socket(), non_neg_integer(), non_neg_integer()) ->
+-spec make_reader_recv(roadrunner_transport:socket(), non_neg_integer(), sent()) ->
     fun((roadrunner_req:deadline()) -> {ok, binary()} | {error, term()}).
-make_reader_recv(Socket, MinRate, Seed) ->
+make_reader_recv(Socket, MinRate, Sent) ->
     _ = erase(?RECV_BYTES_PDKEY),
     Source = body_source(),
     fun(Deadline) ->
         case reads_from(Source) of
             connection ->
-                recv_body_chunk(Socket, Deadline, MinRate, Seed);
+                recv_body_chunk(Socket, Deadline, MinRate, Sent);
             socket ->
                 Now = erlang:monotonic_time(microsecond),
-                recv_body_passive(Socket, Deadline, MinRate, Seed, Now);
+                recv_body_passive(Socket, Deadline, MinRate, Sent, Now);
             nowhere ->
                 {error, not_owner}
         end
@@ -1107,21 +1124,21 @@ reads_from({_Conn, _Mode}) -> nowhere.
     roadrunner_transport:socket(),
     roadrunner_req:deadline(),
     non_neg_integer(),
-    non_neg_integer()
+    sent()
 ) ->
     {ok, binary()} | {error, request_timeout | slow_client | drained | term()}.
-recv_body_chunk(Socket, Deadline, MinRate, Seed) ->
+recv_body_chunk(Socket, Deadline, MinRate, Sent) ->
     Now = erlang:monotonic_time(microsecond),
     case get(?ACTIVE_PDKEY) of
         undefined ->
-            recv_body_passive(Socket, Deadline, MinRate, Seed, Now);
+            recv_body_passive(Socket, Deadline, MinRate, Sent, Now);
         queued ->
-            recv_body_queued(Socket, Deadline, MinRate, Seed, Now);
+            recv_body_queued(Socket, Deadline, MinRate, Sent, Now);
         N ->
             case remaining(Deadline, Now div 1000) of
                 %% It reads nothing either once the time is up.
-                0 -> recv_body_passive(Socket, Deadline, MinRate, Seed, Now);
-                _ -> recv_body_active(Socket, Deadline, MinRate, Seed, N, Now)
+                0 -> recv_body_passive(Socket, Deadline, MinRate, Sent, Now);
+                _ -> recv_body_active(Socket, Deadline, MinRate, Sent, N, Now)
             end
     end.
 
@@ -1131,18 +1148,18 @@ recv_body_chunk(Socket, Deadline, MinRate, Seed) ->
     roadrunner_transport:socket(),
     roadrunner_req:deadline(),
     non_neg_integer(),
-    non_neg_integer(),
+    sent(),
     integer()
 ) ->
     {ok, binary()} | {error, request_timeout | slow_client | drained | term()}.
-recv_body_queued(Socket, Deadline, MinRate, Seed, Now) ->
+recv_body_queued(Socket, Deadline, MinRate, Sent, Now) ->
     {DataTag, _ClosedTag, _ErrorTag} = roadrunner_transport:messages(Socket),
     Sock = roadrunner_transport:message_socket(Socket),
     receive
         {DataTag, Sock, Data} ->
-            rate_checked(Data, 0, MinRate, Seed)
+            rate_checked(Data, 0, MinRate, Sent)
     after 0 ->
-        recv_body_passive(Socket, Deadline, MinRate, Seed, Now)
+        recv_body_passive(Socket, Deadline, MinRate, Sent, Now)
     end.
 
 %% `Now`, in microseconds, is when this read started waiting.
@@ -1150,11 +1167,11 @@ recv_body_queued(Socket, Deadline, MinRate, Seed, Now) ->
     roadrunner_transport:socket(),
     roadrunner_req:deadline(),
     non_neg_integer(),
-    non_neg_integer(),
+    sent(),
     integer()
 ) ->
     {ok, binary()} | {error, request_timeout | slow_client | drained | term()}.
-recv_body_passive(Socket, Deadline, MinRate, Seed, Now) ->
+recv_body_passive(Socket, Deadline, MinRate, Sent, Now) ->
     Remaining = remaining(Deadline, Now div 1000),
     case drain_pending() of
         drain ->
@@ -1167,15 +1184,15 @@ recv_body_passive(Socket, Deadline, MinRate, Seed, Now) ->
             Then = erlang:monotonic_time(microsecond),
             case Result of
                 {ok, Data} ->
-                    rate_checked(Data, Then - Now, MinRate, Seed);
+                    rate_checked(Data, Then - Now, MinRate, Sent);
                 {error, timeout} when Remaining =< ChunkTimeout ->
                     {error, request_timeout};
                 {error, timeout} ->
                     %% A drain-check tick, where silence counts toward the
                     %% rate as well.
-                    case silence_rate_ok(Then - Now, MinRate, Seed) of
-                        true -> recv_body_passive(Socket, Deadline, MinRate, Seed, Then);
-                        false -> {error, slow_client}
+                    case silence(Then - Now, MinRate, Sent) of
+                        ok -> recv_body_passive(Socket, Deadline, MinRate, Sent, Then);
+                        {error, _} = E -> E
                     end;
                 {error, _} = E ->
                     E
@@ -1195,12 +1212,12 @@ recv_body_passive(Socket, Deadline, MinRate, Seed, Now) ->
     roadrunner_transport:socket(),
     roadrunner_req:deadline(),
     non_neg_integer(),
-    non_neg_integer(),
+    sent(),
     pos_integer(),
     integer()
 ) ->
     {ok, binary()} | {error, request_timeout | slow_client | drained | term()}.
-recv_body_active(Socket, Deadline, MinRate, Seed, N, Now) ->
+recv_body_active(Socket, Deadline, MinRate, Sent, N, Now) ->
     {DataTag, ClosedTag, ErrorTag} = roadrunner_transport:messages(Socket),
     Sock = roadrunner_transport:message_socket(Socket),
     PassiveTag = roadrunner_transport:passive_message(Socket),
@@ -1208,13 +1225,13 @@ recv_body_active(Socket, Deadline, MinRate, Seed, N, Now) ->
     Wait = rate_tick(Remaining, MinRate),
     receive
         {DataTag, Sock, Data} ->
-            rate_checked(Data, erlang:monotonic_time(microsecond) - Now, MinRate, Seed);
+            rate_checked(Data, erlang:monotonic_time(microsecond) - Now, MinRate, Sent);
         {PassiveTag, Sock} ->
             case roadrunner_transport:setopts(Socket, [{active, N}]) of
                 ok ->
                     Then = erlang:monotonic_time(microsecond),
-                    ok = add_wait(Then - Now, MinRate, Seed),
-                    recv_body_active(Socket, Deadline, MinRate, Seed, N, Then);
+                    ok = add_wait(Then - Now, MinRate, Sent),
+                    recv_body_active(Socket, Deadline, MinRate, Sent, N, Then);
                 {error, _} = E ->
                     E
             end;
@@ -1230,9 +1247,9 @@ recv_body_active(Socket, Deadline, MinRate, Seed, N, Now) ->
                 {error, request_timeout};
             _ ->
                 Then = erlang:monotonic_time(microsecond),
-                case silence_rate_ok(Then - Now, MinRate, Seed) of
-                    true -> recv_body_active(Socket, Deadline, MinRate, Seed, N, Then);
-                    false -> {error, slow_client}
+                case silence(Then - Now, MinRate, Sent) of
+                    ok -> recv_body_active(Socket, Deadline, MinRate, Sent, N, Then);
+                    {error, _} = E -> E
                 end
         end
     end.
@@ -1245,24 +1262,45 @@ rate_tick(Remaining, 0) ->
 rate_tick(Remaining, _MinRate) ->
     min(Remaining, ?DRAIN_CHECK_INTERVAL_MS).
 
-%% A body read's rate with no new bytes, after `Waited` more microseconds
-%% of waiting.
--spec silence_rate_ok(integer(), non_neg_integer(), non_neg_integer()) -> boolean().
-silence_rate_ok(Waited, MinRate, Seed) ->
-    Counter = recv_byte_counter(Seed),
-    rate_ok(
-        atomics:add_get(Counter, 2, Waited) div 1000,
-        atomics:get(Counter, 1),
-        MinRate
-    ).
+%% A body read with no new bytes after `Waited` more microseconds of
+%% waiting: whether it may go on. The wait for the body's first byte ends
+%% as the request's deadline does, a later one by the rate. Without a
+%% minimum rate only the deadline ends either.
+-spec silence(integer(), non_neg_integer(), sent()) ->
+    ok | {error, request_timeout | slow_client}.
+silence(_Waited, 0, _Sent) ->
+    ok;
+silence(Waited, MinRate, Sent) ->
+    Counter = recv_byte_counter(Sent),
+    WaitedMs = atomics:add_get(Counter, 2, Waited) div 1000,
+    Total = atomics:get(Counter, 1),
+    case body_begun(Total, Sent) of
+        false when WaitedMs =< ?FIRST_BODY_BYTE_TIMEOUT -> ok;
+        false -> {error, request_timeout};
+        true -> hold_to_rate(WaitedMs, Total, MinRate)
+    end.
+
+%% Whether a byte of the body has come: with the head, or since, when the
+%% request has more bytes than it had then.
+-spec body_begun(non_neg_integer(), sent()) -> boolean().
+body_begun(Total, {Request, Body}) ->
+    Body > 0 orelse Total > Request.
+
+-spec hold_to_rate(non_neg_integer(), non_neg_integer(), non_neg_integer()) ->
+    ok | {error, slow_client}.
+hold_to_rate(WaitedMs, Total, MinRate) ->
+    case rate_ok(WaitedMs, Total, MinRate) of
+        true -> ok;
+        false -> {error, slow_client}
+    end.
 
 %% Waiting that ended without bytes or a rate check (an armed socket's
 %% passive message): it counts toward the next check.
--spec add_wait(integer(), non_neg_integer(), non_neg_integer()) -> ok.
-add_wait(_Waited, 0, _Seed) ->
+-spec add_wait(integer(), non_neg_integer(), sent()) -> ok.
+add_wait(_Waited, 0, _Sent) ->
     ok;
-add_wait(Waited, _MinRate, Seed) ->
-    atomics:add(recv_byte_counter(Seed), 2, Waited).
+add_wait(Waited, _MinRate, Sent) ->
+    atomics:add(recv_byte_counter(Sent), 2, Waited).
 
 %% Milliseconds left before `Deadline`, none once it has passed.
 -spec remaining(roadrunner_req:deadline(), integer()) -> timeout().
@@ -1272,19 +1310,25 @@ remaining(Deadline, Now) ->
     max(0, Deadline - Now).
 
 %% A body read's bytes, counted toward the request's running rate after
-%% `Waited` more microseconds of waiting for them (`Seed`: see
-%% `recv_byte_counter/1`). Without a minimum rate there is nothing to
-%% count.
--spec rate_checked(binary(), integer(), non_neg_integer(), non_neg_integer()) ->
+%% `Waited` more microseconds of waiting for them. The body's first ones
+%% start the count of that time, so the wait for them is not in it.
+%% Without a minimum rate there is nothing to count.
+-spec rate_checked(binary(), integer(), non_neg_integer(), sent()) ->
     {ok, binary()} | {error, slow_client}.
-rate_checked(Data, _Waited, 0, _Seed) ->
+rate_checked(Data, _Waited, 0, _Sent) ->
     {ok, Data};
-rate_checked(Data, Waited, MinRate, Seed) ->
-    Counter = recv_byte_counter(Seed),
+rate_checked(Data, Waited, MinRate, Sent) ->
+    Counter = recv_byte_counter(Sent),
     Total = atomics:add_get(Counter, 1, byte_size(Data)),
-    case rate_ok(atomics:add_get(Counter, 2, Waited) div 1000, Total, MinRate) of
-        true -> {ok, Data};
-        false -> {error, slow_client}
+    case body_begun(Total - byte_size(Data), Sent) of
+        false ->
+            ok = atomics:put(Counter, 2, 0),
+            {ok, Data};
+        true ->
+            case hold_to_rate(atomics:add_get(Counter, 2, Waited) div 1000, Total, MinRate) of
+                ok -> {ok, Data};
+                {error, _} = E -> E
+            end
     end.
 
 %% Zero-timeout look for a queued drain. Unlike
@@ -1311,23 +1355,24 @@ drain_pending() ->
 drain_check_interval_ms() ->
     ?DRAIN_CHECK_INTERVAL_MS.
 
-%% Get-or-create the per-request body counters: slot 1 the bytes
-%% received, slot 2 the microseconds spent waiting for them. Allocated lazily
+%% Get-or-create the per-request body counters: slot 1 the request's bytes
+%% received, slot 2 the microseconds spent waiting for its body, from the
+%% body's first byte on once that is there. Allocated lazily
 %% on the first recv so a bodyless or fully-buffered request (whose recv
 %% closure is never invoked) skips the `atomics` allocation; memoized in
 %% the process dictionary until `make_recv/4` or `make_reader_recv/3`
-%% resets it for the next request. It starts from `Seed`, the body bytes
-%% that came in with the head, which the recv closure carries, so a
-%% process the handler spawned to read the body, whose dictionary the
-%% closure never reset, counts them too. Process-local state is safe
+%% resets it for the next request. It starts from what came in before the
+%% first read, which the recv closure carries, so a process the handler
+%% spawned to read the body, whose dictionary the closure never reset,
+%% counts that too. Process-local state is safe
 %% because the HTTP/1 connection process reads one request body at a
 %% time.
--spec recv_byte_counter(non_neg_integer()) -> atomics:atomics_ref().
-recv_byte_counter(Seed) ->
+-spec recv_byte_counter(sent()) -> atomics:atomics_ref().
+recv_byte_counter({Request, _Body}) ->
     case get(?RECV_BYTES_PDKEY) of
         undefined ->
             Ref = atomics:new(2, [{signed, false}]),
-            ok = atomics:put(Ref, 1, Seed),
+            ok = atomics:put(Ref, 1, Request),
             _ = put(?RECV_BYTES_PDKEY, Ref),
             Ref;
         Ref ->
