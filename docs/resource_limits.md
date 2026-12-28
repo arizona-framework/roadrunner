@@ -814,7 +814,8 @@ itself as connected, and it has often sent its first request already.
 Then one of roadrunner's acceptors takes the connection from the queue
 and starts a process to serve it. Until that second step the server
 cannot see the client, time it out or answer it. When the queue is full,
-the kernel drops new connection attempts and clients retry.
+the kernel drops new connection attempts. Clients retry, but not all of
+them get in.
 
 `accept_priority` decides how quickly the second step happens when the
 server is busy. It applies to the TCP side of a listener (HTTP/1.1 and
@@ -1024,6 +1025,16 @@ about 128 KB, so 4096 places are about 500 MB of the machine's memory at
 worst. Lower `socket_backlog`, or set `kernel_recv_buffer`, where memory is
 tight and matters more than how well each queue absorbs a burst. When the listener stops, connections still waiting in
 those queues are dropped, as with one socket.
+
+On a TLS listener with 1024 places, set `socket_backlog => 4096` if
+thousands of new clients may connect at once to a server with few cores. Of
+those that find the queue full, some fail for good: the kernel resets them, or
+their handshake does not finish within `tls_handshake_timeout`. With 5,000
+clients at once and a server on one slow core, 167 to 713 of them failed with
+1024 places, and none with 4096. On 12 cores, none of 10,000 failed with either.
+On Linux, `ss -ltnm` shows how often each listen socket dropped a connection
+attempt: the number after `d` in its `skmem`. A client that retries counts each
+time.
 
 Sockets that share a port do without the kernel's guard: a second
 server of the same OS user would join them instead of failing with
