@@ -1058,7 +1058,9 @@ default_tls_opts() ->
 Merge user-supplied `tls` opts with `default_tls_opts/0`.
 
 User values win: any 2-tuple option the caller already specified is
-kept verbatim and the corresponding default is dropped. Options that may
+kept verbatim and the corresponding default is dropped. So are the
+defaults that none of the caller's `versions` has, as `ssl` refuses a
+listener with such an option. Options that may
 ask a client for its certificate get a larger `max_handshake_size`, as a
 certificate chain can be longer than any other message a client sends.
 """.
@@ -1074,12 +1076,34 @@ apply_tls_defaults(UserOpts) ->
 
 -spec tls_defaults([ssl:tls_server_option()]) -> [ssl:tls_server_option()].
 tls_defaults(UserOpts) ->
+    Defaults = known_to_versions(default_tls_opts(), UserOpts),
     case may_ask_client_cert(UserOpts) of
         true ->
             Size = {max_handshake_size, ?MAX_HANDSHAKE_SIZE_WITH_CERTS},
-            lists:keyreplace(max_handshake_size, 1, default_tls_opts(), Size);
+            lists:keyreplace(max_handshake_size, 1, Defaults, Size);
         false ->
-            default_tls_opts()
+            Defaults
+    end.
+
+%% The defaults that a version among the user's `versions` has. The groups
+%% and early data came with TLS 1.3, which in turn has neither renegotiation
+%% nor the sessions `reuse_sessions` is about. Our own `versions` have both.
+-spec known_to_versions([ssl:tls_server_option()], [ssl:tls_server_option()]) ->
+    [ssl:tls_server_option()].
+known_to_versions(Defaults, UserOpts) ->
+    case [Versions || {versions, Versions} <- UserOpts] of
+        [] ->
+            Defaults;
+        Given ->
+            %% `ssl` takes the last of an option given twice.
+            Versions = lists:last(Given),
+            Unknown =
+                case {lists:member('tlsv1.3', Versions), Versions -- ['tlsv1.3']} of
+                    {false, _Older} -> [supported_groups, early_data];
+                    {true, []} -> [client_renegotiation, secure_renegotiate, reuse_sessions];
+                    {true, _Older} -> []
+                end,
+            [Opt || {Key, _} = Opt <- Defaults, not lists:member(Key, Unknown)]
     end.
 
 %% Whether a client may be asked for its certificate: `verify_peer` asks for

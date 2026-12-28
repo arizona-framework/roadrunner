@@ -890,12 +890,25 @@ Optional middleware and timing knobs (durations in milliseconds):
   HTTP/2 connections per second, with 44% less CPU per connection. All current
   browsers support it. To make a self-signed one for testing:
   `openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 -keyout key.pem -out cert.pem -subj /CN=localhost`.
+  `versions` defaults to TLS 1.3 and 1.2; `{versions, ['tlsv1.3']}`
+  allows TLS 1.3 alone. HTTP/3 needs TLS 1.3 among them.
   Give CA certificates (for client authentication or to complete the
   certificate chain) as a file (`cacertfile`) rather than as DER
   (`cacerts`): `ssl` decodes DER `cacerts` again for every connection
   and keeps the decoded copy in it, about 12 KB per connection for two
   small certificates and close to 1 MB for the 121-certificate OS
   bundle, while a file is decoded once and shared.
+  A file that changes is read again without a restart: `ssl` looks for
+  that every two minutes, by the file's modification time, and uses it
+  for new connections from then on. HTTP/3 reads the certificate and the
+  key only when the listener starts.
+  With required client certificates, a client whose certificate has
+  expired or was revoked can go on with a TLS 1.2 session it already has.
+  Set `{reuse_sessions, false}`, or allow only TLS 1.3, if that matters to
+  you. TLS 1.3 does the same once you set `session_tickets`. Then prefer
+  `stateless_with_cert` or `stateful_with_cert`: with `stateless` and
+  `stateful`, `roadrunner_req:peercert/1` finds no certificate on a
+  connection that goes on with a session.
   `max_handshake_size` limits how long one handshake message of a client
   may be. It defaults to 16 KB here, and to 64 KB on a listener that may
   ask a client for its certificate (`{verify, verify_peer}`, also in
@@ -1142,8 +1155,9 @@ the handshake (`no_application_protocol`). A TLS client that offers none may
 still speak HTTP/2 there, told by the connection preface.
 
 `http3` runs HTTP/3 over QUIC on the UDP port of the same number, and
-requires `tls` (QUIC mandates TLS 1.3) — listing it without `tls` is
-rejected at `init/1`. It co-listens with the TCP protocols: e.g.
+requires `tls` (QUIC mandates TLS 1.3) — listing it without `tls`, or
+with `versions` in `tls` that leave TLS 1.3 out, is rejected at
+`init/1`. It co-listens with the TCP protocols: e.g.
 `[http1, http2, http3]` serves h1/h2 over TCP and h3 over UDP on the
 same port. The QUIC handshake advertises the `h3` ALPN itself, so
 `http3` does not appear in the TCP `alpn_preferred_protocols`.
@@ -3956,6 +3970,8 @@ alt_svc_value(Port) ->
 %%   entries.
 %% - `{listener_opt_conflict, protocols, V, http3_requires_tls}` for
 %%   `http3` on a listener without `tls`.
+%% - `{listener_opt_conflict, protocols, V, http3_requires_tls_1_3}` for
+%%   `http3` with `versions` in `tls` that leave TLS 1.3 out.
 %% - `{listener_opt_conflict, protocols, V, http3_has_no_client_certs}`
 %%   for `http3` on a listener that requires a client certificate.
 -spec normalize_protocols(opts()) -> {[protocol(), ...], [protocol_entry_norm(), ...]}.
@@ -3966,6 +3982,7 @@ normalize_protocols(Opts) ->
     Names = [N || {N, _} <- Entries],
     %% QUIC mandates TLS 1.3, so `http3` without `tls` is a config error.
     ok = require_tls_for_h3(Names, HasTls, Raw),
+    ok = require_tls_1_3_for_h3(Names, maps:get(tls, Opts, []), Raw),
     ok = refuse_client_certs_with_h3(Names, maps:get(tls, Opts, []), Raw),
     {Names, Entries}.
 
@@ -3983,6 +4000,16 @@ require_tls_for_h3(Names, HasTls, Raw) ->
             error({listener_opt_conflict, protocols, Raw, http3_requires_tls});
         _ ->
             ok
+    end.
+
+%% QUIC speaks TLS 1.3 and nothing older (RFC 9001 §4.2). `versions` without
+%% it would have HTTP/3 run on a version the user left out.
+-spec require_tls_1_3_for_h3([protocol(), ...], [ssl:tls_server_option()], term()) -> ok.
+require_tls_1_3_for_h3(Names, TlsOpts, Raw) ->
+    Versions = last_opt(versions, TlsOpts, ['tlsv1.3']),
+    case lists:member(http3, Names) andalso not lists:member('tlsv1.3', Versions) of
+        true -> error({listener_opt_conflict, protocols, Raw, http3_requires_tls_1_3});
+        false -> ok
     end.
 
 %% HTTP/3 asks no client for a certificate, so on a listener that turns away
