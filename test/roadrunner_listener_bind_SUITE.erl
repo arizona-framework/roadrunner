@@ -145,7 +145,11 @@ unix_socket_port_is_0(Config) ->
                 ?assertEqual(0, roadrunner_listener:port(bind_unix_port0)),
                 %% No system tells how many clients wait on a Unix socket.
                 ?assertMatch(
-                    #{waiting_clients := undefined, max_waiting_clients := undefined},
+                    #{
+                        waiting_clients := undefined,
+                        max_waiting_clients := undefined,
+                        dropped_clients := undefined
+                    },
                     roadrunner_listener:info(bind_unix_port0)
                 )
             after

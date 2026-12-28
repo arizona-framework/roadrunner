@@ -39,6 +39,7 @@ turn took.
     info_tells_how_many_clients_wait/1,
     info_tells_it_on_tls_too/1,
     info_adds_up_all_listen_sockets/1,
+    info_counts_the_clients_a_full_queue_dropped/1,
     nobody_waits_once_a_drain_began/1,
     a_burst_is_taken_in_turns/1,
     a_long_turn_gives_the_acceptor_time/1,
@@ -104,6 +105,7 @@ groups() ->
             info_tells_how_many_clients_wait,
             info_tells_it_on_tls_too,
             info_adds_up_all_listen_sockets,
+            info_counts_the_clients_a_full_queue_dropped,
             nobody_waits_once_a_drain_began,
             normal_acceptor_takes_no_turns,
             {group, burst}
@@ -362,7 +364,7 @@ info_tells_it_on_tls_too(_Config) ->
     }),
     Most = min(1024, somaxconn()),
     ?assertMatch(
-        #{waiting_clients := 0, max_waiting_clients := Most},
+        #{waiting_clients := 0, max_waiting_clients := Most, dropped_clients := 0},
         roadrunner_listener:info(accept_steps_tls)
     ),
     ok = roadrunner_listener:stop(accept_steps_tls).
@@ -390,6 +392,40 @@ info_adds_up_all_listen_sockets(_Config) ->
     answered_and_closed(Clients),
     ok = roadrunner_listener:stop(Name).
 
+info_counts_the_clients_a_full_queue_dropped(_Config) ->
+    %% Two sockets with room for one client each (the kernel lets one more in),
+    %% and nobody who accepts. Whoever finds both full does not get in.
+    Name = accept_steps_full,
+    {ok, _} = roadrunner_listener:start_link(Name, #{
+        port => 0,
+        num_acceptors => 2,
+        num_listen_sockets => 2,
+        socket_backlog => 1,
+        routes => roadrunner_hello_handler
+    }),
+    ?assertMatch(#{dropped_clients := 0}, roadrunner_listener:info(Name)),
+    [true = erlang:suspend_process(Pid) || Pid <- acceptor_pids(Name)],
+    Port = roadrunner_listener:port(Name),
+    Self = self(),
+    Clients = [
+        spawn_link(fun() ->
+            Tried = gen_tcp:connect({127, 0, 0, 1}, Port, [], 300),
+            Self ! {self(), element(1, Tried)}
+        end)
+     || _ <- lists:seq(1, 30)
+    ],
+    Results = [
+        receive
+            {Client, Result} -> Result
+        end
+     || Client <- Clients
+    ],
+    Refused = length([error || error <- Results]),
+    #{dropped_clients := Dropped} = roadrunner_listener:info(Name),
+    ?assert(Refused > 0),
+    ?assert(Dropped >= Refused, {Dropped, Refused}),
+    ok = roadrunner_listener:stop(Name).
+
 nobody_waits_once_a_drain_began(_Config) ->
     %% A handler that ignores the drain holds it to its deadline. The listen
     %% sockets, and their queues with them, are gone by then.
@@ -404,7 +440,12 @@ nobody_waits_once_a_drain_began(_Config) ->
     {Pid, Mon} = spawn_monitor(fun() -> exit(roadrunner_listener:drain(Name, 1000)) end),
     ok = draining(Name),
     ?assertMatch(
-        #{waiting_clients := 0, max_waiting_clients := 0, active_clients := 1},
+        #{
+            waiting_clients := 0,
+            max_waiting_clients := 0,
+            dropped_clients := 0,
+            active_clients := 1
+        },
         roadrunner_listener:info(Name)
     ),
     receive
