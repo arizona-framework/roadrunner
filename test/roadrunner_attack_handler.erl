@@ -8,7 +8,7 @@
 
 -export([handle/1, handle_frame/2]).
 -export([setup/0, running/0, errors/0, settled/0, mark/0, held/0, sockets_and_places/1, log/2]).
--export([start_peak/0, stop_peak/1]).
+-export([start_peak/0, stop_peak/1, start_queue_peak/0]).
 
 %% A request that must never be served: an attack hides it in another one.
 handle(#{path := ~"/hidden"} = Req) ->
@@ -49,19 +49,38 @@ handle(#{path := ~"/ws"} = Req) ->
 %% A large body, made anew for each response.
 handle(#{path := ~"/fresh"} = Req) ->
     {answer(rand:bytes(100000)), Req};
-%% Work that takes a while and does not notice that nobody waits for it.
+%% Never to be read: a rule in front of the files says no.
+handle(#{path := <<"/private/", _/binary>>} = Req) ->
+    {{403, [{~"content-type", ~"text/plain"}], ~"no"}, Req};
+handle(#{path := ~"/ip"} = Req) ->
+    {answer(iolist_to_binary(io_lib:format("~0p", [roadrunner_req:client_ip(Req)]))), Req};
+handle(#{path := ~"/form"} = Req) ->
+    case roadrunner_req:read_form(Req) of
+        {error, _} -> {answer(~"form refused"), Req};
+        _ -> {answer(~"form taken"), Req}
+    end;
+handle(#{path := ~"/brief"} = Req) ->
+    timer:sleep(2),
+    {answer(~"brief"), Req};
+%% Work that takes a while and does not notice that nobody waits for it, and
+%% the same for longer.
+handle(#{path := ~"/long_work"} = Req) ->
+    work(3000, Req);
 handle(#{path := ~"/work"} = Req) ->
-    Counters = persistent_term:get(?MODULE),
-    ok = counters:add(Counters, 1, 1),
-    Running = counters:get(Counters, 1),
-    Running > counters:get(Counters, 2) andalso counters:put(Counters, 2, Running),
-    timer:sleep(300),
-    ok = counters:sub(Counters, 1, 1),
-    {answer(~"done"), Req};
+    work(300, Req);
 handle(#{path := ~"/large"} = Req) ->
     {answer(binary:copy(~"x", 32 * 1048576)), Req};
 handle(Req) ->
     {answer(~"hello"), Req}.
+
+work(Ms, Req) ->
+    Counters = persistent_term:get(?MODULE),
+    ok = counters:add(Counters, 1, 1),
+    Running = counters:get(Counters, 1),
+    Running > counters:get(Counters, 2) andalso counters:put(Counters, 2, Running),
+    timer:sleep(Ms),
+    ok = counters:sub(Counters, 1, 1),
+    {answer(~"done"), Req}.
 
 way(~"unread", Req) ->
     Req;
@@ -139,6 +158,18 @@ peak(Start, Most) ->
     receive
         {stop, From} -> From ! {self(), Most - Start}
     after 2 -> peak(Start, max(Most, erlang:memory(total)))
+    end.
+
+%% The longest mailbox of any process until `stop_peak/1`.
+start_queue_peak() ->
+    spawn_opt(fun() -> queue_peak(0) end, [{priority, high}]).
+
+queue_peak(Most) ->
+    receive
+        {stop, From} -> From ! {self(), Most}
+    after 5 ->
+        Lengths = [N || Pid <- processes(), {_, N} <- [process_info(Pid, message_queue_len)]],
+        queue_peak(lists:max([Most | Lengths]))
     end.
 
 %% The processes that run before an attack.
