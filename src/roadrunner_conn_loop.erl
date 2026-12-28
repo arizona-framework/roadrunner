@@ -78,6 +78,12 @@
 %% at most 5 s for its alert and 5 s more for the client to close.
 -define(TLS_CLOSE_TIMEOUT, 15000).
 
+%% The bytes of queued pipelined responses that have them written before
+%% the burst is over (`queue_response/2`), and the least each counts toward
+%% it: 128 responses without a body are a write too.
+-define(FLUSH_SIZE, 65536).
+-define(LEAST_RESPONSE, 512).
+
 %% Loop-state record carried through every phase. Allocated once on
 %% the transition out of `awaiting_shoot` and pattern-matched (not
 %% reconstructed) thereafter, so the per-request hot path stays
@@ -199,9 +205,13 @@
     %% on pipelined requests already sitting in `buffered`, written in
     %% ONE send by `flush_out/1` the moment the loop is about to touch
     %% the socket (next-request recv, an interim 100, a body drain, a
-    %% writer-owned response, an error send) or exit. Non-empty only
-    %% between a queued response and that next socket boundary.
-    out = [] :: iodata()
+    %% writer-owned response, an error send) or exit, or once they come to
+    %% `?FLUSH_SIZE` bytes. Non-empty only between a queued response and
+    %% that next write.
+    out = [] :: iodata(),
+    %% How many bytes `out` holds, a small response counted with
+    %% `?LEAST_RESPONSE`.
+    out_size = 0 :: non_neg_integer()
 }).
 
 -type recv_mode() ::
@@ -1530,11 +1540,12 @@ respond(S, Handler, Req, Response) ->
     catch
         Class:Reason:Stack when is_integer(element(1, Response)) ->
             {unsent, Class, Reason, Stack};
-        exit:Reason when Reason =:= normal; Reason =:= shutdown -> S#loop_state{out = []};
+        exit:Reason when Reason =:= normal; Reason =:= shutdown ->
+            S#loop_state{out = [], out_size = 0};
         exit:{shutdown, _} ->
-            S#loop_state{out = []};
+            S#loop_state{out = [], out_size = 0};
         Class:Reason:Stack ->
-            {crashed, Class, Reason, Stack, S#loop_state{out = []}}
+            {crashed, Class, Reason, Stack, S#loop_state{out = [], out_size = 0}}
     end.
 
 %% What every request map holds. A handler gives back the request it was
@@ -1822,8 +1833,13 @@ with_close(Req, Headers) ->
 %% non-pipelined common case and touches NO loop-state (a measured
 %% ~3-4% of single-in-flight throughput was two record copies per
 %% request); the second closes out a burst by flushing the batch with
-%% its last response appended.
--spec queue_response(#loop_state{}, iodata()) -> #loop_state{}.
+%% its last response appended. The last flushes within a burst, once the
+%% batch has come to `?FLUSH_SIZE`, so a connection never holds more than
+%% that and one response: a client that pipelines small requests for large
+%% responses and reads none of them has it wait on the socket. When that
+%% write fails nothing can follow, and the requests behind it are not
+%% answered.
+-spec queue_response(#loop_state{}, iodata()) -> #loop_state{} | {cut, #loop_state{}}.
 queue_response(#loop_state{buffered = <<>>, out = [], socket = Socket} = S, Resp) ->
     _ = roadrunner_event:response_send(
         roadrunner_transport:send(Socket, Resp), buffered_response
@@ -1831,8 +1847,20 @@ queue_response(#loop_state{buffered = <<>>, out = [], socket = Socket} = S, Resp
     S;
 queue_response(#loop_state{buffered = <<>>, out = Out} = S, Resp) ->
     flush_out(S#loop_state{out = [Out | Resp]});
-queue_response(#loop_state{out = Out} = S, Resp) ->
-    S#loop_state{out = [Out | Resp]}.
+queue_response(#loop_state{socket = Socket, out = Out, out_size = OutSize} = S, Resp) ->
+    case OutSize + max(?LEAST_RESPONSE, iolist_size(Resp)) of
+        Size when Size < ?FLUSH_SIZE ->
+            S#loop_state{out = [Out | Resp], out_size = Size};
+        _ ->
+            Sent = roadrunner_event:response_send(
+                roadrunner_transport:send(Socket, [Out | Resp]), buffered_response
+            ),
+            S1 = S#loop_state{out = [], out_size = 0},
+            case Sent of
+                ok -> S1;
+                {error, _} -> {cut, S1}
+            end
+    end.
 
 %% Write everything queued since the last flush in ONE send and reset
 %% the accumulator. A send failure funnels through the same
@@ -1846,7 +1874,7 @@ flush_out(#loop_state{socket = Socket, out = Out} = S) ->
     _ = roadrunner_event:response_send(
         roadrunner_transport:send(Socket, Out), buffered_response
     ),
-    S#loop_state{out = []}.
+    S#loop_state{out = [], out_size = 0}.
 
 %% Dispatches the 5 response shapes that match the
 %% `roadrunner_handler:result/0` type. Stream / loop /
