@@ -155,7 +155,7 @@ content-type and content-length (which stay authoritative).
     Term :: term()
 ) -> buffered_response().
 json(Status, Headers, Term) ->
-    body(Status, ~"application/json", Headers, json:encode(Term)).
+    body(Status, ~"application/json", Headers, join(json:encode(Term))).
 
 -doc """
 NDJSON response — each item in `Items` is framed as one compact JSON
@@ -178,8 +178,20 @@ content-type and content-length (which stay authoritative).
     Items :: [term()]
 ) -> buffered_response().
 ndjson(Status, Headers, Items) when is_list(Items) ->
-    Body = [roadrunner_ndjson:item(Item) || Item <- Items],
+    Body = join([roadrunner_ndjson:item(Item) || Item <- Items]),
     body(Status, roadrunner_ndjson:content_type(), Headers, Body).
+
+%% The encoder's many small parts as one binary. Left as they are, each step to the
+%% socket would walk through them again: for the length and to gather them, over TLS
+%% and HTTP/2 once more. A string of over 256 bytes stays the binary it is, so a
+%% large one that many responses share, from a cache for example, is not copied for
+%% each of them.
+-spec join(iodata()) -> iodata().
+join(Parts) ->
+    case erlang:iolist_to_iovec(Parts) of
+        [One] -> One;
+        Several -> Several
+    end.
 
 -doc """
 Redirect response — sets the `Location` header and an empty body.

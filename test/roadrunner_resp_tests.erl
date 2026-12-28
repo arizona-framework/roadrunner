@@ -78,6 +78,29 @@ ndjson_empty_list_test() ->
         roadrunner_resp:ndjson(200, [])
     ).
 
+json_body_is_one_binary_test() ->
+    %% Not the encoder's many small parts, which every step to the socket would
+    %% walk through.
+    Term = #{~"items" => [#{~"id" => Id} || Id <- lists:seq(1, 3)]},
+    {200, _, Body} = roadrunner_resp:json(200, Term),
+    ?assertEqual(iolist_to_binary(json:encode(Term)), Body),
+    {200, _, Lines} = roadrunner_resp:ndjson(200, [Term, Term]),
+    ?assertEqual(<<Body/binary, "\n", Body/binary, "\n">>, Lines).
+
+json_leaves_a_large_string_uncopied_test() ->
+    %% As it is in a cache, say: the response holds that binary, not a copy.
+    Large = binary:copy(~"x", 100_000),
+    {200, Headers, Body} = roadrunner_resp:json(200, #{~"id" => 1, ~"text" => Large}),
+    ?assertEqual([100_000], [byte_size(Part) || Part <- Body, byte_size(Part) >= 100_000]),
+    ?assertEqual(Large, json_text(iolist_to_binary(Body))),
+    ?assertEqual(
+        integer_to_binary(iolist_size(Body)), proplists:get_value(~"content-length", Headers)
+    ).
+
+json_text(Json) ->
+    #{~"text" := Text} = json:decode(Json),
+    Text.
+
 redirect_test() ->
     ?assertEqual(
         {302,
