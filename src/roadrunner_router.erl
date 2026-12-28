@@ -46,16 +46,23 @@ raises `{invalid_route_path, Path, wildcard_not_last}` rather than
 registering a route that can never answer.
 
 Literal segments match on their percent-decoded bytes, the route's
-and the request's: `/my%20docs` and `/%6Dy%20docs` are the same path
-(RFC 3986 §6.2.2), and `/my docs` in a route names it too. The
-comparison is case-sensitive. Empty and `.` segments are skipped, so
-`//admin` and `/./admin` match `/admin`. A `%2F` is not a separator: it
-is part of its segment.
+and the request's: `/a+b` and `/a%2Bb` are the same path, and `/my docs`
+in a route names `/my%20docs`. The comparison is case-sensitive. A `%2F`
+is not a separator: it is part of its segment.
 
-A middleware that reads `roadrunner_req:path/1` sees the path as the
-client spelled it, so do not decide access there by comparing it with a
-prefix: attach the middleware to the routes it protects, or match on
-`roadrunner_req:path_segments/1`, which gives the segments compared here.
+A request path spelled in a way that hides what it names matches no
+route, not even a wildcard, and is a `404`:
+
+- one that percent-encodes a letter, a digit, `-`, `.`, `_` or `~`, which
+  never need it (RFC 3986 §2.3), such as `/%61dmin`
+- one with a `.` segment, such as `/./admin`
+- one with an empty segment, such as `//admin`. A trailing `/` is fine
+
+So a path of those characters reaches its route in one spelling only,
+with or without a trailing `/`. Other characters still have several, `+`
+and `%2B` for instance: to decide access by path in a middleware, attach
+it to the routes it protects, or match on `roadrunner_req:path_segments/1`,
+which gives the segments compared here.
 
 Routes are tried in declaration order, earlier entries win, and
 nothing is reordered by specificity. To keep that rule from failing
@@ -1082,7 +1089,9 @@ match(Method, Path, Compiled) ->
 resolve(Method, <<$/, Rest/binary>>, {Tree, Entries}) when is_binary(Method) ->
     %% An origin-form path, what every request but `OPTIONS *` carries. The
     %% leading `/` is matched here instead of by the segment split.
-    case collect(Tree, path_segments(Rest), Method, #{}, []) of
+    case plain_segment(Rest) andalso collect(Tree, path_segments(Rest), Method, #{}, []) of
+        false ->
+            not_found;
         [] ->
             not_found;
         [{Index, Bindings}] when is_integer(Index) ->
@@ -1258,13 +1267,43 @@ method_allowed(_Method, undefined) ->
 method_allowed(Method, MethodsMap) ->
     is_map_key(Method, MethodsMap).
 
+%% Whether a request path, from the start of a segment on, is spelled
+%% plainly: no empty or `.` segment, and no percent-encoded character that
+%% never needs it. Nothing after a trailing `/` is not an empty segment.
+-spec plain_segment(binary()) -> boolean().
+plain_segment(<<$/, _/binary>>) -> false;
+plain_segment(<<"./", _/binary>>) -> false;
+plain_segment(~".") -> false;
+plain_segment(Path) -> plain_bytes(Path).
+
+-spec plain_bytes(binary()) -> boolean().
+plain_bytes(<<$/, Rest/binary>>) ->
+    plain_segment(Rest);
+plain_bytes(<<$%, High, Low, Rest/binary>>) ->
+    case roadrunner_uri:percent_decode(<<$%, High, Low>>) of
+        {ok, <<Char>>} -> not is_unreserved(Char) andalso plain_bytes(Rest);
+        {error, badarg} -> plain_bytes(<<High, Low, Rest/binary>>)
+    end;
+plain_bytes(<<_, Rest/binary>>) ->
+    plain_bytes(Rest);
+plain_bytes(<<>>) ->
+    true.
+
+%% RFC 3986 §2.3.
+-spec is_unreserved(byte()) -> boolean().
+is_unreserved(Char) when Char >= $a, Char =< $z -> true;
+is_unreserved(Char) when Char >= $A, Char =< $Z -> true;
+is_unreserved(Char) when Char >= $0, Char =< $9 -> true;
+is_unreserved(Char) -> Char =:= $- orelse Char =:= $. orelse Char =:= $_ orelse Char =:= $~.
+
 %% The segments of a request path, with its leading `/` or without: split on
-%% raw `/`, then percent-decoded, so every spelling of a path (`/%61dmin`, `/admin`)
-%% meets the same routes, and what a route captures is what it was matched
-%% on. Empty segments are dropped, `//a/` being `[a]`, and so are `.` ones,
-%% which name the directory they are in (RFC 3986 §5.2.4). A `..` is kept as
-%% it is, for the handler to refuse. `roadrunner_req:path_segments/1` hands
-%% them to middlewares, so a check there sees what is matched here.
+%% raw `/`, then percent-decoded, so `/a%2Bb` and `/a+b` meet the same
+%% routes, and what a route captures is what it was matched on. Empty
+%% segments are dropped, `//a/` being `[a]`, and so are `.` ones, which name
+%% the directory they are in (RFC 3986 §5.2.4); a request path that has one
+%% matches no route (`plain_segment/1`). A `..` is kept as it is, for the
+%% handler to refuse. `roadrunner_req:path_segments/1` hands them to
+%% middlewares, so a check there sees what is matched here.
 %%
 %% A path of up to 32 bytes is split by a byte walk: request paths are
 %% usually that short, and there the walk is 1.3-5x faster than

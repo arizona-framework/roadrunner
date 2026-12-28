@@ -276,10 +276,10 @@ Return the path component of the request-target.
 
 If the target contains a `?` query separator, only the bytes before it
 are returned. The path is **not** percent-decoded — that's the
-router's job. It is as the client spelled it: `/%61dmin`, `/./admin` and
-`//admin` reach the route of `/admin` too, so a check on this value is
-no way to protect one: use `path_segments/1`, or attach the middleware to
-the route (see `m:roadrunner_router`).
+router's job. It is as the client spelled it. `/%61dmin`, `/./admin` and
+`//admin` reach no route, but `/a%2Bb` reaches the one of `/a+b`, so to
+protect a route use `path_segments/1`, or attach the middleware to the
+route (see `m:roadrunner_router`).
 """.
 -spec path(request()) -> binary().
 path(#{path := P}) ->
@@ -294,9 +294,9 @@ path(#{target := T}) ->
 Return the segments of the request's path as the router matches them:
 percent-decoded, without empty and `.` ones.
 
-`/admin/x`, `/%61dmin/x`, `/./admin/x` and `//admin//x/` all give
-`[~"admin", ~"x"]`, and `/` gives `[]`. So a middleware for the whole
-listener can decide by path and see every spelling that reaches a route:
+`/a+b/x`, `/a%2Bb/x` and `/a%2bb/x/` all give `[~"a+b", ~"x"]`, and `/`
+gives `[]`. So a middleware for the whole listener can decide by path and
+see every spelling that reaches a route:
 
 ```erlang
 guard(Req, Next, _State) ->

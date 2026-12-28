@@ -15,7 +15,8 @@ binary segments preserved).
 A second one is about access: **a middleware that matches on
 `roadrunner_req:path_segments/1` sees what the router matches**, however a
 path is spelled, so what it takes for another path reaches no route it
-protects.
+protects. And **a path of unreserved characters has one spelling**, so a
+check on the raw `roadrunner_req:path/1` agrees with the router there too.
 """.
 
 -compile(export_all).
@@ -47,8 +48,9 @@ prop_param_bindings_round_trip() ->
         end
     ).
 
-%% A guard on `[~"admin" | _]` and the routes below `/admin` agree on every
-%% path, and a wildcard binds the very segments the guard saw.
+%% A guard on `[~"admin" | _]` or on the raw path, and the routes below
+%% `/admin`, agree on every path that reaches a route, and a wildcard binds
+%% the very segments the guard saw.
 prop_path_segments_are_the_routers() ->
     Guarded = roadrunner_router:compile([{~"/admin", h}, {~"/admin/*rest", h}], []),
     All = roadrunner_router:compile([{~"/", h}, {~"/*all", h}], []),
@@ -57,20 +59,21 @@ prop_path_segments_are_the_routers() ->
         spelled_path(),
         begin
             Segments = roadrunner_req:path_segments(#{target => Path, path => Path}),
-            Bound =
-                case roadrunner_router:match(~"GET", Path, All) of
-                    {ok, h, #{~"all" := Rest}, _, _} -> Rest;
-                    {ok, h, #{}, _, _} -> []
-                end,
             Reached = roadrunner_router:match(~"GET", Path, Guarded) =/= not_found,
-            Seen =
-                case Segments of
-                    [~"admin" | _] -> true;
-                    _ -> false
-                end,
-            Segments =:= Bound andalso Seen =:= Reached
+            case roadrunner_router:match(~"GET", Path, All) of
+                {ok, h, Bindings, _, _} ->
+                    Segments =:= maps:get(~"all", Bindings, []) andalso
+                        Reached =:= lists:prefix([~"admin"], Segments) andalso
+                        Reached =:= below_admin(Path);
+                not_found ->
+                    not Reached
+            end
         end
     ).
+
+below_admin(~"/admin") -> true;
+below_admin(<<"/admin/", _/binary>>) -> true;
+below_admin(_) -> false.
 
 %% `/admin` and paths around it, spelled in every way a client may.
 spelled_path() ->

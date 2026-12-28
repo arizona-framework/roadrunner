@@ -127,7 +127,7 @@ match_root_wildcard_test() ->
 %% Percent-decoded captures
 %% =============================================================================
 
-every_spelling_of_a_path_matches_the_same_route_test_() ->
+every_plain_spelling_of_a_path_matches_the_same_route_test_() ->
     %% The guarded route comes first; the wildcard below it would answer any
     %% spelling the guarded one missed. Each path is tried short and past
     %% the length the byte walk takes.
@@ -150,10 +150,53 @@ every_spelling_of_a_path_matches_the_same_route_test_() ->
         Path <- [
             ~"/a+b/my%20docs/f.txt",
             ~"/a%2Bb/my%20docs/f.txt",
-            ~"/a%2bb/m%79%20docs/f.txt",
-            ~"//a+b/./my%20docs/f.txt",
-            ~"/./a+b//my%20docs/%2e/f.txt/.",
-            ~"/a+b/my%20docs/f%2Etxt/%2E"
+            ~"/a%2bb/my%20docs/f.txt/"
+        ]
+    ].
+
+a_disguised_path_matches_no_route_test_() ->
+    Compiled = roadrunner_router:compile([{~"/admin", guarded}, {~"/*rest", open}], []),
+    [
+        {binary_to_list(Path), ?_assertEqual(not_found, match_no_pipeline(Path, Compiled))}
+     || Path <- [
+            ~"/%61dmin",
+            ~"/%41dmin",
+            ~"/admin%30",
+            ~"/x%2Dy",
+            ~"/x%2ey",
+            ~"/x%5fy",
+            ~"/x%7Ey",
+            ~"/%%61dmin",
+            ~"/./admin",
+            ~"/admin/.",
+            ~"/admin/./x",
+            ~"/.",
+            ~"/%2e/admin",
+            ~"/%2E%2E/admin",
+            ~"//admin",
+            ~"/admin//",
+            ~"/admin//x",
+            ~"//",
+            <<"/", (binary:copy(~"x", 40))/binary, "/%61dmin">>
+        ]
+    ].
+
+a_needed_escape_is_no_disguise_test_() ->
+    Compiled = roadrunner_router:compile([{~"/*rest", h}], []),
+    [
+        {
+            binary_to_list(Path),
+            ?_assertMatch({ok, h, #{~"rest" := Rest}, _}, match_no_pipeline(Path, Compiled))
+        }
+     || {Path, Rest} <- [
+            {~"/", []},
+            {~"/admin/", [~"admin"]},
+            {~"/caf%C3%A9", [<<"café"/utf8>>]},
+            {~"/caf%c3%a9", [<<"café"/utf8>>]},
+            {~"/a%20b%2Fc%40d", [~"a b/c@d"]},
+            {~"/%2561dmin", [~"%61dmin"]},
+            {~"/100%", [~"100%"]},
+            {~"/%zz%4", [~"%zz%4"]}
         ]
     ].
 
@@ -171,8 +214,7 @@ dots_in_a_segment_are_kept_test() ->
     ?assertMatch(
         {ok, h, #{~"rest" := [~".well-known", ~"a.", ~"..", ~"...", ~"b.c"]}, _},
         match_no_pipeline(~"/.well-known/a./../.../b.c", Compiled)
-    ),
-    ?assertMatch({ok, h, #{~"rest" := []}, _}, match_no_pipeline(~"/.", Compiled)).
+    ).
 
 an_escaped_marker_is_a_literal_test() ->
     %% `%3A` is a `:` in the path, not the start of a parameter.
@@ -382,20 +424,14 @@ compile_rejects_wildcard_followed_by_a_literal_test() ->
 %% Adversarial path edge cases.
 %% =============================================================================
 
-match_double_slash_collapses_to_single_test() ->
-    %% Lenient: `path_segments/1` uses `trim_all` so `//` is the same as
-    %% `/`. Probably what most apps expect; document via assertion.
+match_double_slash_is_not_found_test() ->
     Compiled = roadrunner_router:compile([{~"/users/:id", users_handler}], []),
-    ?assertEqual(
-        {ok, users_handler, #{~"id" => ~"42"}, #{}},
-        match_no_pipeline(~"/users//42", Compiled)
-    ).
+    ?assertEqual(not_found, match_no_pipeline(~"/users//42", Compiled)).
 
 match_short_and_long_paths_split_alike_test() ->
     %% Paths up to 32 bytes are split by a byte walk, longer ones by
     %% `binary:split/3`; both drop the empty segments of `//` and a trailing
     %% `/` the same way, on either side of the boundary.
-    Compiled = roadrunner_router:compile([{~"/a/:b/c/:d", h}], []),
     X = binary:copy(~"x", 9),
     Y = binary:copy(~"y", 9),
     Short = <<"//a/", X/binary, "//c/", Y/binary, "/">>,
@@ -403,7 +439,7 @@ match_short_and_long_paths_split_alike_test() ->
     Long = <<Exact/binary, "/">>,
     ?assertEqual({27, 32, 33}, {byte_size(Short), byte_size(Exact), byte_size(Long)}),
     [
-        ?assertEqual({ok, h, #{~"b" => X, ~"d" => Y}, #{}}, match_no_pipeline(P, Compiled))
+        ?assertEqual([~"a", X, ~"c", Y], roadrunner_router:path_segments(P))
      || P <- [Short, Exact, Long]
     ].
 

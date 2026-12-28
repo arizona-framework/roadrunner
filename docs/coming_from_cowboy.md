@@ -514,7 +514,7 @@ to wrap only that route. Listener middlewares run outside route middlewares,
 and the first entry in a list runs outermost. A listener middleware that
 decides by path matches on `roadrunner_req:path_segments/1`, such as
 `[~"admin" | _]`: `roadrunner_req:path/1` is the path as the client spelled
-it, and `/%61dmin` reaches the route of `/admin` too. A fun works too:
+it, and `/a%2Bb` reaches the route of `/a+b` too. A fun works too:
 `{fun ?MODULE:auth/3, State}`. A module can export an optional `init/1` that
 turns its config into state once, when the listener starts.
 

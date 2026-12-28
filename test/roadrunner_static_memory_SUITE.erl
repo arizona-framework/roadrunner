@@ -370,11 +370,13 @@ bytes_of_an_older_lookup_are_not_held(_Config) ->
 
 other_spellings_of_a_path_hold_nothing_more(Config) ->
     Dir = ?config(dir, Config),
-    ok = write(Dir, ~"a b.txt", bytes(1_000)),
+    ok = write(Dir, ~"a b+c.txt", bytes(1_000)),
     Port = start(
         [{~"/f/*path", roadrunner_static, #{dir => Dir, cache_ttl_ms => infinity}}], #{}
     ),
-    Spellings = [~"/f/a%20b.txt", ~"/f/%61%20b.txt", ~"/f/./a%20b.txt", ~"/f/a%20b.txt?x=1"],
+    Spellings = [
+        ~"/f/a%20b+c.txt", ~"/f/a%20b%2Bc.txt", ~"/f/a%20b%2bc.txt/", ~"/f/a%20b+c.txt?x=1"
+    ],
     [
         ?assertMatch({200, _, <<_:1_000/binary>>}, get_over(h1, Port, ~"GET", Path, []))
      || Path <- Spellings
