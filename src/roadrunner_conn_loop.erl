@@ -2294,7 +2294,7 @@ send_emit(#loop_state{cfg = #h1_cfg{socket = Socket, alt_svc = AltSvc}} = S, Han
                     %% body then ends at once.
                     #loop_state{} = disarm(S),
                     ok = roadrunner_transport:close_sent(Socket, wait),
-                    {ok, Status, with_close(Req, Headers)}
+                    {ok, Status, with_close(Headers)}
             end;
         ({websocket, Mod, State, Opts} = Upgrade, Req) ->
             case dispatch_websocket(S, Req, Mod, State, Opts) of
@@ -2349,19 +2349,16 @@ reply_size(~"HEAD", _Status, _Size) -> 0;
 reply_size(_Method, Status, _Size) when Status =:= 204; Status =:= 304 -> 0;
 reply_size(_Method, _Status, Size) -> Size.
 
-%% RFC 9112 §9.6: a server that will not reuse the connection MUST signal it on
-%% the final response. The per-request keep-alive decision already reaches the
-%% wire whenever the client or handler set `Connection: close`; the gap is a
-%% *server-initiated* close the client cannot infer — reaching
-%% `max_keep_alive_requests` on a connection that was otherwise keep-alive, or
-%% the other cases `with_close_if_closing/3` lists. Add the header there (and
-%% only there) so a fronting proxy (nginx, ngrok) stops
-%% reusing a connection we are about to close, instead of racing a request onto
+%% RFC 9112 §9.6: a server that closes the connection after a response SHOULD
+%% say so on it, also when the client asked for the close. A close the client
+%% cannot infer (`max_keep_alive_requests` reached, and the other cases
+%% `with_close_if_closing/3` lists) matters most: a fronting proxy (nginx,
+%% ngrok) then stops reusing the connection, instead of racing a request onto
 %% it. Buffered + sendfile share Content-Length framing and are keep-alive
 %% eligible, so they get the header here. Websocket has already switched
-%% protocols (its 101 carried `Connection: Upgrade`), and stream / loop always
-%% force close in `finishing_phase` — none of the three runs through the
-%% request-count ceiling, so they pass through this helper untouched.
+%% protocols (its 101 carried `Connection: Upgrade`), and the head of a
+%% stream / loop always has the header (`roadrunner_stream_response:head/2`),
+%% so the three pass through this helper untouched.
 -spec ensure_close_signaled(
     #loop_state{}, roadrunner_req:request(), roadrunner_handler:response()
 ) -> roadrunner_handler:response().
@@ -2372,49 +2369,54 @@ ensure_close_signaled(S, Req, {sendfile, Status, Headers, Spec}) when is_integer
 ensure_close_signaled(_S, _Req, Response) ->
     Response.
 
-%% Prepend `Connection: close` exactly when the server closes a connection
-%% that would otherwise be reused: this request trips the keep-alive ceiling,
-%% the handler answered without asking for a body the client holds back
-%% for a 100 Continue (`read_body/8`; RFC 9110 §10.1.1 asks a server
-%% answering before the body to say whether it closes), or the request
-%% declared a manual-mode body over its cap, which is never read, or whose
-%% read failed or is unaccounted for (`roadrunner_conn:closes_after/1`), so the
-%% connection cannot go on past it. In the common case the
-%% response has no `connection` header, so the prepend is the only token; if a
-%% handler set one explicitly, `close` is the first token on the wire and takes
-%% precedence (RFC 9112 §9.6). Every other case is left byte-for-byte unchanged.
+%% Prepend `Connection: close` when the connection closes after this response:
+%% the client asked for that, or sent HTTP/1.0 without `keep-alive` (the
+%% response says HTTP/1.1, where a connection stays open unless told), this
+%% request trips the keep-alive ceiling, the handler answered without asking
+%% for a body the client holds back for a 100 Continue (`read_body/8`; RFC 9110
+%% §10.1.1 asks a server answering before the body to say whether it closes),
+%% or the request declared a manual-mode body over its cap, which is never
+%% read, or whose read failed or is unaccounted for
+%% (`roadrunner_conn:closes_after/1`), so the connection cannot go on past it.
+%% In the common case the response has no `connection` header, so the prepend
+%% is the only token; if a handler set one without `close`, `close` is the
+%% first token on the wire and takes precedence (RFC 9112 §9.6). Every other
+%% case is left byte-for-byte unchanged.
 -spec with_close_if_closing(#loop_state{}, roadrunner_req:request(), roadrunner_http:headers()) ->
     roadrunner_http:headers().
 with_close_if_closing(#loop_state{cfg = #h1_cfg{body_buffering = manual}} = S, Req, Headers) ->
     case roadrunner_conn:closes_after(maps:get(body_reader, Req, none)) of
-        true -> with_close(Req, Headers);
-        false -> close_at_ceiling(S, Req, Headers)
+        true -> with_close(Headers);
+        false -> close_if_last(S, Req, Headers)
     end;
 with_close_if_closing(S, Req, Headers) ->
-    close_at_ceiling(S, Req, Headers).
+    close_if_last(S, Req, Headers).
 
 %% The response that reaches `max_keep_alive_requests` is the
 %% connection's last. An integer sorts below every atom, so `infinity` is
-%% never reached.
--spec close_at_ceiling(#loop_state{}, roadrunner_req:request(), roadrunner_http:headers()) ->
+%% never reached. Below that the client decides: the handler's headers are
+%% left out, as one that asks for the close says it itself.
+-spec close_if_last(#loop_state{}, roadrunner_req:request(), roadrunner_http:headers()) ->
     roadrunner_http:headers().
-close_at_ceiling(
+close_if_last(
     #loop_state{cfg = #h1_cfg{max_keep_alive_requests = Max}, requests_served = Served},
-    Req,
+    _Req,
     Headers
 ) when
     Served >= Max
 ->
-    with_close(Req, Headers);
-close_at_ceiling(_S, _Req, Headers) ->
-    Headers.
+    with_close(Headers);
+close_if_last(_S, Req, Headers) ->
+    case roadrunner_conn:keep_alive_decision(Req, []) of
+        keep_alive -> Headers;
+        close -> with_close(Headers)
+    end.
 
--spec with_close(roadrunner_req:request(), roadrunner_http:headers()) ->
-    roadrunner_http:headers().
-with_close(Req, Headers) ->
-    case roadrunner_conn:keep_alive_decision(Req, Headers) of
-        keep_alive -> [{~"connection", ~"close"} | Headers];
-        close -> Headers
+-spec with_close(roadrunner_http:headers()) -> roadrunner_http:headers().
+with_close(Headers) ->
+    case roadrunner_conn:says_close(Headers) of
+        true -> Headers;
+        false -> [{~"connection", ~"close"} | Headers]
     end.
 
 %% Queue an encoded buffered response — or write it now. `buffered`
@@ -2833,7 +2835,7 @@ buffered_finish(S0, Req, Headers) ->
             case roadrunner_conn:keep_alive_decision(Req, Headers) of
                 close ->
                     %% Either the client/handler asked to close, or
-                    %% `ensure_close_signaled/3` added `Connection: close`
+                    %% `with_close_if_closing/3` added `Connection: close`
                     %% because this request tripped `max_keep_alive_requests`
                     %% — both land here, and both close the connection.
                     exit_closing(S, Req, ManualLeftover);
