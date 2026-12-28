@@ -33,6 +33,7 @@ Add a new property:
     loop_terminates_normal_on_random_inputs/1,
     loop_request_start_and_stop_share_request_id/1,
     router_param_bindings_round_trip/1,
+    router_path_segments/1,
     quic_varint_round_trips/1,
     quic_aead_round_trips/1,
     quic_amp_invariants/1,
@@ -78,6 +79,7 @@ all() ->
         loop_terminates_normal_on_random_inputs,
         loop_request_start_and_stop_share_request_id,
         router_param_bindings_round_trip,
+        router_path_segments,
         quic_varint_round_trips,
         quic_aead_round_trips,
         quic_amp_invariants,
@@ -201,6 +203,12 @@ loop_request_start_and_stop_share_request_id(Config) ->
 router_param_bindings_round_trip(Config) ->
     ct_property_test:quickcheck(
         roadrunner_router_props:prop_param_bindings_round_trip(),
+        Config
+    ).
+
+router_path_segments(Config) ->
+    ct_property_test:quickcheck(
+        roadrunner_router_props:prop_path_segments_are_the_routers(),
         Config
     ).
 

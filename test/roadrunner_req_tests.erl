@@ -41,6 +41,46 @@ path_uses_stored_field_test() ->
         roadrunner_req:path(#{target => ~"/foo?a=1&b=2", path => ~"/foo"})
     ).
 
+path_segments_test() ->
+    Admin = [~"admin", ~"x"],
+    [
+        ?assertEqual({Target, Segments}, {
+            Target, roadrunner_req:path_segments(sample_req_target(Target))
+        })
+     || {Target, Segments} <- [
+            {~"/", []},
+            {~"//", []},
+            {~"/.", []},
+            {~"/%2E", []},
+            {~"/admin/x", Admin},
+            {~"/admin/x/", Admin},
+            {~"/admin/x?a=/b", Admin},
+            {~"//admin//x//", Admin},
+            {~"/./admin/./x/.", Admin},
+            {~"/%61dmin/x", Admin},
+            {~"/%61%64%6d%69%6E/%78", Admin},
+            %% Not `/admin/x`, and no route for it takes these.
+            {~"/Admin/x", [~"Admin", ~"x"]},
+            {~"/admin%2Fx", [~"admin/x"]},
+            {~"/admin%2fx", [~"admin/x"]},
+            {~"/%2561dmin/x", [~"%61dmin", ~"x"]},
+            {~"/admin%/x", [~"admin%", ~"x"]},
+            {~"/%zzadmin/x", [~"%zzadmin", ~"x"]},
+            {~"/y/../admin/x", [~"y", ~"..", ~"admin", ~"x"]},
+            {~"/y/%2e%2E/admin/x", [~"y", ~"..", ~"admin", ~"x"]},
+            {~"/admin;v=1/x", [~"admin;v=1", ~"x"]},
+            {~"/admin%00/x", [~"admin\0", ~"x"]},
+            {~"*", [~"*"]},
+            %% Past the 32 bytes the router splits in another way.
+            {~"/%61dmin/a-segment-longer-than-32-bytes-is", [
+                ~"admin", ~"a-segment-longer-than-32-bytes-is"
+            ]},
+            {~"//admin/./a-segment-longer-than-32-bytes-is/", [
+                ~"admin", ~"a-segment-longer-than-32-bytes-is"
+            ]}
+        ]
+    ].
+
 path_and_qs_split_at_first_qmark_test() ->
     %% The split scans 7 bytes at a time, then byte by byte: put the `?`
     %% (or none) at every offset across a few words and check against

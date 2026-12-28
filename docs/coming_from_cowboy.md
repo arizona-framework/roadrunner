@@ -511,7 +511,10 @@ middlewares => [auth_mw]
 
 Put `middlewares` on the listener to wrap every route, or on a map-form route
 to wrap only that route. Listener middlewares run outside route middlewares,
-and the first entry in a list runs outermost. A fun works too:
+and the first entry in a list runs outermost. A listener middleware that
+decides by path matches on `roadrunner_req:path_segments/1`, such as
+`[~"admin" | _]`: `roadrunner_req:path/1` is the path as the client spelled
+it, and `/%61dmin` reaches the route of `/admin` too. A fun works too:
 `{fun ?MODULE:auth/3, State}`. A module can export an optional `init/1` that
 turns its config into state once, when the listener starts.
 
