@@ -9,7 +9,8 @@
 %%
 %% Each datagram is routed by its Destination Connection ID
 %% (`roadrunner_quic_cid_registry`): a hit forwards `{quic_datagram, Peer,
-%% Bytes}` to the owning connection; a miss on a QUIC v1 Initial spawns a new
+%% Bytes}` to the owning connection, or drops it when too much waits there
+%% already (`roadrunner_quic_backlog`); a miss on a QUIC v1 Initial spawns a new
 %% connection; a miss on an unsupported-version long header answers with a
 %% Version Negotiation packet (RFC 9000 §5.2.2); a miss on a short header
 %% goes to the connection a client stateless reset token in its last 16
@@ -141,6 +142,9 @@
     %% address is not validated; past it a new client is sent a Retry first
     %% (RFC 9000 §8.1.2). Unset, none ever is.
     unvalidated_budget => unvalidated_budget(),
+    %% Counts the datagrams dropped because too much waited for their
+    %% connection already.
+    dropped_datagrams => atomics:atomics_ref(),
     %% Handed to each connection's process (`t:roadrunner_quic_connection:opts/0`).
     conn_opts => roadrunner_quic_connection:opts()
 }.
@@ -173,6 +177,9 @@
     %% how many (RFC 9000 §10.3.3).
     resets = undefined :: undefined | {integer(), non_neg_integer()},
     unvalidated_budget :: unvalidated_budget() | undefined,
+    %% What waits for the connections that are behind.
+    crowd :: roadrunner_quic_backlog:crowd(),
+    dropped_datagrams :: atomics:atomics_ref(),
     conn_opts :: roadrunner_quic_connection:opts(),
     %% The Destination Connection IDs a Retry last answered, newest first, at
     %% most ?MAX_RETRIED.
@@ -302,6 +309,10 @@ init(
                 handler = Handler,
                 accept_gate = maps:get(accept_gate, Opts, undefined),
                 unvalidated_budget = maps:get(unvalidated_budget, Opts, undefined),
+                crowd = roadrunner_quic_backlog:crowd(
+                    roadrunner_quic_transport_params:initial_max_data(TransportParams)
+                ),
+                dropped_datagrams = maps:get(dropped_datagrams, Opts, atomics:new(1, [])),
                 conn_opts = maps:get(conn_opts, Opts, #{})
             });
         {error, Reason} ->
@@ -444,9 +455,8 @@ handle_message(Message, #listener{socket = Socket} = State) ->
 -spec route(binary(), {inet:ip_address(), inet:port_number()}, #listener{}) -> #listener{}.
 route(Datagram, Peer, #listener{registry = Registry} = State) ->
     case classify(Datagram, Registry) of
-        {forward, ConnPid} ->
-            _ = ConnPid ! {quic_datagram, Peer, Datagram},
-            State;
+        {forward, ConnPid, Backlog} ->
+            forward(Datagram, Peer, ConnPid, Backlog, State);
         {spawn, ClientDCID, ClientSCID} ->
             case accepting(State) andalso opens(Datagram, ClientDCID) of
                 true -> admit(Datagram, Peer, ClientDCID, ClientSCID, State);
@@ -458,6 +468,26 @@ route(Datagram, Peer, #listener{registry = Registry} = State) ->
             send_stateless_reset(DCID, byte_size(Datagram), Peer, State);
         drop ->
             State
+    end.
+
+-spec forward(
+    binary(),
+    {inet:ip_address(), inet:port_number()},
+    pid(),
+    roadrunner_quic_backlog:t(),
+    #listener{}
+) -> #listener{}.
+forward(Datagram, Peer, ConnPid, Backlog, #listener{crowd = Crowd} = State) ->
+    case roadrunner_quic_backlog:admit(byte_size(Datagram), ConnPid, Backlog, Crowd) of
+        ok ->
+            _ = ConnPid ! {quic_datagram, Peer, Datagram},
+            State;
+        {ok, Crowd1} ->
+            _ = ConnPid ! {quic_datagram, Peer, Datagram},
+            State#listener{crowd = Crowd1};
+        {full, Crowd1} ->
+            ok = atomics:add(State#listener.dropped_datagrams, 1, 1),
+            State#listener{crowd = Crowd1}
     end.
 
 -spec accepting(#listener{}) -> boolean().
@@ -681,7 +711,7 @@ reset_budget(Now, _Resets) ->
     {ok, {Now, 1}}.
 
 %% Decide a datagram's fate from its connection ids and the routing table (a
-%% pure decision given the table): `{forward, Pid}` to the owning connection,
+%% pure decision given the table): `{forward, Pid, Backlog}` to the owning connection,
 %% `{spawn, DCID, SCID}` for a QUIC v1 Initial (at the RFC 9000 §14.1 1200-byte
 %% floor) to an unknown id (carrying the client's source id, which the server's
 %% replies address per §7.2), `{version_negotiation, DCID, SCID}` for an unsupported
@@ -690,13 +720,13 @@ reset_budget(Now, _Resets) ->
 %% `drop` otherwise: a malformed packet, a short header too small to answer, a
 %% v1 Initial below the floor, or an unsupported-version packet below it (a
 %% server MUST discard those). A short header to an unknown id whose last 16
-%% bytes are a client's stateless reset token is `{forward, Pid}` to the
+%% bytes are a client's stateless reset token is forwarded to the
 %% connection holding it, which checks it (§10.3.1). The forward path is
 %% size-unconditional; the owning connection enforces §14.1 on its own
 %% received Initials.
 -doc false.
 -spec classify(binary(), roadrunner_quic_cid_registry:t()) ->
-    {forward, pid()}
+    {forward, pid(), roadrunner_quic_backlog:t()}
     | {spawn, binary(), binary()}
     | {version_negotiation, binary(), binary()}
     | {stateless_reset, binary()}
@@ -705,7 +735,7 @@ classify(Datagram, Registry) ->
     case roadrunner_quic_packet:dcid(Datagram, ?SCID_LEN) of
         {ok, DCID} ->
             case roadrunner_quic_cid_registry:lookup(Registry, DCID) of
-                {ok, ConnPid} -> {forward, ConnPid};
+                {ok, ConnPid, Backlog} -> {forward, ConnPid, Backlog};
                 error -> classify_unrouted(Datagram, DCID, Registry)
             end;
         {error, _Reason} ->
@@ -725,7 +755,7 @@ classify(Datagram, Registry) ->
 %% (which derives the Initial keys and echoes as original_destination_connection_id).
 %% A floor-sized v1 Initial always carries both ids, so long_header_info succeeds.
 -spec classify_unrouted(binary(), binary(), roadrunner_quic_cid_registry:t()) ->
-    {forward, pid()}
+    {forward, pid(), roadrunner_quic_backlog:t()}
     | {spawn, binary(), binary()}
     | {version_negotiation, binary(), binary()}
     | {stateless_reset, binary()}
@@ -748,12 +778,12 @@ classify_unrouted(Datagram, DCID, _Registry) ->
 %% Stateless Reset of ours; one too small to hold a reset is no valid packet
 %% (§10.3) and is dropped.
 -spec classify_short(binary(), binary(), roadrunner_quic_cid_registry:t()) ->
-    {forward, pid()} | {stateless_reset, binary()} | drop.
+    {forward, pid(), roadrunner_quic_backlog:t()} | {stateless_reset, binary()} | drop.
 classify_short(Datagram, DCID, Registry) when byte_size(Datagram) >= ?MIN_STATELESS_RESET ->
     Skip = byte_size(Datagram) - ?RESET_TOKEN_LEN,
     <<_:Skip/binary, Tail/binary>> = Datagram,
     case roadrunner_quic_cid_registry:lookup_reset(Registry, Tail) of
-        {ok, ConnPid} -> {forward, ConnPid};
+        {ok, ConnPid, Backlog} -> {forward, ConnPid, Backlog};
         error when byte_size(Datagram) > ?MIN_STATELESS_RESET -> {stateless_reset, DCID};
         error -> drop
     end;
@@ -807,6 +837,7 @@ spawn_connection(
     #listener{socket = Socket, registry = Registry, settings = Settings, handler = Handler} = State
 ) ->
     ServerSCID = crypto:strong_rand_bytes(?SCID_LEN),
+    Backlog = roadrunner_quic_backlog:new(),
     {ok, ConnPid} = roadrunner_quic_connection:start(
         Socket,
         Registry,
@@ -816,13 +847,15 @@ spawn_connection(
         ServerSCID,
         ClientSCID,
         Validated,
+        Backlog,
         State#listener.conn_opts
     ),
     true = link(ConnPid),
-    ok = roadrunner_quic_cid_registry:register_pair(Registry, ClientDCID, ServerSCID, ConnPid),
+    ok = roadrunner_quic_cid_registry:register_pair(
+        Registry, ClientDCID, ServerSCID, ConnPid, Backlog
+    ),
     ok = install_owner(ConnPid, Handler),
-    _ = ConnPid ! {quic_datagram, Peer, Datagram},
-    State.
+    forward(Datagram, Peer, ConnPid, Backlog, State).
 
 %% RFC 9000 §8.1.3: whether the Initial's NEW_TOKEN token validates the client's
 %% address: one of ours, sealed for the IP the datagram came from, still

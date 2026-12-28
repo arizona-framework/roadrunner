@@ -78,6 +78,7 @@
     accept_gate => roadrunner_quic_listener:accept_gate(),
     %% Shared like the gate (see `t:roadrunner_quic_listener:opts/0`).
     unvalidated_budget => roadrunner_quic_listener:unvalidated_budget(),
+    dropped_datagrams => atomics:atomics_ref(),
     %% See `t:roadrunner_quic_listener:opts/0`.
     conn_opts => roadrunner_quic_connection:opts(),
     %% The secret the pool's stateless reset and address validation token
@@ -222,6 +223,7 @@ listener_opts(Port, PoolOpts, Registry, ReusePort) ->
         send_timeout,
         accept_gate,
         unvalidated_budget,
+        dropped_datagrams,
         conn_opts
     ],
     maps:merge(Base, maps:with(Optional, PoolOpts)).

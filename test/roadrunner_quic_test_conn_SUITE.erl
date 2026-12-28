@@ -179,6 +179,7 @@ start_shell(Socket, Peer, FirstDatagram) ->
         ServerSCID,
         ClientSCID,
         false,
+        roadrunner_quic_backlog:new(),
         #{}
     ),
     true = link(Shell),

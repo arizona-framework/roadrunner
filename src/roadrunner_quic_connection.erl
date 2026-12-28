@@ -46,8 +46,8 @@
 %% {quic, self(), Event}`). The connection only ever sends to the owner
 %% asynchronously, so it never blocks on it.
 
--export([start/9]).
--export([init/9]).
+-export([start/10]).
+-export([init/10]).
 %% Re-entered when a hibernated process wakes.
 -export([loop/1]).
 
@@ -93,6 +93,8 @@
     %% The listener's connection-id routing table, where the ids the core
     %% issues are routed to this process.
     registry :: roadrunner_quic_cid_registry:t(),
+    %% What waits in this process's mailbox by the listener's count.
+    backlog :: roadrunner_quic_backlog:t(),
     %% How busy the connection is, for the heap of this process.
     busy :: roadrunner_busy_heap:counter(),
     hibernate_after :: timeout()
@@ -107,7 +109,8 @@ Spawn a connection shell over the (shared) socket, with the listener's
 `Registry` to route the ids the connection issues and its `Settings`, for the
 client at `Peer` (the connection state's `new/7` takes the rest). The first
 Initial arrives later as a `{quic_datagram, _, _}` message, the same as every
-subsequent datagram.
+subsequent datagram, and each counts in `Backlog` until it is taken from the
+mailbox.
 """.
 -spec start(
     roadrunner_quic_socket:socket(),
@@ -118,10 +121,11 @@ subsequent datagram.
     binary(),
     binary(),
     roadrunner_quic_conn_state:validated(),
+    roadrunner_quic_backlog:t(),
     opts()
 ) -> {ok, pid()}.
-start(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated, Opts) ->
-    Args = [Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated, Opts],
+start(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated, Backlog, Opts) ->
+    Args = [Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated, Backlog, Opts],
     {ok, proc_lib:spawn_opt(?MODULE, init, Args, [])}.
 
 -doc false.
@@ -134,10 +138,11 @@ start(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated, Opts) -
     binary(),
     binary(),
     roadrunner_quic_conn_state:validated(),
+    roadrunner_quic_backlog:t(),
     opts()
 ) ->
     ok | no_return().
-init(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated, Opts) ->
+init(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated, Backlog, Opts) ->
     proc_lib:set_label({?MODULE, Peer}),
     Now = erlang:monotonic_time(millisecond),
     loop(#shell{
@@ -149,6 +154,7 @@ init(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated, Opts) ->
         timer = undefined,
         deadline = undefined,
         registry = Registry,
+        backlog = Backlog,
         busy = roadrunner_busy_heap:counter(
             roadrunner_busy_heap:new(maps:get(busy_heap, Opts, undefined), ?BUSY_HEAP, sweep)
         ),
@@ -216,6 +222,7 @@ loop(#shell{hibernate_after = HibernateAfter} = State) ->
             {Conn, Effects} = roadrunner_quic_conn_state:handle_mark(Mark, Now, State#shell.conn),
             continue(perform(Effects, Now, State#shell{conn = Conn}));
         {quic_datagram, Peer, Datagram} ->
+            ok = roadrunner_quic_backlog:taken(byte_size(Datagram), State#shell.backlog),
             Now = erlang:monotonic_time(millisecond),
             Datagrams = [Datagram | waiting_datagrams(Peer, State)],
             {Conn, Effects} = roadrunner_quic_conn_state:handle_datagrams(
@@ -265,20 +272,22 @@ waiting_finals(_Room) ->
 %% come, and only from the client's own address, as what a datagram from
 %% another one asks for goes out on the path it came by (RFC 9000 §8.2.2).
 -spec waiting_datagrams(address(), #shell{}) -> [binary()].
-waiting_datagrams(Peer, #shell{peer = Peer, conn = Conn}) ->
+waiting_datagrams(Peer, #shell{peer = Peer, conn = Conn, backlog = Backlog}) ->
     case roadrunner_quic_conn_state:phase(Conn) of
-        connected -> waiting_from(Peer, ?MAX_BATCH - 1);
+        connected -> waiting_from(Peer, ?MAX_BATCH - 1, Backlog);
         _ -> []
     end;
 waiting_datagrams(_Peer, _State) ->
     [].
 
--spec waiting_from(address(), non_neg_integer()) -> [binary()].
-waiting_from(_Peer, 0) ->
+-spec waiting_from(address(), non_neg_integer(), roadrunner_quic_backlog:t()) -> [binary()].
+waiting_from(_Peer, 0, _Backlog) ->
     [];
-waiting_from(Peer, Max) ->
+waiting_from(Peer, Max, Backlog) ->
     receive
-        {quic_datagram, Peer, Datagram} -> [Datagram | waiting_from(Peer, Max - 1)]
+        {quic_datagram, Peer, Datagram} ->
+            ok = roadrunner_quic_backlog:taken(byte_size(Datagram), Backlog),
+            [Datagram | waiting_from(Peer, Max - 1, Backlog)]
     after 0 ->
         []
     end.
@@ -371,13 +380,13 @@ perform_effect({reply, To, Ref, Result}, _Now, State) ->
     _ = To ! {quic_reply, Ref, Result},
     State;
 perform_effect({register_cid, CID}, _Now, #shell{registry = Registry} = State) ->
-    ok = roadrunner_quic_cid_registry:add(Registry, CID, self()),
+    ok = roadrunner_quic_cid_registry:add(Registry, CID, self(), State#shell.backlog),
     State;
 perform_effect({unregister_cid, CID}, _Now, #shell{registry = Registry} = State) ->
     ok = roadrunner_quic_cid_registry:remove(Registry, CID, self()),
     State;
 perform_effect({register_reset, Token}, _Now, #shell{registry = Registry} = State) ->
-    ok = roadrunner_quic_cid_registry:add_reset(Registry, Token, self()),
+    ok = roadrunner_quic_cid_registry:add_reset(Registry, Token, self(), State#shell.backlog),
     State;
 perform_effect({unregister_reset, Token}, _Now, #shell{registry = Registry} = State) ->
     ok = roadrunner_quic_cid_registry:remove_resets(Registry, [Token], self()),

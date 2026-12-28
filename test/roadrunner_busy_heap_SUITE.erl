@@ -422,6 +422,7 @@ client_without_a_handshake_gets_no_larger_heap(_Config) ->
         ~"server-1",
         ~"client-2",
         false,
+        roadrunner_quic_backlog:new(),
         #{busy_heap => ?CAP}
     ),
     Base = min_heap_size(Conn),

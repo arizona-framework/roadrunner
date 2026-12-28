@@ -42,6 +42,9 @@ an outer guard. The pure routing decision (`classify/2`) is unit-tested in
     second_half_of_a_retried_hello_starts_nothing/1,
     first_initial_is_not_decoded_by_the_listener/1,
     uses_injected_registry/1,
+    what_waits_for_a_connection_is_limited/1,
+    what_waits_for_all_connections_is_limited/1,
+    a_connection_far_behind_catches_up/1,
     conn_death_before_set_owner_does_not_wedge/1,
     conn_down_is_cleaned_up/1
 ]).
@@ -81,6 +84,9 @@ all() ->
         second_half_of_a_retried_hello_starts_nothing,
         first_initial_is_not_decoded_by_the_listener,
         uses_injected_registry,
+        what_waits_for_a_connection_is_limited,
+        what_waits_for_all_connections_is_limited,
+        a_connection_far_behind_catches_up,
         conn_death_before_set_owner_does_not_wedge,
         conn_down_is_cleaned_up
     ].
@@ -149,8 +155,8 @@ issued_connection_id_routes_through_listener(_Config) ->
     Port = roadrunner_quic_listener:get_port(Listener),
     {ok, Conn} = roadrunner_quic_test_conn:connect(?LOOPBACK, Port, #{cid_events => true}),
     #{0 := SCID, 1 := CID1} = roadrunner_quic_test_conn:server_cids(Conn),
-    {ok, ServerConn} = roadrunner_quic_cid_registry:lookup(Registry, SCID),
-    ?assertEqual({ok, ServerConn}, roadrunner_quic_cid_registry:lookup(Registry, CID1)),
+    {ok, ServerConn, Backlog} = roadrunner_quic_cid_registry:lookup(Registry, SCID),
+    ?assertEqual({ok, ServerConn, Backlog}, roadrunner_quic_cid_registry:lookup(Registry, CID1)),
 
     ok = roadrunner_quic_test_conn:use_server_cid(Conn, CID1),
     ok = roadrunner_quic_test_conn:retire_connection_id(Conn, 0),
@@ -160,7 +166,7 @@ issued_connection_id_routes_through_listener(_Config) ->
         after 5000 -> ct:fail(no_replacement_connection_id)
         end,
     ?assertEqual(error, roadrunner_quic_cid_registry:lookup(Registry, SCID)),
-    ?assertEqual({ok, ServerConn}, roadrunner_quic_cid_registry:lookup(Registry, CID2)),
+    ?assertEqual({ok, ServerConn, Backlog}, roadrunner_quic_cid_registry:lookup(Registry, CID2)),
 
     Sid = roadrunner_quic_test_conn:open_bidi(Conn),
     ok = roadrunner_quic_test_conn:send(Conn, Sid, ~"via a spare id", true),
@@ -561,7 +567,7 @@ restarted_listener_resets_forgotten_connection(_Config) ->
             roadrunner_quic_test_conn:reset_tokens(Conn)
         )
     ),
-    {ok, ServerConn} = roadrunner_quic_cid_registry:lookup(Registry, SCID),
+    {ok, ServerConn, _Backlog} = roadrunner_quic_cid_registry:lookup(Registry, SCID),
     ok = roadrunner_quic_listener:stop(First),
     exit(ServerConn, kill),
     {ok, Second} = roadrunner_quic_listener:start_link(
@@ -724,7 +730,7 @@ undecryptable_initial_starts_no_connection(_Config) ->
     ok = roadrunner_quic_socket:send(Client, ?LOOPBACK, Port, Overlong),
     ok = roadrunner_quic_socket:send(Client, ?LOOPBACK, Port, crafted_initial(DCID)),
     Conn = receive_server_conn(),
-    ?assertEqual({ok, Conn}, roadrunner_quic_cid_registry:lookup(Registry, DCID)),
+    ?assertMatch({ok, Conn, _Backlog}, roadrunner_quic_cid_registry:lookup(Registry, DCID)),
     ok = roadrunner_quic_socket:close(Client),
     ok = roadrunner_quic_listener:stop(Listener).
 
@@ -941,7 +947,7 @@ uses_injected_registry(_Config) ->
     Registry = roadrunner_quic_cid_registry:new(),
     DCID = <<1, 2, 3, 4, 5, 6, 7, 8>>,
     ok = roadrunner_quic_cid_registry:register_pair(
-        Registry, DCID, <<9, 9, 9, 9, 9, 9, 9, 9>>, self()
+        Registry, DCID, <<9, 9, 9, 9, 9, 9, 9, 9>>, self(), roadrunner_quic_backlog:new()
     ),
     Opts = (listener_opts(0, drain_handler()))#{registry => Registry},
     {ok, Listener} = roadrunner_quic_listener:start_link(Opts),
@@ -957,9 +963,182 @@ uses_injected_registry(_Config) ->
     ok = roadrunner_quic_socket:close(Client),
     ok = roadrunner_quic_listener:stop(Listener).
 
+%% A connection far behind has room for a full flow-control window of 1200-byte
+%% packets and not for much more: what comes past that is dropped and counted,
+%% by whichever of its ids it comes, until the connection catches up.
+what_waits_for_a_connection_is_limited(_Config) ->
+    Test = self(),
+    Registry = roadrunner_quic_cid_registry:new(),
+    Backlog = roadrunner_quic_backlog:new(),
+    Behind = spawn_link(fun() -> behind(Test, Backlog) end),
+    ok = roadrunner_quic_cid_registry:register_pair(
+        Registry, ~"behind01", ~"behind02", Behind, Backlog
+    ),
+    Dropped = atomics:new(1, []),
+    {ok, Listener} = roadrunner_quic_listener:start_link(
+        (listener_opts(0, drain_handler()))#{registry => Registry, dropped_datagrams => Dropped}
+    ),
+    Send = flooder(Listener, Registry),
+    ok = Send(~"behind01", 1200, 2000),
+    Waiting = queue_length(Behind),
+    ?assert(Waiting * 1200 >= 1048576),
+    ?assert(Waiting * 1200 =< 2 * 1048576),
+    ?assertEqual(2000 - Waiting, atomics:get(Dropped, 1)),
+    ok = Send(~"behind02", 1200, 10),
+    ?assertEqual(Waiting, queue_length(Behind)),
+    ?assertEqual(2010 - Waiting, atomics:get(Dropped, 1)),
+    Behind ! {Test, catch_up},
+    receive
+        {Behind, caught_up} -> ok
+    end,
+    %% Small ones take more than their bytes, and are counted with that.
+    ok = Send(~"behind02", 30, 8000),
+    Small = queue_length(Behind),
+    ?assert(Small >= 100),
+    ?assert(Small * 424 =< 2 * 1048576),
+    unlink(Behind),
+    exit(Behind, kill),
+    ok = roadrunner_quic_listener:stop(Listener).
+
+%% Connections that are all far behind get no more than 16 MB together, with
+%% what each datagram takes besides its bytes. The others still get theirs.
+what_waits_for_all_connections_is_limited(_Config) ->
+    Test = self(),
+    Registry = roadrunner_quic_cid_registry:new(),
+    Behind = [
+        begin
+            Backlog = roadrunner_quic_backlog:new(),
+            Pid = spawn_link(fun() -> behind(Test, Backlog) end),
+            CID = <<"behind", N:16>>,
+            ok = roadrunner_quic_cid_registry:register_pair(
+                Registry, CID, <<"spare-", N:16>>, Pid, Backlog
+            ),
+            {CID, Pid}
+        end
+     || N <- lists:seq(1, 10)
+    ],
+    {ok, Listener} = roadrunner_quic_listener:start_link(
+        (listener_opts(0, drain_handler()))#{registry => Registry}
+    ),
+    Send = flooder(Listener, Registry),
+    ok = lists:foreach(fun({CID, _Pid}) -> ok = Send(CID, 1200, 1500) end, Behind),
+    Waiting = [queue_length(Pid) || {_CID, Pid} <- Behind],
+    Far = [Length * 1624 || Length <- Waiting, Length * 1624 > 32768],
+    ?assert(lists:sum(Far) =< 16777216),
+    ?assert(lists:sum(Far) > 16777216 - 2 * 1048576),
+    ?assert(lists:min(Waiting) >= 20),
+    lists:foreach(
+        fun({_CID, Pid}) ->
+            unlink(Pid),
+            exit(Pid, kill)
+        end,
+        Behind
+    ),
+    ok = roadrunner_quic_listener:stop(Listener).
+
+%% A connection that was far behind goes on where it was once it catches up,
+%% with nothing of the flood left in its count.
+a_connection_far_behind_catches_up(_Config) ->
+    Test = self(),
+    Registry = roadrunner_quic_cid_registry:new(),
+    Handler = fun(_ConnPid) ->
+        Owner = spawn(fun() -> forward(Test) end),
+        Test ! {owner, Owner},
+        {ok, Owner}
+    end,
+    Dropped = atomics:new(1, []),
+    {ok, Listener} = roadrunner_quic_listener:start_link(
+        (listener_opts(0, Handler))#{registry => Registry, dropped_datagrams => Dropped}
+    ),
+    Send = flooder(Listener, Registry),
+    {ok, Conn} = roadrunner_quic_test_conn:connect(
+        ?LOOPBACK, roadrunner_quic_listener:get_port(Listener)
+    ),
+    #{0 := SCID} = roadrunner_quic_test_conn:server_cids(Conn),
+    {ok, ServerConn, Backlog} = roadrunner_quic_cid_registry:lookup(Registry, SCID),
+    ?assertEqual(0, atomics:get(Dropped, 1)),
+    true = erlang:suspend_process(ServerConn),
+    ok = Send(SCID, 1200, 2000),
+    ?assert(atomics:get(Dropped, 1) > 0),
+    true = erlang:resume_process(ServerConn),
+    Sid = roadrunner_quic_test_conn:open_bidi(Conn),
+    ok = roadrunner_quic_test_conn:send(Conn, Sid, ~"still here", true),
+    receive
+        {forwarded, {quic, ServerConn, {stream_data, Sid, ~"still here", true}}} -> ok
+    after 10000 -> ct:fail(connection_did_not_catch_up)
+    end,
+    ok = until_nothing_waits(ServerConn, Backlog),
+    ok = roadrunner_quic_test_conn:close(Conn),
+    receive
+        {owner, Owner} -> exit(Owner, kill)
+    after 0 -> ok
+    end,
+    ok = roadrunner_quic_listener:stop(Listener).
+
 %% =============================================================================
 %% Helpers
 %% =============================================================================
+
+%% A connection's process that leaves its datagrams waiting until told.
+behind(Test, Backlog) ->
+    receive
+        {Test, catch_up} ->
+            ok = take_all(Backlog),
+            Test ! {self(), caught_up},
+            behind(Test, Backlog)
+    end.
+
+take_all(Backlog) ->
+    receive
+        {quic_datagram, _Peer, Datagram} ->
+            ok = roadrunner_quic_backlog:taken(byte_size(Datagram), Backlog),
+            take_all(Backlog)
+    after 0 -> ok
+    end.
+
+queue_length(Pid) ->
+    {message_queue_len, Length} = process_info(Pid, message_queue_len),
+    Length.
+
+%% Sends short-header packets nobody can open for a connection id, and returns
+%% once the listener has dealt with all of them. They go 50 at a time, which
+%% the socket has room for, and behind each lot comes one for an id that
+%% routes to the test, which the listener reaches last.
+flooder(Listener, Registry) ->
+    Port = roadrunner_quic_listener:get_port(Listener),
+    {ok, Client} = roadrunner_quic_socket:open(0),
+    Backlog = roadrunner_quic_backlog:new(),
+    ok = roadrunner_quic_cid_registry:register_pair(
+        Registry, ~"lot-over", ~"lot-done", self(), Backlog
+    ),
+    fun(CID, Size, Count) -> flood(Client, Port, Backlog, short_packet(CID, Size), Count) end.
+
+flood(_Client, _Port, _Backlog, _Packet, 0) ->
+    ok;
+flood(Client, Port, Backlog, Packet, Count) ->
+    Lot = min(50, Count),
+    lists:foreach(
+        fun(Datagram) -> ok = roadrunner_quic_socket:send(Client, ?LOOPBACK, Port, Datagram) end,
+        lists:duplicate(Lot, Packet) ++ [short_packet(~"lot-over", 30)]
+    ),
+    receive
+        {quic_datagram, _Peer, <<16#40, "lot-over", _/binary>> = Datagram} ->
+            ok = roadrunner_quic_backlog:taken(byte_size(Datagram), Backlog)
+    after 5000 -> ct:fail(listener_did_not_get_there)
+    end,
+    flood(Client, Port, Backlog, Packet, Count - Lot).
+
+short_packet(CID, Size) ->
+    <<16#40, CID/binary, 0:((Size - 1 - byte_size(CID)) * 8)>>.
+
+%% Waits until the connection has taken every datagram that came for it. The
+%% suite's time limit ends this if its count never gets there.
+until_nothing_waits(Conn, Backlog) ->
+    _State = sys:get_state(Conn),
+    case atomics:get(Backlog, 1) of
+        0 -> ok;
+        _ -> until_nothing_waits(Conn, Backlog)
+    end.
 
 %% A budget with nothing left for an hour, so every client not validated is
 %% sent a Retry.

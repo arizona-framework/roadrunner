@@ -1642,6 +1642,9 @@ the listener's sessions share, for its own session
     %% h3 connection starts while the open ones finish. `undefined` on a
     %% listener without `http3`.
     quic_accept_gate :: roadrunner_quic_listener:accept_gate() | undefined,
+    %% How many datagrams the QUIC pool's listeners dropped because too much
+    %% waited for their connection already. Stays at 0 without `http3`.
+    dropped_datagrams :: atomics:atomics_ref(),
     %% While `drain/2` runs: its deadline and the callers waiting for its
     %% result. The listener keeps answering calls (`status/1`, `info/1`)
     %% and checks its connections on a timer (`drain_check`).
@@ -1899,6 +1902,12 @@ Return runtime introspection for a listener:
   rising `lingers_skipped` under normal traffic means the cap is too low
   for the refusals the listener sends, or for the WebSocket sessions
   that end at once.
+- `dropped_datagrams`: cumulative count of HTTP/3 datagrams dropped
+  because too much waited already for the process of their connection
+  (see "HTTP/3 framing limits" in [Resource limits](resource_limits.md)).
+  Their clients send again what was in them. A rising
+  `dropped_datagrams` under normal traffic means the server has too
+  little CPU for what its clients send. Stays at 0 without `http3`.
 - `routes`: one map per route with its own `max_concurrent_requests`, in
   table order: its `path` and `methods` (sorted, `undefined` for every
   method) as the route declares them, the `max_concurrent_requests`, the
@@ -1936,6 +1945,7 @@ Useful for ops dashboards / health endpoints.
         max_lingering := pos_integer(),
         lingering := non_neg_integer(),
         lingers_skipped := non_neg_integer(),
+        dropped_datagrams := non_neg_integer(),
         routes := [
             #{
                 path := binary(),
@@ -2047,10 +2057,11 @@ init(#{port := Port} = Opts) ->
     %% whichever the `protocols` list selects; an `http3`-only listener
     %% has no TCP socket (`none`), and a TCP-only listener no QUIC pid.
     QuicAcceptGate = new_quic_accept_gate(Protocols),
+    DroppedDatagrams = atomics:new(1, [{signed, false}]),
     case start_tcp(Port, Opts, Protocols, ProtoOpts) of
         {ok, LSockets, Acceptors} ->
             UnixFile = unix_socket_file(Opts),
-            case start_quic(Port, QuicCert, Opts, ProtoOpts, QuicAcceptGate) of
+            case start_quic(Port, QuicCert, Opts, ProtoOpts, QuicAcceptGate, DroppedDatagrams) of
                 {ok, QuicListener} ->
                     ok = setup_rate_limit_sweep(ProtoOpts),
                     {ok, #state{
@@ -2064,7 +2075,8 @@ init(#{port := Port} = Opts) ->
                         route_buckets = RouteBuckets,
                         route_keepers = RouteKeepers,
                         route_ceilings = RouteCeilings,
-                        quic_accept_gate = QuicAcceptGate
+                        quic_accept_gate = QuicAcceptGate,
+                        dropped_datagrams = DroppedDatagrams
                     }};
                 {error, Reason} ->
                     %% TCP bound but QUIC failed — release the TCP port
@@ -2363,11 +2375,12 @@ quic_cert(Protocols, Opts) ->
     quic_cert() | undefined,
     opts(),
     roadrunner_conn:proto_opts(),
-    roadrunner_quic_listener:accept_gate()
+    roadrunner_quic_listener:accept_gate(),
+    atomics:atomics_ref()
 ) -> {ok, pid() | undefined} | {error, term()}.
-start_quic(_Port, undefined, _Opts, _ProtoOpts, _AcceptGate) ->
+start_quic(_Port, undefined, _Opts, _ProtoOpts, _AcceptGate, _DroppedDatagrams) ->
     {ok, undefined};
-start_quic(Port, {Cert, CertChain, Key}, Opts, ProtoOpts, AcceptGate) ->
+start_quic(Port, {Cert, CertChain, Key}, Opts, ProtoOpts, AcceptGate, DroppedDatagrams) ->
     Handler = fun(ConnPid) -> roadrunner_conn_loop_http3:start(ConnPid, ProtoOpts) end,
     %% Start a POOL of reuseport listeners (the native pool sup enables
     %% SO_REUSEPORT when there is more than one listener and shares one
@@ -2407,6 +2420,7 @@ start_quic(Port, {Cert, CertChain, Key}, Opts, ProtoOpts, AcceptGate) ->
             send_stall => send_stall(ProtoOpts),
             send_timeout => send_timeout(Opts),
             accept_gate => AcceptGate,
+            dropped_datagrams => DroppedDatagrams,
             %% A client whose address is not validated may hold its slot for
             %% the whole handshake timeout without being at the address it
             %% names, so the pool starts no more of them in that time than a
@@ -4690,6 +4704,7 @@ handle_call(
     _ = ets:insert_new(Table, {Pid, no_slot}),
     {reply, ok, State};
 handle_call(info, _From, #state{proto_opts = ProtoOpts, listen_sockets = LSockets} = State) ->
+    #state{dropped_datagrams = DroppedDatagrams} = State,
     #proto_opts{
         client_counter = ClientCounter,
         requests_counter = RequestsCounter,
@@ -4717,6 +4732,7 @@ handle_call(info, _From, #state{proto_opts = ProtoOpts, listen_sockets = LSocket
         max_lingering => MaxLingering,
         lingering => Lingering,
         lingers_skipped => LingersSkipped,
+        dropped_datagrams => atomics:get(DroppedDatagrams, 1),
         routes => route_info(State),
         ws => #{
             max_unfinished_bytes => MaxUnfinished,

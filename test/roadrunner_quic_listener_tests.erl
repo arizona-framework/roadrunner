@@ -16,15 +16,15 @@
 
 classify_forwards_to_registered_connection_test() ->
     Registry = ?REG:new(),
-    ok = ?REG:register_pair(Registry, ?DCID, <<9, 9, 9, 9, 9, 9, 9, 9>>, self()),
-    ?assertEqual({forward, self()}, ?M:classify(v1_initial(?DCID), Registry)).
+    ok = ?REG:register_pair(Registry, ?DCID, <<9, 9, 9, 9, 9, 9, 9, 9>>, self(), backlog),
+    ?assertEqual({forward, self(), backlog}, ?M:classify(v1_initial(?DCID), Registry)).
 
 %% A short-header (1-RTT) packet routes to its connection by the fixed-length
 %% destination id, the demux the established-connection hot path relies on.
 classify_forwards_short_header_to_registered_connection_test() ->
     Registry = ?REG:new(),
-    ok = ?REG:register_pair(Registry, ?DCID, <<9, 9, 9, 9, 9, 9, 9, 9>>, self()),
-    ?assertEqual({forward, self()}, ?M:classify(short_header(?DCID), Registry)).
+    ok = ?REG:register_pair(Registry, ?DCID, <<9, 9, 9, 9, 9, 9, 9, 9>>, self(), backlog),
+    ?assertEqual({forward, self(), backlog}, ?M:classify(short_header(?DCID), Registry)).
 
 %% A v1 Initial to an unknown id spawns, capturing both the routing destination
 %% id and the client's source id (the latter is what the server's replies are
@@ -55,9 +55,9 @@ classify_resets_short_header_to_unknown_cid_test() ->
 classify_forwards_client_reset_token_to_its_connection_test() ->
     Registry = ?REG:new(),
     Token = <<16#77:128>>,
-    ok = ?REG:add_reset(Registry, Token, self()),
+    ok = ?REG:add_reset(Registry, Token, self(), backlog),
     Reset = <<16#40, (crypto:strong_rand_bytes(20))/binary, Token/binary>>,
-    ?assertEqual({forward, self()}, ?M:classify(Reset, Registry)),
+    ?assertEqual({forward, self(), backlog}, ?M:classify(Reset, Registry)),
     ?assertMatch({stateless_reset, _}, ?M:classify(Reset, ?REG:new())).
 
 %% RFC 9000 §10.3, §10.3.3: a reset answering a packet of up to 43 bytes is
