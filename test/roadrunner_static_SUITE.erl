@@ -26,6 +26,10 @@ code path so `code:priv_dir/1` finds its `priv` fixtures.
     large_parts_of_a_file_on_every_protocol/1,
     a_fresh_file_that_changed_is_sent_as_any_other/1,
     file_route_serves_a_precompressed_sibling/1,
+    a_file_with_a_sibling_varies_by_encoding/1,
+    a_file_without_a_sibling_does_not_vary/1,
+    a_sibling_of_another_type_is_known_from_the_cache/1,
+    types_worth_compressing_vary/1,
     file_route_carries_cache_control_and_mime_types/1,
     file_route_follows_a_symlinked_file/1,
     links_resolve_in_a_latin1_vm/1,
@@ -51,6 +55,10 @@ all() ->
         large_parts_of_a_file_on_every_protocol,
         a_fresh_file_that_changed_is_sent_as_any_other,
         file_route_serves_a_precompressed_sibling,
+        a_file_with_a_sibling_varies_by_encoding,
+        a_file_without_a_sibling_does_not_vary,
+        a_sibling_of_another_type_is_known_from_the_cache,
+        types_worth_compressing_vary,
         file_route_carries_cache_control_and_mime_types,
         file_route_follows_a_symlinked_file,
         links_resolve_in_a_latin1_vm,
@@ -233,6 +241,181 @@ file_route_serves_a_precompressed_sibling(Config) ->
     ?assertEqual(~"brotli-index", Body),
     ?assertEqual(~"br", header(~"content-encoding", Headers)),
     ?assertEqual(~"text/html; charset=utf-8", header(~"content-type", Headers)).
+
+%% Which of the two a cache holds depends on `Accept-Encoding`, so every
+%% answer for the file says so (RFC 9110 §12.5.5, §15.4.5), also the one to a
+%% client that accepts no encoding. `app.js` has only the `.gz`, and
+%% `alone.txt` none: its type is enough.
+a_file_with_a_sibling_varies_by_encoding(Config) ->
+    ok = file:write_file(file(Config, "app.js"), ~"let a = 1;"),
+    ok = file:write_file(file(Config, "app.js.gz"), zlib:gzip(~"let a = 1;")),
+    ok = file:write_file(file(Config, "alone.txt"), ~"alone"),
+    [
+        ?assertEqual(
+            {Name, Opts, Asked, Status, [~"accept-encoding"]}, {Name, Opts, Asked, Got, Vary}
+        )
+     || Name <- ["index.html", "app.js", "alone.txt"],
+        {Opts, Asked, Status, Got, Vary} <- varies(Config, Name)
+    ].
+
+%% Of a type that is not worth compressing: no sibling, or one the route may
+%% not serve.
+a_file_without_a_sibling_does_not_vary(Config) ->
+    ok = file:write_file(file(Config, "alone.glb"), ~"glTF"),
+    ok = file:make_symlink(
+        filename:join(?config(priv_dir, Config), "outside.txt"), file(Config, "alone.glb.gz")
+    ),
+    [
+        ?assertEqual({Name, Opts, Asked, Status, []}, {Name, Opts, Asked, Got, Vary})
+     || Name <- ["scene.glb", "alone.glb"],
+        {Opts, Asked, Status, Got, Vary} <- varies(Config, Name),
+        %% The middleware says it on every 304.
+        not (maps:get(middlewares, Opts) =/= [] andalso Status =:= 304)
+    ].
+
+%% Without the metadata cache only the compressed 200 of such a type shows that
+%% there is a sibling; with it every answer does.
+a_sibling_of_another_type_is_known_from_the_cache(Config) ->
+    ok = file:write_file(file(Config, "packed.glb"), ~"glTF"),
+    ok = file:write_file(file(Config, "packed.glb.gz"), zlib:gzip(~"glTF")),
+    [
+        begin
+            Compressed =
+                Status =:= 200 andalso not lists:keymember(~"range", 1, Headers) andalso
+                    lists:member(
+                        proplists:get_value(~"accept-encoding", Headers), [~"gzip", ~"gzip, br"]
+                    ),
+            Known = Compressed orelse is_map_key(cache_ttl_ms, Opts),
+            Expected = [~"accept-encoding" || Known],
+            ?assertEqual({Opts, Asked, Status, Expected}, {Opts, Asked, Got, Vary})
+        end
+     || {Opts, {_, Headers} = Asked, Status, Got, Vary} <- varies(Config, "packed.glb"),
+        not (maps:get(middlewares, Opts) =/= [] andalso Status =:= 304)
+    ].
+
+types_worth_compressing_vary(Config) ->
+    Dir = file(Config, "types"),
+    ok = filelib:ensure_path(Dir),
+    Varies = [
+        ~".html",
+        ~".htm",
+        ~".css",
+        ~".js",
+        ~".mjs",
+        ~".json",
+        ~".map",
+        ~".webmanifest",
+        ~".xml",
+        ~".txt",
+        ~".csv",
+        ~".md",
+        ~".vtt",
+        ~".wasm",
+        ~".bmp",
+        ~".svg",
+        ~".ico",
+        ~".ttf",
+        ~".otf",
+        %% The route's own.
+        ~".geojson",
+        ~".cjs",
+        ~".jsonp"
+    ],
+    Not = [
+        ~".pdf",
+        ~".zip",
+        ~".png",
+        ~".apng",
+        ~".jpg",
+        ~".jpeg",
+        ~".gif",
+        ~".webp",
+        ~".avif",
+        ~".woff",
+        ~".woff2",
+        ~".mp3",
+        ~".m4a",
+        ~".ogg",
+        ~".wav",
+        ~".mp4",
+        ~".webm",
+        ~".unknown",
+        ~""
+    ],
+    Port = start([
+        {~"/*path", roadrunner_static, #{
+            dir => Dir,
+            mime_types => #{
+                ~".geojson" => ~"application/geo+json",
+                ~".cjs" => ~"application/javascript",
+                ~".jsonp" => ~"application/json; charset=utf-8"
+            }
+        }}
+    ]),
+    [
+        begin
+            ok = file:write_file(filename:join(Dir, <<"f", Ext/binary>>), ~"x"),
+            {200, Headers, ~"x"} = http_get(Port, <<"/f", Ext/binary>>),
+            ?assertEqual({Ext, Vary}, {Ext, proplists:get_all_values(~"vary", Headers)})
+        end
+     || {Exts, Vary} <- [{Varies, [~"accept-encoding"]}, {Not, []}], Ext <- Exts
+    ].
+
+%% The `Vary` fields of a file's answers, from the disk and from the caches,
+%% with and without the compress middleware, which adds its own.
+varies(Config, Name) ->
+    Path = list_to_binary([$/, Name]),
+    [
+        begin
+            {Got, Headers, _} = request(Port, Method, Path, Asked),
+            {
+                (maps:remove(dir, Opts))#{middlewares => Middlewares},
+                {Method, Asked},
+                Status,
+                Got,
+                proplists:get_all_values(~"vary", Headers)
+            }
+        end
+     || Cache <- [#{}, #{cache_ttl_ms => infinity}],
+        Middlewares <- [[], [roadrunner_compress]],
+        Opts <- [Cache#{dir => file(Config, "")}],
+        Port <- [start_static(Opts, Middlewares)],
+        ETag <- [etag_of(Port, Path)],
+        Method <- [~"GET", ~"HEAD"],
+        Encoding <- [[], [~"br"], [~"gzip"], [~"gzip, br"], [~"identity"]],
+        {Status, Extra} <- [
+            {200, []},
+            %% Twice: the second one finds the file in memory.
+            {200, []},
+            {304, [{~"if-none-match", ETag}]},
+            {206, [{~"range", ~"bytes=0-1"}]},
+            %% More than one range gets the whole file.
+            {200, [{~"range", ~"bytes=0-0,2-2"}]}
+        ],
+        Asked <- [[{~"accept-encoding", Value} || Value <- Encoding] ++ Extra]
+    ].
+
+start_static(#{dir := Dir} = Opts, Middlewares) ->
+    %% A file is only held in memory when its last change is a while ago.
+    [
+        ok = file:change_time(filename:join(Dir, Name), {{2026, 1, 1}, {0, 0, 0}})
+     || Name <- filelib:wildcard("*.*", Dir),
+        filelib:is_regular(filename:join(Dir, Name))
+    ],
+    _ = whereis(?MODULE) =/= undefined andalso roadrunner_listener:stop(?MODULE),
+    ok = roadrunner_static:cache_clear(),
+    start([
+        #{
+            path => ~"/*path",
+            handler => roadrunner_static,
+            state => Opts,
+            middlewares => Middlewares
+        }
+    ]).
+
+etag_of(Port, Path) ->
+    {200, Headers, _} = http_get(Port, Path),
+    header(~"etag", Headers).
 
 file_route_carries_cache_control_and_mime_types(Config) ->
     Port = start([

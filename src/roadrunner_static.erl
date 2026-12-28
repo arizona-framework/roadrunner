@@ -135,6 +135,15 @@ neither encoding accepted) the raw file is served. Roadrunner never
 compresses on the fly — it only `sendfile`s a sibling an operator
 placed on disk, so there is no brotli or gzip codec dependency.
 
+The raw `200`, the `206` and the `304` of such a file have
+`Vary: Accept-Encoding` as well, so a shared cache does not give one
+client's variant to all. To spare a look at the disk on each request, this
+goes by the content type: files of a type worth compressing (`text/*`, JSON,
+JavaScript, XML, SVG, WebAssembly, and uncompressed fonts and images) say it
+with or without a sibling. Any other type says it only with the metadata
+cache below, which knows the siblings, so turn that on for a `.br` or `.gz`
+beside, say, a `.glb`.
+
 `Accept-Encoding` is matched via plain substring (`br`, `gzip`)
 rather than full RFC 9110 §12.5.3 qvalue ranking. Browsers and
 clients that reach the static path send these tokens plainly.
@@ -392,6 +401,10 @@ the value is its size in bytes and its mtime, or `linked` for one that is a
 symlink. `#{}` means neither sibling exists.
 """.
 -type siblings() :: #{br | gz => {Size :: non_neg_integer(), Mtime :: integer() | linked}}.
+
+%% On the answers for a file that may go out as a precompressed sibling. In
+%% lower case it is an entry of HTTP/3's static table.
+-define(VARY, {~"vary", ~"accept-encoding"}).
 
 %% Built-in extension to `Content-Type` table, keyed by the lowercased
 %% extension with its leading dot. Types are the IANA-registered ones (WHATWG
@@ -781,13 +794,43 @@ serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, Known, Req) ->
         true ->
             %% No `content-length`: only that of the 200 is allowed (RFC 9110
             %% §8.6), and a `0` is not.
-            {304, [{~"etag", ETag}, {~"last-modified", LastMod}], ~""};
+            Headers = [{~"etag", ETag}, {~"last-modified", LastMod}],
+            {304, with_vary(Headers, content_type(FilePath, Req), Known), ~""};
         false ->
             case maybe_serve_precompressed(FilePath, ETag, LastMod, Known, Req) of
                 {ok, Resp} -> Resp;
                 none -> serve_with_range(FilePath, Known, Size, Mtime, ETag, LastMod, Req)
             end
     end.
+
+%% Whether the plain file or a precompressed sibling goes out depends on
+%% `Accept-Encoding`, so the plain 200, the 206 and the 304 say so too, not only
+%% the compressed 200 (RFC 9110 §12.5.5, §15.4.5). Only the disk knows if there
+%% is a sibling, and a lookup for each request is too dear for that. So a file
+%% of a type that is worth compressing says it with or without one, and any
+%% other where the metadata cache knows of one.
+-spec with_vary(roadrunner_http:headers(), binary(), known()) -> roadrunner_http:headers().
+with_vary(Headers, _Type, #cached{siblings = Siblings}) when map_size(Siblings) > 0 ->
+    [?VARY | Headers];
+with_vary(Headers, Type, _Known) ->
+    case compressible(Type) of
+        true -> [?VARY | Headers];
+        false -> Headers
+    end.
+
+%% By prefix, as a route's own `mime_types` may carry parameters.
+-spec compressible(binary()) -> boolean().
+compressible(<<"text/", _/binary>>) -> true;
+compressible(<<"application/json", _/binary>>) -> true;
+compressible(<<"application/javascript", _/binary>>) -> true;
+compressible(<<"application/xml", _/binary>>) -> true;
+compressible(<<"application/wasm", _/binary>>) -> true;
+compressible(<<"image/bmp", _/binary>>) -> true;
+compressible(<<"image/x-icon", _/binary>>) -> true;
+compressible(<<"font/ttf", _/binary>>) -> true;
+compressible(<<"font/otf", _/binary>>) -> true;
+%% `image/svg+xml`, `application/manifest+json` and the like.
+compressible(Type) -> binary:match(Type, [~"+json", ~"+xml"]) =/= nomatch.
 
 %% Serve a precompressed `<file>.br` / `<file>.gz` sibling when the
 %% client accepts a matching encoding and the sibling is on disk, brotli
@@ -927,7 +970,7 @@ precompressed_response(OrigPath, Encoding, Sibling, SiblingSize, ETag, LastMod, 
             {~"content-length", integer_to_binary(SiblingSize)},
             {~"etag", ETag},
             {~"last-modified", LastMod},
-            {~"vary", ~"Accept-Encoding"}
+            ?VARY
         ],
         {Sibling, 0, SiblingSize}}.
 
@@ -1093,12 +1136,12 @@ serve_with_range(FilePath, Known, Size, Mtime, ETag, LastMod, Req) ->
     case parse_range(roadrunner_req:header_normalized(~"range", Req), Size) of
         {range, Start, End} ->
             Source = part_source(FilePath, Known),
-            serve_range(FilePath, Source, Size, ETag, LastMod, Start, End, Req);
+            serve_range(FilePath, Source, Size, ETag, LastMod, Start, End, Known, Req);
         unsatisfiable ->
             range_not_satisfiable(Size, ETag, LastMod);
         none ->
             Source = source(FilePath, file, Size, Mtime, Known, Req),
-            serve_full_file(FilePath, Source, Size, ETag, LastMod, Req)
+            serve_full_file(FilePath, Source, Size, ETag, LastMod, Known, Req)
     end.
 
 %% A range is cut from the bytes in memory when they are there, and does not
@@ -1116,17 +1159,18 @@ part_source(Path, #cached{} = Known) -> held(Path, file, Known).
     non_neg_integer(),
     binary(),
     binary(),
+    known(),
     roadrunner_req:request()
 ) -> roadrunner_handler:response().
-serve_full_file(FilePath, Source, Size, ETag, LastMod, Req) ->
-    {sendfile, 200,
-        [
-            {~"content-type", content_type(FilePath, Req)},
-            {~"content-length", integer_to_binary(Size)},
-            {~"etag", ETag},
-            {~"last-modified", LastMod}
-        ],
-        {Source, 0, Size}}.
+serve_full_file(FilePath, Source, Size, ETag, LastMod, Known, Req) ->
+    Type = content_type(FilePath, Req),
+    Headers = [
+        {~"content-type", Type},
+        {~"content-length", integer_to_binary(Size)},
+        {~"etag", ETag},
+        {~"last-modified", LastMod}
+    ],
+    {sendfile, 200, with_vary(Headers, Type, Known), {Source, 0, Size}}.
 
 %% The `Content-Type` for a file: a `file` route's, looked up once by
 %% `init_route/1`, or the extension's in a `dir` route's table.
@@ -1239,9 +1283,10 @@ parse_single_range(Spec, Size) ->
     binary(),
     non_neg_integer(),
     non_neg_integer(),
+    known(),
     roadrunner_req:request()
 ) -> roadrunner_handler:response().
-serve_range(FilePath, Source, Size, ETag, LastMod, Start, End, Req) ->
+serve_range(FilePath, Source, Size, ETag, LastMod, Start, End, Known, Req) ->
     Length = End - Start + 1,
     ContentRange = iolist_to_binary([
         ~"bytes ",
@@ -1251,15 +1296,15 @@ serve_range(FilePath, Source, Size, ETag, LastMod, Start, End, Req) ->
         $/,
         integer_to_binary(Size)
     ]),
-    {sendfile, 206,
-        [
-            {~"content-type", content_type(FilePath, Req)},
-            {~"content-length", integer_to_binary(Length)},
-            {~"content-range", ContentRange},
-            {~"etag", ETag},
-            {~"last-modified", LastMod}
-        ],
-        {Source, Start, Length}}.
+    Type = content_type(FilePath, Req),
+    Headers = [
+        {~"content-type", Type},
+        {~"content-length", integer_to_binary(Length)},
+        {~"content-range", ContentRange},
+        {~"etag", ETag},
+        {~"last-modified", LastMod}
+    ],
+    {sendfile, 206, with_vary(Headers, Type, Known), {Source, Start, Length}}.
 
 -spec range_not_satisfiable(non_neg_integer(), binary(), binary()) -> roadrunner_handler:response().
 range_not_satisfiable(Size, ETag, LastMod) ->

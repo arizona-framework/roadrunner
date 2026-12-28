@@ -138,7 +138,11 @@ revalidates(Config, Path, Headers) ->
             Answer = request(Config, Method, Path, [{~"if-none-match", ETag} | Headers]),
             not_modified(Answer),
             {304, NotModified, _} = Answer,
-            ?assertEqual(ETag, header(~"etag", NotModified))
+            %% What a 200 to the same request had (RFC 9110 §15.4.5).
+            [
+                ?assertEqual({Name, header(Name, Got)}, {Name, header(Name, NotModified)})
+             || Name <- [~"etag", ~"vary"]
+            ]
         end
      || Method <- [~"GET", ~"HEAD"]
     ].
