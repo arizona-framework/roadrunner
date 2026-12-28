@@ -275,23 +275,6 @@ piece of its own:
 **Why deferred:** the client was built for roadrunner's own tests and
 tools; these matter only once it carries production traffic.
 
-### CI performance regression check — small
-
-**What:** let the Cost job fail a pull request that adds work per request.
-`scripts/cost.escript count --base DIR` already compares two builds, and on
-one machine the heap words of the same build stayed within 0.4% over
-repeated runs; reductions moved up to 3.4% and garbage collections far
-more, so words are the count to gate on. Left to do: repeat that stability
-check on the CI runners, then build `main` next to the pull request in the
-job and fail past a small threshold on words.
-
-**Why deferred:** the threshold needs numbers from the CI runners first.
-Counts also miss native time (BIFs, NIFs, zlib, crypto, the kernel) and
-scheduling effects such as accept latency, so a local two-sided A/B stays
-the check before a performance-sensitive change merges.
-
-**Scope:** small.
-
 ### Extend the erlang_quic h3 comparison past the small-response scenarios
 
 **What:** `bench_erlang_quic_server` serves the GET-side h3 scenarios (hello,
