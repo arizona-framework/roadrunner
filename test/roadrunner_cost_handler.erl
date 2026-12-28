@@ -6,6 +6,8 @@
 
 -export([handle/1, handle_frame/2, unary/2, stream/2]).
 -export([start_sampler/0, stop_sampler/1]).
+%% Called by its full name, so that the compiler does not see the term go to waste.
+-export([garbage/2]).
 
 handle(#{path := ~"/ws"} = Req) ->
     {{websocket, ?MODULE, undefined}, Req};
@@ -18,8 +20,16 @@ handle(#{path := ~"/encode"} = Req) ->
     {roadrunner_resp:json(200, Items), Req};
 handle(#{path := ~"/upload", body := Body} = Req) ->
     {answer(integer_to_binary(iolist_size(Body))), Req};
+handle(#{path := <<"/garbage/", Words/binary>>} = Req) ->
+    _ = ?MODULE:garbage(binary_to_integer(Words), []),
+    {answer(~"hello"), Req};
 handle(Req) ->
     {answer(~"hello"), Req}.
+
+%% A term of exactly so many words, 0 or at least 2.
+garbage(0, Term) -> Term;
+garbage(Words, Term) when Words rem 2 =:= 1 -> garbage(Words - 3, {Term, Words});
+garbage(Words, Term) -> garbage(Words - 2, [Words | Term]).
 
 %% A WebSocket message is answered with its size.
 handle_frame(#{opcode := Opcode, payload := Payload}, State) when

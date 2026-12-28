@@ -2,7 +2,7 @@
 %% -*- erlang -*-
 %%! -noshell +S 2
 %%
-%% What the server's work costs, in two checks that need no quiet machine:
+%% What the server's work costs, in three checks that need no quiet machine:
 %%
 %%   ./scripts/cost.escript growth [--runs N] [case...]
 %%       Sends the same total work as many small inputs and as few large
@@ -23,6 +23,18 @@
 %%       when a request needs more than ?MAX_MORE allows, for which three
 %%       runs are meant.
 %%
+%%   ./scripts/cost.escript turns
+%%       How often a kept-alive HTTP/1.1 connection of a busy server goes to
+%%       the end of its scheduler's run queue for a request: once after it
+%%       sent the response and once after it armed its socket. The emulator
+%%       adds one when the connection receives a message that its heap has
+%%       no room for, and that request waits half as long again. A few words
+%%       of stack in the code around the receive decide it, and no other
+%%       count shows it. It takes a heap that is nearly full as the request
+%%       comes, so the handler leaves a few words of garbage more or less
+%%       and the check goes through all fill levels. More than ?MAX_TURNS
+%%       on average fails it (exit 1).
+%%
 %% What `count --gate` does not see:
 %%   - one message more per request, which is lost in the spread;
 %%   - a copied body that grew: binaries are counted, not their bytes;
@@ -41,6 +53,16 @@
 %% The large side may cost this many times the small one.
 -define(MAX_GROWTH, 2.0).
 -define(WARM_UP, 128).
+%% The turns a request may take on average. It needs two.
+-define(MAX_TURNS, 2.0004).
+%% The connections of `turns`: so many that one finds its next request there
+%% when its turn to arm the socket comes.
+-define(BUSY_CONNS, 96).
+%% The words of garbage of its requests, and how many requests a connection
+%% sends with each: what a connection does only now and then, it does every
+%% 16th or 32nd time.
+-define(GARBAGE, [0 | lists:seq(2, 64)]).
+-define(EACH, 32).
 %% What a request may need more than on the base, in percent plus a fixed
 %% number. Between two builds of the same commit, the lowest of three runs
 %% each, CI runners differed by up to 2.7% in reductions, 1.4% in words and
@@ -69,6 +91,21 @@ main(["growth" | Args]) ->
             io:format("~ncost grows faster than its input: ~s~n", [names(Failed)]),
             halt(1)
     end;
+main(["turns"]) ->
+    ok = setup(),
+    {Server, Port} = start(project_dir(), h1, #{}),
+    Turns = turns(Server, Port),
+    ok = peer:stop(Server),
+    io:format("~nturns per request at all fill levels of the heap: ~.4f, at most ~.4f~n", [
+        Turns, ?MAX_TURNS
+    ]),
+    case Turns > ?MAX_TURNS of
+        true ->
+            io:format("a request takes more turns than it needs~n"),
+            halt(1);
+        false ->
+            ok
+    end;
 main(["count" | Args]) ->
     #{runs := Runs, names := Names} = Opts = opts(Args, #{runs => 1, names => []}),
     ok = setup(),
@@ -95,7 +132,10 @@ main(["count" | Args]) ->
         #{} -> ok
     end;
 main(_) ->
-    io:format("usage: cost.escript growth|count [--runs N] [--base DIR [--gate]] [case...]~n"),
+    io:format(
+        "usage: cost.escript growth|count [--runs N] [--base DIR [--gate]] [case...]~n"
+        "       cost.escript turns~n"
+    ),
     halt(2).
 
 opts(["--runs", N | Rest], Opts) -> opts(Rest, Opts#{runs := list_to_integer(N)});
@@ -319,6 +359,85 @@ binaries(Server) ->
         {Call, Giga, Calls} <- proplists:get_value(calls, Info),
         Call =:= binary_alloc orelse Call =:= binary_realloc
     ]).
+
+%% ===========================================================================
+%% Turns: process switches of the server's node per request.
+%% ===========================================================================
+
+%% The switches are read while all is quiet, before and after, so none of the
+%% load's are missed.
+turns(Server, Port) ->
+    Clients = [
+        spawn_link(fun() -> busy_client(Port, ?BUSY_CONNS div 4) end)
+     || _ <- lists:seq(1, 4)
+    ],
+    PerConn = length(?GARBAGE) * ?EACH,
+    ok = ask(Clients, ?WARM_UP),
+    Before = switches(Server),
+    ok = ask(Clients, PerConn),
+    After = switches(Server),
+    _ = [Client ! stop || Client <- Clients],
+    (After - Before) / (?BUSY_CONNS * PerConn).
+
+switches(Server) ->
+    ok = timer:sleep(100),
+    {Switches, _} = peer:call(Server, erlang, statistics, [context_switches]),
+    Switches.
+
+ask(Clients, PerConn) ->
+    _ = [Client ! {ask, self(), PerConn} || Client <- Clients],
+    lists:foreach(
+        fun(Client) ->
+            receive
+                {answered, Client} -> ok
+            after 120000 -> error(timeout)
+            end
+        end,
+        Clients
+    ).
+
+busy_client(Port, Conns) ->
+    Sockets = [tcp(Port) || _ <- lists:seq(1, Conns)],
+    ok = lists:foreach(fun(Socket) -> ok = inet:setopts(Socket, [{active, true}]) end, Sockets),
+    Requests = list_to_tuple([
+        iolist_to_binary([
+            ~"GET /garbage/", integer_to_binary(Words), ~" HTTP/1.1\r\nhost: localhost\r\n\r\n"
+        ])
+     || Words <- ?GARBAGE
+    ]),
+    busy_loop(Sockets, Requests).
+
+busy_loop(Sockets, Requests) ->
+    receive
+        {ask, From, PerConn} ->
+            ok = lists:foreach(fun(Socket) -> ok = ask_one(Socket, PerConn, Requests) end, Sockets),
+            ok = keep_busy(maps:from_keys(Sockets, PerConn), Requests),
+            From ! {answered, self()},
+            busy_loop(Sockets, Requests);
+        stop ->
+            lists:foreach(fun gen_tcp:close/1, Sockets)
+    end.
+
+%% The garbage changes after every ?EACH requests of a connection.
+ask_one(Socket, Left, Requests) ->
+    gen_tcp:send(Socket, element((Left - 1) div ?EACH rem tuple_size(Requests) + 1, Requests)).
+
+%% Each connection asks again as soon as it is answered, until it was as
+%% often as `Left` says.
+keep_busy(Left, _Requests) when map_size(Left) =:= 0 ->
+    ok;
+keep_busy(Left, Requests) ->
+    receive
+        {tcp, Socket, <<"HTTP/1.1 200", _/binary>>} ->
+            case Left of
+                #{Socket := 1} ->
+                    keep_busy(maps:remove(Socket, Left), Requests);
+                #{Socket := N} ->
+                    ok = ask_one(Socket, N - 1, Requests),
+                    keep_busy(Left#{Socket := N - 1}, Requests)
+            end
+    after 30000 -> error(not_answered)
+    end.
 
 %% ===========================================================================
 %% Server: a node of its own, on the code of the checkout in Dir.

@@ -401,6 +401,9 @@ jobs:
       - name: Check that no cost grows faster than its input
         run: ./scripts/cost.escript growth
 
+      - name: Check that a request waits for its scheduler no more than twice
+        run: ./scripts/cost.escript turns
+
       - name: Count the work per request
         if: github.event_name != 'pull_request'
         run: ./scripts/cost.escript count
