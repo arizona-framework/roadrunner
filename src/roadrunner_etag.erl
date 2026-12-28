@@ -108,14 +108,20 @@ with_etag(Headers, ETag) ->
         false -> [{~"etag", ETag} | Headers]
     end.
 
-%% RFC 7232 §4.1: a 304 carries no body and echoes the cache-relevant header
-%% fields a 200 would have (Cache-Control, Vary, Expires, ...). Keep the
-%% handler's headers, drop the body's Content-Type, force Content-Length to 0,
-%% and ensure the validator is present.
+%% A 304 carries no body and echoes the cache-relevant header fields a 200
+%% would have (Cache-Control, Vary, Expires, ..., RFC 9110 §15.4.5). Keep the
+%% handler's headers, drop the body's Content-Type and Content-Length, and
+%% ensure the validator is present. A length is only allowed when it is that of
+%% the 200 (§8.6), which is not known here: `roadrunner_compress` may change it.
 -spec not_modified(roadrunner_http:headers(), binary()) -> roadrunner_handler:response().
 not_modified(Headers, ETag) ->
-    Kept = lists:keydelete(~"content-type", 1, with_etag(Headers, ETag)),
-    {304, lists:keystore(~"content-length", 1, Kept, {~"content-length", ~"0"}), ~""}.
+    Kept = [
+        Header
+     || {Name, _} = Header <- with_etag(Headers, ETag),
+        Name =/= ~"content-type",
+        Name =/= ~"content-length"
+    ],
+    {304, Kept, ~""}.
 
 %% RFC 7232 §3.2: If-None-Match is `*` (matches any current representation) or
 %% a comma-separated entity-tag list, matched with the weak comparison

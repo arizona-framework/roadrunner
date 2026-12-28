@@ -23,7 +23,7 @@ matching_if_none_match_returns_304_test() ->
     ?assertEqual(304, Status),
     ?assertEqual(ETag, header(~"etag", Headers)),
     ?assertEqual(~"", iolist_to_binary(RespBody)),
-    ?assertEqual(~"0", header(~"content-length", Headers)),
+    ?assertEqual(undefined, header(~"content-length", Headers)),
     %% A 304 has no body, so the body's Content-Type is dropped.
     ?assertEqual(undefined, header(~"content-type", Headers)).
 
@@ -112,7 +112,7 @@ stream_response_passes_through_test() ->
     ?assertMatch({stream, 200, [], _}, Response).
 
 %% A 304 echoes cache-relevant headers (Cache-Control) while dropping the
-%% body's Content-Type and zeroing Content-Length (RFC 7232 §4.1).
+%% body's Content-Type and Content-Length (RFC 9110 §8.6, §15.4.5).
 not_modified_keeps_cache_headers_test() ->
     Body = ~"hello",
     ETag = etag_of(Body),
@@ -123,7 +123,7 @@ not_modified_keeps_cache_headers_test() ->
     {{304, Headers, _}, _} = roadrunner_etag:call(Req, Next, undefined),
     ?assertEqual(~"max-age=60", header(~"cache-control", Headers)),
     ?assertEqual(undefined, header(~"content-type", Headers)),
-    ?assertEqual(~"0", header(~"content-length", Headers)).
+    ?assertEqual(undefined, header(~"content-length", Headers)).
 
 %% =============================================================================
 %% Wired as a middleware — `compose/2` runs etag's stateless `init/1` once at

@@ -779,13 +779,9 @@ serve_and_maybe_cache(FilePath, Size, Mtime, ETag, LastMod, TtlMs, State, Req) -
 serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, Known, Req) ->
     case is_cached(Req, ETag, Mtime) of
         true ->
-            {304,
-                [
-                    {~"etag", ETag},
-                    {~"last-modified", LastMod},
-                    {~"content-length", ~"0"}
-                ],
-                ~""};
+            %% No `content-length`: only that of the 200 is allowed (RFC 9110
+            %% §8.6), and a `0` is not.
+            {304, [{~"etag", ETag}, {~"last-modified", LastMod}], ~""};
         false ->
             case maybe_serve_precompressed(FilePath, ETag, LastMod, Known, Req) of
                 {ok, Resp} -> Resp;

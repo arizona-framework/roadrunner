@@ -25,12 +25,7 @@ handle(Req) ->
     case roadrunner_req:header(~"if-none-match", Req) of
         ?ETAG ->
             Resp =
-                {304,
-                    [
-                        {~"etag", ?ETAG},
-                        {~"content-length", ~"0"}
-                    ],
-                    ~""},
+                {304, [{~"etag", ?ETAG}], ~""},
             {Resp, Req};
         _ ->
             Resp =
