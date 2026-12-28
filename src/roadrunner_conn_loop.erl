@@ -1900,12 +1900,14 @@ read_body(manual, Answer, S, Req, Framing, MaxCL, Resolved, Deadline) ->
 -spec manual_reader(
     #loop_state{}, roadrunner_http1:framing(), roadrunner_router:body_limit(), integer()
 ) -> #h1_body_reader{}.
-manual_reader(#loop_state{buffered = Buffered} = S, Framing, MaxCL, Deadline) ->
+manual_reader(
+    #loop_state{buffered = Buffered, recv_phase_bytes = Request} = S, Framing, MaxCL, Deadline
+) ->
     #loop_state{cfg = #h1_cfg{socket = Socket, min_rate = MinRate}} = S,
     roadrunner_conn:make_body_reader(
         Framing,
         Buffered,
-        roadrunner_conn:make_reader_recv(Socket, MinRate, byte_size(Buffered)),
+        roadrunner_conn:make_reader_recv(Socket, MinRate, {Request, byte_size(Buffered)}),
         MaxCL,
         trailer_limits(S),
         Deadline
@@ -1963,13 +1965,19 @@ read_auto_body(
     end.
 
 %% The body's recv closure: passive reads bounded by the request
-%% deadline, with the anti-slowloris rate over the time they wait.
+%% deadline, with the anti-slowloris rate over the time they wait. All of
+%% the request that is in already counts, `recv_phase_bytes`.
 -spec body_recv(#loop_state{}, integer()) ->
     fun(() -> {ok, binary()} | {error, term()}).
 body_recv(
-    #loop_state{cfg = #h1_cfg{socket = Socket, min_rate = MinRate}, buffered = Buffered}, Deadline
+    #loop_state{
+        cfg = #h1_cfg{socket = Socket, min_rate = MinRate},
+        buffered = Buffered,
+        recv_phase_bytes = Request
+    },
+    Deadline
 ) ->
-    roadrunner_conn:make_recv(Socket, Deadline, MinRate, byte_size(Buffered)).
+    roadrunner_conn:make_recv(Socket, Deadline, MinRate, {Request, byte_size(Buffered)}).
 
 %% Trailer headers (chunked bodies) obey the same caps as request
 %% headers; the request-line cap doesn't apply to a trailer block.
