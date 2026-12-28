@@ -3019,12 +3019,29 @@ arm_active_n(#loop_state{cfg = #h1_cfg{socket = Socket}} = S, N) ->
 %% for it is woken. Armed again with that message in the mailbox, the socket
 %% would leave a second one there, for reads off the socket to miss.
 -spec arm_active_once(#loop_state{}) -> ok.
-arm_active_once(#loop_state{cfg = #h1_cfg{socket = Socket}} = S) ->
+arm_active_once(#loop_state{cfg = #h1_cfg{socket = Socket}, requests_served = V} = S) ->
     %% On socket failure (peer RST during the gap, kernel-side close)
     %% we can't `setopts` — exit cleanly instead of crashing.
+    case arm(Socket, V, V, V, V, V, V, V, V, V, V, V, V) of
+        ok -> ok;
+        {error, Reason, _Held} -> exit_normal(S, transport_reason(Reason))
+    end.
+
+%% Arm the socket with twelve values more on the stack than the wait behind
+%% it has. The next request is often there already, and its message lies
+%% beside the heap when the heap is nearly full: received with less room
+%% than it needs, it costs the process its time slice, so on a busy server
+%% the request waits a whole turn longer. The words these values free as
+%% this function returns are that room. They are part of the error only to
+%% keep the compiler from dropping them.
+-spec arm(roadrunner_transport:socket(), V, V, V, V, V, V, V, V, V, V, V, V) ->
+    ok | {error, term(), [V]}
+when
+    V :: non_neg_integer().
+arm(Socket, A, B, C, D, E, F, G, H, I, J, K, L) ->
     case roadrunner_transport:setopts(Socket, [{active, once}]) of
         ok -> ok;
-        {error, Reason} -> exit_normal(S, transport_reason(Reason))
+        {error, Reason} -> {error, Reason, [A, B, C, D, E, F, G, H, I, J, K, L]}
     end.
 
 %% A timed-out read waited for the connection's first request, or
