@@ -205,7 +205,21 @@ attacks() ->
             proto => h1,
             opts => #{send_timeout => 1000},
             older => #{},
-            run => fun pipelined/1
+            run => fun(Server) -> pipelined(Server, gen_tcp, 1) end
+        },
+        #{
+            name => pipelined_large_responses_to_many,
+            proto => h1,
+            opts => #{send_timeout => 1000},
+            older => #{},
+            run => fun(Server) -> pipelined(Server, gen_tcp, 40) end
+        },
+        #{
+            name => pipelined_large_responses_over_tls,
+            proto => h2,
+            opts => (tls_opts())#{send_timeout => 1000},
+            older => tls_opts(),
+            run => fun(Server) -> pipelined(Server, ssl, 1) end
         },
         %% Slowloris: a head and a body that come a byte at a time, with a
         %% rate to keep and with `request_timeout` alone.
@@ -222,6 +236,15 @@ attacks() ->
             opts => #{request_timeout => 3000, min_bytes_per_second => 0},
             weak => #{request_timeout => 60000},
             run => fun slow_clients/1
+        },
+        %% Much sent fast, and then a body that stops: what came before buys the
+        %% rest no time.
+        #{
+            name => slow_body_after_a_fast_one,
+            proto => h1,
+            opts => #{request_timeout => 60000},
+            weak => #{min_bytes_per_second => 0},
+            run => fun credit/1
         },
         %% Paths that lead out of the directory of static files.
         #{
@@ -399,6 +422,22 @@ attacks() ->
             run => fun(Server) ->
                 tls_clients(Server, ~"GET / HTTP/1.1\r\nhost: x\r\n\r\n", 7000)
             end
+        },
+        %% Clients that open neither protocol of the listener: HTTP/1.1 gets
+        %% 505, the others are ended, and all places are back.
+        #{
+            name => clients_of_another_protocol,
+            proto => h2c,
+            opts => #{protocols => [http2], request_timeout => 2000, keep_alive_timeout => 2000},
+            run => fun(Server) -> neither(Server, gen_tcp) end
+        },
+        #{
+            name => clients_of_another_protocol_over_tls,
+            proto => h2,
+            opts => (tls_opts())#{
+                protocols => [http2, http3], request_timeout => 2000, keep_alive_timeout => 2000
+            },
+            run => fun(Server) -> neither(Server, ssl) end
         }
     ].
 
@@ -422,11 +461,14 @@ tls_opts() ->
     #{protocols => [http1, http2], tls => tls(), tls_handshake_timeout => 3000}.
 
 two_encodings(#{port := Port}) ->
+    Lines =
+        [{~"chunked", Second} || Second <- [~"gzip", ~"identity", ~"chunked"]] ++
+            [{~"gzip", ~"chunked"}],
     all_ok([
         begin
             Socket = tcp(Port),
             ok = gen_tcp:send(Socket, [
-                ~"POST / HTTP/1.1\r\nhost: localhost\r\ntransfer-encoding: chunked\r\n",
+                [~"POST / HTTP/1.1\r\nhost: localhost\r\ntransfer-encoding: ", First, ~"\r\n"],
                 [~"transfer-encoding: ", Second, ~"\r\n\r\n"],
                 ~"5\r\nhello\r\n0\r\n\r\n",
                 ?HIDDEN
@@ -437,10 +479,10 @@ two_encodings(#{port := Port}) ->
                 ->
                     not_hidden(Answer);
                 Other ->
-                    {Second, Other}
+                    {First, Second, Other}
             end
         end
-     || Second <- [~"gzip", ~"identity", ~"chunked"]
+     || {First, Second} <- Lines
     ]).
 
 request_in_a_chunk(#{port := Port}) ->
@@ -821,25 +863,60 @@ shut_window(#{port := Port}) ->
         at_least(10, length([ok || 3 <- Types]))
     ]).
 
-pipelined(#{port := Port} = Server) ->
-    {ok, Socket} = gen_tcp:connect({127, 0, 0, 1}, Port, [
-        binary, {active, false}, {recbuf, 4096}, {send_timeout, 2000}
-    ]),
-    Peak = ask(Server, start_peak, []),
+pipelined(#{port := Port} = Server, Transport, Clients) ->
+    Slow = [{recbuf, 4096}, {send_timeout, 2000}],
     Request = ~"GET /fresh HTTP/1.1\r\nhost: x\r\n\r\n",
-    _ = gen_tcp:send(Socket, binary:copy(Request, 65536 div byte_size(Request))),
+    Sockets = [
+        begin
+            {ok, Socket} =
+                case Transport of
+                    gen_tcp -> gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false} | Slow]);
+                    ssl -> tls_connect(Port, Slow)
+                end,
+            Socket
+        end
+     || _ <- lists:seq(1, Clients)
+    ],
+    Peak = ask(Server, start_peak, []),
+    _ = [
+        Transport:send(Socket, binary:copy(Request, 65536 div byte_size(Request)))
+     || Socket <- Sockets
+    ],
     Seen = watch(Server, 5000),
     More = ask(Server, stop_peak, [Peak]),
-    First = gen_tcp:recv(Socket, 12, 1000),
-    gen_tcp:close(Socket),
+    First = [Transport:recv(Socket, 12, 1000) || Socket <- Sockets],
+    _ = [Transport:close(Socket) || Socket <- Sockets],
     all_ok([
-        case First of
-            {ok, ~"HTTP/1.1 200"} -> ok;
-            _ -> {no_response, First}
+        case lists:usort(First) of
+            [{ok, ~"HTTP/1.1 200"}] -> ok;
+            Others -> {no_response, Others}
         end,
-        at_most(16 * ?MB, More),
+        %% What one client may take, and 1 MB for each other one.
+        at_most((16 + (Clients - 1)) * ?MB, More),
         ended(Seen)
     ]).
+
+credit(#{port := Port}) ->
+    Post = fun(Size) ->
+        [
+            ~"POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: ",
+            [integer_to_binary(Size), ~"\r\n\r\n"]
+        ]
+    end,
+    Large = [Post(65536), x(65536)],
+    Many = binary:copy(~"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n", 100),
+    Stops = [Post(100000), ~"x"],
+    all_ok(
+        parallel([[Large, Stops], [Many, Stops], Stops], fun(Bytes) ->
+            Socket = tcp(Port),
+            ok = gen_tcp:send(Socket, Bytes),
+            Start = erlang:monotonic_time(millisecond),
+            _ = read(Socket, 30000),
+            gen_tcp:close(Socket),
+            %% A second and some; a minute without the rate.
+            at_most(10000, erlang:monotonic_time(millisecond) - Start)
+        end)
+    ).
 
 slow_clients(#{port := Port}) ->
     Post = ~"POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 9999\r\n\r\n",
@@ -1006,6 +1083,37 @@ leave(Port, End) ->
                 end,
             leave(Port, End)
     end.
+
+%% ---------------------------------------------------------------------------
+%% Clients that speak another protocol
+%% ---------------------------------------------------------------------------
+
+%% HTTP/1.1, noise, half a preface and nothing, 10 times each and at once.
+neither(#{port := Port}, Transport) ->
+    Preface = ~"PRI * HTTP/2.0\r\n",
+    Openings = [~"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n", rand:bytes(200), Preface, ~""],
+    all_ok(
+        parallel([Opening || Opening <- Openings, _ <- lists:seq(1, 10)], fun(Opening) ->
+            {ok, Socket} =
+                case Transport of
+                    gen_tcp -> {ok, tcp(Port)};
+                    ssl -> tls_connect(Port, [])
+                end,
+            Opening =:= ~"" orelse Transport:send(Socket, Opening),
+            Start = erlang:monotonic_time(millisecond),
+            Answer = read(Transport, Socket, 30000),
+            Took = erlang:monotonic_time(millisecond) - Start,
+            _ = Transport:close(Socket),
+            all_ok([
+                case {Opening, Answer} of
+                    {<<"GET", _/binary>>, <<"HTTP/1.1 505", _/binary>>} -> ok;
+                    {<<"GET", _/binary>>, _} -> {no_505, Answer};
+                    _ -> ok
+                end,
+                at_most(20000, Took)
+            ])
+        end)
+    ).
 
 %% ---------------------------------------------------------------------------
 %% HTTP/3, with the test client of this checkout
@@ -1671,19 +1779,23 @@ tcp(Port) ->
     Socket.
 
 tls_connect(Port) ->
-    {ok, Socket} = ssl:connect({127, 0, 0, 1}, Port, [
-        binary,
-        {active, false},
-        {nodelay, true},
-        {verify, verify_none},
-        {alpn_advertised_protocols, [~"http/1.1"]}
-    ]),
+    {ok, Socket} = tls_connect(Port, [{alpn_advertised_protocols, [~"http/1.1"]}]),
     Socket.
 
+tls_connect(Port, Opts) ->
+    ssl:connect(
+        {127, 0, 0, 1},
+        Port,
+        [binary, {active, false}, {nodelay, true}, {verify, verify_none} | Opts],
+        5000
+    ).
+
 %% Everything the server sends until it closes or is silent for Ms.
-read(Socket, Ms) ->
-    case gen_tcp:recv(Socket, 0, Ms) of
-        {ok, Bytes} -> <<Bytes/binary, (read(Socket, Ms))/binary>>;
+read(Socket, Ms) -> read(gen_tcp, Socket, Ms).
+
+read(Transport, Socket, Ms) ->
+    case Transport:recv(Socket, 0, Ms) of
+        {ok, Bytes} -> <<Bytes/binary, (read(Transport, Socket, Ms))/binary>>;
         {error, _} -> ~""
     end.
 
