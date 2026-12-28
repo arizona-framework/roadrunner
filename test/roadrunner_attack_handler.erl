@@ -4,9 +4,11 @@
 %% attack, and what the script asks the node about itself.
 
 -behaviour(roadrunner_handler).
+-behaviour(roadrunner_ws_handler).
 
--export([handle/1]).
+-export([handle/1, handle_frame/2]).
 -export([setup/0, running/0, errors/0, settled/0, mark/0, held/0, sockets_and_places/1, log/2]).
+-export([start_peak/0, stop_peak/1]).
 
 %% A request that must never be served: an attack hides it in another one.
 handle(#{path := ~"/hidden"} = Req) ->
@@ -17,6 +19,36 @@ handle(#{path := ~"/read"} = Req) ->
         {ok, _Body, Req1} -> {answer(~"read"), Req1};
         {error, _} -> {answer(~"failed"), Req}
     end;
+%% Reads the body as `Way` says, and answers with a request that says so or not.
+handle(#{path := <<"/way/", Way/binary>>} = Req) ->
+    {answer(~"way"), way(Way, Req)};
+%% Reads the body in another process and keeps from the server that it did.
+handle(#{path := ~"/task"} = Req) ->
+    {_, Ref} = spawn_monitor(fun() -> exit(element(1, roadrunner_req:read_body(Req))) end),
+    receive
+        {'DOWN', Ref, process, _, _} -> {answer(~"task"), Req}
+    end;
+%% Asks a service on this machine, and gives up after 50 ms.
+handle(#{path := <<"/ask/", Port/binary>>} = Req) ->
+    {ok, Service} = gen_tcp:connect({127, 0, 0, 1}, binary_to_integer(Port), [
+        binary, {active, true}
+    ]),
+    ok = gen_tcp:send(Service, ~"question"),
+    receive
+        {tcp, Service, Answer} -> {answer(Answer), Req}
+    after 50 -> {answer(~"late"), Req}
+    end;
+%% Reads the first part's headers and the parameters in them.
+handle(#{path := ~"/part"} = Req) ->
+    {ok, Headers, Req1} = roadrunner_multipart:read_part(Req),
+    {_, Value} = lists:keyfind(~"content-disposition", 1, Headers),
+    #{~"name" := Name} = roadrunner_multipart:params(Value),
+    {answer(integer_to_binary(byte_size(Name))), Req1};
+handle(#{path := ~"/ws"} = Req) ->
+    {{websocket, ?MODULE, undefined}, Req};
+%% A large body, made anew for each response.
+handle(#{path := ~"/fresh"} = Req) ->
+    {answer(rand:bytes(100000)), Req};
 %% Work that takes a while and does not notice that nobody waits for it.
 handle(#{path := ~"/work"} = Req) ->
     Counters = persistent_term:get(?MODULE),
@@ -30,6 +62,41 @@ handle(#{path := ~"/large"} = Req) ->
     {answer(binary:copy(~"x", 32 * 1048576)), Req};
 handle(Req) ->
     {answer(~"hello"), Req}.
+
+way(~"unread", Req) ->
+    Req;
+way(~"all", Req) ->
+    _ = roadrunner_req:read_body(Req),
+    Req;
+way(~"ten", Req) ->
+    _ = roadrunner_req:read_body(Req, #{length => 10}),
+    Req;
+way(~"ten_told", Req) ->
+    told(roadrunner_req:read_body(Req, #{length => 10}), Req);
+way(~"chunk", Req) ->
+    _ = roadrunner_req:read_body_chunked(Req),
+    Req;
+way(~"chunk_told", Req) ->
+    told(roadrunner_req:read_body_chunked(Req), Req);
+way(~"twice", Req) ->
+    _ = roadrunner_req:read_body(Req),
+    way(~"all", Req);
+way(~"elsewhere", Req) ->
+    {_, Ref} = spawn_monitor(fun() -> roadrunner_req:read_body(Req) end),
+    receive
+        {'DOWN', Ref, process, _, _} -> Req
+    end;
+%% Requests that lost what they knew of their body.
+way(~"unread_bare", Req) ->
+    maps:remove(body_reader, Req);
+way(~"all_bare", Req) ->
+    maps:remove(body_reader, way(~"all", Req)).
+
+told({error, _}, Req) -> Req;
+told({_, _, Req}, _) -> Req.
+
+handle_frame(#{payload := Payload}, State) ->
+    {reply, [{text, integer_to_binary(byte_size(Payload))}], State}.
 
 answer(Body) ->
     {200, [{~"content-type", ~"text/plain"}], Body}.
@@ -55,6 +122,24 @@ settled() ->
     _ = [erlang:garbage_collect(Pid) || Pid <- processes()],
     %% The rest is code that a request may have loaded.
     erlang:memory(total) - erlang:memory(code) - erlang:memory(atom).
+
+%% The most memory the node uses until `stop_peak/1`, which returns how many
+%% bytes that is over what it was at the start.
+start_peak() ->
+    Start = erlang:memory(total),
+    spawn(fun() -> peak(Start, Start) end).
+
+stop_peak(Pid) ->
+    Pid ! {stop, self()},
+    receive
+        {Pid, More} -> More
+    end.
+
+peak(Start, Most) ->
+    receive
+        {stop, From} -> From ! {self(), Most - Start}
+    after 2 -> peak(Start, max(Most, erlang:memory(total)))
+    end.
 
 %% The processes that run before an attack.
 mark() ->

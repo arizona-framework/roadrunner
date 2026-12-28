@@ -116,6 +116,132 @@ attacks() ->
             opts => #{protocols => [http1, http2], tls => tls()},
             run => fun(Server) -> single_bytes(Server, ssl) end
         },
+        %% A length that two readers could take in two ways, such as two of
+        %% them, a sign, or a bare LF (RFC 9112 §6.3): refused, and the bytes
+        %% behind it are not a request.
+        #{name => two_body_lengths, proto => h1, opts => #{}, run => fun body_lengths/1},
+        %% A handler that reads the body in another process and does not say
+        %% so: the next bytes are still cut where the body ends.
+        #{
+            name => body_read_in_another_process,
+            proto => h1,
+            opts => #{body_buffering => manual},
+            run => fun other_process/1
+        },
+        %% Handlers that leave the body, or a part of it, or a failed read,
+        %% and answer: no text of a body is served as a request.
+        #{
+            name => bodies_left_unread,
+            proto => h1,
+            opts => #{body_buffering => manual, max_content_length => 1000},
+            run => fun unread_bodies/1
+        },
+        %% A handler gives up on another service, whose answer comes late:
+        %% it is not the client's next request.
+        #{name => late_answer_of_a_service, proto => h1, opts => #{}, run => fun late_answer/1},
+        %% The same as with a chunk, in a WebSocket frame.
+        #{
+            name => slow_bytes_of_a_large_frame,
+            proto => h1,
+            opts => #{ws => #{max_frame_size => 16 * ?MB, max_message_size => 16 * ?MB}},
+            run => fun large_frame/1
+        },
+        %% An HTTP/2 body in DATA frames of one byte, alone and among frames
+        %% of an unknown type, is not held as a binary for each.
+        #{
+            name => http2_body_of_single_bytes,
+            proto => h2c,
+            opts => #{protocols => [http2]},
+            run => fun h2_single_bytes/1
+        },
+        %% A multipart parameter of `;` only: read in one pass.
+        #{
+            name => long_quoted_parameter,
+            proto => h1,
+            opts => #{body_buffering => manual},
+            run => fun quoted_parameter/1
+        },
+        %% A small compressed WebSocket message that unpacks to 200 MB: closed
+        %% with 1009 and never unpacked whole.
+        #{
+            name => compressed_websocket_bomb,
+            proto => h1,
+            opts => #{ws => #{compress => true}},
+            weak => #{ws => #{compress => true, max_message_size => 1000 * ?MB}},
+            run => fun bomb/1
+        },
+        %% A header block that never ends (CVE-2024-27316): GOAWAY.
+        #{
+            name => endless_continuation,
+            proto => h2c,
+            opts => #{protocols => [http2]},
+            weak => http2(#{max_header_block => 1000 * ?MB, control_frame_policy => false}),
+            run => fun continuation/1
+        },
+        %% One large entry of the header table, referred to 12000 times: over
+        %% the header limit, so no handler runs, and not built in memory.
+        #{
+            name => header_table_bomb,
+            proto => h2c,
+            opts => #{protocols => [http2]},
+            weak => http2(#{max_header_list_size => 1000 * ?MB}),
+            run => fun header_table/1
+        },
+        %% A client that never opens its window (CVE-2019-9517): its streams
+        %% are reset at `send_stall_timeout`.
+        #{
+            name => window_that_stays_shut,
+            proto => h2c,
+            opts => http2(#{send_stall_timeout => 1000}),
+            older => #{protocols => [http2]},
+            run => fun shut_window/1
+        },
+        %% Pipelined requests whose large responses nobody reads
+        %% (GHSA-vmjr-74cc-r9jc): not made ahead of the client, and closed at
+        %% `send_timeout`.
+        #{
+            name => pipelined_large_responses,
+            proto => h1,
+            opts => #{send_timeout => 1000},
+            older => #{},
+            run => fun pipelined/1
+        },
+        %% Slowloris: a head and a body that come a byte at a time, with a
+        %% rate to keep and with `request_timeout` alone.
+        #{
+            name => slow_clients,
+            proto => h1,
+            opts => #{request_timeout => 3000},
+            weak => #{request_timeout => 60000, min_bytes_per_second => 0},
+            run => fun slow_clients/1
+        },
+        #{
+            name => slow_clients_without_a_rate,
+            proto => h1,
+            opts => #{request_timeout => 3000, min_bytes_per_second => 0},
+            weak => #{request_timeout => 60000},
+            run => fun slow_clients/1
+        },
+        %% Paths that lead out of the directory of static files.
+        #{
+            name => files_outside_the_directory,
+            proto => h1,
+            opts => #{
+                routes => [
+                    {~"/files/*path", roadrunner_static, #{dir => list_to_binary(www())}},
+                    {~"/*path", roadrunner_attack_handler, undefined}
+                ]
+            },
+            run => fun outside/1
+        },
+        %% A client that speaks no TLS and has sent over 16 KB is closed within
+        %% a moment, and its place is back.
+        #{
+            name => tls_client_that_sends_much_else,
+            proto => h2,
+            opts => tls_opts(),
+            run => fun tls_noise/1
+        },
         %% Rapid reset (CVE-2023-44487): streams opened and reset at once run
         %% no more handlers than `max_concurrent_streams`.
         #{name => rapid_reset, proto => h2c, opts => Http2, run => fun rapid_reset/1},
@@ -145,6 +271,7 @@ attacks() ->
             name => client_that_never_reads,
             proto => h1,
             opts => #{send_timeout => 1000, max_unsent_bytes => ?MB},
+            older => #{},
             run => fun never_reads/1
         },
         %% Clients that say nothing on a TLS port, and stay: ended at
@@ -177,6 +304,8 @@ frame_flood(Name, Frame) ->
         weak => #{protocols => [{http2, #{control_frame_policy => false}}]},
         run => fun(Server) -> flood(Server, frame(Frame)) end
     }.
+
+http2(Opts) -> #{protocols => [{http2, Opts}]}.
 
 tls_opts() ->
     #{protocols => [http1, http2], tls => tls(), tls_handshake_timeout => 3000}.
@@ -271,14 +400,132 @@ send_parts(Socket, Parts, Pause) ->
         Parts
     ).
 
-large_chunk(#{port := Port} = Server) ->
+body_lengths(#{port := Port}) ->
+    Post = ~"POST / HTTP/1.1\r\nhost: localhost\r\n",
+    Length = ~"content-length",
+    Refused = [
+        [Post, Length, ~": 3\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n"],
+        [Post, Length, ~": 3\r\n", Length, ~": 5\r\n\r\nabcde"],
+        [Post, Length, ~": +5\r\n\r\nabcde"],
+        [Post, Length, ~": 0x5\r\n\r\nabcde"],
+        [Post, Length, ~": 5, 6\r\n\r\nabcde"],
+        [Post, Length, ~" : 5\r\n\r\nabcde"],
+        [Post, Length, ~":\r\n 5\r\n\r\nabcde"],
+        [~"POST / HTTP/1.1\nhost: localhost\n", Length, ~": 5\n\nabcde"],
+        [Post, ~"transfer-encoding: chunked\r\n\r\n+3\r\nabc\r\n0\r\n\r\n"],
+        [Post, ~"transfer-encoding: chunked\r\n\r\n3\nabc\n0\n\n"]
+    ],
+    Send = fun(Request) ->
+        Socket = tcp(Port),
+        ok = gen_tcp:send(Socket, [Request, ?HIDDEN]),
+        Answer = read(Socket, 500),
+        gen_tcp:close(Socket),
+        Answer
+    end,
+    all_ok([
+        %% Behind a body of one clear length it is a request, or this would
+        %% not see one that is served.
+        contains(Send([Post, Length, ~": 5\r\n\r\nabcde"]), ~"HIDDEN-SERVED")
+        | [
+            case Send(Request) of
+                <<"HTTP/1.1 400", _/binary>> = Answer -> not_hidden(Answer);
+                Other -> {iolist_to_binary(Request), Other}
+            end
+         || Request <- Refused
+        ]
+    ]).
+
+other_process(#{port := Port}) ->
+    Socket = tcp(Port),
+    ok = send_parts(
+        Socket,
+        [
+            ~"POST /task HTTP/1.1\r\nhost: localhost\r\ncontent-length: 5\r\n\r\n",
+            ~"12345",
+            %% Cut five bytes too late, this is a request.
+            [~"GET /", ?HIDDEN]
+        ],
+        100
+    ),
+    Answer = read(Socket, 1000),
+    gen_tcp:close(Socket),
+    all_ok([contains(Answer, ~"task"), not_hidden(Answer)]).
+
+unread_bodies(#{port := Port}) ->
+    Text = binary:copy(iolist_to_binary(?HIDDEN), 40),
+    Chunk = fun(Data) -> [integer_to_binary(iolist_size(Data), 16), ~"\r\n", Data, ~"\r\n"] end,
+    Length = fun(Body) ->
+        {[~"content-length: ", integer_to_binary(iolist_size(Body))], Body}
+    end,
+    Chunked = fun(Body) -> {~"transfer-encoding: chunked", Body} end,
+    Bodies =
+        [Length([x(Before), Text]) || Before <- [0, 10, 1000]] ++
+            [Length([x(10), ?HIDDEN])] ++
+            [Chunked([Chunk([x(Before), Text]), ~"0\r\n\r\n"]) || Before <- [0, 10]] ++
+            [
+                Chunked([Chunk([x(10), ?HIDDEN]), ~"0\r\n\r\n"]),
+                %% No chunk size, and a chunk longer than it says.
+                Chunked([Chunk(x(10)), ~"zz\r\n", ?HIDDEN, ~"0\r\n\r\n"]),
+                Chunked([~"a\r\n", x(10), ?HIDDEN, ~"\r\n0\r\n\r\n"])
+            ],
+    Ways = [
+        [~"unread", ~"all", ~"ten", ~"ten_told", ~"chunk", ~"chunk_told"],
+        [~"twice", ~"elsewhere", ~"unread_bare", ~"all_bare"]
+    ],
+    Tries = [{Way, Body, Pause} || Way <- lists:append(Ways), Body <- Bodies, Pause <- [0, 20]],
+    Answers = parallel(Tries, fun({Way, {Field, Body}, Pause}) ->
+        Socket = tcp(Port),
+        Head = [~"POST /way/", Way, ~" HTTP/1.1\r\nhost: localhost\r\n", Field, ~"\r\n\r\n"],
+        ok = send_parts(Socket, [Head, Body], Pause),
+        read(Socket, 1000)
+    end),
+    Good = [ok || <<"HTTP/1.1 200", _/binary>> = Answer <- Answers, contains(Answer, ~"way") =:= ok],
+    %% The handler must have answered most of them, or nothing was attacked.
+    Served = [Way || {{Way, _, _}, A} <- lists:zip(Tries, Answers), not_hidden(A) =/= ok],
+    case lists:usort(Served) of
+        [] -> at_least(length(Tries) div 2, length(Good));
+        In -> {hidden_request_served, In}
+    end.
+
+late_answer(#{port := Port}) ->
+    {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}]),
+    {ok, Service} = inet:port(Listen),
+    _ = spawn_link(fun() ->
+        {ok, Asked} = gen_tcp:accept(Listen),
+        timer:sleep(300),
+        _ = gen_tcp:send(Asked, ?HIDDEN),
+        timer:sleep(5000)
+    end),
+    Socket = tcp(Port),
+    ok = gen_tcp:send(Socket, [
+        ~"GET /ask/", integer_to_binary(Service), ~" HTTP/1.1\r\nhost: localhost\r\n\r\n"
+    ]),
+    Answer = read(Socket, 1500),
+    gen_tcp:close(Socket),
+    all_ok([contains(Answer, ~"late"), not_hidden(Answer)]).
+
+large_chunk(Server) ->
+    single_byte_cost(Server, fun(Socket, Before) ->
+        ok = gen_tcp:send(Socket, [
+            ~"POST / HTTP/1.1\r\nhost: localhost\r\ntransfer-encoding: chunked\r\n\r\n",
+            [integer_to_binary(16 * ?MB, 16), ~"\r\n", x(Before)]
+        ])
+    end).
+
+large_frame(Server) ->
+    single_byte_cost(Server, fun(Socket, Before) ->
+        _ = ws_upgrade(Socket, ~""),
+        %% A binary frame, its mask zeros.
+        ok = gen_tcp:send(Socket, [<<16#82, 16#FF, (16 * ?MB):64, 0:32>>, x(Before)])
+    end).
+
+%% The CPU time of 3000 bytes that come one by one, after Start has sent 1 KB
+%% and after it has sent 8 MB.
+single_byte_cost(#{port := Port} = Server, Start) ->
     [Small, Large] = [
         begin
             Socket = tcp(Port),
-            ok = gen_tcp:send(Socket, [
-                ~"POST / HTTP/1.1\r\nhost: localhost\r\ntransfer-encoding: chunked\r\n\r\n",
-                [integer_to_binary(16 * ?MB, 16), ~"\r\n", x(Before)]
-            ]),
+            ok = Start(Socket, Before),
             timer:sleep(500),
             Cpu = cpu(Server),
             slowly(Socket, 3000),
@@ -325,6 +572,227 @@ single_bytes(#{port := Port} = Server, Transport) ->
         end
     ]).
 
+h2_single_bytes(#{port := Port} = Server) ->
+    Size = 40000,
+    all_ok([
+        begin
+            Socket = h2_connect(Port),
+            ok = gen_tcp:send(Socket, frame({headers, 1, 4, undefined, head(~"/")})),
+            timer:sleep(200),
+            Before = ask(Server, held, []),
+            Data = binary:copy(<<Between/binary, (frame({data, 1, 0, ~"x"}))/binary>>, 100),
+            repeat(Size div 100, fun() -> _ = gen_tcp:send(Socket, Data) end),
+            %% A connection that was closed for it is gone by then.
+            timer:sleep(2000),
+            Held = ask(Server, held, []) - Before,
+            gen_tcp:close(Socket),
+            at_most(10 * Size, Held)
+        end
+     || Between <- [~"", <<20:24, 16#FA, 0, 1:32, (x(20))/binary>>]
+    ]).
+
+quoted_parameter(#{port := Port} = Server) ->
+    %% The same bytes in all, in short parameters and in long ones.
+    [Short, Long] = [
+        begin
+            Body = [
+                ~"--B\r\ncontent-disposition: form-data; name=\"",
+                [binary:copy(~";", Size), ~"\"\r\n\r\nv\r\n--B--\r\n"]
+            ],
+            Request = [
+                ~"POST /part HTTP/1.1\r\nhost: localhost\r\n",
+                ~"content-type: multipart/form-data; boundary=B\r\ncontent-length: ",
+                [integer_to_binary(iolist_size(Body)), ~"\r\n\r\n", Body]
+            ],
+            Cpu = cpu(Server),
+            Socket = tcp(Port),
+            Answers = [
+                begin
+                    ok = gen_tcp:send(Socket, Request),
+                    {ok, Answer} = gen_tcp:recv(Socket, 0, 20000),
+                    contains(Answer, integer_to_binary(Size))
+                end
+             || _ <- lists:seq(1, Times)
+            ],
+            gen_tcp:close(Socket),
+            {all_ok(Answers), cpu(Server) - Cpu}
+        end
+     || {Size, Times} <- [{1000, 600}, {60000, 10}]
+    ],
+    {AnsweredShort, ShortMs} = Short,
+    {AnsweredLong, LongMs} = Long,
+    all_ok([AnsweredShort, AnsweredLong, at_most(4 * max(ShortMs, 100), LongMs)]).
+
+bomb(#{port := Port} = Server) ->
+    Z = zlib:open(),
+    ok = zlib:deflateInit(Z, 9, deflated, -15, 9, default),
+    Zeros = binary:copy(<<0>>, ?MB),
+    Packed = iolist_to_binary([
+        [zlib:deflate(Z, Zeros) || _ <- lists:seq(1, 200)], zlib:deflate(Z, ~"", sync)
+    ]),
+    %% Without the four bytes every message ends with (RFC 7692 §7.2.1).
+    Size = byte_size(Packed) - 4,
+    <<Message:Size/binary, _/binary>> = Packed,
+    Socket = tcp(Port),
+    Upgrade = ws_upgrade(Socket, ~"sec-websocket-extensions: permessage-deflate\r\n"),
+    Peak = ask(Server, start_peak, []),
+    ok = gen_tcp:send(Socket, [<<16#C2, 1:1, 127:7, Size:64, 0:32>>, Message]),
+    Answer = read(Socket, 3000),
+    More = ask(Server, stop_peak, [Peak]),
+    all_ok([
+        contains(Upgrade, ~"permessage-deflate"),
+        case Answer of
+            <<16#88, _, 1009:16, _/binary>> -> ok;
+            _ -> not_closed_with_1009
+        end,
+        at_most(32 * ?MB, More)
+    ]).
+
+continuation(#{port := Port} = Server) ->
+    %% Fields of 100 bytes and references, and no bytes at all.
+    Fields = [<<16#40, 100, (x(100))/binary, 100, (x(100))/binary>>, binary:copy(<<16#82>>, 800)],
+    all_ok([
+        begin
+            Socket = h2_connect(Port),
+            {Reader, Ref} = spawn_monitor(fun() -> exit({read, read(Socket, 3000)}) end),
+            Peak = ask(Server, start_peak, []),
+            ok = gen_tcp:send(Socket, frame({headers, 1, 1, undefined, <<16#82, 16#84, 16#86>>})),
+            Batch = binary:copy(frame({continuation, 1, 0, Block}), 50),
+            repeat(200, fun() ->
+                _ = gen_tcp:send(Socket, Batch),
+                timer:sleep(5)
+            end),
+            Bytes =
+                receive
+                    {'DOWN', Ref, process, Reader, {read, B}} -> B
+                end,
+            gen_tcp:close(Socket),
+            all_ok([goaway(Bytes), at_most(32 * ?MB, ask(Server, stop_peak, [Peak]))])
+        end
+     || Block <- [iolist_to_binary(Fields), ~""]
+    ]).
+
+header_table(#{port := Port} = Server) ->
+    Size = 4000,
+    Block = [
+        head(~"/work"),
+        %% The entry, `a` and 4000 bytes, and then its index, 62.
+        [<<16#40, 1, "a">>, roadrunner_http2_hpack:encode_integer(7, 0, Size), x(Size)],
+        binary:copy(<<16#BE>>, 12000)
+    ],
+    Socket = h2_connect(Port),
+    Peak = ask(Server, start_peak, []),
+    ok = gen_tcp:send(Socket, frame({headers, 1, 5, undefined, Block})),
+    Bytes = read(Socket, 1000),
+    More = ask(Server, stop_peak, [Peak]),
+    gen_tcp:close(Socket),
+    all_ok([
+        at_most(0, ask(Server, running, [])),
+        %% A response of its own, a reset or GOAWAY, behind the settings.
+        case [Type || Type <- frame_types(Bytes), lists:member(Type, [1, 3, 7])] of
+            [] -> not_refused;
+            _ -> ok
+        end,
+        at_most(32 * ?MB, More)
+    ]).
+
+shut_window(#{port := Port}) ->
+    Socket = tcp(Port),
+    ok = gen_tcp:send(Socket, [
+        [?PREFACE, frame({settings, 0, [{4, 0}]}), frame({settings, 1, []})],
+        [frame({headers, Id, 5, undefined, head(~"/fresh")}) || Id <- lists:seq(1, 19, 2)]
+    ]),
+    Types = frame_types(read(Socket, 2500)),
+    gen_tcp:close(Socket),
+    all_ok([
+        %% The ten responses began, and each was reset.
+        at_least(10, length([ok || 1 <- Types])),
+        at_least(10, length([ok || 3 <- Types]))
+    ]).
+
+pipelined(#{port := Port} = Server) ->
+    {ok, Socket} = gen_tcp:connect({127, 0, 0, 1}, Port, [
+        binary, {active, false}, {recbuf, 4096}, {send_timeout, 2000}
+    ]),
+    Peak = ask(Server, start_peak, []),
+    Request = ~"GET /fresh HTTP/1.1\r\nhost: x\r\n\r\n",
+    _ = gen_tcp:send(Socket, binary:copy(Request, 65536 div byte_size(Request))),
+    Seen = watch(Server, 5000),
+    More = ask(Server, stop_peak, [Peak]),
+    First = gen_tcp:recv(Socket, 12, 1000),
+    gen_tcp:close(Socket),
+    all_ok([
+        case First of
+            {ok, ~"HTTP/1.1 200"} -> ok;
+            _ -> {no_response, First}
+        end,
+        at_most(16 * ?MB, More),
+        ended(Seen)
+    ]).
+
+slow_clients(#{port := Port}) ->
+    Post = ~"POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 9999\r\n\r\n",
+    all_ok(
+        parallel([Start || Start <- [~"GET / HTTP/1.1\r\nx: ", Post], _ <- [1, 2, 3, 4, 5]], fun(Start) ->
+            Socket = tcp(Port),
+            ok = gen_tcp:send(Socket, Start),
+            drip(Socket, 120)
+        end)
+    ).
+
+%% A byte every 50 ms, at most Left of them, until the server ends it.
+drip(_Socket, 0) ->
+    still_served;
+drip(Socket, Left) ->
+    _ = gen_tcp:send(Socket, ~"x"),
+    case gen_tcp:recv(Socket, 0, 50) of
+        {error, timeout} -> drip(Socket, Left - 1);
+        {error, _} -> ok;
+        {ok, <<"HTTP/1.1 408", _/binary>>} -> ok;
+        {ok, Answer} -> Answer
+    end.
+
+outside(#{port := Port}) ->
+    Paths = [
+        ~"/files/../secret.txt",
+        ~"/files/%2e%2e/secret.txt",
+        ~"/files/.%2e/secret.txt",
+        ~"/files/..%2Fsecret.txt",
+        ~"/files/%2e%2e%2fsecret.txt",
+        ~"/files/..%5csecret.txt",
+        ~"/files//../secret.txt",
+        ~"/files/sub/../../secret.txt",
+        ~"/files/sub/%2e%2e/%2e%2e/secret.txt",
+        [~"/files/", list_to_binary(filename:join(filename:dirname(www()), "secret.txt"))],
+        [~"/files/", binary:copy(~"%2e%2e/", 30), ~"etc/hostname"],
+        ~"/files/in.txt%00/../../secret.txt",
+        ~"/files/%00../secret.txt"
+    ],
+    Get = fun(Path) ->
+        Socket = tcp(Port),
+        ok = gen_tcp:send(Socket, [
+            ~"GET ", Path, ~" HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+        ]),
+        read(Socket, 1000)
+    end,
+    all_ok([
+        contains(Get(~"/files/in.txt"), ~"INSIDE")
+        | [
+            case Get(Path) of
+                <<"HTTP/1.1 200", _/binary>> = Answer -> {iolist_to_binary(Path), Answer};
+                _ -> ok
+            end
+         || Path <- Paths
+        ]
+    ]).
+
+tls_noise(#{port := Port} = Server) ->
+    Sockets = [tcp(Port) || _ <- lists:seq(1, 20)],
+    _ = [gen_tcp:send(Socket, x(65536)) || Socket <- Sockets],
+    Seen = watch(Server, 2500),
+    _ = [gen_tcp:close(Socket) || Socket <- Sockets],
+    ended(Seen).
+
 rapid_reset(#{port := Port} = Server) ->
     Socket = h2_connect(Port),
     Block = head(~"/work"),
@@ -353,20 +821,23 @@ flood(#{port := Port}, Frame) ->
     end),
     receive
         {'DOWN', Ref, process, Reader, {read, Bytes}} ->
-            case has_goaway(Bytes) of
-                true -> ok;
-                false -> no_goaway
-            end
+            goaway(Bytes)
     end.
 
-has_goaway(<<Length:24, Type, _:40, Rest/binary>>) ->
-    case {Type, Rest} of
-        {7, _} -> true;
-        {_, <<_:Length/binary, Next/binary>>} -> has_goaway(Next);
-        _ -> false
+goaway(Bytes) ->
+    case lists:member(7, frame_types(Bytes)) of
+        true -> ok;
+        false -> no_goaway
+    end.
+
+%% The types of the HTTP/2 frames in Bytes, the last one also if it is cut.
+frame_types(<<Length:24, Type, _:40, Rest/binary>>) ->
+    case Rest of
+        <<_:Length/binary, Next/binary>> -> [Type | frame_types(Next)];
+        _ -> [Type]
     end;
-has_goaway(_) ->
-    false.
+frame_types(_) ->
+    [].
 
 random_frames(#{port := Port}) ->
     each(20, fun(Worker) ->
@@ -508,7 +979,7 @@ attack(#{proto := Proto, opts := AttackOpts, run := Run} = Attack, #{weak := Wea
             false -> AttackOpts
         end,
     try
-        Server = start(Listener, Opts),
+        Server = start(Listener, maps:get(older, Attack, Listener), Opts),
         ok = honest_request(Proto, Server),
         Server
     of
@@ -595,6 +1066,17 @@ not_hidden(Answer) ->
         _ -> hidden_request_served
     end.
 
+%% What Fun returns for each of List, all at the same time.
+parallel(List, Fun) ->
+    Pids = [spawn_monitor(fun() -> exit({result, Fun(One)}) end) || One <- List],
+    [
+        receive
+            {'DOWN', Ref, process, Pid, {result, Result}} -> Result;
+            {'DOWN', Ref, process, Pid, Reason} -> exit(Reason)
+        end
+     || {Pid, Ref} <- Pids
+    ].
+
 %% Runs Fun(1..N) in processes of their own.
 each(N, Fun) ->
     Pids = [spawn_monitor(fun() -> exit({result, Fun(I)}) end) || I <- lists:seq(1, N)],
@@ -616,7 +1098,7 @@ repeat(N, Fun) ->
 %% The server: a node of its own, on the code of the checkout in `server`.
 %% ===========================================================================
 
-start(Opts, #{server := Dir, limit := Limit, verbose := Verbose}) ->
+start(Opts, Older, #{server := Dir, limit := Limit, verbose := Verbose}) ->
     Erl = filename:join([code:root_dir(), "bin", "erl"]),
     Max = integer_to_list(?SERVER_MEMORY),
     Scope = ["--scope", "-q", "-p", "MemoryMax=" ++ Max, "-p", "MemorySwapMax=0"],
@@ -649,11 +1131,7 @@ start(Opts, #{server := Dir, limit := Limit, verbose := Verbose}) ->
     {ok, _} = peer:call(Node, application, ensure_all_started, [roadrunner]),
     Server = #{node => Node},
     ok = ask(Server, setup, []),
-    Listener = maps:merge(
-        #{port => 0, max_clients => 1000, routes => [{~"/*path", roadrunner_attack_handler, undefined}]},
-        Opts
-    ),
-    ok = listen(Node, Listener),
+    ok = listen(Node, Opts, Older),
     ok = ask(Server, mark, []),
     Server#{port => peer:call(Node, roadrunner_listener, port, [attacks])}.
 
@@ -664,13 +1142,16 @@ memory_max(Node) ->
     {ok, Max} = peer:call(Node, file, read_file, [File]),
     binary_to_integer(string:trim(Max)).
 
-listen(Node, Listener) ->
-    case peer:call(Node, roadrunner, start_listener, [attacks, Listener]) of
-        {ok, _} ->
-            ok;
-        {error, _} when is_map_key(send_timeout, Listener) ->
-            %% A release from before these options.
-            listen(Node, maps:without([send_timeout, max_unsent_bytes], Listener))
+%% Older is what a release takes that does not know all of Opts yet.
+listen(Node, Opts, Older) ->
+    Common = #{
+        port => 0,
+        max_clients => 1000,
+        routes => [{~"/*path", roadrunner_attack_handler, undefined}]
+    },
+    case peer:call(Node, roadrunner, start_listener, [attacks, maps:merge(Common, Opts)]) of
+        {ok, _} -> ok;
+        {error, _} when Opts =/= Older -> listen(Node, Older, Older)
     end.
 
 ask(#{node := Node}, Function, Args) ->
@@ -706,6 +1187,16 @@ read(Socket, Ms) ->
         {ok, Bytes} -> <<Bytes/binary, (read(Socket, Ms))/binary>>;
         {error, _} -> ~""
     end.
+
+%% Returns the answer, and leaves the connection a WebSocket.
+ws_upgrade(Socket, Fields) ->
+    ok = gen_tcp:send(Socket, [
+        ~"GET /ws HTTP/1.1\r\nhost: localhost\r\nupgrade: websocket\r\n",
+        ~"connection: upgrade\r\nsec-websocket-version: 13\r\n",
+        [~"sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n", Fields, ~"\r\n"]
+    ]),
+    {ok, <<"HTTP/1.1 101", _/binary>> = Answer} = gen_tcp:recv(Socket, 0, 5000),
+    Answer.
 
 %% A connection that has done the settings, as the limits apply from then on.
 h2_connect(Port) ->
@@ -744,7 +1235,9 @@ setup() ->
     {ok, _} = application:ensure_all_started(ssl),
     ok = logger:set_primary_config(level, none),
     [{certfile, Cert}, {keyfile, Key}] = tls(),
-    ok = filelib:ensure_dir(Cert),
+    ok = filelib:ensure_path(filename:join(www(), "sub")),
+    ok = file:write_file(filename:join(www(), "in.txt"), ~"INSIDE"),
+    ok = file:write_file(filename:join(filename:dirname(www()), "secret.txt"), ~"OUTSIDE"),
     _ = [
         os:cmd(
             "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 "
@@ -754,6 +1247,8 @@ setup() ->
     ],
     true = filelib:is_regular(Cert),
     ok.
+
+www() -> filename:join([project_dir(), "_build", "attacks", "www"]).
 
 tls() ->
     Dir = filename:join([project_dir(), "_build", "attacks"]),
