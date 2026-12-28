@@ -26,6 +26,12 @@ tuned under `{http1, #{...}}` in the `protocols` list, with the keys
 `max_header_count`. A chunked body's trailer block obeys the same header
 caps and is rejected the same way.
 
+The responses to HTTP/1.1 requests that arrived together (pipelining) are
+written together, but never held past about 64 KB plus one response. So a
+client that sends many small requests for large responses and reads
+nothing makes the connection wait on the socket, as one response would,
+and `send_timeout` closes it.
+
 The `http1` `active` key sets how many socket reads a connection takes
 before it asks the socket for more: `once` asks before every request.
 Unset, it is `16` on TLS, where each ask is a call into the TLS
