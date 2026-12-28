@@ -151,13 +151,13 @@ With GSO, a run of full-size datagrams (the last one may be shorter) goes out
 in one call; a run the kernel refuses is resent a datagram at a time. Send
 errors are not reported, as for a lost datagram.
 """.
--spec send_batch(socket(), inet:ip_address(), inet:port_number(), [binary()]) -> ok.
+-spec send_batch(socket(), inet:ip_address(), inet:port_number(), [iodata()]) -> ok.
 send_batch({gen_udp, Socket, none}, Ip, Port, Datagrams) ->
     send_each(Socket, Ip, Port, Datagrams);
 send_batch({gen_udp, Socket, Segment}, Ip, Port, Datagrams) ->
     send_runs(Socket, Ip, Port, Segment, Datagrams).
 
--spec send_runs(gen_udp:socket(), inet:ip_address(), inet:port_number(), pos_integer(), [binary()]) ->
+-spec send_runs(gen_udp:socket(), inet:ip_address(), inet:port_number(), pos_integer(), [iodata()]) ->
     ok.
 send_runs(_Socket, _Ip, _Port, _Segment, []) ->
     ok;
@@ -174,16 +174,19 @@ send_runs(Socket, Ip, Port, Segment, Datagrams) ->
 
 %% The next GSO run: full-size datagrams, ended by a shorter one (which the
 %% kernel takes as the last segment) or by the segment cap.
--spec take_run([binary()], pos_integer(), non_neg_integer()) -> {[binary()], [binary()]}.
-take_run([Datagram | Rest], Segment, Left) when Left > 1, byte_size(Datagram) =:= Segment ->
-    {Run, Tail} = take_run(Rest, Segment, Left - 1),
-    {[Datagram | Run], Tail};
-take_run([Datagram | Rest], _Segment, _Left) ->
-    {[Datagram], Rest};
+-spec take_run([iodata()], pos_integer(), non_neg_integer()) -> {[iodata()], [iodata()]}.
+take_run([Datagram | Rest], Segment, Left) ->
+    case Left > 1 andalso iolist_size(Datagram) =:= Segment of
+        true ->
+            {Run, Tail} = take_run(Rest, Segment, Left - 1),
+            {[Datagram | Run], Tail};
+        false ->
+            {[Datagram], Rest}
+    end;
 take_run([], _Segment, _Left) ->
     {[], []}.
 
--spec send_each(gen_udp:socket(), inet:ip_address(), inet:port_number(), [binary()]) -> ok.
+-spec send_each(gen_udp:socket(), inet:ip_address(), inet:port_number(), [iodata()]) -> ok.
 send_each(Socket, Ip, Port, [Datagram | Rest]) ->
     _ = gen_udp:send(Socket, Ip, Port, Datagram),
     send_each(Socket, Ip, Port, Rest);
