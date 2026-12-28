@@ -116,10 +116,14 @@ the server's work:
   few large ones, and fails when the large ones cost the server more than
   twice the CPU time. Add a case when you add a path whose input a client
   can make large. CI runs it.
-- `cost.escript count` reports the reductions, heap words and garbage
-  collections per request, and the peak memory. `--base DIR` compares with
-  another checkout built the same way. It points to where work was added; a
-  claim about speed still needs a paired A/B.
+- `cost.escript count` reports the reductions, heap words, binaries and
+  garbage collections per request, and the peak memory. `--base DIR` compares
+  with another checkout built the same way, and `--gate` fails when a request
+  needs clearly more work than there. CI does that for every pull request,
+  against the commit of the base branch it is merged with. When a change costs
+  more on purpose, say why in the pull request; a maintainer then sets the
+  label "costs more" and re-runs the job. The script's header says what this
+  check cannot see: a claim about speed still needs a paired A/B.
 
 Both need `rebar3 as test compile`; `make cost` does it all.
 

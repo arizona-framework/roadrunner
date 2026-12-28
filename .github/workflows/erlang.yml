@@ -364,8 +364,12 @@ jobs:
 
   # What the server's work costs. `growth` gates: the same total work, sent
   # as few large inputs, may not cost the server over twice the CPU time of
-  # many small ones, a margin wide enough for a noisy runner. `count` fails
-  # only when a case breaks: its numbers are for the reader.
+  # many small ones, a margin wide enough for a noisy runner. On a pull
+  # request `count` gates too: it builds the commit of the base branch that
+  # the pull request is merged with, and fails when a request needs clearly
+  # more work than there. For a pull request that costs more on purpose, set
+  # the label "costs more" and re-run the job: it still prints what costs
+  # more, but passes. Elsewhere the numbers are only for the reader.
   cost:
     name: Cost
 
@@ -373,8 +377,17 @@ jobs:
 
     runs-on: ubuntu-26.04
 
+    permissions:
+      contents: read
+      # To read the pull request's labels.
+      pull-requests: read
+
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A pull request's merge commit and its parents: the first one is
+          # the base branch's.
+          fetch-depth: 2
 
       - uses: ./.github/actions/setup-erlang
         with:
@@ -389,7 +402,34 @@ jobs:
         run: ./scripts/cost.escript growth
 
       - name: Count the work per request
+        if: github.event_name != 'pull_request'
         run: ./scripts/cost.escript count
+
+      - name: Build the base branch
+        if: github.event_name == 'pull_request'
+        run: |
+          git worktree add --detach ../base HEAD^1
+          cd ../base
+          rebar3 as test compile
+
+      - name: Check that no request needs more work than on the base branch
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABELS: repos/${{ github.repository }}/issues/${{ github.event.number }}/labels
+        run: |
+          echo "Compared with $(git log -1 --format='%H %s' HEAD^1)"
+          status=0
+          ./scripts/cost.escript count --runs 3 --base ../base --gate || status=$?
+          [ "${status}" -eq 0 ] && exit 0
+          # Read now, as the event has the labels from before a re-run.
+          labels="$(gh api "${LABELS}" --jq '.[].name')"
+          if [ "${status}" -eq 1 ] && grep -qx "costs more" <<< "${labels}"; then
+            echo "::warning::Costs more, which the label \"costs more\" allows"
+            exit 0
+          fi
+          echo "::error::If the cost is meant, a maintainer can set the label \"costs more\" and re-run this job"
+          exit "${status}"
 
   # Known attacks, each on a Roadrunner of its own with little memory: it has
   # to do what the attack's comment says, answer an honest client meanwhile

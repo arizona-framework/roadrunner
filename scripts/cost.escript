@@ -8,14 +8,28 @@
 %%       Sends the same total work as many small inputs and as few large
 %%       ones, and compares the server's CPU time. Work that grows in step
 %%       with its input costs the large side no more than the small one; a
-%%       case past ?MAX_GROWTH fails the run (exit 1). It sees native work
-%%       too, which the counts below do not.
+%%       case past ?MAX_GROWTH twice fails the run (exit 1). It sees native
+%%       work too, which the counts below do not.
 %%
-%%   ./scripts/cost.escript count [--runs N] [--base DIR] [case...]
+%%   ./scripts/cost.escript count [--runs N] [--base DIR [--gate]] [case...]
 %%       A fixed number of requests per case: reductions, heap words
-%%       allocated and garbage collections per request, and the peak of the
-%%       binary and total memory. With `--base DIR`, another checkout built
+%%       allocated, binaries allocated and garbage collections per request,
+%%       and the peak of the binary and total memory. A binary over 64 bytes
+%%       is not on the heap: a copied body shows in the binaries, not in the
+%%       words. With `--base DIR`, another checkout built
 %%       the same way, both are run in turn and the difference is printed.
+%%       A count is the lowest of the runs: other work on the machine and a
+%%       collection more or less only add. `--gate` fails the run (exit 1)
+%%       when a request needs more than ?MAX_MORE allows, for which three
+%%       runs are meant.
+%%
+%% What `count --gate` does not see:
+%%   - one message more per request, which is lost in the spread;
+%%   - a copied body that grew: binaries are counted, not their bytes;
+%%   - one binary more in h3_large, which makes 2000 of them;
+%%   - the counts of ?VARY;
+%%   - native and kernel time, waiting, memory held, and any path that no
+%%     case takes.
 %%
 %% Neither replaces a paired A/B for a claim about speed: counts miss native
 %% and kernel time, and CPU time on a busy machine only shows large factors.
@@ -27,12 +41,28 @@
 %% The large side may cost this many times the small one.
 -define(MAX_GROWTH, 2.0).
 -define(WARM_UP, 128).
+%% What a request may need more than on the base, in percent plus a fixed
+%% number. Between two builds of the same commit, the lowest of three runs
+%% each, CI runners differed by up to 2.7% in reductions, 1.4% in words and
+%% 0.01 binaries (1.3 in h3_large).
+-define(MAX_MORE, [{reductions, 5.0, 0}, {words, 3.0, 0}, {binaries, 0.2, 0.5}]).
+%% Counts that do not gate, as they differ more than that in the same build:
+%% words jump between two values 9% to 19% apart, reductions differ by 4.5%.
+%% In h1_close each connection ends with its request, and garbage that was
+%% never collected is not counted.
+-define(VARY, [
+    {h1_close, words}, {h2c_json, words}, {h2c_static, words}, {h1_json, reductions}
+]).
 
 main(["growth" | Args]) ->
     #{runs := Runs, names := Names} = opts(Args, #{runs => 3, names => []}),
     ok = setup(),
-    Results = [growth(Case, Runs) || Case <- pick(Names, growth_cases())],
-    case [Name || {Name, Growth} <- Results, Growth > ?MAX_GROWTH] of
+    Cases = pick(Names, growth_cases()),
+    Grown = [Case || Case <- Cases, growth(Case, Runs) > ?MAX_GROWTH],
+    %% Some sides take only milliseconds, where chance can make a factor of
+    %% two. Work that does grow does so again.
+    Grown =:= [] orelse io:format("~npast the limit, measured again:~n"),
+    case [element(1, Case) || Case <- Grown, growth(Case, Runs) > ?MAX_GROWTH] of
         [] ->
             io:format("~nno cost grows faster than its input~n");
         Failed ->
@@ -43,23 +73,35 @@ main(["count" | Args]) ->
     #{runs := Runs, names := Names} = Opts = opts(Args, #{runs => 1, names => []}),
     ok = setup(),
     Arms = [{base, Dir} || #{base := Dir} <- [Opts]] ++ [{this, project_dir()}],
+    case [Dir || {base, Dir} <- Arms, ebins(Dir) =:= []] of
+        [] ->
+            ok;
+        [NoBuild] ->
+            io:format("no build found in ~s~n", [NoBuild]),
+            halt(2)
+    end,
     Cases = pick(Names, count_cases()),
     io:format("~-16s ~-6s ~s~n", [
         'case',
         arm,
         [
             io_lib:format(" ~12s", [Column])
-         || Column <- ["reductions", "words", "gcs", "peak bin MB", "peak all MB"]
+         || Column <- ["reductions", "words", "binaries", "gcs", "peak bin MB", "peak all MB"]
         ]
     ]),
-    _ = [count(Case, Arms, Runs) || Case <- Cases],
-    ok;
+    More = lists:append([count(Case, Arms, Runs) || Case <- Cases]),
+    case Opts of
+        #{gate := true} -> gate(More);
+        #{} -> ok
+    end;
 main(_) ->
-    io:format("usage: cost.escript growth|count [--runs N] [--base DIR] [case...]~n"),
+    io:format("usage: cost.escript growth|count [--runs N] [--base DIR [--gate]] [case...]~n"),
     halt(2).
 
 opts(["--runs", N | Rest], Opts) -> opts(Rest, Opts#{runs := list_to_integer(N)});
 opts(["--base", Dir | Rest], Opts) -> opts(Rest, Opts#{base => filename:absname(Dir)});
+opts(["--gate" | Rest], #{base := _} = Opts) -> opts(Rest, Opts#{gate => true});
+opts(["--" ++ _ | _], _Opts) -> main([]);
 opts(Names, Opts) -> Opts#{names := [list_to_atom(Name) || Name <- Names]}.
 
 pick([], Cases) ->
@@ -128,7 +170,7 @@ growth({Name, Proto, Opts, {SmallLabel, Small}, {LargeLabel, Large}}, Runs) ->
         Growth,
         [" GROWS" || Growth > ?MAX_GROWTH]
     ]),
-    {Name, Growth}.
+    Growth.
 
 cpu(Server, Port, Work) ->
     {Before, _} = peer:call(Server, erlang, statistics, [runtime]),
@@ -148,43 +190,92 @@ count_cases() ->
         {h1_pipelined, h1, #{}, 40000, h1_gets(~"/", 16)},
         {h1_large, h1, #{}, 1000, h1_gets(~"/large", 1)},
         {h1_upload_4k, h1, #{}, 5000, fun(Port, N) -> (h1_bodies(N, 4096))(Port) end},
+        {h1_chunked_4k, h1, #{}, 5000, fun(Port, N) -> (h1_chunked(N, 4096))(Port) end},
         {h1_close, h1, #{}, 3000, fun h1_close/2},
+        {h1_json, h1, #{}, 5000, h1_gets(~"/encode", 1)},
         {h1_gzip, h1, #{middlewares => [roadrunner_compress]}, 5000,
             h1_gets(~"/json", 1, ~"accept-encoding: gzip\r\n")},
+        {h1_tls_hello, h2, #{}, 5000, fun h1_tls_gets/2},
         {static_4_deep, h1, static(), 5000, fun(Port, N) -> (static_gets(N, 4))(Port) end},
         {ws_echo, h1, #{}, 5000, fun ws_echo/2},
         {h2c_hello, h2c, #{}, 5000, requests(h2c, ~"GET", ~"/", [], ~"")},
         {h2c_32_streams, h2c, #{}, 16000, fun h2_streams/2},
         {h2c_upload_4k, h2c, #{}, 5000, requests(h2c, ~"POST", ~"/upload", [], x(4096))},
+        {h2c_1k, h2c, #{}, 5000, requests(h2c, ~"GET", ~"/json", [], ~"")},
+        {h2c_json, h2c, #{}, 5000, requests(h2c, ~"GET", ~"/encode", [], ~"")},
+        {h2c_static, h2c, static(), 5000, requests(h2c, ~"GET", ~"/files/d/f.txt", [], ~"")},
         {h2_tls_hello, h2, #{}, 5000, requests(h2, ~"GET", ~"/", [], ~"")},
         {h3_hello, h3, #{}, 4000, requests(h3, ~"GET", ~"/", [], ~"")},
+        {h3_1k, h3, #{}, 4000, requests(h3, ~"GET", ~"/json", [], ~"")},
         {h3_large, h3, #{}, 50, requests(h3, ~"GET", ~"/large", [], ~"")},
         {h3_upload_4k, h3, #{}, 3000, requests(h3, ~"POST", ~"/upload", [], x(4096))},
-        {grpc_unary, h2c, grpc(), 4000, requests(h2c, ~"POST", ~"/cost.Echo/Unary", Grpc, Unary)}
+        {h3_static, h3, static(), 3000, requests(h3, ~"GET", ~"/files/d/f.txt", [], ~"")},
+        {grpc_unary, h2c, grpc(), 4000, requests(h2c, ~"POST", ~"/cost.Echo/Unary", Grpc, Unary)},
+        {grpc_10_messages, h2c, grpc(), 2000,
+            requests(h2c, ~"POST", ~"/cost.Echo/Stream", Grpc, Unary)}
     ].
 
-count({Name, Proto, Opts, N, Work}, Arms, Runs) ->
+%% Prints the counts of a case and returns what it needs more of than allowed.
+%% A case of something new, which the base cannot run, is only counted here.
+count(Case, [{base, _} = Base, This], Runs) ->
+    try
+        compare(Case, [Base, This], Runs)
+    catch
+        Class:Reason ->
+            [] = compare(Case, [This], Runs),
+            io:format("~-16s not compared, the base cannot run it: ~0p~n", [
+                element(1, Case), {Class, Reason}
+            ]),
+            []
+    end;
+count(Case, Arms, Runs) ->
+    compare(Case, Arms, Runs).
+
+compare({Name, Proto, Opts, N, Work}, Arms, Runs) ->
     Rows = [
         {Arm, counts(Dir, Proto, Opts, N, Work)}
      || _ <- lists:seq(1, Runs), {Arm, Dir} <- Arms
     ],
-    Means = [
+    Lowest = [
         {Arm, [
-            lists:sum(Values) / Runs
+            lists:min(Values)
          || Values <- transpose([Row || {RowArm, Row} <- Rows, RowArm =:= Arm])
         ]}
      || {Arm, _Dir} <- Arms
     ],
-    _ = [print_counts(Name, Arm, Values) || {Arm, Values} <- Means],
-    case Means of
+    _ = [print_counts(Name, Arm, Values) || {Arm, Values} <- Lowest],
+    case Lowest of
         [{base, Base}, {this, This}] ->
             Changes = [(B - A) / max(A, 0.001) * 100 || {A, B} <- lists:zip(Base, This)],
             io:format("~-16s ~-6s ~s~n", [
                 Name, change, [io_lib:format(" ~12s", [percent(C)]) || C <- Changes]
-            ]);
+            ]),
+            more(Name, Base, This);
         _ ->
-            ok
+            []
     end.
+
+%% The counts come in the order of ?MAX_MORE, then those that do not gate.
+more(Name, Base, This) ->
+    Gated = lists:zip3(
+        ?MAX_MORE, lists:sublist(Base, length(?MAX_MORE)), lists:sublist(This, length(?MAX_MORE))
+    ),
+    [
+        {Name, Count, A, B}
+     || {{Count, Percent, Fixed}, A, B} <- Gated,
+        B > A * (1 + Percent / 100) + Fixed,
+        not lists:member({Name, Count}, ?VARY)
+    ].
+
+gate([]) ->
+    io:format("~nno request needs more work than on the base~n");
+gate(More) ->
+    io:format("~na request needs more work than on the base:~n"),
+    _ = [
+        io:format("  ~s: ~.2f ~s, ~.2f on the base~n", [Name, B, Count, A])
+     || {Name, Count, A, B} <- More
+    ],
+    halt(1).
 
 print_counts(Name, Arm, Values) ->
     io:format("~-16s ~-6s ~s~n", [Name, Arm, [io_lib:format(" ~12.2f", [V]) || V <- Values]]).
@@ -199,16 +290,35 @@ counts(Dir, Proto, Opts, N, Work) ->
     {Server, Port} = start(Dir, Proto, Opts),
     ok = Work(Port, min(N, max(?WARM_UP, N div 10))),
     {Gcs0, Words0, _} = peer:call(Server, erlang, statistics, [garbage_collection]),
+    Binaries0 = binaries(Server),
     {Reds0, _} = peer:call(Server, erlang, statistics, [exact_reductions]),
     ok = Work(Port, N),
     {Reds1, _} = peer:call(Server, erlang, statistics, [exact_reductions]),
+    Binaries1 = binaries(Server),
     {Gcs1, Words1, _} = peer:call(Server, erlang, statistics, [garbage_collection]),
     %% The memory in a pass of its own: the sampler's work would count above.
     Sampler = peer:call(Server, roadrunner_cost_handler, start_sampler, []),
     ok = Work(Port, min(N, max(?WARM_UP, N div 4))),
     {Binary, Total} = peer:call(Server, roadrunner_cost_handler, stop_sampler, [Sampler]),
     ok = peer:stop(Server),
-    [(Reds1 - Reds0) / N, (Words1 - Words0) / N, (Gcs1 - Gcs0) / N, Binary / 1.0e6, Total / 1.0e6].
+    [
+        (Reds1 - Reds0) / N,
+        (Words1 - Words0) / N,
+        (Binaries1 - Binaries0) / N,
+        (Gcs1 - Gcs0) / N,
+        Binary / 1.0e6,
+        Total / 1.0e6
+    ].
+
+%% How many binaries the node has allocated or grown since it started.
+binaries(Server) ->
+    Instances = peer:call(Server, erlang, system_info, [{allocator, binary_alloc}]),
+    lists:sum([
+        Giga * 1000000000 + Calls
+     || {instance, _, Info} <- Instances,
+        {Call, Giga, Calls} <- proplists:get_value(calls, Info),
+        Call =:= binary_alloc orelse Call =:= binary_realloc
+    ]).
 
 %% ===========================================================================
 %% Server: a node of its own, on the code of the checkout in Dir.
@@ -247,9 +357,12 @@ static() ->
     #{routes => [{~"/files/*path", roadrunner_static, #{dir => list_to_binary(docroot())}}]}.
 
 grpc() ->
-    Rpc = #{function => unary, kind => unary, input => bytes, output => bytes},
+    Unary = #{function => unary, kind => unary, input => bytes, output => bytes},
+    Stream = Unary#{function := stream, kind := server_stream},
     Service = #{
-        name => ~"cost.Echo", module => roadrunner_cost_handler, rpcs => #{~"Unary" => Rpc}
+        name => ~"cost.Echo",
+        module => roadrunner_cost_handler,
+        rpcs => #{~"Unary" => Unary, ~"Stream" => Stream}
     },
     #{body_buffering => manual, routes => roadrunner_grpc:routes(#{services => [Service]})}.
 
@@ -374,6 +487,23 @@ h1_close(Port, N) ->
         gen_tcp:close(Socket)
     end).
 
+h1_tls_gets(Port, N) ->
+    {ok, Socket} = ssl:connect({127, 0, 0, 1}, Port, [
+        binary,
+        {active, false},
+        {nodelay, true},
+        {verify, verify_none},
+        {alpn_advertised_protocols, [~"http/1.1"]}
+    ]),
+    Request = ~"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n",
+    ok = ssl:send(Socket, Request),
+    {ok, <<"HTTP/1.1 200", _/binary>> = First} = ssl:recv(Socket, 0, 30000),
+    repeat(N, fun() ->
+        ok = ssl:send(Socket, Request),
+        {ok, <<"HTTP/1.1 200", _/binary>>} = ssl:recv(Socket, byte_size(First), 30000)
+    end),
+    ssl:close(Socket).
+
 ws_open(Port) ->
     Socket = tcp(Port),
     ok = gen_tcp:send(Socket, [
@@ -401,12 +531,23 @@ requests(Proto, Method, Path, Headers, Body) ->
     fun(Port, N) ->
         {ok, Conn} = roadrunner_bench_client:open("127.0.0.1", Port, Proto),
         Last = fold(N, Conn, fun(Conn0) ->
-            {ok, 200, _, _, Conn1} =
+            {ok, 200, Fields, Answer, Conn1} =
                 roadrunner_bench_client:request(Conn0, Method, Path, Headers, Body),
+            ok = answered(Path, Body, Fields, Answer),
             Conn1
         end),
         roadrunner_bench_client:close(Last)
     end.
+
+%% An error can come with status 200 too, and would be counted as the request.
+answered(~"/upload", Body, _Fields, Answer) ->
+    true = Answer =:= integer_to_binary(byte_size(Body)),
+    ok;
+answered(<<"/cost.Echo/", _/binary>>, _Body, Fields, _Answer) ->
+    {_, ~"0"} = lists:keyfind(~"grpc-status", 1, Fields),
+    ok;
+answered(_Path, _Body, _Fields, _Answer) ->
+    ok.
 
 %% 32 requests at once.
 h2_streams(Port, N) ->
