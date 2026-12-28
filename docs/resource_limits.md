@@ -1083,6 +1083,12 @@ routes that take uploads), or cap how many requests run at once. On HTTP/3 a
 client that sends little of a body among bytes that carry none (frames of an
 unknown type) can make it take up to 8 times its size in memory.
 
+Beside what connections hold, a `roadrunner_static` route with
+`cache_ttl_ms` holds its small files in memory, once for the node: up to
+`cache_max_bytes` (32 MB) of them, `0` for none. Responses still on their
+way to slow clients can keep files beyond that which were replaced in the
+meantime.
+
 Three settings bound the total without lowering what a single client may
 send:
 

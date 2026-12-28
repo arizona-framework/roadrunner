@@ -39,6 +39,8 @@ The route's state is a map of `t:opts/0`:
 - `symlink_policy`: `refuse_escapes`, `follow` or `refuse` (directory
   routes only, see below)
 - `cache_ttl_ms`: a non-negative integer or `infinity` (see below)
+- `cache_max_bytes` and `cache_max_file_size`: how much of its files a
+  route with `cache_ttl_ms` holds in memory (see below)
 - `mime_types`: extra or replacement content types (see below)
 
 The options are checked once, when the listener starts (and again on
@@ -109,7 +111,7 @@ overlapping ranges cannot make a response larger than the file. On plain
 TCP a file over 16 KB goes out with `sendfile`, so the connection holds
 none of it in memory. A smaller one goes out with the response head in one
 write. Without the metadata cache below it is also read in one step, right
-after its size was looked up.
+after its size was looked up; with it, it comes from memory.
 
 ## Precompressed-sibling serving
 
@@ -218,9 +220,10 @@ does. Routes share an entry only when their `dir` and policy are the
 same.
 
 The default is `0` (disabled). Enabling the cache assumes files
-are **immutable during the TTL window**: the cached `size` feeds
-the `Content-Length` header while `sendfile` reads the file fresh
-from disk, so a file replaced or resized mid-window produces a
+are **immutable during the TTL window**: a file held in memory (see
+below) is served as it was, and one that is not has the cached `size`
+in its `Content-Length` header while its bytes are read fresh from
+disk, so a file replaced or resized mid-window produces a
 length / body mismatch (truncated or short response). Safe for
 deploy-then-restart workflows with versioned-by-hash assets;
 unsafe for mutable files (user uploads, dev hot-reload).
@@ -233,6 +236,50 @@ trade-off and is also off by default.
 Call `roadrunner_static:cache_clear/0` to flush every cached entry
 without a listener restart — useful after a deploy that swaps files
 under an `infinity` (or long) TTL.
+
+When an entry's time is over, one request looks the file up again, and
+others for the same file wait for that one.
+
+## Files in memory
+
+A route with `cache_ttl_ms` also holds its small files in memory, so a
+request for one does not go to the disk at all. Two options size that:
+
+- `cache_max_bytes` (default 33554432, 32 MB): the route reads another
+  file into memory only while the files the node holds, those of all
+  routes together, stay within this many bytes. `0` holds none: the route
+  then caches metadata only
+- `cache_max_file_size` (default 65536, 64 KB): the largest file it holds.
+  Larger ones are read from the disk for each request
+
+Neither is accepted without `cache_ttl_ms`.
+
+A file is held from the first `GET` for all of it until its `cache_ttl_ms`
+is over, and then read again, whatever its size and mtime say. A
+precompressed sibling is held on its own, beside the original when that is
+asked for too. A `HEAD`, a `304` and a range read no file into memory;
+a range of a file that is held is cut from there.
+
+Bytes are only held when they are the ones the metadata tells of: the file
+has the size and mtime of the lookup before it is read and after. A file
+last changed less than 2 seconds ago is not held yet, as a second change
+to the same size would not show. Files reached through a symlink are never
+held, nor is a precompressed sibling that is one.
+
+Requests that need the same file wait for the one that reads it, however
+long the disk takes.
+
+When there is no room, files are served from the disk, and none is dropped
+for another. What expired makes room within about 10 seconds. With
+`infinity` files stay until `roadrunner_static:cache_clear/0`, also those
+that were deleted or replaced on the disk, so choose `cache_max_bytes` for
+all the files that should be held.
+
+The limit counts each file once, however many responses send it. A
+response still on its way to a slow client keeps the bytes it sends until
+it is done, also when their time is over, so memory can go beyond the limit
+by the files that were replaced or expired while responses with them were
+under way. `max_clients` and `send_timeout` bound those.
 """.
 
 -behaviour(roadrunner_handler).
@@ -247,6 +294,13 @@ under an `infinity` (or long) TTL.
 %% Caching is opt-in: default is `0` (disabled). See `## Metadata cache`
 %% in the moduledoc above for when to enable and the trade-offs.
 -define(DEFAULT_CACHE_TTL_MS, 0).
+%% With it, the most bytes of files the node holds in memory, and the largest
+%% file it holds. See `## Files in memory` there.
+-define(DEFAULT_CACHE_MAX_BYTES, 33_554_432).
+-define(DEFAULT_CACHE_MAX_FILE_SIZE, 65_536).
+%% How old a file's last change must be, in seconds, for its bytes to be held:
+%% a second change within the same second, to the same size, does not show.
+-define(SETTLED_AFTER, 2).
 %% The most symlinks the `refuse_escapes` check follows in a leaf's chain,
 %% the kernel's own limit (Linux `MAXSYMLINKS`).
 -define(MAX_SYMLINK_HOPS, 40).
@@ -254,11 +308,22 @@ under an `infinity` (or long) TTL.
 -export([init_route/1, handle/1, cache_clear/0]).
 %% Exported for direct eunit branch coverage of the extension lookup.
 -export([content_type_for/2]).
+%% The same for a file that changes while it is read, which no test can time.
+-export([unchanged/5]).
 
 -export_type([opts/0, path/0, state/0, siblings/0]).
 
 %% Every option `init_route/1` accepts.
--define(OPTS, [dir, file, cache_control, symlink_policy, cache_ttl_ms, mime_types]).
+-define(OPTS, [
+    dir,
+    file,
+    cache_control,
+    symlink_policy,
+    cache_ttl_ms,
+    cache_max_bytes,
+    cache_max_file_size,
+    mime_types
+]).
 
 -doc """
 The route state `roadrunner_static` takes, checked when the routes compile
@@ -271,6 +336,8 @@ required.
     cache_control => binary(),
     symlink_policy => follow | refuse | refuse_escapes,
     cache_ttl_ms => timeout(),
+    cache_max_bytes => non_neg_integer(),
+    cache_max_file_size => pos_integer(),
     mime_types => #{binary() => binary()}
 }.
 
@@ -295,7 +362,16 @@ routes compile.
     types :: builtin | #{binary() => binary()} | binary(),
     cache_control :: binary() | undefined,
     symlink_policy :: follow | refuse | refuse_escapes,
-    cache_ttl_ms :: timeout()
+    cache_ttl_ms :: timeout(),
+    cache_max_bytes :: non_neg_integer(),
+    cache_max_file_size :: pos_integer()
+}).
+
+%% What a request knows of a file from the metadata cache.
+-record(cached, {
+    key :: roadrunner_static_cache:key(),
+    generation :: roadrunner_static_cache:generation(),
+    siblings :: siblings()
 }).
 
 -doc """
@@ -304,12 +380,18 @@ reads on each request. Treat as opaque.
 """.
 -opaque state() :: #static{}.
 
+%% How a request came to know its file: with the cache off, or for a path
+%% through a symlink, looked up for this request (the route's state), else from
+%% the metadata cache.
+-type known() :: #static{} | #cached{}.
+
 -doc """
 Precompressed siblings found on disk for a regular file, keyed by
 encoding. A key is present only when that sibling is a regular file;
-the value is its size in bytes. `#{}` means neither sibling exists.
+the value is its size in bytes and its mtime, or `linked` for one that is a
+symlink. `#{}` means neither sibling exists.
 """.
--type siblings() :: #{br => non_neg_integer(), gz => non_neg_integer()}.
+-type siblings() :: #{br | gz => {Size :: non_neg_integer(), Mtime :: integer() | linked}}.
 
 %% Built-in extension to `Content-Type` table, keyed by the lowercased
 %% extension with its leading dot. Types are the IANA-registered ones (WHATWG
@@ -374,7 +456,9 @@ which stops the listener from starting:
   such application
 - `{static_opt_conflict, dir, file}` when both are set, and
   `{static_opt_conflict, file, symlink_policy}` for a policy on a file route
-- `{missing_static_opt, dir_or_file}` when neither is set
+- `{missing_static_opt, dir_or_file}` when neither is set, and
+  `{missing_static_opt, cache_ttl_ms}` for a `cache_max_bytes` or
+  `cache_max_file_size` without it
 - `{invalid_static_opts, Opts}` when the state is not a map
 """.
 -spec init_route(opts()) -> state().
@@ -383,6 +467,8 @@ init_route(Opts) when is_map(Opts) ->
     Types = mime_types(Opts),
     CacheControl = cache_control(Opts),
     TtlMs = cache_ttl_ms(Opts),
+    MaxBytes = cache_size(cache_max_bytes, 0, ?DEFAULT_CACHE_MAX_BYTES, Opts),
+    MaxFileSize = cache_size(cache_max_file_size, 1, ?DEFAULT_CACHE_MAX_FILE_SIZE, Opts),
     case Opts of
         #{dir := _, file := _} ->
             error({static_opt_conflict, dir, file});
@@ -395,7 +481,9 @@ init_route(Opts) when is_map(Opts) ->
                 types = Types,
                 cache_control = CacheControl,
                 symlink_policy = symlink_policy(Opts),
-                cache_ttl_ms = TtlMs
+                cache_ttl_ms = TtlMs,
+                cache_max_bytes = MaxBytes,
+                cache_max_file_size = MaxFileSize
             };
         #{file := _, symlink_policy := _} ->
             error({static_opt_conflict, file, symlink_policy});
@@ -410,7 +498,9 @@ init_route(Opts) when is_map(Opts) ->
                 types = content_type_for(Path, Types),
                 cache_control = CacheControl,
                 symlink_policy = follow,
-                cache_ttl_ms = TtlMs
+                cache_ttl_ms = TtlMs,
+                cache_max_bytes = MaxBytes,
+                cache_max_file_size = MaxFileSize
             };
         #{} ->
             error({missing_static_opt, dir_or_file})
@@ -514,6 +604,19 @@ cache_ttl_ms(#{cache_ttl_ms := TtlMs}) ->
 cache_ttl_ms(#{}) ->
     ?DEFAULT_CACHE_TTL_MS.
 
+-spec cache_size(cache_max_bytes | cache_max_file_size, 0 | 1, pos_integer(), map()) ->
+    non_neg_integer().
+cache_size(Key, Least, Default, Opts) ->
+    case Opts of
+        #{Key := Bytes, cache_ttl_ms := _} when is_integer(Bytes), Bytes >= Least -> Bytes;
+        #{Key := Bytes} when is_integer(Bytes), Bytes >= Least ->
+            error({missing_static_opt, cache_ttl_ms});
+        #{Key := Bad} ->
+            error({invalid_static_opt, Key, Bad});
+        #{} ->
+            Default
+    end.
+
 %% The route's extension table: `builtin` without `mime_types` (or with an
 %% empty one), else the built-in table with the route's entries merged over
 %% it, so a request looks the extension up once. Keys are lowercased here, as
@@ -542,9 +645,10 @@ lowercase_ext(Ext, Type) ->
     error({invalid_static_opt, mime_types, {Ext, Type}}).
 
 -doc """
-Drop every cached static-file metadata entry. Pair with
+Drop every cached static-file metadata entry, and every file held in
+memory. Pair with
 `cache_ttl_ms => infinity` (or any TTL longer than your deploy
-cycle) to flush stale metadata after replacing files in the
+cycle) to flush what is stale after replacing files in the
 docroot, without restarting the listener.
 """.
 -spec cache_clear() -> ok.
@@ -570,25 +674,45 @@ maybe_cache_control(Resp, _Value) ->
     Resp.
 
 -spec serve_file(binary(), state(), roadrunner_req:request()) -> roadrunner_handler:response().
-serve_file(FilePath, #static{cache_ttl_ms = TtlMs} = State, Req) ->
-    case cached_lookup(cache_key(FilePath, State), TtlMs) of
-        {ok, Size, Mtime, ETag, LastMod, Siblings} ->
-            serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, Siblings, Req);
+serve_file(FilePath, #static{cache_ttl_ms = 0} = State, Req) ->
+    fresh_lookup(FilePath, State, Req);
+serve_file(FilePath, State, Req) ->
+    Key = cache_key(FilePath, State),
+    case roadrunner_static_cache:lookup(Key) of
+        {ok, Size, Mtime, ETag, LastMod, Siblings, Gen} ->
+            Known = #cached{key = Key, generation = Gen, siblings = Siblings},
+            serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, Known, Req);
         miss ->
-            fresh_lookup(FilePath, State, Req)
+            fresh_lookup(FilePath, State, Req);
+        expired ->
+            look_up_again(Key, FilePath, State, Req)
     end.
 
-%% Cache-aware regular-file metadata lookup. Returns `miss` when the
-%% TTL is non-positive (caching disabled) or when no fresh entry is in
-%% the cache. `infinity` entries stay a hit until cleared. Symlinks
-%% always bypass the cache because the policy gate needs the un-followed
-%% `read_link_info` result.
--spec cached_lookup(roadrunner_static_cache:key(), timeout()) ->
-    {ok, non_neg_integer(), integer(), binary(), binary(), siblings()} | miss.
-cached_lookup(_Key, TtlMs) when is_integer(TtlMs), TtlMs =< 0 ->
-    miss;
-cached_lookup(Key, _TtlMs) ->
-    roadrunner_static_cache:lookup(Key).
+%% A file many clients ask for expires for all of them at once: one request
+%% looks it up again, and the others wait for that. One that finds nothing then
+%% (the file is gone, say) looks for itself.
+-spec look_up_again(
+    roadrunner_static_cache:key(), binary(), state(), roadrunner_req:request()
+) -> roadrunner_handler:response().
+look_up_again(Key, FilePath, State, Req) ->
+    Claim = roadrunner_static_cache:claim(Key),
+    %% Looked for again either way: another request may have been through with
+    %% it before this one asked.
+    try roadrunner_static_cache:lookup(Key) of
+        {ok, Size, Mtime, ETag, LastMod, Siblings, Gen} ->
+            Known = #cached{key = Key, generation = Gen, siblings = Siblings},
+            serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, Known, Req);
+        _ ->
+            Response = fresh_lookup(FilePath, State, Req),
+            ok = roadrunner_static_cache:forget_expired(Key),
+            Response
+    after
+        ok = done(Claim, Key)
+    end.
+
+-spec done(granted | ready, roadrunner_static_cache:claim()) -> ok.
+done(granted, What) -> roadrunner_static_cache:done(What);
+done(ready, _What) -> ok.
 
 %% What a route may serve at a path depends on its docroot and policy, so
 %% they are part of the key.
@@ -634,15 +758,14 @@ fresh_lookup(FilePath, #static{cache_ttl_ms = TtlMs} = State, Req) ->
     state(),
     roadrunner_req:request()
 ) -> roadrunner_handler:response().
-serve_and_maybe_cache(FilePath, Size, Mtime, ETag, LastMod, TtlMs, State, Req) when
-    is_integer(TtlMs), TtlMs =< 0
-->
+serve_and_maybe_cache(FilePath, Size, Mtime, ETag, LastMod, 0, State, Req) ->
     serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, State, Req);
 serve_and_maybe_cache(FilePath, Size, Mtime, ETag, LastMod, TtlMs, State, Req) ->
     Siblings = stat_siblings(FilePath, State),
     Key = cache_key(FilePath, State),
-    ok = roadrunner_static_cache:store(Key, Size, Mtime, ETag, LastMod, Siblings, TtlMs),
-    serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, Siblings, Req).
+    Gen = roadrunner_static_cache:store(Key, Size, Mtime, ETag, LastMod, Siblings, TtlMs),
+    Known = #cached{key = Key, generation = Gen, siblings = Siblings},
+    serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, Known, Req).
 
 -spec serve_regular_file(
     file:filename_all(),
@@ -650,10 +773,10 @@ serve_and_maybe_cache(FilePath, Size, Mtime, ETag, LastMod, TtlMs, State, Req) -
     integer(),
     binary(),
     binary(),
-    state() | siblings(),
+    known(),
     roadrunner_req:request()
 ) -> roadrunner_handler:response().
-serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, Siblings, Req) ->
+serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, Known, Req) ->
     case is_cached(Req, ETag, Mtime) of
         true ->
             {304,
@@ -664,9 +787,9 @@ serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, Siblings, Req) ->
                 ],
                 ~""};
         false ->
-            case maybe_serve_precompressed(FilePath, ETag, LastMod, Siblings, Req) of
+            case maybe_serve_precompressed(FilePath, ETag, LastMod, Known, Req) of
                 {ok, Resp} -> Resp;
-                none -> serve_with_range(FilePath, Siblings, Size, ETag, LastMod, Req)
+                none -> serve_with_range(FilePath, Known, Size, Mtime, ETag, LastMod, Req)
             end
     end.
 
@@ -679,19 +802,21 @@ serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, Siblings, Req) ->
     file:filename_all(),
     binary(),
     binary(),
-    state() | siblings(),
+    known(),
     roadrunner_req:request()
 ) -> {ok, roadrunner_handler:response()} | none.
-maybe_serve_precompressed(FilePath, ETag, LastMod, Siblings, Req) ->
+maybe_serve_precompressed(FilePath, ETag, LastMod, Known, Req) ->
     case roadrunner_req:header_normalized(~"range", Req) of
         undefined ->
-            case choose_sibling(FilePath, Siblings, Req) of
-                {Encoding, SiblingPath, SiblingSize} ->
+            case choose_sibling(FilePath, Known, Req) of
+                {Variant, Encoding, SiblingPath, SiblingSize, SiblingMtime} ->
                     {ok,
                         precompressed_response(
                             FilePath,
                             Encoding,
-                            source(SiblingPath, Siblings),
+                            source(
+                                SiblingPath, Variant, SiblingSize, SiblingMtime, Known, Req
+                            ),
                             SiblingSize,
                             ETag,
                             LastMod,
@@ -706,13 +831,14 @@ maybe_serve_precompressed(FilePath, ETag, LastMod, Siblings, Req) ->
 
 %% Negotiate which precompressed sibling (if any) to serve. Brotli wins
 %% over gzip when the client accepts both and the `.br` sibling exists.
-%% Returns `{ContentEncoding, SiblingPath, SiblingSize}` or `none`.
--spec choose_sibling(file:filename_all(), state() | siblings(), roadrunner_req:request()) ->
-    {binary(), binary(), non_neg_integer()} | none.
-choose_sibling(FilePath, Siblings, Req) ->
+%% Returns `{Variant, ContentEncoding, SiblingPath, SiblingSize,
+%% SiblingMtime}` or `none`.
+-spec choose_sibling(file:filename_all(), known(), roadrunner_req:request()) ->
+    {br | gz, binary(), binary(), non_neg_integer(), integer() | linked} | none.
+choose_sibling(FilePath, Known, Req) ->
     AcceptEnc = roadrunner_req:header_normalized(~"accept-encoding", Req),
-    case try_encoding(FilePath, br, ~"br", AcceptEnc, Siblings) of
-        none -> try_encoding(FilePath, gz, ~"gzip", AcceptEnc, Siblings);
+    case try_encoding(FilePath, br, ~"br", AcceptEnc, Known) of
+        none -> try_encoding(FilePath, gz, ~"gzip", AcceptEnc, Known);
         Chosen -> Chosen
     end.
 
@@ -721,13 +847,13 @@ choose_sibling(FilePath, Siblings, Req) ->
 %% path only stats a sibling for an encoding the client
 %% accepts. The accept token doubles as the `Content-Encoding` value.
 -spec try_encoding(
-    file:filename_all(), br | gz, binary(), binary() | undefined, state() | siblings()
-) -> {binary(), binary(), non_neg_integer()} | none.
-try_encoding(FilePath, Key, Token, AcceptEnc, Siblings) ->
-    case accepts(AcceptEnc, Token) andalso sibling_size(FilePath, Key, Siblings) of
+    file:filename_all(), br | gz, binary(), binary() | undefined, known()
+) -> {br | gz, binary(), binary(), non_neg_integer(), integer() | linked} | none.
+try_encoding(FilePath, Key, Token, AcceptEnc, Known) ->
+    case accepts(AcceptEnc, Token) andalso sibling_info(FilePath, Key, Known) of
         false -> none;
         none -> none;
-        Size -> {Token, sibling_path(FilePath, suffix(Key)), Size}
+        {Size, Mtime} -> {Key, Token, sibling_path(FilePath, suffix(Key)), Size, Mtime}
     end.
 
 %% Plain substring match of an `Accept-Encoding` token, matching the
@@ -736,43 +862,44 @@ try_encoding(FilePath, Key, Token, AcceptEnc, Siblings) ->
 accepts(undefined, _Token) -> false;
 accepts(AcceptEnc, Token) -> binary:match(AcceptEnc, Token) =/= nomatch.
 
-%% Size of a precompressed sibling, or `none` when it is not on disk.
-%% The route's state (no-cache / symlink path) stats the sibling now; a cached
-%% `siblings()` map already carries the size under the encoding key.
--spec sibling_size(file:filename_all(), br | gz, state() | siblings()) ->
-    non_neg_integer() | none.
-sibling_size(FilePath, Key, #static{} = State) ->
+%% Size and mtime of a precompressed sibling, or `none` when it is not on
+%% disk. The route's state (no-cache / symlink path) stats the sibling now; a
+%% cached `siblings()` map already carries them under the encoding key.
+-spec sibling_info(file:filename_all(), br | gz, known()) ->
+    {non_neg_integer(), integer() | linked} | none.
+sibling_info(FilePath, Key, #static{} = State) ->
     stat_sibling(sibling_path(FilePath, suffix(Key)), State);
-sibling_size(_FilePath, Key, Siblings) ->
+sibling_info(_FilePath, Key, #cached{siblings = Siblings}) ->
     case Siblings of
-        #{Key := Size} -> Size;
+        #{Key := Info} -> Info;
         _ -> none
     end.
 
 %% Stat both precompressed siblings once for caching: a `siblings()` map
-%% carrying the size of each sibling that is a regular file on disk.
+%% carrying the size and mtime of each sibling that is a regular file on disk.
 -spec stat_siblings(file:filename_all(), state()) -> siblings().
 stat_siblings(FilePath, State) ->
     Base = add_sibling(#{}, br, stat_sibling(sibling_path(FilePath, ~".br"), State)),
     add_sibling(Base, gz, stat_sibling(sibling_path(FilePath, ~".gz"), State)).
 
-%% Insert an encoding's size into the siblings map only when on disk.
--spec add_sibling(siblings(), br | gz, non_neg_integer() | none) -> siblings().
+%% Insert what is known of a sibling into the siblings map only when on disk.
+-spec add_sibling(siblings(), br | gz, {non_neg_integer(), integer() | linked} | none) ->
+    siblings().
 add_sibling(Siblings, _Key, none) -> Siblings;
-add_sibling(Siblings, Key, Size) -> Siblings#{Key => Size}.
+add_sibling(Siblings, Key, Info) -> Siblings#{Key => Info}.
 
-%% Stat a precompressed sibling path: its byte size when it is a regular
-%% file, `none` otherwise. The file it stands in for was located, so the
+%% Stat a precompressed sibling path: its byte size and mtime when it is a
+%% regular file, `none` otherwise. The file it stands in for was located, so the
 %% directories they share are checked, and only a sibling that is itself a
-%% symlink has the policy to pass.
--spec stat_sibling(binary(), state()) -> non_neg_integer() | none.
+%% symlink has the policy to pass. Such a one is `linked`, so it is not held.
+-spec stat_sibling(binary(), state()) -> {non_neg_integer(), integer() | linked} | none.
 stat_sibling(Path, State) ->
     case file:read_link_info(Path, [raw, {time, posix}]) of
-        {ok, #file_info{type = regular, size = Size}} ->
-            Size;
+        {ok, #file_info{type = regular, size = Size, mtime = Mtime}} ->
+            {Size, Mtime};
         {ok, #file_info{type = symlink}} ->
             case locate(Path, State) of
-                {_Via, Size, _Mtime} -> Size;
+                {_Via, Size, _Mtime} -> {Size, linked};
                 none -> none
             end;
         _ ->
@@ -808,13 +935,132 @@ precompressed_response(OrigPath, Encoding, Sibling, SiblingSize, ETag, LastMod, 
         ],
         {Sibling, 0, SiblingSize}}.
 
-%% The file as the connection gets it: `fresh` when its size was looked up for
-%% this request, as `Siblings` then is the route's state and not what a cache
-%% entry knew, so a small one is read in one step
-%% (`t:roadrunner_handler:sendfile_spec/0`).
--spec source(file:filename_all(), state() | siblings()) -> roadrunner_transport:source().
-source(Path, #static{}) -> {fresh, Path};
-source(Path, _Siblings) -> Path.
+%% All of a file as the connection gets it: `fresh` when its size was looked up
+%% for this request, so a small one is read in one step, with its bytes when
+%% they are held in memory or can be now, and by its name otherwise
+%% (`t:roadrunner_handler:sendfile_spec/0`). A HEAD needs no bytes.
+-spec source(
+    file:filename_all(),
+    roadrunner_static_cache:variant(),
+    non_neg_integer(),
+    integer() | linked,
+    known(),
+    roadrunner_req:request()
+) -> roadrunner_transport:source().
+source(Path, _Variant, _Size, _Mtime, #static{}, _Req) ->
+    {fresh, Path};
+source(Path, Variant, Size, Mtime, Known, #{method := ~"GET"} = Req) ->
+    case held(Path, Variant, Known) of
+        Path ->
+            State = roadrunner_req:state(Req),
+            case may_hold(Size, Mtime, State) of
+                true -> hold(Path, Variant, Size, Mtime, Known, State);
+                false -> Path
+            end;
+        Held ->
+            Held
+    end;
+source(Path, _Variant, _Size, _Mtime, #cached{}, _Req) ->
+    Path.
+
+%% The file with its bytes when they are in memory, else its name.
+-spec held(file:filename_all(), roadrunner_static_cache:variant(), #cached{}) ->
+    roadrunner_transport:source().
+held(Path, Variant, #cached{key = Key, generation = Gen}) ->
+    case roadrunner_static_cache:content(Key, Variant, Gen) of
+        {ok, Bytes} -> {cached, Path, Bytes};
+        miss -> Path
+    end.
+
+%% Whether a file's bytes may be held: it is not too large, there is room as
+%% far as this process sees (`roadrunner_static_cache:store_content/5`
+%% decides), and its last change is long enough ago for another one to show.
+%% A symlink's never are: it may lead elsewhere while its bytes are held.
+-spec may_hold(non_neg_integer(), integer() | linked, state()) -> boolean().
+may_hold(_Size, linked, #static{}) ->
+    false;
+may_hold(Size, Mtime, #static{cache_max_bytes = Max, cache_max_file_size = MaxFile}) ->
+    Size > 0 andalso Size =< MaxFile andalso
+        roadrunner_static_cache:held() + Size =< Max andalso
+        Mtime + ?SETTLED_AFTER =< erlang:system_time(second).
+
+%% Read a file to hold it, or wait for the request that is reading it. When
+%% that leaves no bytes (no room after all, a file that changed), it is served
+%% from the disk as without the cache.
+-spec hold(
+    file:filename_all(),
+    roadrunner_static_cache:variant(),
+    pos_integer(),
+    integer(),
+    #cached{},
+    state()
+) -> roadrunner_transport:source().
+hold(Path, Variant, Size, Mtime, #cached{key = Key} = Known, State) ->
+    What = {Key, Variant},
+    Claim = roadrunner_static_cache:claim(What),
+    try held(Path, Variant, Known) of
+        Path when Claim =:= granted ->
+            read_to_hold(Path, Variant, Size, Mtime, Known, State);
+        Source ->
+            Source
+    after
+        ok = done(Claim, What)
+    end.
+
+-spec read_to_hold(
+    file:filename_all(),
+    roadrunner_static_cache:variant(),
+    pos_integer(),
+    integer(),
+    #cached{},
+    state()
+) -> roadrunner_transport:source().
+read_to_hold(Path, Variant, Size, Mtime, #cached{key = Key, generation = Gen}, State) ->
+    case read_unchanged(Path, Size, Mtime) of
+        {ok, Bytes} ->
+            #static{cache_max_bytes = Max} = State,
+            _ = roadrunner_static_cache:store_content(Key, Variant, Gen, Bytes, Max),
+            {cached, Path, Bytes};
+        changed ->
+            ok = roadrunner_static_cache:forget(Key),
+            Path
+    end.
+
+%% All of a file, if it is the one its metadata tells of: the open file has
+%% that size and mtime before it is read and after, and as many bytes. The
+%% ETag comes from the metadata, so other bytes must not go out with it.
+-spec read_unchanged(file:filename_all(), pos_integer(), integer()) -> {ok, binary()} | changed.
+read_unchanged(Path, Size, Mtime) ->
+    case file:open(Path, [read, raw, binary]) of
+        {ok, File} ->
+            Before = file:read_file_info(File, [raw, {time, posix}]),
+            Read = file:pread(File, 0, Size + 1),
+            After = file:read_file_info(File, [raw, {time, posix}]),
+            ok = file:close(File),
+            unchanged(Before, Read, After, Size, Mtime);
+        {error, _} ->
+            changed
+    end.
+
+%% The bytes read, if the file was the expected one before and after.
+-doc false.
+-spec unchanged(
+    {ok, file:file_info()} | {error, term()},
+    {ok, binary()} | eof | {error, term()},
+    {ok, file:file_info()} | {error, term()},
+    pos_integer(),
+    integer()
+) -> {ok, binary()} | changed.
+unchanged(
+    {ok, #file_info{type = regular, size = Size, mtime = Mtime}},
+    {ok, Bytes},
+    {ok, #file_info{size = Size, mtime = Mtime}},
+    Size,
+    Mtime
+) when byte_size(Bytes) =:= Size ->
+    {ok, Bytes};
+unchanged(_Before, _Read, _After, _Size, _Mtime) ->
+    changed.
 
 %% Cache hit when either:
 %% - `If-None-Match` matches the current ETag (strong validator), or
@@ -840,21 +1086,30 @@ if_modified_since_satisfied(Req, Mtime) ->
 %% → fall through to a normal 200 with the full body.
 -spec serve_with_range(
     file:filename_all(),
-    state() | siblings(),
+    known(),
     non_neg_integer(),
+    integer(),
     binary(),
     binary(),
     roadrunner_req:request()
 ) -> roadrunner_handler:response().
-serve_with_range(FilePath, Siblings, Size, ETag, LastMod, Req) ->
+serve_with_range(FilePath, Known, Size, Mtime, ETag, LastMod, Req) ->
     case parse_range(roadrunner_req:header_normalized(~"range", Req), Size) of
         {range, Start, End} ->
-            serve_range(FilePath, Size, ETag, LastMod, Start, End, Req);
+            Source = part_source(FilePath, Known),
+            serve_range(FilePath, Source, Size, ETag, LastMod, Start, End, Req);
         unsatisfiable ->
             range_not_satisfiable(Size, ETag, LastMod);
         none ->
-            serve_full_file(FilePath, source(FilePath, Siblings), Size, ETag, LastMod, Req)
+            Source = source(FilePath, file, Size, Mtime, Known, Req),
+            serve_full_file(FilePath, Source, Size, ETag, LastMod, Req)
     end.
+
+%% A range is cut from the bytes in memory when they are there, and does not
+%% have the file read into it.
+-spec part_source(file:filename_all(), known()) -> roadrunner_transport:source().
+part_source(Path, #static{}) -> Path;
+part_source(Path, #cached{} = Known) -> held(Path, file, Known).
 
 %% Returns a `{sendfile, ...}` response so the conn dispatches
 %% `file:sendfile/5` (TCP) or a chunked read+send fallback (TLS) — the
@@ -982,6 +1237,7 @@ parse_single_range(Spec, Size) ->
 
 -spec serve_range(
     file:filename_all(),
+    roadrunner_transport:source(),
     non_neg_integer(),
     binary(),
     binary(),
@@ -989,7 +1245,7 @@ parse_single_range(Spec, Size) ->
     non_neg_integer(),
     roadrunner_req:request()
 ) -> roadrunner_handler:response().
-serve_range(FilePath, Size, ETag, LastMod, Start, End, Req) ->
+serve_range(FilePath, Source, Size, ETag, LastMod, Start, End, Req) ->
     Length = End - Start + 1,
     ContentRange = iolist_to_binary([
         ~"bytes ",
@@ -1007,7 +1263,7 @@ serve_range(FilePath, Size, ETag, LastMod, Start, End, Req) ->
             {~"etag", ETag},
             {~"last-modified", LastMod}
         ],
-        {FilePath, Start, Length}}.
+        {Source, Start, Length}}.
 
 -spec range_not_satisfiable(non_neg_integer(), binary(), binary()) -> roadrunner_handler:response().
 range_not_satisfiable(Size, ETag, LastMod) ->

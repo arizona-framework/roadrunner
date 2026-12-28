@@ -156,9 +156,14 @@ just now. A small file is then read in one step instead of being opened, read
 and closed, and that step reads all the file has: leave `fresh` out when the
 size is an older one, as the file may have grown a lot since.
 `roadrunner_static` uses it where it looks the size up for each request.
+`{cached, Filename, Bytes}` has all of the file with it, so the disk is not
+asked: `roadrunner_static` answers so for a file it holds in memory.
 """.
 -type sendfile_spec() :: {
-    Filename :: file:filename_all() | {fresh, file:filename_all()},
+    Filename ::
+        file:filename_all()
+        | {fresh, file:filename_all()}
+        | {cached, file:filename_all(), binary()},
     Offset :: non_neg_integer(),
     Length :: non_neg_integer()
 }.
