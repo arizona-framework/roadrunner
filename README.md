@@ -470,9 +470,10 @@ rate_limit => #{rate => 100, period => 1}
   first on HTTP/1.1 and HTTP/2 when your OTP and OpenSSL support it
 - Guards against the known HTTP/2 and HTTP/3 denial-of-service attacks:
   rapid reset, PING, SETTINGS, empty-frame and CONTINUATION floods, each
-  with a safe default (see [Resource limits](https://github.com/arizona-framework/roadrunner/blob/main/docs/resource_limits.md))
+  with a safe default
 - Bounds on connections, concurrent HTTP/2 and HTTP/3 requests, body size,
-  slow clients, and header size, all listed in [Configuration](#configuration)
+  slow clients, and header size, each with its default in
+  [Resource limits](https://github.com/arizona-framework/roadrunner/blob/main/docs/resource_limits.md)
 
 ### Observability
 
@@ -526,77 +527,13 @@ sockets either way.
 
 ## Configuration
 
-All listener options live in the
+Every option of a listener, with its default, is in the
 [`roadrunner_listener:opts/0`](https://hexdocs.pm/roadrunner/roadrunner_listener.html#t:opts/0)
-type. Beyond `port`,
-`protocols`, `tls`, and `routes`, the type covers:
-
-- **Limits and timeouts**: `max_clients`, `max_concurrent_requests`,
-  `overload_mode` (refuse, queue, or answer `503` to requests over the
-  limit),
-  `max_content_length`, `max_keep_alive_requests`, `request_timeout`,
-  `keep_alive_timeout`, `tls_handshake_timeout`, `min_bytes_per_second`,
-  `rate_limit`
-- **Real client IP**: `proxy_protocol`, `real_ip` (see
-  [Behind a proxy](#behind-a-proxy))
-- **Sockets**: `ip` (bind address, all interfaces by default),
-  `num_acceptors`, `num_listen_sockets`, `reuseport`, `socket_backlog`,
-  `recv_buffer`, `idle_recv_buffer`
-- **Middleware**: `middlewares`
-- **Body buffering**: `body_buffering`
-- **Graceful drain**: `graceful_drain`, `slot_reconciliation`
-- **Per-conn hibernation**: `hibernate_after`
-- **Handler spawn opts**: `handler_spawn`
-- **WebSocket**: `ws`: `max_frame_size`, `max_message_size`,
-  `max_unfinished_bytes`, `recv_buffer`, `hibernate_after`, `idle_timeout`,
-  `compress`, `active`
-- **HTTP/1 tunables**: Under the `{http1, Opts}` entry in `protocols`:
-  `max_request_line`, `max_header_line`, `max_header_block`,
-  `max_header_count`, `linger_timeout`, `active` (socket read mode)
-- **HTTP/2 tunables**: Under the `{http2, Opts}` entry in `protocols`:
-  `conn_window`, `stream_window`, `window_refill_threshold`,
-  `max_concurrent_streams`, `max_header_block`, `max_header_list_size`,
-  `active` (socket read mode)
-- **HTTP/3 tunables**: Under the `{http3, Opts}` entry in `protocols`:
-  `listeners` (reuseport pool size), `max_header_block`, `max_streams_bidi`,
-  `max_field_section_size`, `secret` (the key behind QUIC stateless resets
-  and address validation tokens, kept across restarts)
-
-gRPC options (codecs, message size, compression, health, and reflection) go
-to `roadrunner_grpc:routes/1`. See the
+type, those of HTTP/1.1, HTTP/2 and HTTP/3 included. The limits, and what
+happens above them, are in
+[Resource limits](https://github.com/arizona-framework/roadrunner/blob/main/docs/resource_limits.md),
+and the options of gRPC in the
 [gRPC guide](https://github.com/arizona-framework/roadrunner/blob/main/docs/grpc.md#options).
-
-## Modules
-
-| Module | Purpose |
-|---|---|
-| `roadrunner` | Start, stop, and list listeners |
-| `roadrunner_listener` | Listener options, drain, info, and route reload |
-| `roadrunner_handler` | Handler behaviour and response shapes |
-| `roadrunner_req` | Request accessors and body reading |
-| `roadrunner_resp` | Response builders |
-| `roadrunner_router` | Route syntax and matching |
-| `roadrunner_middleware` | Middleware behaviour |
-| `roadrunner_ws_handler` | WebSocket handler behaviour |
-| `roadrunner_event_handler` | Event handler behaviour for observability |
-| `roadrunner_event_noop` | Default event handler, drops every event |
-| `roadrunner_static` | Static file handler |
-| `roadrunner_sse` | Server-Sent Events framing |
-| `roadrunner_ndjson` | NDJSON framing |
-| `roadrunner_multipart` | `multipart/form-data` parser |
-| `roadrunner_cookie` | Cookie parsing and serialization |
-| `roadrunner_qs` | Query string codec |
-| `roadrunner_uri` | Percent-encoding helpers |
-| `roadrunner_http` | Shared HTTP types and date formatting |
-| `roadrunner_cors` | CORS middleware |
-| `roadrunner_security_headers` | Security headers middleware |
-| `roadrunner_grpc` | gRPC routes and the call stream API |
-| `roadrunner_grpc_service` | gRPC service behaviour |
-| `roadrunner_grpc_codec` | gRPC message codec behaviour |
-| `roadrunner_grpc_codec_raw` | Default gRPC codec, messages as raw bytes |
-| `roadrunner_grpc_health` | gRPC health service and its statuses |
-| `roadrunner_grpc_reflection` | gRPC server reflection |
-| `roadrunner_grpc_client` | gRPC client for tests, tooling and simple calls |
 
 ## Conformance
 
