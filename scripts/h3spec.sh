@@ -28,6 +28,7 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT_DIR"
 
+# renovate datasource: github-releases, depName: kazu-yamamoto/h3spec
 H3SPEC_VERSION="v0.1.15"
 
 # Cases the server fails, empty when it passes them all. Each one is a
