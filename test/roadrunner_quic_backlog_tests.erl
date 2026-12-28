@@ -14,7 +14,7 @@
 %% limit, however many there are.
 keeping_up_is_never_too_much_test() ->
     Backlog = ?M:new(),
-    Crowd = ?M:crowd(?WINDOW),
+    Crowd = ?M:crowd(?WINDOW, 1),
     lists:foreach(
         fun(_N) ->
             ?assertEqual(ok, ?M:admit(1200, self(), Backlog, Crowd)),
@@ -31,7 +31,7 @@ one_connection_is_limited_by_its_window_test() ->
     lists:foreach(
         fun(Size) ->
             Backlog = ?M:new(),
-            {Count, _Crowd} = fill(Size, self(), Backlog, ?M:crowd(?WINDOW)),
+            {Count, _Crowd} = fill(Size, self(), Backlog, ?M:crowd(?WINDOW, 1)),
             ?assert(Size < 1200 orelse Count * Size >= ?WINDOW),
             ?assertEqual(Count * (Size + ?OVERHEAD), waiting(Backlog)),
             ?assert(waiting(Backlog) =< 2 * ?WINDOW),
@@ -44,7 +44,7 @@ one_connection_is_limited_by_its_window_test() ->
 %% that is always free.
 a_small_window_leaves_the_free_part_test() ->
     Backlog = ?M:new(),
-    {_Count, _Crowd} = fill(100, self(), Backlog, ?M:crowd(0)),
+    {_Count, _Crowd} = fill(100, self(), Backlog, ?M:crowd(0, 1)),
     ?assert(waiting(Backlog) =< ?FREE),
     ?assert(waiting(Backlog) + 100 + ?OVERHEAD > ?FREE).
 
@@ -52,7 +52,7 @@ a_small_window_leaves_the_free_part_test() ->
 %% another of its size.
 a_taken_datagram_makes_room_test() ->
     Backlog = ?M:new(),
-    {_Count, Crowd} = fill(1200, self(), Backlog, ?M:crowd(?WINDOW)),
+    {_Count, Crowd} = fill(1200, self(), Backlog, ?M:crowd(?WINDOW, 1)),
     Full = waiting(Backlog),
     ?assertMatch({full, _}, ?M:admit(1200, self(), Backlog, Crowd)),
     ?assertEqual(Full, waiting(Backlog)),
@@ -64,7 +64,7 @@ a_taken_datagram_makes_room_test() ->
 %% free part besides, those that come once the total is reached too.
 connections_together_are_limited_test() ->
     Backlogs = [{Pid, ?M:new()} || Pid <- pids(40)],
-    Crowd = fill_all(1200, Backlogs, ?M:crowd(?WINDOW)),
+    Crowd = fill_all(1200, Backlogs, ?M:crowd(?WINDOW, 1)),
     ?assert(waiting_past_free(Backlogs) =< ?TOGETHER),
     ?assert(waiting_past_free(Backlogs) > ?TOGETHER - 2 * ?WINDOW),
     Least = ?FREE - 1200 - ?OVERHEAD,
@@ -79,7 +79,7 @@ connections_together_are_limited_test() ->
 a_full_crowd_stays_within_its_total_test() ->
     Backlogs = [{Pid, ?M:new()} || Pid <- pids(20)],
     %% Every one gets some 800 KB, less than it may have alone.
-    Crowd = fill_round(1200, Backlogs, ?M:crowd(?WINDOW)),
+    Crowd = fill_round(1200, Backlogs, ?M:crowd(?WINDOW, 1)),
     Until = erlang:monotonic_time(millisecond) + 100,
     ok = keep_asking(Until, Backlogs, Crowd),
     ?assert(waiting_past_free(Backlogs) =< ?TOGETHER),
@@ -89,7 +89,7 @@ a_full_crowd_stays_within_its_total_test() ->
 %% there for the others.
 room_in_a_full_crowd_is_found_test() ->
     [{Pid1, Backlog1}, {Pid2, _} | _] = Backlogs = [{Pid, ?M:new()} || Pid <- pids(9)],
-    Crowd0 = fill_all(1200, Backlogs, ?M:crowd(?WINDOW)),
+    Crowd0 = fill_all(1200, Backlogs, ?M:crowd(?WINDOW, 1)),
     {Pid9, Backlog9} = lists:last(Backlogs),
     ?assert(waiting(Backlog9) =< ?FREE),
     %% The first one catches up.
@@ -104,6 +104,29 @@ room_in_a_full_crowd_is_found_test() ->
     _Crowd = until_admitted(?FREE, Pid1, Backlog1, Crowd2),
     ?assert(waiting(Backlog1) > ?FREE),
     ok = stop(Backlogs).
+
+%% The listeners of a pool share the limit, but each keeps room for a
+%% connection and gets no more than one of eight.
+more_listeners_have_smaller_shares_test() ->
+    lists:foreach(
+        fun({Listeners, Share}) ->
+            Backlogs = [{Pid, ?M:new()} || Pid <- pids(12)],
+            _Crowd = fill_all(1200, Backlogs, ?M:crowd(?WINDOW, Listeners)),
+            Waiting = waiting_past_free(Backlogs),
+            ?assert(Waiting =< Share),
+            ?assert(Waiting > Share - 2 * ?WINDOW),
+            ok = stop(Backlogs)
+        end,
+        [
+            {1, 16777216},
+            {8, 16777216},
+            {12, 11184810},
+            {16, 8388608},
+            {32, 4194304},
+            {64, 2097152},
+            {1024, 2097152}
+        ]
+    ).
 
 %% =============================================================================
 %% Helpers

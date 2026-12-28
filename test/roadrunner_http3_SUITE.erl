@@ -24,6 +24,7 @@ process with its own listener, mirroring `roadrunner_http2_*_SUITE`.
     empty_204/1,
     large_body/1,
     nat_rebinding_follows_client/1,
+    rebound_client_is_served_through_other_listeners/1,
     active_migration_follows_client/1,
     head_request/1,
     large_post/1,
@@ -96,6 +97,7 @@ process with its own listener, mirroring `roadrunner_http2_*_SUITE`.
     rejects_http3_without_tls/1,
     rejects_http3_with_required_client_certs/1,
     max_clients_refuse/1,
+    unproven_addresses_hold_a_quarter_of_max_clients/1,
     single_listener_ephemeral_port/1,
     max_concurrent_requests_refuse/1,
     max_concurrent_requests_shed/1,
@@ -162,6 +164,7 @@ all() ->
         empty_204,
         large_body,
         nat_rebinding_follows_client,
+        rebound_client_is_served_through_other_listeners,
         active_migration_follows_client,
         head_request,
         large_post,
@@ -234,6 +237,7 @@ all() ->
         rejects_http3_without_tls,
         rejects_http3_with_required_client_certs,
         max_clients_refuse,
+        unproven_addresses_hold_a_quarter_of_max_clients,
         single_listener_ephemeral_port,
         max_concurrent_requests_refuse,
         max_concurrent_requests_shed,
@@ -322,6 +326,8 @@ init_per_testcase(Case, Config) when
     Case =:= rejects_http3_without_tls;
     Case =:= rejects_http3_with_required_client_certs;
     Case =:= max_clients_refuse;
+    Case =:= unproven_addresses_hold_a_quarter_of_max_clients;
+    Case =:= rebound_client_is_served_through_other_listeners;
     Case =:= single_listener_ephemeral_port;
     Case =:= max_concurrent_requests_refuse;
     Case =:= stop_ends_the_loop_of_a_closed_connection;
@@ -410,6 +416,47 @@ nat_rebinding_follows_client(Config) ->
     ?assertEqual(100_000, byte_size(Body)),
     ?assertEqual({200, client_port(Conn)}, status_body(get(Conn, ~"/peer"))),
     close(Conn).
+
+rebound_client_is_served_through_other_listeners(_Config) ->
+    %% The kernel picks the listener by the client's address, so the packets of
+    %% a client whose port changed can come in on another one, the more likely
+    %% the more there are. The listeners share the registry of connections: the
+    %% same connection goes on.
+    Name = listener_name(rebound_client_is_served_through_other_listeners),
+    {ok, Listener} = start_h3(Name, #{protocols => [{http3, #{listeners => 64}}]}),
+    Pool = roadrunner_quic_listener_sup:get_listeners(element(7, sys:get_state(Listener))),
+    Conn = connect(roadrunner_listener:port(Name)),
+    try
+        ?assertEqual({200, ~"ok"}, status_body(get(Conn, ~"/"))),
+        ?assertMatch([_One], received(Pool)),
+        ok = rebind_until_received(Conn, Pool, 4),
+        ?assertMatch(#{active_clients := 1}, roadrunner_listener:info(Name))
+    after
+        close(Conn),
+        roadrunner_listener:stop(Name)
+    end.
+
+%% Gives the client new ports until `Count` listeners took packets of it in. A
+%% new port may fall to a listener that did before.
+rebind_until_received(Conn, Pool, Count) ->
+    ok = roadrunner_quic_test_conn:rebind(Conn),
+    {200, _Headers, Body} = get(Conn, ~"/big"),
+    ?assertEqual(100_000, byte_size(Body)),
+    ?assertEqual({200, client_port(Conn)}, status_body(get(Conn, ~"/peer"))),
+    case length(received(Pool)) of
+        Received when Received < Count -> rebind_until_received(Conn, Pool, Count);
+        _ -> ok
+    end.
+
+%% The listeners whose socket took a packet in.
+received(Pool) ->
+    [
+        Listener
+     || Port <- erlang:ports(),
+        {connected, Listener} <- [erlang:port_info(Port, connected)],
+        lists:member(Listener, Pool),
+        inet:getstat(Port, [recv_cnt]) =/= {ok, [{recv_cnt, 0}]}
+    ].
 
 active_migration_follows_client(Config) ->
     %% RFC 9000 §9.2 / §9.5: the client gives the server a spare id of its
@@ -1845,6 +1892,25 @@ max_clients_refuse(_Config) ->
         end
     after
         close(Conn1),
+        roadrunner_listener:stop(Name)
+    end.
+
+unproven_addresses_hold_a_quarter_of_max_clients(_Config) ->
+    %% Clients whose address is not proven get 20 of the 80 places in the time
+    %% a handshake has, here an hour, and three of those at once, whichever
+    %% listener they come in on: the fourth client is asked to prove its
+    %% address first (RFC 9000 §8.1.2), and is served all the same.
+    Name = listener_name(unproven_addresses_hold_a_quarter_of_max_clients),
+    {ok, _} = start_h3(Name, #{max_clients => 80, tls_handshake_timeout => 3600000}),
+    Port = roadrunner_listener:port(Name),
+    Conns = [connect(Port) || _ <- [1, 2, 3, 4]],
+    try
+        ?assertEqual(
+            [false, false, false, true], [roadrunner_quic_test_conn:retried(Conn) || Conn <- Conns]
+        ),
+        [?assertEqual({200, ~"ok"}, status_body(get(Conn, ~"/"))) || Conn <- Conns]
+    after
+        [close(Conn) || Conn <- Conns],
         roadrunner_listener:stop(Name)
     end.
 

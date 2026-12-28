@@ -197,7 +197,8 @@ listener_opts(Port, PoolOpts, Registry, ReusePort) ->
         cert_chain := CertChain,
         alpn := [Alpn | _],
         max_streams_bidi := MaxStreamsBidi,
-        connection_handler := Handler
+        connection_handler := Handler,
+        pool_size := PoolSize
     } = PoolOpts,
     MaxIdleTimeout = maps:get(max_idle_timeout, PoolOpts, ?DEFAULT_MAX_IDLE_TIMEOUT),
     Base = #{
@@ -211,7 +212,8 @@ listener_opts(Port, PoolOpts, Registry, ReusePort) ->
         transport_params => transport_params(MaxStreamsBidi, MaxIdleTimeout),
         connection_handler => Handler,
         reuseport => ReusePort,
-        registry => Registry
+        registry => Registry,
+        listeners => PoolSize + 1
     },
     %% Carry these through only when the pool was started with them, so a
     %% default pool is unchanged.

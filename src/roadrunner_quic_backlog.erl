@@ -20,15 +20,17 @@
 %% that fits, in packets of 1200 bytes and with what each of them takes
 %% besides.
 %%
-%% The connections of a listener together may have ?TOGETHER waiting, counted
-%% over those with more than ?FREE each (the crowd). When that is full, these
-%% get no more. Any connection may have ?FREE, whatever the others have: one in
-%% its handshake, or one that keeps up, never meets a limit. The count is the
-%% listener's own, from what it saw as it handed datagrams on, so a connection
-%% that ends has nothing to give back. It is too high once connections catch
-%% up, and made anew when it seems full.
+%% The connections of a listener together have a limit too, counted over those
+%% with more than ?FREE each (the crowd): the listener's share of ?TOGETHER,
+%% which is for all listeners of the pool. It is ?MOST_SHARE at most, what
+%% each of eight gets, and at least what one connection may have. When it is
+%% full, the crowd gets no more. Any connection may have ?FREE, whatever the
+%% others have: one in its handshake, or one that keeps up, never meets a
+%% limit. The count is the listener's own, from what it saw as it handed
+%% datagrams on, so a connection that ends has nothing to give back. It is too
+%% high once connections catch up, and made anew when it seems full.
 
--export([new/0, crowd/1, admit/4, taken/2]).
+-export([new/0, crowd/2, admit/4, taken/2]).
 
 -export_type([t/0, crowd/0]).
 
@@ -36,15 +38,18 @@
 %% message with the client's address, and the binary's own header.
 -define(OVERHEAD, 424).
 -define(FREE, 32768).
--define(TOGETHER, 16777216).
+-define(TOGETHER, 134217728).
+-define(MOST_SHARE, 16777216).
 %% The milliseconds between two counts of a crowd that stays full. It has
-%% ?TOGETHER div ?FREE connections at most.
+%% ?MOST_SHARE div ?FREE connections at most.
 -define(RECOUNT, 10).
 
 -record(crowd, {
     %% The most a single connection may have waiting. It has ?FREE however low
     %% this is.
     most :: non_neg_integer(),
+    %% The most the crowd may have waiting.
+    share :: pos_integer(),
     %% The connections with more than ?FREE waiting, with the most the listener
     %% saw of each since it last counted them, and the sum of that.
     members = #{} :: #{pid() => {t(), pos_integer()}},
@@ -63,11 +68,16 @@ new() ->
     atomics:new(1, []).
 
 %% The crowd of a new listener, whose connections have a flow-control window of
-%% `Window` bytes.
+%% `Window` bytes, one of `Listeners` in its pool.
 -doc false.
--spec crowd(non_neg_integer()) -> crowd().
-crowd(Window) ->
-    #crowd{most = 2 * Window, counted_at = erlang:monotonic_time(millisecond) - ?RECOUNT}.
+-spec crowd(non_neg_integer(), pos_integer()) -> crowd().
+crowd(Window, Listeners) ->
+    Most = 2 * Window,
+    #crowd{
+        most = Most,
+        share = max(Most, min(?MOST_SHARE, ?TOGETHER div Listeners)),
+        counted_at = erlang:monotonic_time(millisecond) - ?RECOUNT
+    }.
 
 %% Whether a datagram of `Size` bytes may wait for the connection `Pid`: it may
 %% (`ok`, with the crowd if that changed) and counts from now on, so it has to
@@ -105,11 +115,12 @@ add(Size, Pid, Backlog, Crowd) ->
 -spec join(pid(), t(), pos_integer(), crowd()) -> ok | {ok, crowd()} | full.
 join(_Pid, _Backlog, Waiting, #crowd{most = Most}) when Waiting > Most ->
     full;
-join(Pid, Backlog, Waiting, #crowd{members = Members, waiting = Together} = Crowd) ->
+join(Pid, Backlog, Waiting, Crowd) ->
+    #crowd{members = Members, waiting = Together, share = Share} = Crowd,
     case Together + Waiting - seen(Pid, Members) of
         Together1 when Together1 =< Together ->
             ok;
-        Together1 when Together1 =< ?TOGETHER ->
+        Together1 when Together1 =< Share ->
             Members1 = Members#{Pid => {Backlog, Waiting}},
             {ok, Crowd#crowd{members = Members1, waiting = Together1}};
         _ ->
