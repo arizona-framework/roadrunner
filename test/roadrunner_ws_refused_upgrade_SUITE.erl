@@ -17,6 +17,8 @@ handler returned the upgrade or a send fun asked for it.
 -export([forward/4, handle/1]).
 -export([
     bad_handshake_reports_400/1,
+    http10_handshake_reports_400/1,
+    handshake_without_get_reports_400/1,
     unsupported_version_reports_426/1,
     handler_without_session_reports_500/1
 ]).
@@ -32,6 +34,8 @@ all() ->
 groups() ->
     Cases = [
         bad_handshake_reports_400,
+        http10_handshake_reports_400,
+        handshake_without_get_reports_400,
         unsupported_version_reports_426,
         handler_without_session_reports_500
     ],
@@ -95,6 +99,22 @@ bad_handshake_reports_400(Config) ->
     %% No `Sec-WebSocket-Key`.
     refused(Config, ~"/", [{~"sec-websocket-version", ~"13"}], 400).
 
+http10_handshake_reports_400(Config) ->
+    %% `Upgrade` counts for nothing in an HTTP/1.0 request (RFC 9110 §7.8), so
+    %% what is a good handshake in HTTP/1.1 is one without it.
+    Headers = [{~"sec-websocket-key", ?KEY}, {~"sec-websocket-version", ~"13"}],
+    refused(Config, ~"GET", ~"HTTP/1.0", ~"/", Headers, 400),
+    %% Also when the client wants to keep the connection.
+    refused(Config, ~"GET", ~"HTTP/1.0", ~"/", [{~"connection", ~"keep-alive"} | Headers], 400).
+
+handshake_without_get_reports_400(Config) ->
+    %% A handshake is a GET (RFC 6455 §4.1).
+    Headers = [{~"sec-websocket-key", ?KEY}, {~"sec-websocket-version", ~"13"}],
+    [
+        refused(Config, Method, ~"HTTP/1.1", ~"/", Headers, 400)
+     || Method <- [~"POST", ~"PUT", ~"OPTIONS"]
+    ].
+
 unsupported_version_reports_426(Config) ->
     refused(Config, ~"/", [{~"sec-websocket-key", ?KEY}, {~"sec-websocket-version", ~"8"}], 426).
 
@@ -105,19 +125,28 @@ handler_without_session_reports_500(Config) ->
 %% --- helpers ---
 
 refused(Config, Path, Headers, Status) ->
+    refused(Config, ~"GET", ~"HTTP/1.1", Path, Headers, Status).
+
+refused(Config, Method, Version, Path, Headers, Status) ->
     {ok, Sock} = gen_tcp:connect(
         {127, 0, 0, 1}, ?config(port, Config), [binary, {active, false}], 5000
     ),
     ok = gen_tcp:send(Sock, [
-        ~"GET ",
+        Method,
+        ~" ",
         Path,
-        ~" HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n",
+        ~" ",
+        Version,
+        ~"\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n",
         [[Name, ~": ", Value, ~"\r\n"] || {Name, Value} <- Headers],
         ~"\r\n"
     ]),
     StatusLine = <<"HTTP/1.1 ", (integer_to_binary(Status))/binary>>,
     {ok, Reply} = gen_tcp:recv(Sock, byte_size(StatusLine), 5000),
     ?assertEqual(StatusLine, Reply),
+    %% The answer says that the connection closes, and it does.
+    Rest = recv_until_closed(Sock, <<>>),
+    ?assertMatch({match, _}, re:run(Rest, ~"\r\nconnection: ([a-z]+, )?close\r\n")),
     Listener = ?config(listener, Config),
     receive
         {[roadrunner, request, stop], #{listener_name := Listener} = Metadata} ->
@@ -125,3 +154,9 @@ refused(Config, Path, Headers, Status) ->
     after 5000 -> ct:fail(no_request_stop)
     end,
     ok = gen_tcp:close(Sock).
+
+recv_until_closed(Sock, Acc) ->
+    case gen_tcp:recv(Sock, 0, 5000) of
+        {ok, Data} -> recv_until_closed(Sock, <<Acc/binary, Data/binary>>);
+        {error, closed} -> Acc
+    end.

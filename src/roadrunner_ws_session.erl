@@ -446,7 +446,10 @@ Work out the answer to a WebSocket upgrade request, before anything is
 sent: the session's settings (the listener's `ws_*` settings with the
 upgrade's own options laid over them), and the 101 with the negotiated
 extension, or the refusal the handshake check calls for (426 for a
-`Sec-WebSocket-Version` other than 13, 400 otherwise).
+`Sec-WebSocket-Version` other than 13, 400 otherwise). An HTTP/1.0 request
+and one that is not a `GET` are refused with 400 whatever their headers: a
+server ignores `Upgrade` in HTTP/1.0 (RFC 9110 §7.8), and a handshake is a
+`GET` in HTTP/1.1 (RFC 6455 §4.1).
 
 Raises for upgrade options the session cannot run with, such as a key
 `t:roadrunner_ws_handler:upgrade_opts/0` does not list, a size cap
@@ -457,6 +460,12 @@ and the socket is as it was.
 -spec handshake(
     roadrunner_req:request(), roadrunner_ws_handler:upgrade_opts(), roadrunner_conn:proto_opts()
 ) -> handshake().
+handshake(#{version := Version, method := Method}, Opts, ListenerOpts) when
+    Version =:= {1, 0}; Method =/= ~"GET"
+->
+    %% Bad options are the handler's fault here too.
+    #proto_opts{} = session_opts(Opts, ListenerOpts),
+    bad_request;
 handshake(Req, Opts, ListenerOpts) ->
     #proto_opts{ws_compress = Compress} = ProtoOpts = session_opts(Opts, ListenerOpts),
     Headers = roadrunner_req:headers(Req),
