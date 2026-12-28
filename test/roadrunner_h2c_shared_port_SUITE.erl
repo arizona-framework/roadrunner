@@ -333,9 +333,9 @@ h1_only_listener_answers_the_preface_in_h1(Config) ->
 h2_only_listener_refuses_h1(Config) ->
     Sock = connect(Config),
     ok = gen_tcp:send(Sock, ~"GET /ka HTTP/1.1\r\nHost: x\r\n\r\n"),
-    Bytes = recv_until_closed(Sock, <<>>),
-    ?assertMatch({ok, {settings, 0, _}, _}, roadrunner_http2_frame:parse(Bytes, 16384)),
-    ?assertMatch(#{reason := {protocol_error, protocol_error}}, conn_close()).
+    Reply = recv_until_closed(Sock, <<>>),
+    ?assertMatch(<<"HTTP/1.1 505 ", _/binary>>, Reply),
+    ?assertMatch(#{reason := rejected}, conn_close()).
 
 h2_only_listener_calls(Config) ->
     ok = h2_calls(roadrunner_grpc_test_client:open(?config(port, Config))).

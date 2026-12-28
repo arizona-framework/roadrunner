@@ -98,7 +98,8 @@ tell listeners apart, match on the listener name the events carry.
   dropped by the parser or a limit before any handler ran (malformed
   request line, header injection, header count or size limits,
   oversized `Content-Length`, and similar). `Reason` is the parser's
-  error.
+  error, or `http1_not_enabled` for an HTTP/1.x request on a listener
+  without `http1`.
 - `request_throttled`, `{ListenerName, Reason}`: a request was
   refused at a listener limit before any handler ran. `Reason` is
   `max_concurrent_requests` (a request over the in-flight ceiling: an

@@ -592,12 +592,9 @@ concurrent_streams_both_dispatch() ->
 
 h2c_dispatch_routes_plaintext_to_http2_loop() ->
     %% Drive the dispatch decision through `roadrunner_conn_loop:start/2`
-    %% with a `{fake, _}` socket and `protocols => [http2]`. Without
-    %% http2 in the protocols list the plain TCP path stays h1 and the
-    %% conn waits for a request line; the h2 path proactively emits
-    %% SETTINGS right after `shoot`. Receiving an h2 SETTINGS frame
-    %% here proves the new dispatch (`http2_negotiated/1 orelse
-    %% h2c_only/1`) routed to the h2 loop.
+    %% with a `{fake, _}` socket and `protocols => [http2]`. The conn reads
+    %% the client's preface first (`sniff_preface/2`), and answers it with
+    %% SETTINGS: that frame proves it was routed to the h2 loop.
     {ok, _} = roadrunner_test_event_handler:start(),
     drain_mailbox(),
     Self = self(),
@@ -633,6 +630,7 @@ h2c_dispatch_routes_plaintext_to_http2_loop() ->
     {ok, Pid} = roadrunner_conn_loop:start(Sock, ProtoOpts),
     Ref = monitor(process, Pid),
     Pid ! shoot,
+    serve_recv(Pid, ?PREFACE),
     %% h2 SETTINGS frame: 24-bit length, type=4, 8-bit flags, 31-bit
     %% reserved+stream-id (zero for conn-level). Length is non-negative
     %% (server SETTINGS is at least zero bytes). The exact value
@@ -647,8 +645,8 @@ plaintext_listener_without_h2c_stays_h1() ->
     %% `http2` in `protocols` and without TLS ALPN, `awaiting_shoot/3`
     %% must fall through to the HTTP/1.1 path. Discriminator:
     %%
-    %% - The h2 path proactively sends a SETTINGS frame on the wire
-    %%   right after `shoot` (`{roadrunner_fake_send, _, _}`).
+    %% - The h2 path of a connection that chose `h2` by ALPN sends a
+    %%   SETTINGS frame right after `shoot` (`{roadrunner_fake_send, _, _}`).
     %% - The h1 path writes nothing and waits for the request's first
     %%   byte, which on a fake socket surfaces as an arm
     %%   (`{roadrunner_fake_setopts, _, _}`) or a recv.

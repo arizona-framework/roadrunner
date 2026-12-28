@@ -98,7 +98,7 @@
 %% | `{send, _, Fun}` | yes (each `roadrunner_send` call as its shape) |
 %% | `{websocket, ...}`, `roadrunner_send:websocket/4` | 501 (RFC 8441, roadmap) |
 
--export([enter/6, enter/7, preface/1]).
+-export([enter/6, enter/7, handshake_timeout/0, preface/1]).
 
 %% Hibernate continuation — invoked via `erlang:hibernate/3` when an
 %% idle conn parks past `hibernate_after`. Must stay exported so the
@@ -843,6 +843,8 @@ server_settings_frame(MaxStreams, MaxHeaderListSize) ->
         {settings, 0, [{3, MaxStreams}, {5, ?MAX_FRAME_SIZE}, {6, MaxHeaderListSize}]}
     ).
 
+%% How long a client may take to open HTTP/2, from its first byte or none.
+-doc false.
 -spec handshake_timeout() -> non_neg_integer().
 handshake_timeout() ->
     persistent_term:get({?MODULE, handshake_timeout}, ?HANDSHAKE_TIMEOUT_DEFAULT).
