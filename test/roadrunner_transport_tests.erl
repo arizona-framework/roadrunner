@@ -114,6 +114,52 @@ apply_tls_defaults_user_opt_overrides_default_test() ->
     %% Other defaults still present.
     ?assertMatch({honor_cipher_order, true}, lists:keyfind(honor_cipher_order, 1, Result)).
 
+%% `ssl` refuses an option that none of the user's `versions` has, and a
+%% listener with it.
+tls_opts_listen_with_any_versions_test_() ->
+    {ok, _} = application:ensure_all_started(ssl),
+    [
+        ?_assertEqual(
+            ok,
+            listen_with([{versions, Versions} | roadrunner_test_certs:server_opts()])
+        )
+     || Versions <- [
+            ['tlsv1.3', 'tlsv1.2'], ['tlsv1.2'], ['tlsv1.3'], ['tlsv1.2', 'tlsv1.1']
+        ]
+    ].
+
+listen_with(UserOpts) ->
+    case ssl:listen(0, roadrunner_transport:build_tls_opts([http1, http2], UserOpts)) of
+        {ok, LSocket} -> ssl:close(LSocket);
+        {error, _} = Error -> Error
+    end.
+
+%% Only what the versions do not have is left out, the last `versions` counts
+%% as for `ssl`, and an option the user sets stays for `ssl` to judge.
+apply_tls_defaults_leaves_out_what_the_versions_lack_test() ->
+    {ok, _} = application:ensure_all_started(ssl),
+    All = proplists:get_keys(roadrunner_transport:default_tls_opts()),
+    LeftOut = fun(UserOpts) ->
+        lists:sort(All -- proplists:get_keys(roadrunner_transport:apply_tls_defaults(UserOpts)))
+    end,
+    Tls13 = [early_data, supported_groups],
+    Older = [client_renegotiation, reuse_sessions, secure_renegotiate],
+    ?assertEqual([], LeftOut([])),
+    ?assertEqual([], LeftOut([{versions, ['tlsv1.3', 'tlsv1.2']}])),
+    ?assertEqual(Tls13, LeftOut([{versions, ['tlsv1.2']}])),
+    ?assertEqual(Older, LeftOut([{versions, ['tlsv1.3']}])),
+    ?assertEqual(Older, LeftOut([{versions, ['tlsv1.2']}, {versions, ['tlsv1.3']}])),
+    ?assertEqual(
+        {reuse_sessions, false},
+        lists:keyfind(
+            reuse_sessions,
+            1,
+            roadrunner_transport:apply_tls_defaults([
+                {versions, ['tlsv1.3']}, {reuse_sessions, false}
+            ])
+        )
+    ).
+
 apply_tls_defaults_preserves_user_cert_opts_test() ->
     {ok, _} = application:ensure_all_started(ssl),
     UserOpts = [{cert, ~"DER-bytes"}, {key, {rsa, ~"key-bytes"}}],

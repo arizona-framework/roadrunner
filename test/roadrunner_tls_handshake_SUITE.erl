@@ -33,7 +33,8 @@ the next.
     post_quantum_keys/1,
     long_client_certificate_chain/1,
     too_long_client_certificate_chain/1,
-    long_client_certificate_chain_for_one_server_name/1
+    long_client_certificate_chain_for_one_server_name/1,
+    one_version_only/1
 ]).
 
 suite() ->
@@ -52,7 +53,8 @@ all() ->
         post_quantum_keys,
         long_client_certificate_chain,
         too_long_client_certificate_chain,
-        long_client_certificate_chain_for_one_server_name
+        long_client_certificate_chain_for_one_server_name,
+        one_version_only
     ].
 
 init_per_testcase(Case, Config) ->
@@ -269,6 +271,19 @@ long_client_certificate_chain_for_one_server_name(_Config) ->
         )
      || V <- versions()
     ].
+
+one_version_only(_Config) ->
+    %% A listener may allow one version alone: it serves the clients that
+    %% speak it and turns the others away.
+    Serves = fun(Version, Other) ->
+        Tls = [{versions, [Version]} | roadrunner_test_certs:server_opts()],
+        Port = start_listener(#{protocols => [http1, http2]}, Tls),
+        ?assertEqual(answered, request(Port, [{versions, [Version]}])),
+        ?assertEqual(refused, request(Port, [{versions, [Other]}]))
+    end,
+    ok = Serves('tlsv1.2', 'tlsv1.3'),
+    ok = roadrunner_listener:stop(?MODULE),
+    ok = Serves('tlsv1.3', 'tlsv1.2').
 
 versions() ->
     [{versions, [V]} || V <- ['tlsv1.2', 'tlsv1.3']].

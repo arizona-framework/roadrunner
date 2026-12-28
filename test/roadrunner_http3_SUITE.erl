@@ -95,6 +95,8 @@ process with its own listener, mirroring `roadrunner_http2_*_SUITE`.
     co_listen/1,
     ip_binds_loopback/1,
     rejects_http3_without_tls/1,
+    rejects_http3_without_tls_1_3/1,
+    co_listen_on_tls_1_3_alone/1,
     rejects_http3_with_required_client_certs/1,
     max_clients_refuse/1,
     unproven_addresses_hold_a_quarter_of_max_clients/1,
@@ -235,6 +237,8 @@ all() ->
         co_listen,
         ip_binds_loopback,
         rejects_http3_without_tls,
+        rejects_http3_without_tls_1_3,
+        co_listen_on_tls_1_3_alone,
         rejects_http3_with_required_client_certs,
         max_clients_refuse,
         unproven_addresses_hold_a_quarter_of_max_clients,
@@ -324,6 +328,8 @@ init_per_testcase(Case, Config) when
     Case =:= co_listen;
     Case =:= ip_binds_loopback;
     Case =:= rejects_http3_without_tls;
+    Case =:= rejects_http3_without_tls_1_3;
+    Case =:= co_listen_on_tls_1_3_alone;
     Case =:= rejects_http3_with_required_client_certs;
     Case =:= max_clients_refuse;
     Case =:= unproven_addresses_hold_a_quarter_of_max_clients;
@@ -1817,6 +1823,51 @@ rejects_http3_without_tls(_Config) ->
         {error, {{listener_opt_conflict, protocols, [http3], http3_requires_tls}, _Stack}},
         Result
     ).
+
+rejects_http3_without_tls_1_3(_Config) ->
+    %% QUIC speaks TLS 1.3 and nothing older (RFC 9001 §4.2), so `versions`
+    %% without it and `http3` contradict each other.
+    process_flag(trap_exit, true),
+    [
+        ?assertMatch(
+            {error, {
+                {listener_opt_conflict, protocols, [http1, http3], http3_requires_tls_1_3},
+                _Stack
+            }},
+            roadrunner_listener:start_link(listener_name(rejects_http3_without_tls_1_3), #{
+                port => 0,
+                protocols => [http1, http3],
+                tls => Versions ++ roadrunner_test_certs:server_opts(),
+                routes => roadrunner_h3_test_handler
+            })
+        )
+     || Versions <- [
+            [{versions, ['tlsv1.2']}],
+            %% `ssl` takes the last of an option given twice.
+            [{versions, ['tlsv1.3']}, {versions, ['tlsv1.2']}]
+        ]
+    ].
+
+co_listen_on_tls_1_3_alone(_Config) ->
+    %% `versions` is about TCP; HTTP/3 has TLS 1.3 in any case.
+    Name = listener_name(co_listen_on_tls_1_3_alone),
+    Port = free_tcp_and_udp_port(),
+    {ok, _} = roadrunner_listener:start_link(Name, #{
+        port => Port,
+        protocols => [http1, http3],
+        tls => [{versions, ['tlsv1.3']} | roadrunner_test_certs:server_opts()],
+        routes => roadrunner_h3_test_handler
+    }),
+    try
+        {ok, Sock} = ssl:connect({127, 0, 0, 1}, Port, [{verify, verify_none}]),
+        ?assertEqual({ok, [{protocol, 'tlsv1.3'}]}, ssl:connection_information(Sock, [protocol])),
+        ok = ssl:close(Sock),
+        Conn = connect(Port),
+        ?assertEqual({200, ~"ok"}, status_body(get(Conn, ~"/"))),
+        close(Conn)
+    after
+        roadrunner_listener:stop(Name)
+    end.
 
 rejects_http3_with_required_client_certs(_Config) ->
     %% HTTP/3 asks no client for a certificate, so it cannot serve a
