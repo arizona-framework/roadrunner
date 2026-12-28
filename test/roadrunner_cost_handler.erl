@@ -31,7 +31,10 @@ garbage(0, Term) -> Term;
 garbage(Words, Term) when Words rem 2 =:= 1 -> garbage(Words - 3, {Term, Words});
 garbage(Words, Term) -> garbage(Words - 2, [Words | Term]).
 
-%% A WebSocket message is answered with its size.
+%% A WebSocket message is answered with its size, or as a request for garbage.
+handle_frame(#{opcode := text, payload := <<"/garbage/", Words/binary>>}, State) ->
+    _ = ?MODULE:garbage(binary_to_integer(Words), []),
+    {reply, [{text, ~"hello"}], State};
 handle_frame(#{opcode := Opcode, payload := Payload}, State) when
     Opcode =:= text; Opcode =:= binary
 ->
