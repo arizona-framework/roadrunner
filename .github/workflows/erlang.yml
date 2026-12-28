@@ -16,8 +16,8 @@
 # - Test:      eunit + ct (both with cover), then the aggregated 100 %
 #              coverage gate — kept in one job because the gate sums the
 #              eunit + ct coverdata, which must share a workspace.
-# - h2spec / h3spec / h3interop / autobahn / cost / wrk2-smoke:
-#   conformance, cost and smoke harnesses.
+# - h2spec / h3spec / h3interop / autobahn / cost / attacks / wrk2-smoke:
+#   conformance, cost, attack and smoke harnesses.
 #
 # The shared checkout + setup-beam + cache-restore boilerplate lives in the
 # `./.github/actions/setup-erlang` composite action.
@@ -390,6 +390,35 @@ jobs:
 
       - name: Count the work per request
         run: ./scripts/cost.escript count
+
+  # Known attacks, each on a Roadrunner of its own with little memory: it has
+  # to do what the attack's comment says, answer an honest client meanwhile
+  # and give all places and memory back. The log is public, so it only names
+  # each attack and whether it was survived; see the script's header for what
+  # to do when one was not.
+  attacks:
+    name: Attacks
+
+    needs: cache-erlang
+
+    runs-on: ubuntu-26.04
+
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup-erlang
+        with:
+          build-cache-key: ${{ needs.cache-erlang.outputs.build-cache-key }}
+          build-cache-prefix: ${{ needs.cache-erlang.outputs.build-cache-prefix }}
+          rebar-cache-key: ${{ needs.cache-erlang.outputs.rebar-cache-key }}
+
+      - name: Compile test profile
+        run: rebar3 as test compile
+
+      - name: Attack the server
+        run: ./scripts/attacks.escript --limit sudo
 
   # wrk2 smoke — verifies the open-loop bench pipeline (Docker
   # cylab/wrk2 + bench.escript --standalone + HdrHistogram parsing

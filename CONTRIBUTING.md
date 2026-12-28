@@ -123,6 +123,14 @@ the server's work:
 
 Both need `rebar3 as test compile`; `make cost` does it all.
 
+**`scripts/attacks.escript`** sends known attacks to a server with little
+memory and checks that it survives them, answers others meanwhile, and gives
+all connection places and memory back. CI runs it. When you add an attack, see
+it succeed once: on a release from before the fix (`--server DIR`), with the
+protection off (`--weak`), or on a copy with the check taken out. When one
+succeeds on `main`, report it as [`SECURITY.md`](SECURITY.md) says, not in an
+issue or a pull request.
+
 ## License
 
 Roadrunner is licensed under the [Apache License Version 2.0](LICENSE.md), for all code.
