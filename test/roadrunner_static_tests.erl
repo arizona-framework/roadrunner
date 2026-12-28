@@ -742,7 +742,8 @@ the_path_served_is_the_one_joined_test_() ->
                     },
                     Path = filename:join([Dir | Segments]),
                     ?assertMatch(
-                        {{sendfile, 200, _, {Path, 0, 2}}, _}, roadrunner_static:handle(Req)
+                        {{sendfile, 200, _, {{fresh, Path}, 0, 2}}, _},
+                        roadrunner_static:handle(Req)
                     )
                 end}
              || {Dir, Segments} <- [
@@ -756,6 +757,40 @@ the_path_served_is_the_one_joined_test_() ->
                 Policy <- [follow, refuse_escapes]
             ]
         end}.
+
+only_a_size_looked_up_for_the_request_is_fresh_test() ->
+    %% With the metadata cache the size may be an old one, and the step that
+    %% reads a fresh file has no limit.
+    {ok, _} = application:ensure_all_started(roadrunner),
+    Tmp = list_to_binary(string:trim(os:cmd("mktemp -d"))),
+    Path = filename:join(Tmp, ~"f"),
+    Br = <<Path/binary, ".br">>,
+    [ok = file:write_file(F, Bytes) || {F, Bytes} <- [{Path, ~"12"}, {Br, ~"b"}]],
+    Sources = fun(Opts, Headers) ->
+        Req = #{
+            method => ~"GET",
+            headers => Headers,
+            bindings => #{~"path" => [~"f"]},
+            state => roadrunner_static:init_route(Opts#{dir => Tmp})
+        },
+        [
+            begin
+                {{sendfile, _, _, {Source, _, _}}, _} = roadrunner_static:handle(Req),
+                Source
+            end
+         || _ <- [first, second]
+        ]
+    end,
+    AcceptBr = [{~"accept-encoding", ~"br"}],
+    ?assertEqual([{fresh, Path}, {fresh, Path}], Sources(#{}, [])),
+    ?assertEqual([{fresh, Br}, {fresh, Br}], Sources(#{}, AcceptBr)),
+    %% A range is not all of the file.
+    ?assertEqual([Path, Path], Sources(#{}, [{~"range", ~"bytes=0-0"}])),
+    ok = roadrunner_static:cache_clear(),
+    ?assertEqual([Path, Path], Sources(#{cache_ttl_ms => infinity}, [])),
+    ?assertEqual([Br, Br], Sources(#{cache_ttl_ms => infinity}, AcceptBr)),
+    ok = roadrunner_static:cache_clear(),
+    ok = file:del_dir_r(Tmp).
 
 a_file_in_the_root_directory_is_served_test() ->
     %% The docroot `/` has no other `/` to add before a path below it.

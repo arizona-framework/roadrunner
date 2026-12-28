@@ -902,6 +902,68 @@ small_part_test() ->
     ?assertEqual({error, enoent}, roadrunner_transport:small_part(Path, 0, 1)),
     ?assertEqual({ok, ~""}, roadrunner_transport:small_part(Path, 0, 0)).
 
+small_part_of_a_fresh_file_test() ->
+    Path = tmp_path(?FUNCTION_NAME),
+    ok = file:write_file(Path, ~"0123456789"),
+    Part = fun(Offset, Length) ->
+        roadrunner_transport:small_part({fresh, Path}, Offset, Length)
+    end,
+    ?assertEqual({ok, ~"0123456789"}, Part(0, 10)),
+    %% One that has grown since; one that has shrunk; and a part that is not
+    %% all of it.
+    ?assertEqual({ok, ~"012345678"}, Part(0, 9)),
+    ?assertEqual({error, short_read}, Part(0, 11)),
+    ?assertEqual({ok, ~"45"}, Part(4, 2)),
+    %% What it has grown by is not held on to.
+    Grown = binary:copy(~"0123456789", 100),
+    ok = file:write_file(Path, Grown),
+    {ok, Cut} = Part(0, 999),
+    ?assertEqual(binary:part(Grown, 0, 999), Cut),
+    ?assertEqual(999, binary:referenced_byte_size(Cut)),
+    ok = file:write_file(Path, ~""),
+    ?assertEqual({error, short_read}, Part(0, 10)),
+    ok = file:delete(Path),
+    ?assertEqual({error, enoent}, Part(0, 10)),
+    ?assertEqual({ok, ~""}, Part(0, 0)),
+    ?assertEqual(large, Part(0, 16385)).
+
+open_at_test() ->
+    Path = tmp_path(?FUNCTION_NAME),
+    ok = file:write_file(Path, ~"0123456789"),
+    %% A step on the file is only taken when there is somewhere to go.
+    ?assertEqual({~"0123", []}, read_at(Path, 0)),
+    ?assertMatch({~"4567", [[_, 4]]}, read_at(Path, 4)),
+    ok = file:delete(Path),
+    ?assertEqual({error, enoent}, roadrunner_transport:open_at(Path, 0)).
+
+%% What is read of a file opened at `Offset`, with the arguments of each
+%% `file:position/2` it took.
+read_at(Path, Offset) ->
+    _ = erlang:trace_pattern({file, position, 2}, true, []),
+    Tracer = spawn_link(fun() -> calls([]) end),
+    1 = erlang:trace(self(), true, [call, {tracer, Tracer}]),
+    {ok, File} = roadrunner_transport:open_at(Path, Offset),
+    1 = erlang:trace(self(), false, [call]),
+    _ = erlang:trace_pattern({file, position, 2}, false, []),
+    Delivered = erlang:trace_delivered(self()),
+    receive
+        {trace_delivered, _, Delivered} -> ok
+    end,
+    Tracer ! {self(), calls},
+    Calls =
+        receive
+            {Tracer, Got} -> Got
+        end,
+    {ok, Read} = file:read(File, 4),
+    ok = file:close(File),
+    {Read, Calls}.
+
+calls(Calls) ->
+    receive
+        {trace, _Pid, call, {file, position, Args}} -> calls([Args | Calls]);
+        {From, calls} -> From ! {self(), lists:reverse(Calls)}
+    end.
+
 send_file(Path, Offset, Length) ->
     roadrunner_transport:send_file({fake, self()}, ~"head ", Path, Offset, Length).
 

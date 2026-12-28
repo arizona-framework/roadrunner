@@ -175,8 +175,8 @@ check(Op) ->
     end.
 
 -spec check_file(op()) -> ok | {error, term()}.
-check_file({sendfile, _Status, _Headers, {File, Offset, Length}}) ->
-    case file:read_file_info(File, [raw]) of
+check_file({sendfile, _Status, _Headers, {Source, Offset, Length}}) ->
+    case file:read_file_info(roadrunner_transport:filename(Source), [raw]) of
         {ok, #file_info{type = regular, size = Size}} when Size < Offset + Length ->
             log_file(file_too_short);
         {ok, #file_info{}} ->

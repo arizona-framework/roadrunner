@@ -23,6 +23,8 @@ code path so `code:priv_dir/1` finds its `priv` fixtures.
     file_route_answers_head/1,
     file_route_honours_etag_and_last_modified/1,
     file_route_serves_a_range/1,
+    large_parts_of_a_file_on_every_protocol/1,
+    a_fresh_file_that_changed_is_sent_as_any_other/1,
     file_route_serves_a_precompressed_sibling/1,
     file_route_carries_cache_control_and_mime_types/1,
     file_route_follows_a_symlinked_file/1,
@@ -34,6 +36,7 @@ code path so `code:priv_dir/1` finds its `priv` fixtures.
     priv_file_route_serves_its_file/1,
     bad_options_stop_the_listener_from_starting/1
 ]).
+-export([handle/1]).
 
 suite() ->
     [{timetrap, {seconds, 30}}].
@@ -45,6 +48,8 @@ all() ->
         file_route_answers_head,
         file_route_honours_etag_and_last_modified,
         file_route_serves_a_range,
+        large_parts_of_a_file_on_every_protocol,
+        a_fresh_file_that_changed_is_sent_as_any_other,
         file_route_serves_a_precompressed_sibling,
         file_route_carries_cache_control_and_mime_types,
         file_route_follows_a_symlinked_file,
@@ -132,6 +137,95 @@ file_route_serves_a_range(Config) ->
     ?assertEqual(~"<h1>", Body),
     ?assertEqual(~"bytes 0-3/14", header(~"content-range", Headers)),
     ?assertEqual(~"text/html; charset=utf-8", header(~"content-type", Headers)).
+
+%% All of a file too large for one write, a part from its start and one from
+%% its middle: the right bytes on each protocol, over TLS and not.
+large_parts_of_a_file_on_every_protocol(Config) ->
+    File = filename:join(?config(priv_dir, Config), "large.bin"),
+    Bytes = <<<<N:32>> || N <- lists:seq(1, 50_000)>>,
+    ok = file:write_file(File, Bytes),
+    Routes = [{~"/", roadrunner_static, #{file => File}}],
+    [
+        begin
+            Port = start(Routes, Opts),
+            [
+                ?assertEqual({Protocol, Range, Status, Part}, {Protocol, Range, Got, Body})
+             || {Range, Status, Part} <- [
+                    {[], 200, Bytes},
+                    {[{~"range", ~"bytes=0-99999"}], 206, binary:part(Bytes, 0, 100_000)},
+                    {[{~"range", ~"bytes=50001-150000"}], 206, binary:part(Bytes, 50_001, 100_000)}
+                ],
+                {Got, Body} <- [get_over(Protocol, Port, Range)]
+            ],
+            ok = roadrunner_listener:stop(?MODULE)
+        end
+     || {Protocol, Opts} <- protocols()
+    ].
+
+%% A file read in one step, right after its size was looked up, may still have
+%% changed in between: what the client then gets is what it gets when the file
+%% is opened, read and closed.
+a_fresh_file_that_changed_is_sent_as_any_other(Config) ->
+    File = filename:join(?config(priv_dir, Config), "changed.txt"),
+    [
+        begin
+            Opened = outcomes(Protocol, Opts, File, File),
+            ?assertMatch([{200, ~"0123456789"}, {200, ~"0123456789"} | _], Opened),
+            ?assertEqual(
+                {Protocol, Opened}, {Protocol, outcomes(Protocol, Opts, {fresh, File}, File)}
+            )
+        end
+     || {Protocol, Opts} <- protocols()
+    ].
+
+%% A response of 10 bytes from `Source`, with the file as long as that, grown,
+%% shrunk, emptied and gone by the time it is read.
+outcomes(Protocol, Opts, Source, File) ->
+    Port = start([{~"/", ?MODULE, {Source, 10}}], Opts),
+    Got = [
+        begin
+            ok = change(File, Bytes),
+            outcome(Protocol, Port)
+        end
+     || Bytes <- [~"0123456789", ~"0123456789 and more" | cut_short(Protocol)]
+    ],
+    ok = roadrunner_listener:stop(?MODULE),
+    Got.
+
+%% The files too short for the response. The HTTP/2 client only learns of a
+%% reset stream by its timeout, so there it is one of them, and not over TLS,
+%% where the same worker sends it.
+cut_short(h2) -> [];
+cut_short(h2c) -> [~"01234"];
+cut_short(_Protocol) -> [~"01234", ~"", gone].
+
+%% What a client sees: status and body, or that there was no full response.
+outcome(Protocol, Port) ->
+    try
+        get_over(Protocol, Port, [])
+    catch
+        error:_ -> no_response
+    end.
+
+change(File, gone) -> file:delete(File);
+change(File, Bytes) -> file:write_file(File, Bytes).
+
+handle(Req) ->
+    {Source, Length} = roadrunner_req:state(Req),
+    {
+        {sendfile, 200, [{~"content-length", integer_to_binary(Length)}], {Source, 0, Length}},
+        Req
+    }.
+
+protocols() ->
+    Tls = #{tls => roadrunner_test_certs:server_opts()},
+    [
+        {h1, #{}},
+        {h1_tls, Tls},
+        {h2c, #{protocols => [http2]}},
+        {h2, Tls#{protocols => [http2]}},
+        {h3, Tls#{protocols => [http3]}}
+    ].
 
 file_route_serves_a_precompressed_sibling(Config) ->
     Port = start([{~"/", roadrunner_static, #{file => file(Config, "index.html")}}]),
@@ -287,8 +381,55 @@ bad_options_stop_the_listener_from_starting(_Config) ->
 %% Helpers
 %% =============================================================================
 
+%% A GET of `/`: the status and the body.
+get_over(h1_tls, Port, Headers) ->
+    {ok, Sock} = ssl:connect(
+        {127, 0, 0, 1}, Port, [binary, {active, false}, {verify, verify_none}], 5000
+    ),
+    ok = ssl:send(Sock, [
+        ~"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n",
+        [[Name, ~": ", Value, ~"\r\n"] || {Name, Value} <- Headers],
+        ~"\r\n"
+    ]),
+    [<<"HTTP/1.1 ", Status:3/binary, _/binary>>, Body] = binary:split(
+        ssl_recv_all(Sock, <<>>), ~"\r\n\r\n"
+    ),
+    {binary_to_integer(Status), Body};
+get_over(h3, Port, Headers) ->
+    {ok, Conn} = roadrunner_quic_test_h3:connect("127.0.0.1", Port),
+    {ok, Id} = roadrunner_quic_test_h3:open_request(
+        Conn,
+        [
+            {~":method", ~"GET"},
+            {~":scheme", ~"https"},
+            {~":authority", ~"localhost"},
+            {~":path", ~"/"}
+            | Headers
+        ],
+        true
+    ),
+    {Status, _, Body} = roadrunner_quic_test_h3:collect(Conn, Id),
+    _ = roadrunner_quic_test_h3:close(Conn),
+    {Status, Body};
+get_over(Protocol, Port, Headers) ->
+    {ok, Conn} = roadrunner_bench_client:open("127.0.0.1", Port, Protocol),
+    {ok, Status, _, Body, Conn1} = roadrunner_bench_client:request(
+        Conn, ~"GET", ~"/", Headers, ~""
+    ),
+    _ = roadrunner_bench_client:close(Conn1),
+    {Status, Body}.
+
+ssl_recv_all(Sock, Acc) ->
+    case ssl:recv(Sock, 0, 5000) of
+        {ok, Data} -> ssl_recv_all(Sock, <<Acc/binary, Data/binary>>);
+        {error, closed} -> Acc
+    end.
+
 start(Routes) ->
-    {ok, _} = roadrunner_listener:start_link(?MODULE, #{port => 0, routes => Routes}),
+    start(Routes, #{}).
+
+start(Routes, Opts) ->
+    {ok, _} = roadrunner_listener:start_link(?MODULE, Opts#{port => 0, routes => Routes}),
     roadrunner_listener:port(?MODULE).
 
 file(Config, Name) ->
