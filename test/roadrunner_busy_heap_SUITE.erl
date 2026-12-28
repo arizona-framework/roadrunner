@@ -31,6 +31,7 @@ with little to do lets a period pass.
     process_without_a_heap_to_give_counts_nothing/1,
     process_settles_unless_it_is_busy/1,
     busy_http3_connection_works_on_larger_heaps/1,
+    http3_connection_with_much_under_way_gets_room/1,
     http3_connection_follows_the_heap_floor_option/1,
     client_without_a_handshake_gets_no_larger_heap/1,
     new_http3_connection_settles/1,
@@ -72,6 +73,7 @@ all() ->
         process_without_a_heap_to_give_counts_nothing,
         process_settles_unless_it_is_busy,
         busy_http3_connection_works_on_larger_heaps,
+        http3_connection_with_much_under_way_gets_room,
         http3_connection_follows_the_heap_floor_option,
         client_without_a_handshake_gets_no_larger_heap,
         new_http3_connection_settles,
@@ -385,6 +387,21 @@ busy_http3_connection_works_on_larger_heaps(_Config) ->
         ok = burst(Conn)
     end).
 
+%% Ninety uploads begun, each with gaps in it, are nearly 30,000 words alive in
+%% the QUIC connection's process. That is much, but the default `max` still
+%% leaves room beyond it.
+http3_connection_with_much_under_way_gets_room(_Config) ->
+    with_connection(#{}, fun(Conn, [Quic, _Http3]) ->
+        _ = [upload_with_gaps(Conn) || _ <- lists:seq(1, 90)],
+        ok = until(fun() ->
+            _ = [
+                ok = roadrunner_quic_test_conn:send_frames(Conn, [ping])
+             || _ <- lists:seq(1, ?MESSAGES)
+            ],
+            min_heap_size(Quic) =:= rounded(46422)
+        end)
+    end).
+
 %% `handler_spawn`'s `heap_floor` turns it off, or limits it.
 http3_connection_follows_the_heap_floor_option(_Config) ->
     with_connection(#{handler_spawn => #{heap_floor => false}}, fun(Conn, Processes) ->
@@ -530,6 +547,25 @@ min_heap_size() ->
 min_heap_size(Pid) ->
     {min_heap_size, Words} = process_info(Pid, min_heap_size),
     Words.
+
+%% The headers of an upload and ten pieces of its body, each behind a gap.
+upload_with_gaps(Conn) ->
+    Stream = roadrunner_quic_test_conn:open_bidi(Conn),
+    Head = iolist_to_binary(
+        roadrunner_quic_h3_frame:encode_headers(
+            roadrunner_qpack:encode([
+                {~":method", ~"POST"},
+                {~":scheme", ~"https"},
+                {~":authority", ~"localhost"},
+                {~":path", ~"/"}
+            ])
+        )
+    ),
+    Pieces = [
+        {stream, Stream, byte_size(Head) + 40 * N, binary:copy(~"x", 20), false}
+     || N <- lists:seq(1, 10)
+    ],
+    ok = roadrunner_quic_test_conn:send_frames(Conn, [{stream, Stream, 0, Head, false} | Pieces]).
 
 %% How many messages `Pid` counts while `Fun` runs.
 messages_counted(Pid, Fun) ->
