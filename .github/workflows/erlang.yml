@@ -29,7 +29,7 @@ name: Erlang
       - main
   pull_request:
     branches:
-      - "*"
+      - "**"
   workflow_dispatch: {}
   merge_group:
 
