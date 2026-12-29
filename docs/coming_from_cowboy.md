@@ -745,11 +745,11 @@ handler, `roadrunner_event_noop`, drops every event. End `handle_event/2`
 with a catch-all clause, since new events can be added. See
 `roadrunner_event_handler` for the full list of events.
 
-Router `404` and `405` answers fire no `request_start` or `request_stop`. If
+Router `404`, `405` and `501` answers fire no `request_start` or `request_stop`. If
 your metrics count them, as `cowboy_metrics_h` does, add a catch-all route
 such as `{~"/*path", not_found_handler, []}` at the end of your routes. That
 handler then also gets requests whose method a route does not allow, so it
-answers those instead of the router's `405`.
+answers those instead of the router's `405` or `501`.
 
 Each request also sets a `request_id` in the `logger` process metadata, and
 `roadrunner_listener:info/1` returns live counters such as `active_clients`

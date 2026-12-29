@@ -2079,6 +2079,11 @@ dispatch_phase(#loop_state{cfg = #h1_cfg{socket = Socket}} = S, Req, Resolved) -
             S1 = flush_out(S),
             _ = roadrunner_conn:send_method_not_allowed(Socket, Allowed),
             exit_unread(S1);
+        not_implemented ->
+            %% As above, for a method that no route of the listener answers.
+            S1 = flush_out(S),
+            _ = roadrunner_conn:send_status(Socket, 501),
+            exit_unread(S1);
         not_found ->
             S1 = flush_out(S),
             _ = roadrunner_conn:send_not_found(Socket),

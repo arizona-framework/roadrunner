@@ -160,12 +160,14 @@
 -type close_opts() :: {counters:counters_ref(), ets:table() | undefined}.
 
 %% A request's routing outcome (`resolve_handler/2`): the handler, its
-%% bindings, pipeline and state, and the matched route's limits, or
-%% `listener_gone` when the listener's routes went with it.
+%% bindings, pipeline and state, and the matched route's limits;
+%% `not_implemented` for a method the server does not know, on a path that a
+%% route has; or `listener_gone` when the listener's routes went with it.
 -type resolved() ::
     {ok, module(), roadrunner_router:bindings(), roadrunner_middleware:next(), term(),
         roadrunner_router:limits()}
     | {method_not_allowed, [binary()]}
+    | not_implemented
     | not_found
     | listener_gone.
 
@@ -1445,9 +1447,16 @@ resolve_handler({router, ListenerName}, Req) ->
         undefined ->
             listener_gone;
         Compiled ->
-            roadrunner_router:resolve(
-                roadrunner_req:method(Req), roadrunner_req:raw_path(Req), Compiled
-            )
+            Method = roadrunner_req:method(Req),
+            case roadrunner_router:resolve(Method, roadrunner_req:raw_path(Req), Compiled) of
+                {method_not_allowed, _Allowed} = NotAllowed ->
+                    case roadrunner_router:implements(Method, Compiled) of
+                        true -> NotAllowed;
+                        false -> not_implemented
+                    end;
+                Resolved ->
+                    Resolved
+            end
     end.
 
 %% The body cap of a resolved request: its route's `max_content_length` when
