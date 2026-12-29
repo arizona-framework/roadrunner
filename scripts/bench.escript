@@ -55,7 +55,9 @@
 %% Servers known to the bench, in default-run order. Adding a new
 %% server is two steps: append it here and add a clause for it in
 %% `start_server/2` (plus any `scenario_*` config helpers below).
--define(KNOWN_SERVERS, [roadrunner, cowboy, elli, erlang_quic, livery]).
+%% livery runs only when `--servers` names it.
+-define(DEFAULT_SERVERS, [roadrunner, cowboy, elli, erlang_quic]).
+-define(KNOWN_SERVERS, ?DEFAULT_SERVERS ++ [livery]).
 
 %% Wire protocols the bench can drive. `--protocols` accepts a
 %% comma-separated subset; omitting the flag iterates every protocol.
@@ -172,10 +174,10 @@
 ]).
 
 main(Args) ->
-    ParsedOpts = parse_args(Args),
+    Opts0 = parse_args(Args),
     ProjectDir = project_dir(),
     ok = setup_code_paths(ProjectDir),
-    Opts0 = drop_livery_unless_built(ParsedOpts),
+    ok = check_livery_built(Opts0),
     Protocols = expand_protocols(maps:get(protocols, Opts0)),
     Scenarios0 = maps:get(scenarios, Opts0),
     case maps:get(standalone, Opts0, false) of
@@ -186,21 +188,18 @@ main(Args) ->
     end.
 
 %% livery is a `bench`-profile dep, so a plain `rebar3 as test compile` leaves it
-%% out. Default runs then go on without it; asking for livery alone is an error.
-drop_livery_unless_built(#{servers := Servers} = Opts) ->
+%% out. It runs only when asked for, so that is an error.
+check_livery_built(#{servers := Servers}) ->
     case lists:member(livery, Servers) andalso code:which(bench_livery_server) of
         non_existing ->
-            Note = "livery is not built, run 'rebar3 as test,bench compile'",
-            case Servers -- [livery] of
-                [] ->
-                    io:format(standard_error, "error: ~s~n", [Note]),
-                    halt(1);
-                Rest ->
-                    io:format("note: ~s; filtered out~n", [Note]),
-                    Opts#{servers := Rest}
-            end;
+            io:format(
+                standard_error,
+                "error: livery is not built, run 'rebar3 as test,bench compile'~n",
+                []
+            ),
+            halt(1);
         _ ->
-            Opts
+            ok
     end.
 
 %% Cap the loadgen (this BEAM) and the server peer to disjoint scheduler counts
@@ -937,13 +936,14 @@ cli() ->
                 name => servers,
                 long => "-servers",
                 type => {custom, fun parse_servers/1},
-                default => ?KNOWN_SERVERS,
+                default => ?DEFAULT_SERVERS,
                 help =>
                     """
                     Comma-separated list of servers to run (run order is
                     preserved). Known: roadrunner, cowboy, elli,
                     erlang_quic (h3 only), livery. The last two need
-                    `rebar3 as test,bench compile`. Use to compare a
+                    `rebar3 as test,bench compile`, and livery runs
+                    only when named here. Use to compare a
                     subset (e.g. `--servers roadrunner,elli`) or to drive
                     load against a single server in isolation
                     (`--servers roadrunner`).
