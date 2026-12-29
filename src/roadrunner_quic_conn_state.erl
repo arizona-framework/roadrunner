@@ -2861,7 +2861,9 @@ confirm_address(Now, #state{amp = Amp, peer = {Ip, _Port}, prev_path = Prev} = S
 %% path, validated by now (RFC 9000 §8.1.3, §19.7).
 -spec queue_new_token(t()) -> t().
 queue_new_token(#state{cfg = #quic_cfg{token_key = Key}, peer = {Ip, _Port}} = State) ->
-    Token = roadrunner_quic_token:new(roadrunner_secret:reveal(Key), Ip),
+    Token = roadrunner_redact:with_secret(Key, fun(Opened) ->
+        roadrunner_quic_token:new(Opened, Ip)
+    end),
     queue_frame(application, {new_token, Token}, State).
 
 %% Send one queued probing packet ahead of the send pass's other packets. A

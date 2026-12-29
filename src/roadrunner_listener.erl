@@ -2106,7 +2106,9 @@ info(Name) ->
     %% Read here and not in the listener: with TLS, and on Erlang's `socket`
     %% backend, a listen socket is asked through another process, which on a
     %% busy node would hold up the listener once for each socket.
-    {Waiting, MaxWaiting, Dropped} = waiting(roadrunner_secret:reveal(LSockets), os:type()),
+    {Waiting, MaxWaiting, Dropped} = roadrunner_redact:with_secret(LSockets, fun(Opened) ->
+        waiting(Opened, os:type())
+    end),
     Info#{
         waiting_clients => Waiting,
         max_waiting_clients => MaxWaiting,
@@ -2253,7 +2255,7 @@ init_opts(#{port := Port} = Opts) ->
                 {error, Reason} ->
                     %% TCP bound but QUIC failed — release the TCP port
                     %% so the failed start doesn't leave it held.
-                    ok = close_tcp(LSockets, UnixFile),
+                    ok = close_sockets(LSockets, UnixFile),
                     ok = unpublish(ProtoOpts),
                     {stop, {listen_failed, Reason}}
             end;
@@ -2778,12 +2780,17 @@ new_quic_accept_gate(Protocols) ->
 close_quic_accept_gate(undefined) -> ok;
 close_quic_accept_gate(Gate) -> roadrunner_quic_listener:close_accept_gate(Gate).
 
--spec close_tcp([roadrunner_transport:socket(), ...] | none | closed, unix_socket_file()) -> ok.
-close_tcp(none, _UnixFile) ->
-    ok;
-close_tcp(closed, _UnixFile) ->
-    ok;
+-spec close_tcp(
+    roadrunner_secret:t([roadrunner_transport:socket(), ...] | none | closed), unix_socket_file()
+) -> ok.
 close_tcp(LSockets, UnixFile) ->
+    roadrunner_redact:with_secret(LSockets, fun(Opened) -> close_sockets(Opened, UnixFile) end).
+
+-spec close_sockets([roadrunner_transport:socket(), ...] | none | closed, unix_socket_file()) ->
+    ok.
+close_sockets(NoSockets, _UnixFile) when NoSockets =:= none; NoSockets =:= closed ->
+    ok;
+close_sockets(LSockets, UnixFile) ->
     _ = [ok = roadrunner_transport:close(LSocket) || LSocket <- LSockets],
     remove_unix_socket(UnixFile).
 
@@ -5090,7 +5097,7 @@ start_drain(
     %% accept gate so a new client's Initial is dropped. Existing TCP conns
     %% keep their own sockets, and existing h3 conns keep routing, so both
     %% drain below.
-    ok = close_tcp(roadrunner_secret:reveal(LSockets), UnixFile),
+    ok = close_tcp(LSockets, UnixFile),
     ok = close_quic_accept_gate(QuicAcceptGate),
     Draining = State#state{
         listen_sockets = roadrunner_secret:new(closed),
@@ -5391,7 +5398,11 @@ handle_info(
         acceptors = Acceptors
     } = State
 ) ->
-    Start = fun() -> start_acceptor(roadrunner_secret:reveal(LSockets), ProtoOpts, Number) end,
+    Start = fun() ->
+        roadrunner_redact:with_secret(LSockets, fun(Opened) ->
+            start_acceptor(Opened, ProtoOpts, Number)
+        end)
+    end,
     Started = try_acceptor(Start, Number, spare_processes(), Waits),
     {noreply, State#state{acceptors = maps:merge(Acceptors, Started)}};
 handle_info(_Msg, State) ->
@@ -5462,7 +5473,7 @@ terminate(_Reason, #state{
     %% process. `drain/2` already closed the TCP sockets on its way out
     %% (`closed`), and an HTTP/3-only listener never had one (`none`).
     %% The acceptors finish first, unless a drain has waited for them already.
-    ok = close_tcp(roadrunner_secret:reveal(LSockets), UnixFile),
+    ok = close_tcp(LSockets, UnixFile),
     ok = await_acceptors([Pid || not told(Drain), Pid := _Number <- Acceptors], ?ACCEPTORS_END_MS),
     ok = tell_conns_of_stop(Phase, Table),
     ok = unpublish(ProtoOpts),

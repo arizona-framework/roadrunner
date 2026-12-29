@@ -545,8 +545,11 @@ opens(Datagram, DCID) ->
 ) -> #listener{}.
 admit(Datagram, {Ip, _Port} = Peer, DCID, SCID, #listener{registry = Registry} = State) ->
     Token = initial_token(Datagram),
-    Key = token_key(Registry),
-    case roadrunner_quic_token:open_retry(Key, Token, Peer, DCID, erlang:system_time(second)) of
+    Now = erlang:system_time(second),
+    Opened = with_token_key(Registry, fun(Key) ->
+        roadrunner_quic_token:open_retry(Key, Token, Peer, DCID, Now)
+    end),
+    case Opened of
         {ok, ODCID} ->
             spawn_connection(Datagram, Peer, DCID, SCID, {retry, ODCID}, State);
         invalid ->
@@ -634,9 +637,9 @@ initial_token(Datagram) ->
 ) -> #listener{}.
 send_retry(ClientDCID, ClientSCID, {Ip, Port} = Peer, #listener{socket = Socket} = State) ->
     RetrySCID = crypto:strong_rand_bytes(?SCID_LEN),
-    Token = roadrunner_quic_token:new_retry(
-        token_key(State#listener.registry), Peer, RetrySCID, ClientDCID
-    ),
+    Token = with_token_key(State#listener.registry, fun(Key) ->
+        roadrunner_quic_token:new_retry(Key, Peer, RetrySCID, ClientDCID)
+    end),
     Retry = roadrunner_quic_packet:encode_retry(ClientSCID, RetrySCID, ClientDCID, Token),
     _ = roadrunner_quic_socket:send(Socket, Ip, Port, Retry),
     State.
@@ -879,9 +882,9 @@ spawn_connection(
     roadrunner_conn:start_process(Start, Go, State).
 
 %% The key address validation tokens are sealed under.
--spec token_key(roadrunner_quic_cid_registry:t()) -> <<_:256>>.
-token_key(Registry) ->
-    roadrunner_secret:reveal(roadrunner_quic_cid_registry:token_key(Registry)).
+-spec with_token_key(roadrunner_quic_cid_registry:t(), fun((<<_:256>>) -> Result)) -> Result.
+with_token_key(Registry, Fun) ->
+    roadrunner_redact:with_secret(roadrunner_quic_cid_registry:token_key(Registry), Fun).
 
 %% RFC 9000 §8.1.3: whether the Initial's NEW_TOKEN token validates the client's
 %% address: one of ours, sealed for the IP the datagram came from, still
@@ -896,7 +899,9 @@ token_validates(Token, Ip, Registry) ->
     maybe
         Now = erlang:system_time(second),
         {ok, Id} ?=
-            roadrunner_quic_token:open(token_key(Registry), Token, Ip, Now),
+            with_token_key(Registry, fun(Key) ->
+                roadrunner_quic_token:open(Key, Token, Ip, Now)
+            end),
         roadrunner_quic_cid_registry:spend_token(
             Registry, Id, roadrunner_quic_token:oldest(Now)
         )

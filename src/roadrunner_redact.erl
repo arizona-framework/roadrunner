@@ -10,7 +10,7 @@
 %% It goes by the shape and by the names of options, and never looks for what
 %% could be a secret: what is new or unexpected is left out too.
 
--export([term/1, data/1, path/1, reason/1, handler_reason/1, raise/3, crash/3]).
+-export([term/1, data/1, path/1, reason/1, handler_reason/1, raise/3, crash/3, with_secret/2]).
 
 %% What stands for all that is left out.
 -define(HIDDEN, redacted).
@@ -294,6 +294,19 @@ is_path_char(Char) ->
 -spec raise(error | exit | throw, term(), erlang:stacktrace()) -> no_return().
 raise(Class, Reason, Stack) ->
     erlang:raise(Class, reason(Reason), roadrunner_event:without_args(Stack)).
+
+%% What `Fun` returns for a secret. If the call that needs the secret fails, it has
+%% it among its arguments or in its reason, and the report of the process would
+%% show it. So this is where a secret is opened (`roadrunner_secret:reveal/1`).
+%% No text of the reason is shown, unlike by `raise/3`: a short one can be the secret.
+-spec with_secret(roadrunner_secret:t(Secret), fun((Secret) -> Result)) -> Result.
+with_secret(Secret, Fun) ->
+    try
+        Fun(roadrunner_secret:reveal(Secret))
+    catch
+        Class:Reason:Stack ->
+            erlang:raise(Class, data(Reason), roadrunner_event:without_args(Stack))
+    end.
 
 %% The same as the last thing that a process does, for one that serves requests.
 %% The report of its end shows its mailbox and its dictionary too, which a

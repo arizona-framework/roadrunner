@@ -476,6 +476,38 @@ listener_opts_failed_with_a_value_test_() ->
 elixir_error(Name, Field, Value, Term) ->
     #{'__struct__' => Name, '__exception__' => true, Field => Value, term => Term}.
 
+%% A call that fails with a secret among its arguments, or in its reason.
+with_secret_test_() ->
+    Secret = roadrunner_secret:new(~"a secret"),
+    Met = fun(Fun) ->
+        try roadrunner_redact:with_secret(Secret, Fun) of
+            Result -> Result
+        catch
+            Class:Reason:Stack ->
+                [{_, _, Args, _} | _] = Stack,
+                {Class, Reason, Args}
+        end
+    end,
+    [
+        ?_assertEqual(8, roadrunner_redact:with_secret(Secret, fun byte_size/1)),
+        ?_assertEqual({error, badarg, 1}, Met(fun(S) -> list_to_integer(id(S)) end)),
+        ?_assertMatch({error, {badmatch, redacted}, _}, Met(fun(S) -> a = id(S) end)),
+        ?_assertMatch({error, {bad_key, redacted}, _}, Met(fun(S) -> error({bad_key, S}) end)),
+        ?_assertMatch({throw, redacted, _}, Met(fun(S) -> throw(S) end)),
+        %% What its callers wait for stays.
+        ?_assertMatch({error, system_limit, _}, Met(fun(_) -> error(system_limit) end)),
+        ?_assertMatch(
+            {error, {badmatch, {error, eaddrinuse}}, _},
+            Met(fun(_) -> ok = id({error, eaddrinuse}) end)
+        ),
+        ?_assertMatch(
+            {exit, {noproc, {gen_server, call, _}}, _}, Met(fun(S) -> gen_server:call(gone, S) end)
+        ),
+        ?_assertError(not_a_secret, roadrunner_redact:with_secret(~"a secret", fun id/1))
+    ].
+
+id(Term) -> Term.
+
 %% What the user's own code met: the values it did not put there are left out,
 %% and its own errors are as they were.
 handler_reason_test_() ->
