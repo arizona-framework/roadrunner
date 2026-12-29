@@ -44,6 +44,7 @@ picks what it does with the body.
     body_withdraw_of_a_gone_stream_is_answered/1,
     parked_until_a_slot_frees/1,
     stop_sending_withdraws_a_parked_request/1,
+    a_wrong_body_withdraws_a_parked_request/1,
     stop_sending_after_the_answer_changes_nothing/1,
     write_after_a_short_body_fails/1,
     stop_sending_drops_a_waiting_send/1,
@@ -99,6 +100,7 @@ all() ->
         body_withdraw_of_a_gone_stream_is_answered,
         parked_until_a_slot_frees,
         stop_sending_withdraws_a_parked_request,
+        a_wrong_body_withdraws_a_parked_request,
         stop_sending_after_the_answer_changes_nothing,
         write_after_a_short_body_fails,
         stop_sending_drops_a_waiting_send,
@@ -150,6 +152,8 @@ extra(read_times_out) ->
 extra(parked_until_a_slot_frees) ->
     #{max_concurrent_requests => 1, overload_mode => {queue, #{max_queued => 4, timeout => 5000}}};
 extra(stop_sending_withdraws_a_parked_request) ->
+    extra(parked_until_a_slot_frees);
+extra(a_wrong_body_withdraws_a_parked_request) ->
     extra(parked_until_a_slot_frees);
 extra(_Case) ->
     #{}.
@@ -532,6 +536,20 @@ stop_sending_withdraws_a_parked_request(Config) ->
     ok = roadrunner_quic_test_h3:send_data(Conn, Parked, ~"x", true),
     ok = roadrunner_quic_test_conn:stop_sending(Conn, Parked, ?H3_REQUEST_CANCELLED),
     ?assertEqual(?H3_REQUEST_CANCELLED, reset_code(Conn, Parked)),
+    ok = roadrunner_quic_test_h3:send_data(Conn, First, ~"a", true),
+    ok = go(),
+    ?assertMatch({200, _, ~"1"}, roadrunner_quic_test_h3:collect(Conn, First)),
+    ?assertMatch({200, _, ~"2"}, post(Conn, ~"/read", ~"ok")).
+
+a_wrong_body_withdraws_a_parked_request(Config) ->
+    %% The same for one that the server resets, as more of its body comes than
+    %% it said.
+    Conn = ?config(conn, Config),
+    First = open(Conn, ~"/gated", []),
+    ok = wait_gated(),
+    Parked = open(Conn, ~"/gated", [{~"content-length", ~"1"}]),
+    ok = roadrunner_quic_test_h3:send_data(Conn, Parked, ~"xyz", false),
+    ?assertEqual(?H3_MESSAGE_ERROR, reset_code(Conn, Parked)),
     ok = roadrunner_quic_test_h3:send_data(Conn, First, ~"a", true),
     ok = go(),
     ?assertMatch({200, _, ~"1"}, roadrunner_quic_test_h3:collect(Conn, First)),
