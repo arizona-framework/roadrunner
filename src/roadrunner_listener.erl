@@ -54,7 +54,7 @@ a secret. Options given as a function that fails end the start with
 %% Exported for a direct test of the listen socket count on each system.
 -export([port_sharing/2, checked_sharing/3, listen_sockets/4, auto_listen_sockets/2]).
 %% Exported for a direct test of an acceptor that does not end in time.
--export([await_acceptors/2, try_acceptor/4]).
+-export([await_acceptors/2, try_acceptor/4, closed_from_outside/1]).
 %% Exported for a direct test of the backlog on each socket backend, and of
 %% the backend.
 -export([backlog/2, inet_backend/0]).
@@ -5148,7 +5148,7 @@ linked_exit(Pid, Reason, #state{phase = Phase, acceptors = Acceptors} = State) -
         {_Number, _Left} when Reason =:= normal ->
             %% It found its listen socket closed, though nothing here closed
             %% it: no client would be taken any more, with no sign of it.
-            {stop, listen_socket_closed, State};
+            {stop, closed_from_outside(init:get_status()), State};
         {Number, Left} ->
             replace_acceptor(Number, Reason, State#state{acceptors = Left});
         error when Reason =:= normal ->
@@ -5159,6 +5159,18 @@ linked_exit(Pid, Reason, #state{phase = Phase, acceptors = Acceptors} = State) -
             %% it.
             {stop, Reason, State}
     end.
+
+-doc false.
+%% Why the listener ends when its listen socket was closed from outside, by the
+%% status of the node. As the node stops, nothing is wrong: `ssl` stops before
+%% Roadrunner if a listener has started it, and takes no client from then on.
+%% The listener ends as if it was told to. A crash would be logged, and
+%% `roadrunner_sup` would start it again in vain until it gives up, which
+%% ends every other listener too.
+-spec closed_from_outside({Status :: atom(), Progress :: term()}) ->
+    shutdown | listen_socket_closed.
+closed_from_outside({stopping, _Progress}) -> shutdown;
+closed_from_outside({_Running, _Progress}) -> listen_socket_closed.
 
 %% Start a new acceptor for one that ended while the listener serves, after a
 %% moment: right away it would meet what ended the old one. An acceptor that found
