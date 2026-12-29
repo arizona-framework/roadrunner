@@ -37,6 +37,7 @@ as much as while none does. Counted in reductions, not in time.
     every_writer_learns_that_its_client_is_gone/1,
     nobody_writes_to_a_response_that_is_over/1,
     a_response_left_without_its_end_is_reset/1,
+    every_request_has_one_end_in_the_events/1,
     a_stream_with_several_writers_is_reset/1,
     the_end_waits_for_what_is_held/1,
     every_response_comes_whole/1
@@ -74,6 +75,7 @@ all() ->
         every_writer_learns_that_its_client_is_gone,
         nobody_writes_to_a_response_that_is_over,
         a_response_left_without_its_end_is_reset,
+        every_request_has_one_end_in_the_events,
         a_stream_with_several_writers_is_reset,
         the_end_waits_for_what_is_held,
         every_response_comes_whole
@@ -155,6 +157,44 @@ handle(#{path := <<"/gone/", When:4/binary, "/", Api/binary>>} = Req) ->
         Test ! {writers, Conn, [spawn(fun() -> Write(N) end) || N <- [1, 2]] ++ [self()]},
         Write(3)
     end);
+%% The handler's own process writes more than the client takes and looks at
+%% nothing but `ok`, or ends in another way of its own.
+handle(#{path := <<"/alone/", Way/binary>>} = Req) ->
+    Test = whereis(roadrunner_held_streams_client),
+    {parent, Conn} = process_info(self(), parent),
+    Test ! {handler, self(), Conn},
+    Piece = binary:copy(~"x", 100000),
+    Write = fun(Send) -> [ok = Send(Piece) || _ <- lists:seq(1, 1000)] end,
+    case Way of
+        ~"waits" ->
+            go(),
+            {{200, [], ~"done"}, Req};
+        ~"informs" ->
+            Sender = fun(Req1) ->
+                go(),
+                %% Until the connection knows that the client has left, which
+                %% ends this process. A fun that returned before that without
+                %% a response would be answered 500.
+                inform_until_gone(Req1)
+            end,
+            {{send, [], Sender}, Req};
+        ~"exit_normal" ->
+            {{stream, 200, [], fun(_Send) -> exit(normal) end}, Req};
+        ~"shutdown" ->
+            {{stream, 200, [], fun(_Send) -> exit({shutdown, mine}) end}, Req};
+        ~"sendfile" ->
+            Spec = {code:which(erl_parse), 0, filelib:file_size(code:which(erl_parse))},
+            {{sendfile, 206, [], Spec}, Req};
+        ~"send_file" ->
+            Spec = {code:which(erl_parse), 0, filelib:file_size(code:which(erl_parse))},
+            Sender = fun(Req1) ->
+                _ = roadrunner_send:file(206, [], Spec, Req1),
+                Req1
+            end,
+            {{send, [], Sender}, Req};
+        Api ->
+            write_by(Api, Req, Write)
+    end;
 %% The handler's process ends, and not with an error, while the write of another
 %% is held. Nobody has ended the response.
 handle(#{path := ~"/left"} = Req) ->
@@ -228,6 +268,11 @@ handle(#{path := <<"/end/", How/binary>>} = Req) ->
     {{stream, 200, [], Stream}, Req};
 handle(#{path := <<"/", Size/binary>>} = Req) ->
     {{200, [], binary:copy(~"x", binary_to_integer(Size))}, Req}.
+
+-spec inform_until_gone(roadrunner_req:request()) -> no_return().
+inform_until_gone(Req) ->
+    ok = roadrunner_send:inform(103, [], Req),
+    inform_until_gone(Req).
 
 %% Fun gets a `Send/1`, as each of the three ways to write in parts has it.
 write_by(~"send", Req, Fun) ->
@@ -894,6 +939,184 @@ nobody_writes_to_a_response_that_is_over(_Config) ->
      || Protocol <- [http1, http2, http3], Api <- [~"send", ~"push", ~"roadrunner_send"]
     ],
     true = unregister(roadrunner_held_streams_client).
+
+%% One start and one end, whatever the client or the handler does.
+every_request_has_one_end_in_the_events(_Config) ->
+    {ok, _} = roadrunner_test_event_handler:start(),
+    Self = self(),
+    true = register(roadrunner_held_streams_client, Self),
+    ok = telemetry:attach_many(
+        ?MODULE,
+        [[roadrunner, request, E] || E <- [start, stop, exception]],
+        fun([_, _, E], _, Metadata, _) ->
+            Self ! {event, E, maps:with([status, response_kind, reason], Metadata)}
+        end,
+        undefined
+    ),
+    Ways = [
+        {~"send", stream, 200},
+        {~"push", loop, 200},
+        {~"roadrunner_send", stream, 200},
+        {~"sendfile", sendfile, 206},
+        {~"send_file", sendfile, 206}
+    ],
+    _ = [
+        one_end({http1, Way, closes}, any)
+     || {Way, _, _} <- Ways ++ [{~"exit_normal", stream, 200}, {~"shutdown", stream, 200}]
+    ],
+    _ = [
+        one_end({Protocol, Way, How}, {Kind, Status})
+     || Protocol <- [http2, http3],
+        {Way, Kind, Status} <- Ways,
+        How <- [closes, resets, crash, drain]
+    ],
+    _ = [
+        one_end({Protocol, Way, stays}, {stream, 200})
+     || Protocol <- [http2, http3], Way <- [~"exit_normal", ~"shutdown"]
+    ],
+    _ = [
+        ok = no_response_begins(Protocol, Case, How)
+     || {Protocol, Case} <- [
+            {http2, waits_for_its_route},
+            {http3, waits_for_its_route},
+            %% Over HTTP/3 the call returns an error, and the fun goes on.
+            {http2, informs}
+        ],
+        How <- [closes, resets]
+    ],
+    ok = short_answer_over_the_clients_limit(),
+    ok = telemetry:detach(?MODULE),
+    ok = roadrunner_event:put_handler(roadrunner_event_noop),
+    true = unregister(roadrunner_held_streams_client).
+
+one_end({Protocol, Way, How} = Case, Expected) ->
+    Path = <<"/alone/", Way/binary>>,
+    Client =
+        case Protocol of
+            http1 ->
+                {ok, _} = roadrunner:start_listener(http1, #{port => 0, routes => ?MODULE}),
+                {ok, Socket} = gen_tcp:connect(
+                    {127, 0, 0, 1}, roadrunner_listener:port(http1), [
+                        binary, {active, false}, {recbuf, 4096}
+                    ]
+                ),
+                ok = gen_tcp:send(Socket, [~"GET ", Path, ~" HTTP/1.1\r\nhost: x\r\n\r\n"]),
+                Socket;
+            http2 ->
+                ask_for_gone(http2, start_http2(), Path);
+            http3 ->
+                ask_for_gone(http3, start_http3(#{}), Path)
+        end,
+    {Handler, Conn} =
+        receive
+            {handler, Pid, Parent} -> {Pid, Parent}
+        after 5000 -> error({Case, no_handler})
+        end,
+    Ref = monitor(process, Handler),
+    _ = [ok = until_it_waits(Handler, 500) || Protocol =/= http1, How =/= stays],
+    ok = leaves(Case, Client, Conn),
+    ok = until_down(Case, Ref),
+    [{start, _} | Ends] = events(),
+    case Ends of
+        [{exception, #{reason := Reason}}] ->
+            %% Raised by the handler itself, as `Send` or `Push` returned an
+            %% error. Over HTTP/2 only `Push` does.
+            ?assertMatch({Case, {badmatch, {error, _}}}, {Case, Reason}),
+            ?assert(Protocol =/= http2 orelse Way =:= ~"push");
+        [{stop, #{response_kind := Kind, status := Status}}] ->
+            ?assert(Expected =:= any orelse {Case, Expected} =:= {Case, {Kind, Status}});
+        _ ->
+            error({Case, Ends})
+    end,
+    _ = roadrunner:stop_listener(Protocol),
+    ok.
+
+%% The client leaves before any response began: its request waits for the one
+%% before it, or its handler has only sent interim responses.
+no_response_begins(Protocol, waits_for_its_route = Case, How) ->
+    Route = #{
+        path => ~"/alone/waits",
+        handler => ?MODULE,
+        max_concurrent_requests => 1,
+        overload_mode => {queue, #{max_queued => 5}}
+    },
+    Port = start_with([Route], Protocol),
+    _First = ask_for_gone(Protocol, Port, ~"/alone/waits"),
+    {Handler, _} = its_handler(Case),
+    Second = ask_for_gone(Protocol, Port, ~"/alone/waits"),
+    ok = until_waiting(Protocol, 500),
+    ok = goes(How, Protocol, Second, none),
+    ok = left_unanswered({Protocol, Case, How}, [{start, #{}}, {start, #{}}]),
+    Handler ! go,
+    {stop, #{status := 200}} = event(Case),
+    _ = roadrunner:stop_listener(Protocol),
+    ok;
+no_response_begins(Protocol, informs = Case, How) ->
+    Port = start_with(?MODULE, Protocol),
+    Client = ask_for_gone(Protocol, Port, ~"/alone/informs"),
+    {Handler, _} = its_handler(Case),
+    ok = goes(How, Protocol, Client, none),
+    Handler ! go,
+    ok = left_unanswered({Protocol, Case, How}, [{start, #{}}]),
+    _ = roadrunner:stop_listener(Protocol),
+    ok.
+
+left_unanswered(Case, Starts) ->
+    ?assertEqual({Case, Starts}, {Case, [event(Case) || _ <- Starts]}),
+    ?assertEqual({Case, {stop, #{status => 499, response_kind => buffered}}}, {Case, event(Case)}),
+    ok.
+
+event(Case) ->
+    receive
+        {event, Event, Metadata} -> {Event, Metadata}
+    after 5000 -> error({Case, no_event})
+    end.
+
+its_handler(Case) ->
+    receive
+        {handler, Pid, Conn} -> {Pid, Conn}
+    after 5000 -> error({Case, no_handler})
+    end.
+
+%% A client that takes fewer header bytes than the 404 has.
+short_answer_over_the_clients_limit() ->
+    Socket = connect([{port, start_with([{~"/nothing", ?MODULE, undefined}], http2)}], 1000),
+    ok = gen_tcp:send(Socket, [frame({settings, 0, [{6, 40}]}), request(1, ~"/else")]),
+    {start, _} = event(short),
+    {stop, #{status := 404}} = event(short),
+    ok = gen_tcp:close(Socket),
+    ok = roadrunner:stop_listener(http2).
+
+start_with(Routes, Protocol) ->
+    Tls = [{tls, roadrunner_test_certs:server_opts()} || Protocol =:= http3],
+    {ok, _} = roadrunner:start_listener(
+        Protocol,
+        maps:merge(#{port => 0, routes => Routes, protocols => [Protocol]}, maps:from_list(Tls))
+    ),
+    roadrunner_listener:port(Protocol).
+
+%% One request waits for its route.
+until_waiting(Listener, Times) when Times > 0 ->
+    #{routes := [#{queued := Queued}]} = roadrunner_listener:info(Listener),
+    case Queued of
+        1 ->
+            ok;
+        0 ->
+            receive
+            after 10 -> ok
+            end,
+            until_waiting(Listener, Times - 1)
+    end.
+
+leaves({_, _, stays}, _Client, _Conn) -> ok;
+leaves({http1, _, closes}, Socket, _Conn) -> gen_tcp:close(Socket);
+leaves({Protocol, _, How}, Client, Conn) -> goes(How, Protocol, Client, Conn).
+
+events() ->
+    receive
+        {event, Event, Metadata} -> [{Event, Metadata} | events()]
+    after 0 -> []
+    end.
 
 %% The client gets what was written, and learns that the rest is missing.
 a_response_left_without_its_end_is_reset(Config) ->

@@ -25,6 +25,17 @@
 %% body starts, and the most that body may take for the worker to still
 %% learn from it: about one scheduler time slice (see learns_from/2).
 -define(BODY_START_KEY, '$roadrunner_body_start').
+
+%% Where a `{send, ...}` fun's worker keeps the kind and the status of the final
+%% response it sends, for the end of a request whose client leaves meanwhile
+%% (`client_left/1`).
+-define(SENDING_KEY, '$roadrunner_sending').
+
+%% The status reported for a request whose client left before a response began.
+%% None is sent with it, as there is nobody to answer. nginx logs the same.
+-define(CLIENT_CLOSED, 499).
+
+-define(PLAIN, [{~"content-type", ~"text/plain"}]).
 -define(SHORT_BODY_REDUCTIONS, 4000).
 
 %% The client's cap in bytes on a response's header section (HTTP/2
@@ -164,59 +175,31 @@ route(Worker, Protocol, Conn, StreamId, Req, Dispatch, HeapFloor) ->
                                 HeapFloor
                             );
                         {refused, RetryAfter} ->
-                            ok = Worker:send_buffered(
-                                Conn,
-                                StreamId,
-                                503,
-                                [{~"retry-after", integer_to_binary(RetryAfter)}],
-                                ~""
-                            ),
-                            ok = roadrunner_event:request_stop(Span, 503, buffered);
+                            RetryHeader = {~"retry-after", integer_to_binary(RetryAfter)},
+                            own_answer(Worker, Conn, StreamId, Span, 503, [RetryHeader], ~"");
                         reset ->
                             %% The client reset the stream, or its
                             %% connection went, while it waited: nothing is
                             %% left to answer.
-                            ok
+                            roadrunner_event:request_stop(Span, ?CLIENT_CLOSED, buffered)
                     end;
                 too_large ->
-                    ok = Worker:send_buffered(
-                        Conn,
-                        StreamId,
-                        413,
-                        [{~"content-type", ~"text/plain"}],
-                        ~"Payload Too Large"
-                    ),
-                    ok = roadrunner_event:request_stop(Span, 413, buffered)
+                    own_answer(Worker, Conn, StreamId, Span, 413, ?PLAIN, ~"Payload Too Large")
             end;
         {method_not_allowed, Allowed} ->
             %% Path matched but no route on it answers this method: 405 plus
             %% the `Allow` union, decided before any pipeline runs because the
             %% method gate is a routing decision rather than handler work.
             Span = roadrunner_event:request_start(Req),
-            ok = Worker:send_buffered(
-                Conn,
-                StreamId,
-                405,
-                [
-                    {~"content-type", ~"text/plain"},
-                    {~"allow", roadrunner_conn:allow_header_value(Allowed)}
-                ],
-                ~"Method Not Allowed"
-            ),
-            ok = roadrunner_event:request_stop(Span, 405, buffered);
+            Headers = ?PLAIN ++ [{~"allow", roadrunner_conn:allow_header_value(Allowed)}],
+            own_answer(Worker, Conn, StreamId, Span, 405, Headers, ~"Method Not Allowed");
         not_implemented ->
             %% As above, for a method that no route of the listener answers.
             Span = roadrunner_event:request_start(Req),
-            ok = Worker:send_buffered(
-                Conn, StreamId, 501, [{~"content-type", ~"text/plain"}], ~"Not Implemented"
-            ),
-            ok = roadrunner_event:request_stop(Span, 501, buffered);
+            own_answer(Worker, Conn, StreamId, Span, 501, ?PLAIN, ~"Not Implemented");
         not_found ->
             Span = roadrunner_event:request_start(Req),
-            ok = Worker:send_buffered(
-                Conn, StreamId, 404, [{~"content-type", ~"text/plain"}], ~"Not Found"
-            ),
-            ok = roadrunner_event:request_stop(Span, 404, buffered);
+            own_answer(Worker, Conn, StreamId, Span, 404, ?PLAIN, ~"Not Found");
         listener_gone ->
             %% The connection outlived its listener, whose routes went with
             %% it. Nothing ran, so the connection refuses the stream
@@ -490,6 +473,21 @@ slot_owner(h3, _Conn) -> roadrunner_http3_stream_worker:loop().
 stream_reset(h2, StreamId) -> {h2_stream_reset, StreamId};
 stream_reset(h3, StreamId) -> {roadrunner_stream_reset, StreamId}.
 
+%% A short answer of our own, without a handler. The request ends first: a
+%% client whose header limit is under even these headers ends the worker here.
+-spec own_answer(
+    module(),
+    pid(),
+    non_neg_integer(),
+    roadrunner_event_handler:span(),
+    roadrunner_http:status(),
+    roadrunner_http:headers(),
+    iodata()
+) -> ok.
+own_answer(Worker, Conn, StreamId, Span, Status, Headers, Body) ->
+    ok = roadrunner_event:request_stop(Span, Status, buffered),
+    Worker:send_buffered(Conn, StreamId, Status, Headers, Body).
+
 -spec route_body(roadrunner_router:limits(), roadrunner_req:request()) ->
     roadrunner_req:request() | too_large.
 route_body(undefined, Req) ->
@@ -603,17 +601,25 @@ run_response(Worker, Protocol, Conn, StreamId, Handler, Req, Kind, Final, Span, 
     of
         Status -> request_stop(Span, Status, Kind, HeapFloor)
     catch
+        exit:Reason:Stack when
+            Reason =:= header_list_too_large; Reason =:= field_section_too_large
+        ->
+            %% Its trailers were over the client's header limit, logged
+            %% where they were checked.
+            ok = roadrunner_event:request_exception(Span, exit, Reason, Stack),
+            exit(Reason);
         exit:Reason when
             Reason =:= normal;
             Reason =:= shutdown;
             Reason =:= stream_reset;
             Reason =:= conn_down;
             Reason =:= unfinished_response;
-            Reason =:= header_list_too_large;
-            Reason =:= field_section_too_large;
             element(1, Reason) =:= shutdown;
             element(1, Reason) =:= quic_conn_down
         ->
+            %% The request ends here as well, with the response as far as it
+            %% went, as over HTTP/1.1 when a write fails.
+            ok = roadrunner_event:request_stop(Span, roadrunner_conn:response_status(Final), Kind),
             exit(Reason);
         Class:Reason:Stack ->
             ok = report_crash(Protocol, Req, Handler, Span, Class, Reason, Stack),
@@ -704,6 +710,7 @@ run_send(Worker, Protocol, Conn, StreamId, Handler, Req, Headers, Fun, Span, Hea
         {crashed, exit, Reason, _Stack, _Sent} when
             Reason =:= stream_reset; Reason =:= conn_down; element(1, Reason) =:= quic_conn_down
         ->
+            ok = client_left(Span),
             exit(Reason);
         {crashed, exit, Reason, Stack, _Sent} when
             Reason =:= header_list_too_large; Reason =:= field_section_too_large
@@ -717,6 +724,17 @@ run_send(Worker, Protocol, Conn, StreamId, Handler, Req, Headers, Fun, Span, Hea
             ok = report_crash(Protocol, Req, Handler, Span, Class, Reason, Stack),
             crash_answer(Sent, Worker, Conn, StreamId)
     end.
+
+%% The client left while a `{send, ...}` fun wrote. The request stops with the
+%% response as far as it went, if one had begun.
+-spec client_left(roadrunner_event_handler:span()) -> ok.
+client_left(Span) ->
+    {Kind, Status} =
+        case get(?SENDING_KEY) of
+            undefined -> {buffered, ?CLIENT_CLOSED};
+            Sending -> Sending
+        end,
+    roadrunner_event:request_stop(Span, Status, Kind).
 
 %% Run a `{send, ...}` fun. One that caught a crash of the writer is a crash of
 %% the handler too, and what went out is unknown then.
@@ -795,11 +813,13 @@ send_emit(Worker, Protocol, Conn, StreamId, Handler, HeapFloor) ->
             Worker:send_interim(Conn, StreamId, Status, Headers);
         ({reply, Status, Headers, Body}, #{method := Method} = Req) ->
             ok = roadrunner_conn:skip_continue(Req),
+            _ = put(?SENDING_KEY, {buffered, Status}),
             Response = roadrunner_conn:head_response({Status, Headers, Body}, Method),
             Sent = Worker:emit_handler_response(Conn, StreamId, Handler, Response),
             {sent(Protocol, Status, Sent), Sent, Headers};
         ({reply, Status, Headers, Body, Trailers}, Req) ->
             ok = roadrunner_conn:skip_continue(Req),
+            _ = put(?SENDING_KEY, {buffered, Status}),
             Sent = Worker:send_with_trailers(
                 Conn, StreamId, Handler, Status, Headers, Body, Trailers
             ),
@@ -807,12 +827,14 @@ send_emit(Worker, Protocol, Conn, StreamId, Handler, HeapFloor) ->
         ({sendfile, Status, Headers, Spec}, #{method := Method} = Req) ->
             ok = roadrunner_conn:skip_continue(Req),
             ok = raise_heap_floor(HeapFloor),
+            _ = put(?SENDING_KEY, {sendfile, Status}),
             Response = roadrunner_conn:head_response({sendfile, Status, Headers, Spec}, Method),
             Sent = Worker:emit_handler_response(Conn, StreamId, Handler, Response),
             {sent(Protocol, Status, Sent), Sent, Headers};
         ({stream, Status, Headers}, Req) ->
             ok = roadrunner_conn:continue_before_stream(Req),
             ok = body_started(HeapFloor),
+            _ = put(?SENDING_KEY, {stream, Status}),
             {Result, Sent} = Worker:start_stream(Conn, StreamId, Handler, Status, Headers),
             {Result, Sent, Headers};
         ({websocket, _Mod, _State, _Opts} = Upgrade, _Req) ->
