@@ -54,7 +54,8 @@ a secret. Options given as a function that fails end the start with
 %% Exported for a direct test of the listen socket count on each system.
 -export([port_sharing/2, checked_sharing/3, listen_sockets/4, auto_listen_sockets/2]).
 %% Exported for a direct test of an acceptor that does not end in time.
--export([await_acceptors/2, try_acceptor/4, closed_from_outside/1]).
+-export([await_acceptors/2, try_acceptor/4, closed_from_outside/1, ask_within/2]).
+-export([answer/1]).
 %% Exported for a direct test of the backlog on each socket backend, and of
 %% the backend.
 -export([backlog/2, inet_backend/0]).
@@ -201,6 +202,9 @@ least one must have needed to raise it (`min`).
 %% a millisecond, or one trip through the run queue on a server with more
 %% work than it can do.
 -define(ACCEPTORS_END_MS, 1000).
+%% How long the start of `ssl` may take. It takes some 25 ms, and longer on a small
+%% device that loads its code from a slow card.
+-define(START_SSL_MS, 10000).
 %% How long after an acceptor ended the listener looks whether to start a new one,
 %% how many processes the node should have to spare then, and after how many looks
 %% it makes do with `?FEW_PROCESSES`. With fewer than those it starts none: a TLS
@@ -1805,6 +1809,10 @@ key or a password. Name an exported function,
 `start_link(Name, fun ?MODULE:web_opts/0)`: an anonymous one can no longer be
 called once its module was loaded again twice, and then a restart fails.
 `roadrunner:start_listener/2` takes care of this itself.
+
+Start no application in such a function: before OTP 29 a stop of the
+application that the listener is supervised in would wait for ever if it came
+at that moment.
 """.
 -spec start_link(Name :: atom(), opts() | fun(() -> opts())) -> {ok, pid()} | {error, term()}.
 start_link(Name, Opts) when is_atom(Name), is_function(Opts, 0) ->
@@ -2274,29 +2282,50 @@ init_opts(_) ->
 %% to a first response. A listener with `tls` (every `http3` one has it)
 %% starts it here instead, so a release serving TLS must include `ssl`.
 %%
-%% The application controller is asked only when `ssl` is not up. Before
-%% OTP 29 it answers nobody while `application:stop/1` stops an application,
-%% and stopping the one this listener is supervised in waits for a restart
-%% that is in here: both would wait for ever. So let nothing else in the
-%% start of a listener call it (`application:get_env/2,3` reads a table and
-%% is fine).
-%%
-%% Still open before OTP 29: when `ssl` is not up, at a first start or after
-%% `ssl` was stopped, the call below can meet such a stop. So can one that a
-%% handler's `init_route/1` or a middleware's `init/1` makes.
+%% The application controller is asked only when `ssl` is not up, and not for
+%% ever (`ask_within/2`). Before OTP 29 it answers nobody while
+%% `application:stop/1` stops an application, and stopping the one this
+%% listener is supervised in waits for a start that is in here. So let nothing
+%% else in the start of a listener call it (`application:get_env/2,3` reads a
+%% table and is fine). A handler's `init_route/1` or a middleware's `init/1`
+%% that does can still hold up such a stop.
 -spec ensure_ssl_started(opts()) -> ok.
 ensure_ssl_started(#{tls := _}) ->
     case ssl_runs() of
         true ->
             ok;
         false ->
-            case application:ensure_all_started(ssl) of
+            case ask_within(fun() -> application:ensure_all_started(ssl) end, ?START_SSL_MS) of
                 {ok, _} -> ok;
                 {error, Reason} -> error({cannot_start_ssl, Reason})
             end
     end;
 ensure_ssl_started(#{}) ->
     ok.
+
+%% `Ask`, by a process of its own, so that the listener can give up when no answer
+%% comes. Its supervisor goes on then: it ends if it was told to stop, and tries
+%% again if not. Exported for a direct test.
+-doc false.
+-spec ask_within(fun(() -> {ok, Answer} | {error, term()}), non_neg_integer()) ->
+    {ok, Answer} | {error, term()}.
+ask_within(Ask, Ms) ->
+    {Pid, Ref} = spawn_monitor(?MODULE, answer, [Ask]),
+    receive
+        {'DOWN', Ref, process, Pid, {answer, Answer}} -> Answer;
+        {'DOWN', Ref, process, Pid, Reason} -> {error, Reason}
+    after Ms ->
+        true = demonitor(Ref, [flush]),
+        true = exit(Pid, kill),
+        {error, timeout}
+    end.
+
+%% The process that `ask_within/2` starts. It ends with the answer, so that none
+%% comes when nobody waits for it any more.
+-doc false.
+-spec answer(fun(() -> term())) -> no_return().
+answer(Ask) ->
+    exit({answer, Ask()}).
 
 %% Asked of the supervisor of `ssl` itself, which has its name before its
 %% children run and answers once they do.
