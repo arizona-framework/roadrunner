@@ -113,6 +113,11 @@ none of it in memory. A smaller one goes out with the response head in one
 write. Without the metadata cache below it is also read in one step, right
 after its size was looked up; with it, it comes from memory.
 
+A `HEAD` with a `Range` gets the `200` of the whole file, as ranges are defined
+for `GET` alone (RFC 9110 §14.2). The `200` to any `HEAD` says
+`Accept-Ranges: bytes`, so a client can still ask that way whether it may fetch
+a file in parts.
+
 ## Precompressed-sibling serving
 
 When a request's `Accept-Encoding` opts into a compressed encoding
@@ -551,10 +556,20 @@ handle(#{method := Method} = Req) when Method =:= ~"GET"; Method =:= ~"HEAD" ->
 handle(Req) ->
     {{405, [{~"allow", ~"GET, HEAD"}, {~"content-length", ~"0"}], ~""}, Req}.
 
-%% Serve `FilePath` and add the route's `Cache-Control` where it applies.
+%% Serve `FilePath` and add the route's `Cache-Control` where it applies, and for
+%% a HEAD that ranges can be had.
 -spec serve(binary(), state(), roadrunner_req:request()) -> roadrunner_handler:response().
 serve(FilePath, #static{cache_control = CacheControl} = State, Req) ->
-    maybe_cache_control(serve_file(FilePath, State, Req), CacheControl).
+    say_accept_ranges(maybe_cache_control(serve_file(FilePath, State, Req), CacheControl), Req).
+
+%% A HEAD gets no 206, so its 200 says that a GET would (RFC 9110 §14.3). A client
+%% that is about to fetch a file in parts asks that way.
+-spec say_accept_ranges(roadrunner_handler:response(), roadrunner_req:request()) ->
+    roadrunner_handler:response().
+say_accept_ranges({sendfile, 200, Headers, Spec}, #{method := ~"HEAD"}) ->
+    {sendfile, 200, [{~"accept-ranges", ~"bytes"} | Headers], Spec};
+say_accept_ranges(Resp, _Req) ->
+    Resp.
 
 %% Reject any key that is not an option, so a typo fails at listener start
 %% instead of being ignored.
@@ -841,7 +856,10 @@ not_modified(ETag, LastMod, Type, Known) ->
 %% of something else: an older version, or a compressed one. It then gets all of
 %% the file as if it had sent no `Range` (RFC 9110 §13.1.5). The comparison is the
 %% strong one, so a weak tag never matches, and a date has to be the very one.
+%% Ranges are defined for GET alone, so a HEAD has none (§14.2).
 -spec requested_range(roadrunner_req:request(), binary(), binary()) -> binary() | undefined.
+requested_range(#{method := ~"HEAD"}, _ETag, _LastMod) ->
+    undefined;
 requested_range(Req, ETag, LastMod) ->
     case roadrunner_req:header_normalized(~"range", Req) of
         undefined ->
