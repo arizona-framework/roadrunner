@@ -474,7 +474,7 @@ conn_pids(Name) ->
 %% that has just started may not have its label yet.
 acceptor_pids(Name) ->
     State = sys:get_state(Name),
-    element(tuple_size(State), State).
+    maps:keys(element(tuple_size(State), State)).
 
 %% Poll the live-connection counter until it reads `Expected`; the slot
 %% release runs after the accept_error event, so the first read can race it.
@@ -522,3 +522,76 @@ recv_until_closed(Sock, Acc) ->
         {error, closed} -> Acc;
         {error, _} -> Acc
     end.
+
+%% =============================================================================
+%% A connection that no process can be started for.
+%% =============================================================================
+
+gives_the_place_back_and_ends_without_a_process_test() ->
+    [
+        begin
+            Counter = counters:new(1, [write_concurrency]),
+            ok = counters:add(Counter, 1, 3),
+            ProtoOpts = roadrunner_test_proto_opts:new(#{client_counter => Counter}),
+            {Pid, Ref} = spawn_monitor(fun() ->
+                roadrunner_acceptor:with_process(
+                    fun() -> error(system_limit) end, Place, ProtoOpts
+                )
+            end),
+            receive
+                {'DOWN', Ref, process, Pid, Reason} ->
+                    ?assertEqual(
+                        {Place, {shutdown, {no_process, system_limit}}}, {Place, Reason}
+                    )
+            end,
+            ?assertEqual({Place, Left}, {Place, counters:get(Counter, 1)})
+        end
+     || {Place, Left} <- [{has_place, 2}, {no_place, 3}]
+    ].
+
+other_errors_of_a_start_are_a_fault_test() ->
+    ?assertError(
+        badarg,
+        roadrunner_acceptor:with_process(
+            fun() -> error(badarg) end, has_place, roadrunner_test_proto_opts:new(#{})
+        )
+    ),
+    ?assertEqual(
+        started,
+        roadrunner_acceptor:with_process(
+            fun() -> started end, has_place, roadrunner_test_proto_opts:new(#{})
+        )
+    ).
+
+tls_accepted_has_one_word_for_a_failed_start_test() ->
+    Socket = {ssl, a_socket},
+    ?assertEqual({ok, Socket}, roadrunner_acceptor:tls_accepted({ok, Socket})),
+    ?assertEqual({error, emfile}, roadrunner_acceptor:tls_accepted({error, emfile})),
+    ?assertEqual(
+        {error, cannot_start_tls},
+        roadrunner_acceptor:tls_accepted({error, {system_limit, [a_call]}})
+    ).
+
+may_leave_socket_test() ->
+    Tls = {ssl, no_listen_socket},
+    ?assert(roadrunner_acceptor:may_leave_socket(system_limit, Tls)),
+    ?assert(roadrunner_acceptor:may_leave_socket({badmatch, {error, any}}, Tls)),
+    [
+        ?assertNot(roadrunner_acceptor:may_leave_socket(Reason, Tls))
+     || Reason <- [econnaborted, emfile, enfile]
+    ],
+    ?assertNot(roadrunner_acceptor:may_leave_socket(system_limit, {gen_tcp, no_listen_socket})).
+
+%% `ssl` raises what it cannot start, or answers with it. Either way it may have left
+%% the accepted socket to the acceptor, which ends with it.
+ends_after_a_failed_tls_accept_test() ->
+    Trap = process_flag(trap_exit, true),
+    {ok, Pid} = roadrunner_acceptor:start_link(
+        {ssl, no_listen_socket}, roadrunner_test_proto_opts:new(#{}), 1
+    ),
+    receive
+        {'EXIT', Pid, Reason} ->
+            ?assertEqual({shutdown, {no_process, cannot_start_tls}}, Reason)
+    after 5000 -> error(still_there)
+    end,
+    process_flag(trap_exit, Trap).

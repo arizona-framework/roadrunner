@@ -28,6 +28,7 @@ an outer guard. The pure routing decision (`classify/2`) is unit-tested in
     system_message_exposes_state/1,
     stray_message_is_ignored/1,
     malformed_datagram_is_dropped/1,
+    listener_stays_without_a_process_for_the_owner/1,
     rearms_after_active_batch/1,
     sends_version_negotiation_for_unsupported_version/1,
     sends_stateless_reset_for_unknown_connection/1,
@@ -70,6 +71,7 @@ all() ->
         system_message_exposes_state,
         stray_message_is_ignored,
         malformed_datagram_is_dropped,
+        listener_stays_without_a_process_for_the_owner,
         rearms_after_active_batch,
         sends_version_negotiation_for_unsupported_version,
         sends_stateless_reset_for_unknown_connection,
@@ -451,6 +453,28 @@ malformed_datagram_is_dropped(_Config) ->
     ?assertEqual(Port, roadrunner_quic_listener:get_port(Listener)),
     exit(ConnPid, kill),
     ok = roadrunner_quic_socket:close(Client),
+    ok = roadrunner_quic_listener:stop(Listener).
+
+%% The connection got its process and its owner did not: the listener goes on, and
+%% serves the next one.
+listener_stays_without_a_process_for_the_owner(_Config) ->
+    Test = self(),
+    Handler = fun(ConnPid) ->
+        Test ! {server_conn, ConnPid},
+        {error, no_process}
+    end,
+    {Listener, Port} = start_listener(Handler),
+    [
+        begin
+            {ok, Client} = roadrunner_quic_socket:open(0),
+            ok = roadrunner_quic_socket:send(Client, ?LOOPBACK, Port, crafted_initial()),
+            ConnPid = receive_server_conn(),
+            ?assertEqual(Port, roadrunner_quic_listener:get_port(Listener)),
+            exit(ConnPid, kill),
+            ok = roadrunner_quic_socket:close(Client)
+        end
+     || _ <- [1, 2]
+    ],
     ok = roadrunner_quic_listener:stop(Listener).
 
 %% The shared socket runs in `{active, N}` mode, so it delivers up to ?ACTIVE_N

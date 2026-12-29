@@ -843,24 +843,31 @@ spawn_connection(
 ) ->
     ServerSCID = crypto:strong_rand_bytes(?SCID_LEN),
     Backlog = roadrunner_quic_backlog:new(),
-    {ok, ConnPid} = roadrunner_quic_connection:start(
-        Socket,
-        Registry,
-        Settings,
-        Peer,
-        ClientDCID,
-        ServerSCID,
-        ClientSCID,
-        Validated,
-        Backlog,
-        State#listener.conn_opts
-    ),
-    true = link(ConnPid),
-    ok = roadrunner_quic_cid_registry:register_pair(
-        Registry, ClientDCID, ServerSCID, ConnPid, Backlog
-    ),
-    ok = install_owner(ConnPid, Handler),
-    forward(Datagram, Peer, ConnPid, Backlog, State).
+    Start = fun() ->
+        roadrunner_quic_connection:start(
+            Socket,
+            Registry,
+            Settings,
+            Peer,
+            ClientDCID,
+            ServerSCID,
+            ClientSCID,
+            Validated,
+            Backlog,
+            State#listener.conn_opts
+        )
+    end,
+    Go = fun(ConnPid) ->
+        true = link(ConnPid),
+        ok = roadrunner_quic_cid_registry:register_pair(
+            Registry, ClientDCID, ServerSCID, ConnPid, Backlog
+        ),
+        ok = install_owner(ConnPid, Handler),
+        forward(Datagram, Peer, ConnPid, Backlog, State)
+    end,
+    %% Without a process to spare it is as if the datagram had been lost: the client
+    %% sends it again.
+    roadrunner_conn:start_process(Start, Go, State).
 
 %% RFC 9000 §8.1.3: whether the Initial's NEW_TOKEN token validates the client's
 %% address: one of ours, sealed for the IP the datagram came from, still
@@ -894,6 +901,9 @@ install_owner(ConnPid, Handler) ->
     case Handler(ConnPid) of
         {ok, Owner} when is_pid(Owner) ->
             set_owner_sync(ConnPid, Owner);
+        {error, no_process} ->
+            %% Logged already, once for all of them.
+            ok;
         {error, Reason} ->
             logger:warning(#{what => quic_connection_handler_refused, reason => Reason}),
             ok

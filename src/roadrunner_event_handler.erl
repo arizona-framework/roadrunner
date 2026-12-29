@@ -129,7 +129,9 @@ tell listeners apart, match on the listener name the events carry.
 - `listener_accept_error`, `{ListenerName, Reason}`: an acceptor's
   `accept/1` failed with anything other than the listen socket closing
   (`econnaborted`, or `emfile`/`enfile`/`system_limit` descriptor
-  exhaustion, usually `max_clients` above `ulimit -n`), a TLS
+  exhaustion, usually `max_clients` above `ulimit -n`), the node had no
+  process to spare for the connection (`system_limit`, or
+  `cannot_start_tls`), a TLS
   handshake failed (`{handshake, HsReason}`), or a `proxy_protocol`
   listener could not read the PROXY header (`{proxy_protocol, PReason}`).
 - `slots_reconciled`, `{ListenerName, Released, CounterWas,

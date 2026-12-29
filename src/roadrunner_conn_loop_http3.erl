@@ -90,7 +90,7 @@
 %% `sendfile`). WebSocket over h3 (RFC 9220 Extended CONNECT) is not
 %% implemented and answers 501 in the worker.
 
--export([start/2]).
+-export([start/2, started/3]).
 -export([init/2]).
 %% Re-entered when a hibernated process wakes.
 -export([wait/1]).
@@ -417,7 +417,8 @@ connection we will not serve. On success the loop is spawned unlinked,
 so a connection crash never reaches the listener, and it releases the
 slot in `terminate/1`.
 """.
--spec start(pid(), roadrunner_conn:proto_opts()) -> {ok, pid()} | {error, max_clients}.
+-spec start(pid(), roadrunner_conn:proto_opts()) ->
+    {ok, pid()} | {error, max_clients | no_process}.
 start(ConnPid, ProtoOpts) ->
     case roadrunner_conn:try_acquire_slot(ProtoOpts) of
         false ->
@@ -427,8 +428,24 @@ start(ConnPid, ProtoOpts) ->
             {error, max_clients};
         true ->
             #proto_opts{handler_spawn_opts = SpawnOpts} = ProtoOpts,
-            {ok, proc_lib:spawn_opt(?MODULE, init, [ConnPid, ProtoOpts], SpawnOpts)}
+            Start = fun() ->
+                {ok, proc_lib:spawn_opt(?MODULE, init, [ConnPid, ProtoOpts], SpawnOpts)}
+            end,
+            Loop = roadrunner_conn:start_process(Start, fun(Pid) -> Pid end, no_process),
+            started(Loop, ConnPid, ProtoOpts)
     end.
+
+%% The loop, or, with no process to spare for it, the place given back and the
+%% connection closed, as over `max_clients`. Exported for a direct test.
+-doc false.
+-spec started(pid() | no_process, pid(), roadrunner_conn:proto_opts()) ->
+    {ok, pid()} | {error, no_process}.
+started(no_process, ConnPid, ProtoOpts) ->
+    ok = roadrunner_conn:release_slot(roadrunner_conn:close_opts(ProtoOpts)),
+    _ = roadrunner_quic:close(ConnPid, ?H3_NO_ERROR),
+    {error, no_process};
+started(Loop, _ConnPid, _ProtoOpts) ->
+    {ok, Loop}.
 
 -doc false.
 -spec init(pid(), roadrunner_conn:proto_opts()) -> ok.

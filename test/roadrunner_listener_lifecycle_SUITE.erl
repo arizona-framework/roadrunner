@@ -13,7 +13,7 @@ and a drained listener stays down until started again.
 -export([
     stop_listener_erases_published_terms/1,
     failed_start_erases_published_terms/1,
-    crashed_acceptor_restarts_the_listener/1,
+    acceptors_that_keep_crashing_restart_the_listener/1,
     normal_exit_of_a_linked_process_is_ignored/1,
     drained_listener_stays_down/1,
     drained_listener_starts_again/1,
@@ -32,7 +32,7 @@ all() ->
     [
         stop_listener_erases_published_terms,
         failed_start_erases_published_terms,
-        crashed_acceptor_restarts_the_listener,
+        acceptors_that_keep_crashing_restart_the_listener,
         normal_exit_of_a_linked_process_is_ignored,
         drained_listener_stays_down,
         drained_listener_starts_again,
@@ -66,11 +66,14 @@ failed_start_erases_published_terms(_Config) ->
         ok = gen_tcp:close(Taken)
     end.
 
-crashed_acceptor_restarts_the_listener(_Config) ->
-    %% The listener shares its acceptors' fate: one crashing takes it down,
-    %% through its cleanup, and its supervisor starts it again.
-    {ok, Pid} = roadrunner:start_listener(lifecycle_crash, opts(0)),
+acceptors_that_keep_crashing_restart_the_listener(_Config) ->
+    %% One that crashes is replaced. When they keep crashing the listener shares
+    %% their fate: it goes down, through its cleanup, and its supervisor starts it
+    %% again.
+    {ok, Pid} = roadrunner:start_listener(lifecycle_crash, (opts(0))#{num_acceptors => 6}),
     Mon = monitor(process, Pid),
+    _ = [Pid ! {'EXIT', acceptor(Pid), crash} || _ <- lists:seq(1, 5)],
+    ?assertEqual(Pid, whereis(lifecycle_crash)),
     exit(acceptor(Pid), crash),
     receive
         {'DOWN', Mon, process, Pid, Reason} -> ?assertEqual(crash, Reason)
@@ -226,7 +229,7 @@ published(Name) ->
 %% label it is only found once it has run.
 acceptor(ListenerPid) ->
     State = sys:get_state(ListenerPid),
-    hd(element(tuple_size(State), State)).
+    hd(maps:keys(element(tuple_size(State), State))).
 
 %% The QUIC pool a listener links to.
 quic_pool(ListenerPid) ->

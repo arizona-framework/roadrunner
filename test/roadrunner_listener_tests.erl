@@ -2714,3 +2714,89 @@ is_hex_lowercase(Bin) ->
         fun(C) -> (C >= $0 andalso C =< $9) orelse (C >= $a andalso C =< $f) end,
         binary_to_list(Bin)
     ).
+
+%% =============================================================================
+%% try_acceptor/4 — a new acceptor for one that ended.
+%% =============================================================================
+
+acceptor_waits_for_room_test() ->
+    Start = fun() -> {ok, self()} end,
+    Me = self(),
+    ?assertEqual(#{Me => 3}, roadrunner_listener:try_acceptor(Start, 3, 64, 10)),
+    ?assertEqual(#{}, roadrunner_listener:try_acceptor(Start, 3, 63, 2)),
+    ?assertEqual(1, looks_left(3)),
+    %% On a node that never has much to spare it does not wait for good.
+    ?assertEqual(#{Me => 3}, roadrunner_listener:try_acceptor(Start, 3, 16, 0)),
+    %% But not without any: a connection could not start.
+    ?assertEqual(#{}, roadrunner_listener:try_acceptor(Start, 5, 15, 0)),
+    ?assertEqual(0, looks_left(5)),
+    %% The log hears of it, however long no acceptor is there to say it.
+    _ = erase({roadrunner_conn, warned_no_process}),
+    ?assertEqual(#{}, roadrunner_listener:try_acceptor(Start, 6, 0, 0)),
+    ?assertNotEqual(undefined, get({roadrunner_conn, warned_no_process})),
+    ?assertEqual(
+        #{}, roadrunner_listener:try_acceptor(fun() -> error(system_limit) end, 4, 64, 0)
+    ),
+    ?assert(looks_left(4) > 0).
+
+looks_left(Number) ->
+    receive
+        {start_acceptor, Number, Left} -> Left
+    after 5000 -> error(no_timer)
+    end.
+
+killed_acceptors_are_replaced_until_they_are_too_many_test() ->
+    Trap = process_flag(trap_exit, true),
+    Name = killed_acceptors,
+    {ok, Listener} = roadrunner_listener:start_link(Name, #{
+        port => 0, num_acceptors => 2, routes => roadrunner_hello_handler
+    }),
+    Port = roadrunner_listener:port(Name),
+    Kill = fun() ->
+        [Pid | _] = await_acceptors_of(Name, 2),
+        exit(Pid, kill)
+    end,
+    [
+        begin
+            true = Kill(),
+            {ok, Sock} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}], 1000),
+            ok = gen_tcp:close(Sock)
+        end
+     || _ <- lists:seq(1, 5)
+    ],
+    ?assertEqual(Listener, whereis(Name)),
+    true = Kill(),
+    receive
+        {'EXIT', Listener, Reason} -> ?assertEqual(killed, Reason)
+    after 5000 -> error(still_there)
+    end,
+    process_flag(trap_exit, Trap).
+
+%% However often it happens, it is no fault.
+acceptors_without_a_process_do_not_stop_the_listener_test() ->
+    Name = acceptors_without_a_process,
+    {ok, Listener} = roadrunner_listener:start_link(Name, #{
+        port => 0, num_acceptors => 7, routes => roadrunner_hello_handler
+    }),
+    Ended = await_acceptors_of(Name, 7),
+    _ = [exit(Pid, {shutdown, {no_process, system_limit}}) || Pid <- Ended],
+    New = await_acceptors_of(Name, 7),
+    ?assertEqual(New, New -- Ended),
+    ?assertEqual(Listener, whereis(Name)),
+    ok = roadrunner_listener:stop(Name).
+
+%% The acceptors of a listener, once there are `N`.
+await_acceptors_of(Name, N) ->
+    Pids = [
+        Pid
+     || Pid <- processes(),
+        {roadrunner_acceptor, Listener, _} <- [proc_lib:get_label(Pid)],
+        Listener =:= Name
+    ],
+    case length(Pids) of
+        N ->
+            Pids;
+        _ ->
+            timer:sleep(10),
+            await_acceptors_of(Name, N)
+    end.

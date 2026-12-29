@@ -611,6 +611,29 @@ acceptors hit `emfile` at the descriptor ceiling — each emits
 back-off rather than going silent — so raise `ulimit -n` (and the systemd
 `LimitNOFILE`) for high concurrency.
 
+A connection also needs Erlang processes: one over plain TCP, some more over TLS
+and HTTP/3, and on HTTP/2 and HTTP/3 one for each request. When the node has none
+to spare (`erlang:system_info(process_limit)`, 1,048,576 by default), the listener
+stays, and new connections wait:
+
+- Over TCP and TLS a new client is connected but gets no answer until there is room
+  again, then it is served. The few that were being accepted as the node ran full
+  are closed, each reported as `listener_accept_error`.
+- Over HTTP/3 the client's first packet is dropped, and the client sends it again.
+
+An open HTTP/1.1 connection goes on, as it serves its requests itself. An HTTP/2 or
+HTTP/3 connection stays open too, but ends when a request comes that it has no
+process for, and its other requests end with it.
+
+The listener logs a warning about it, at most once a minute. A load balancer whose
+health check opens a new connection and has a time limit takes such a node out by
+itself; a check over a connection it keeps open may still be answered.
+
+`max_clients` and `max_concurrent_requests`, set together below the limit, keep the
+node away from it, and `+P` raises it. On OTP 27, connections over TLS that could
+not be started completely can stay behind when the node runs at its limit. OTP 28
+and later clean them up.
+
 A connection counts toward `max_clients` from its accept until its socket
 is closed. A close first waits for the client to take what is still
 queued for it, for as long as it keeps reading and for `send_timeout` once
@@ -650,7 +673,7 @@ buffer: its cost is the TLS connection process.
 `max_concurrent_streams` bounds streams per connection, but nothing in
 them bounds the handler processes running at once. At the defaults their
 product (`16384 × 100` ≈ 1.6M) already exceeds the
-BEAM process limit (`+P`, default 262144), so under heavy multiplexing it
+BEAM process limit (`+P`, default 1,048,576), so under heavy multiplexing it
 can exhaust the VM-global process table, failing spawns everywhere, not
 just this listener, on top of unbounded handler memory. And the product
 is not the most that can run: a handler can outlive its connection, so a
