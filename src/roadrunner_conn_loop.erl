@@ -107,6 +107,9 @@
     %% in `exit_clean/5`.
     conn_span :: roadrunner_event_handler:span(),
     peer :: roadrunner_event_handler:peer(),
+    %% What the process dictionary held before the first request
+    %% (`roadrunner_leftovers:forget/1`).
+    kept :: roadrunner_leftovers:kept(),
     %% The connection queries each request carries (`roadrunner_req:sockname/1`
     %% and the rest), built once per connection.
     conn_info :: roadrunner_req:conn_info(),
@@ -471,6 +474,7 @@ serve(Socket, ProtoOpts, ListenerName, Peer, Buffered, FirstRead) ->
                     listener_name = ListenerName,
                     conn_span = ConnSpan,
                     peer = Peer,
+                    kept = roadrunner_leftovers:kept(),
                     conn_info = roadrunner_conn:conn_info(Socket),
                     scheme = Scheme,
                     requests_counter = RequestsCounter,
@@ -2918,6 +2922,11 @@ buffered_finish(S0, Req, Headers) ->
                 keep_alive ->
                     Leftover = pipelined_leftover(S, ManualLeftover),
                     S1 = release_request_slot(collect_route_heap(S)),
+                    %% The only way from one request to the next: every other
+                    %% end of a request ends the connection or its HTTP/1.1.
+                    #loop_state{cfg = #h1_cfg{socket = Socket, kept = Kept}} = S1,
+                    ok = roadrunner_leftovers:forget(Kept),
+                    ok = roadrunner_leftovers:drop_messages(Socket),
                     read_request_phase(S1#loop_state{
                         phase = keep_alive,
                         buffered = Leftover

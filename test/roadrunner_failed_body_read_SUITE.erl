@@ -383,6 +383,16 @@ body_read_whole_keeps_the_connection(_Config) ->
     end,
     ?assertEqual(2, responses(recv_all(Sock))).
 
+%% A request for the handler of the next one, as an application could keep it.
+%% The process dictionary is cleared between two requests.
+keep(Req) ->
+    persistent_term:put(?MODULE, Req).
+
+kept() ->
+    Req = persistent_term:get(?MODULE),
+    true = persistent_term:erase(?MODULE),
+    Req.
+
 handle(#{target := ~"/crash"}) ->
     error(crash);
 handle(#{target := Path, method := ~"GET"} = Req) when Path =/= ~"/late", Path =/= ~"/kept" ->
@@ -391,13 +401,13 @@ handle(#{target := Path, method := ~"GET"} = Req) when Path =/= ~"/late", Path =
 handle(#{target := ~"/keep"} = Req) ->
     ?MODULE ! {reading, ~"/keep"},
     {ok, _Body, Req2} = roadrunner_req:read_body(Req),
-    _ = put(?MODULE, Req2),
+    ok = keep(Req2),
     {{200, [], ~"ok"}, Req2};
 handle(#{target := ~"/older"} = Req) ->
     ?MODULE ! {reading, ~"/older"},
     {error, Reason} = roadrunner_req:read_body(Req),
     ?MODULE ! {failed, ~"/older", Reason},
-    {{200, [], ~"ok"}, erase(?MODULE)};
+    {{200, [], ~"ok"}, kept()};
 handle(#{target := <<"/task", Back/binary>> = Path} = Req) ->
     ?MODULE ! {reading, Path},
     {_, Ref} = spawn_monitor(fun() -> exit(roadrunner_req:read_body(Req)) end),
@@ -424,11 +434,11 @@ handle(#{target := ~"/queued" = Path} = Req) ->
             {{200, [], ~"ok"}, Req}
     end;
 handle(#{target := ~"/unread"} = Req) ->
-    _ = put(?MODULE, Req),
+    ok = keep(Req),
     {{200, [], ~"ok"}, Req};
 handle(#{target := ~"/kept"} = Req) ->
     ?MODULE ! {reading, ~"/kept"},
-    case roadrunner_req:read_body(erase(?MODULE), #{length => 60}) of
+    case roadrunner_req:read_body(kept(), #{length => 60}) of
         {error, Reason} -> ?MODULE ! {failed, ~"/kept", Reason};
         {_, Body, _} -> ?MODULE ! {failed, ~"/kept", iolist_to_binary(Body)}
     end,
