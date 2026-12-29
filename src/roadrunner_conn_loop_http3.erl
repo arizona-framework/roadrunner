@@ -2935,7 +2935,7 @@ reset_and_drop(
     ok = reset_stream(Conn, StreamId, ErrorCode),
     ok = stop_sending(Conn, StreamId, ErrorCode),
     ok = stream_cancellation(State, StreamId),
-    Dropped = drop_stream(State, StreamId),
+    Dropped = drop_stream(withdraw_parked(State, StreamId), StreamId),
     %% Released to the QUIC connection once no worker writes to it: now if
     %% none runs (none ran, or it is gone), else when it ends
     %% (`release_cancelled/2`), so its writes keep failing until then
