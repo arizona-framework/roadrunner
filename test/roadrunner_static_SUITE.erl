@@ -23,6 +23,7 @@ code path so `code:priv_dir/1` finds its `priv` fixtures.
     file_route_answers_head/1,
     file_route_honours_etag_and_last_modified/1,
     file_route_serves_a_range/1,
+    head_ignores_a_range/1,
     large_parts_of_a_file_on_every_protocol/1,
     a_fresh_file_that_changed_is_sent_as_any_other/1,
     file_route_serves_a_precompressed_sibling/1,
@@ -57,6 +58,7 @@ all() ->
         file_route_answers_head,
         file_route_honours_etag_and_last_modified,
         file_route_serves_a_range,
+        head_ignores_a_range,
         large_parts_of_a_file_on_every_protocol,
         a_fresh_file_that_changed_is_sent_as_any_other,
         file_route_serves_a_precompressed_sibling,
@@ -155,6 +157,45 @@ file_route_serves_a_range(Config) ->
     ?assertEqual(~"<h1>", Body),
     ?assertEqual(~"bytes 0-3/14", header(~"content-range", Headers)),
     ?assertEqual(~"text/html; charset=utf-8", header(~"content-type", Headers)).
+
+%% RFC 9110 §14.2: ranges are defined for GET alone. What a client learned from the
+%% 206 to a HEAD, that it may fetch parts, it learns from `accept-ranges`.
+head_ignores_a_range(Config) ->
+    [
+        begin
+            Port = start([
+                {~"/", roadrunner_static, Opts#{file => file(Config, "index.html")}}
+            ]),
+            [
+                begin
+                    {Status, Headers, Body} = request(Port, ~"HEAD", ~"/", Asked),
+                    ?assertEqual({Asked, 200, ~""}, {Asked, Status, Body}),
+                    ?assertEqual(~"14", header(~"content-length", Headers)),
+                    ?assertEqual(~"bytes", header(~"accept-ranges", Headers)),
+                    ?assertNot(lists:keymember(~"content-range", 1, Headers))
+                end
+             || Asked <- [
+                    [],
+                    [{~"range", ~"bytes=0-3"}],
+                    %% No 416 either.
+                    [{~"range", ~"bytes=99-"}],
+                    [{~"range", ~"bytes=0-3"}, {~"if-range", ~"\"other\""}]
+                ]
+            ],
+            %% With a sibling, as without the range.
+            {200, Compressed, ~""} = request(Port, ~"HEAD", ~"/", [
+                {~"range", ~"bytes=0-3"}, {~"accept-encoding", ~"br"}
+            ]),
+            ?assertEqual(~"br", header(~"content-encoding", Compressed)),
+            %% A GET gets its part, and does not say more than before.
+            {206, Part, ~"<h1>"} = request(Port, ~"GET", ~"/", [{~"range", ~"bytes=0-3"}]),
+            {200, Whole, _} = http_get(Port, ~"/"),
+            [?assertNot(lists:keymember(~"accept-ranges", 1, H)) || H <- [Part, Whole]],
+            ok = roadrunner_listener:stop(?MODULE)
+        end
+     || Opts <- [#{}, #{cache_ttl_ms => infinity}]
+    ],
+    ok = roadrunner_static:cache_clear().
 
 %% All of a file too large for one write, a part from its start and one from
 %% its middle: the right bytes on each protocol, over TLS and not.
@@ -291,7 +332,7 @@ a_sibling_of_another_type_is_known_from_the_cache(Config) ->
     [
         begin
             Compressed =
-                not lists:keymember(~"range", 1, Headers) andalso
+                (Method =:= ~"HEAD" orelse not lists:keymember(~"range", 1, Headers)) andalso
                     lists:member(
                         proplists:get_value(~"accept-encoding", Headers), [~"gzip", ~"gzip, br"]
                     ),
@@ -299,7 +340,7 @@ a_sibling_of_another_type_is_known_from_the_cache(Config) ->
             Expected = [~"accept-encoding" || Known],
             ?assertEqual({Opts, Asked, Status, Expected}, {Opts, Asked, Got, Vary})
         end
-     || {Opts, {_, Headers} = Asked, Status, Got, Vary} <- varies(Config, "packed.glb"),
+     || {Opts, {Method, Headers} = Asked, Status, Got, Vary} <- varies(Config, "packed.glb"),
         not (maps:get(middlewares, Opts) =/= [] andalso Status =:= 304)
     ].
 
@@ -398,12 +439,15 @@ varies(Config, Name) ->
             %% Twice: the second one finds the file in memory.
             {200, []},
             {304, [{~"if-none-match", ETag}]},
-            {206, [{~"range", ~"bytes=0-1"}]},
+            {partial_status(Method), [{~"range", ~"bytes=0-1"}]},
             %% More than one range gets the whole file.
             {200, [{~"range", ~"bytes=0-0,2-2"}]}
         ],
         Asked <- [[{~"accept-encoding", Value} || Value <- Encoding] ++ Extra]
     ].
+
+partial_status(~"GET") -> 206;
+partial_status(~"HEAD") -> 200.
 
 start_static(#{dir := Dir} = Opts, Middlewares) ->
     %% A file is only held in memory when its last change is a while ago.
