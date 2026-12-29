@@ -466,6 +466,11 @@ listener_opts_failed_with_a_value_test_() ->
             {"V.port", {badkey, port}, {badkey, port, V}},
             {"map.port", {badkey, port}, {badkey, port, #{token => V}}},
             {
+                "gen_server:call(vault, get), which fails with badarg",
+                {{badarg, [{m, f, 1, [{line, 1}]}]}, {gen_server, call, [vault, redacted]}},
+                {{badarg, [{m, f, [V], [{line, 1}]}]}, {gen_server, call, [vault, get]}}
+            },
+            {
                 "Task.await(task), which fails on V and true",
                 {{{badbool, 'and', redacted}, []}, {'Elixir.Task', await, [redacted, redacted]}},
                 {{{badbool, 'and', V}, []}, {'Elixir.Task', await, [~"task", 5000]}}
@@ -527,7 +532,15 @@ handler_reason_test_() ->
             {{exception, Held, no_stack}, {exception, Held, no_stack}},
             {{exception, Held}, {exception, Held}},
             {{aborted, Held}, {aborted, Held}},
+            %% `badarg` has a value beside it, or the stack of a process that ended so.
+            {{badarg, StackWithout}, {badarg, Stack}},
+            {{badarg, redacted}, {badarg, [~"a key"]}},
+            {{badarg, Without}, {badarg, Held}},
             %% From a call to a process that is gone, or that died of it.
+            {
+                {{badarg, StackWithout}, {gen_server, call, [a_name]}},
+                {{badarg, Stack}, {gen_server, call, [a_name]}}
+            },
             {
                 {timeout, {gen_server, call, [a_name, {get_user, 42, redacted}, 5000]}},
                 {timeout, {gen_server, call, [a_name, {get_user, 42, ~"alice"}, 5000]}}

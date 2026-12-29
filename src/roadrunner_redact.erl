@@ -338,6 +338,8 @@ handler_reason({badbool, Operator, Value}) ->
 handler_reason({badstruct, Struct, Value}) ->
     %% `%Struct{Value | ...}` in Elixir before 1.20.
     {badstruct, Struct, held(Value)};
+handler_reason({badarg, Met}) ->
+    {badarg, beside_badarg(Met, fun held/1)};
 handler_reason({Kind, Value}) when ?IS_VALUE_KIND(Kind) ->
     {Kind, held(Value)};
 handler_reason({Kind, What, Value}) when ?IS_RESPONSE_KIND(Kind) ->
@@ -465,6 +467,17 @@ with_stack(Reason, Stack) when length(Stack) >= 0 ->
 with_stack(Reason, NoStack) ->
     {Reason, NoStack}.
 
+%% A process that ends with `badarg` has its stack there. Otherwise it is a value,
+%% as of `Value andalso true`.
+-spec beside_badarg(term(), fun((term()) -> term())) -> term().
+beside_badarg(Met, Show) when length(Met) > 0 ->
+    case lists:all(fun is_frame/1, Met) of
+        true -> without_args(Met);
+        false -> Show(Met)
+    end;
+beside_badarg(Value, Show) ->
+    Show(Value).
+
 %% `roadrunner_event:without_args/1` takes them from the first call only, the
 %% only one that has them in a stack of its own process.
 -spec without_args([tuple()]) -> [tuple()].
@@ -479,6 +492,8 @@ without_args(Stack) ->
 %% number or a short text, and nothing of what is inside a value: the options of
 %% `ssl` can stand under the name of any other option, in any shape.
 -spec reason(term()) -> term().
+reason({badarg, Met}) ->
+    {badarg, beside_badarg(Met, fun term/1)};
 reason({Kind, Value}) when ?IS_VALUE_KIND(Kind) ->
     {Kind, term(Value)};
 reason({Kind, What, Value}) when ?IS_RESPONSE_KIND(Kind) ->
