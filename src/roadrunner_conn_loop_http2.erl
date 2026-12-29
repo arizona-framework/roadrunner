@@ -305,6 +305,8 @@
     header_len :: non_neg_integer(),
     end_headers :: boolean(),
     end_stream_seen :: boolean(),
+    %% Once decoded, all of them until the request is built, and then only what
+    %% its body still to come needs (`roadrunner_conn:kept_headers/1`).
     headers :: undefined | roadrunner_http:headers(),
     %% The DATA payloads received, small ones gathered, as are those that
     %% are a small part of the read they came in
@@ -2192,8 +2194,9 @@ await_body(StreamId, Headers, #loop{streams = Streams} = State) ->
     #{StreamId := Stream} = Streams,
     case admission(StreamId, Stream, Headers, {body, <<>>}, State) of
         {ok, Req, NewBuf} ->
+            Arriving = Stream#stream{req = Req, headers = roadrunner_conn:kept_headers(Headers)},
             State1 = State#loop{
-                req_id_buffer = NewBuf, streams = Streams#{StreamId := Stream#stream{req = Req}}
+                req_id_buffer = NewBuf, streams = Streams#{StreamId := Arriving}
             },
             Continue = expects_continue(StreamId, Headers, State1),
             slot_before_body(StreamId, Req, Continue, State1);
@@ -2921,6 +2924,11 @@ start_request(
             %% once its head parses: whatever answers it from here on.
             ok = count_request(State),
             Req = request_body(StreamId, Stream, Body, Req0, State),
+            Kept =
+                case Body of
+                    {body, _} -> [];
+                    reader -> roadrunner_conn:kept_headers(Headers)
+                end,
             %% The new request-id buffer is stored by each branch's own final
             %% update (no separate copy of the ~50-word state first): the
             %% worker start does not read it. A request whose body was
@@ -2936,6 +2944,7 @@ start_request(
                     Stream1 = Stream#stream{
                         slot = false,
                         req = undefined,
+                        headers = Kept,
                         worker_pid = WorkerPid,
                         worker_ref = MonRef
                     },
@@ -2949,9 +2958,10 @@ start_request(
                     %% sheds. Keep the assembled request and go back to the
                     %% frame loop; the grant arrives as a message.
                     Awaiting = State#loop.awaiting_slot,
+                    Stream1 = Stream#stream{req = undefined, headers = Kept},
                     State#loop{
                         req_id_buffer = NewBuf,
-                        streams = Streams#{StreamId := Stream#stream{req = undefined}},
+                        streams = Streams#{StreamId := Stream1},
                         awaiting_slot = Awaiting#{StreamId => Req},
                         parked = watch_queue(State#loop.parked, Overload)
                     };
