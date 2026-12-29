@@ -332,6 +332,15 @@ from starting, with `{init_route_failed, Path, Handler, Reason}`. So does
 an entry in a `middlewares` list that is not a middleware, with
 `{invalid_middleware, Entry, Reason}` (see `roadrunner_middleware`).
 
+An option that the listener does not know is ignored, so a limit under a wrong
+name, or in the wrong place, does not apply. The log has one warning for it when
+the listener starts, with the names and where they belong, or the name that was
+likely meant. It covers the options here and those in the map of a route,
+`handler_spawn`, `slot_reconciliation`, `overload_mode`, and the config of
+`roadrunner_cors`, `roadrunner_compress` and `roadrunner_etag`. The others, such
+as `protocols` and `ws`, refuse an unknown option. While developing, keep the
+level of `logger` at `warning` or below to see it.
+
 Optional middleware and timing knobs (durations in milliseconds):
 - `middlewares`: listener-wide pipeline applied to every request, a
   list (`t:roadrunner_middleware:middlewares/0`).
@@ -2149,6 +2158,9 @@ ceiling until the old requests end. A table whose queued routes reach the
 listener's own `max_concurrent_requests` is refused with
 `{error, {route_queues_reach_max_concurrent_requests, Sum, Max}}`.
 
+Options that a route of the new table does not know are ignored, with a
+warning in the log, as at the start.
+
 Each call performs one global `persistent_term` swap, which scans every
 process heap to reclaim the old table. That cost is acceptable for a
 whole-table swap at deploy time, but callers should batch route changes
@@ -2223,6 +2235,7 @@ init_opts(#{port := Port} = Opts) ->
             case start_quic(Port, QuicCert, Opts, ProtoOpts, QuicAcceptGate, DroppedDatagrams) of
                 {ok, QuicListener} ->
                     ok = setup_rate_limit_sweep(ProtoOpts),
+                    ok = warn_unknown(ListenerName, roadrunner_unknown_opts:find(Opts)),
                     {ok, #state{
                         listen_sockets = roadrunner_secret:new(LSockets),
                         acceptors = Acceptors,
@@ -3676,6 +3689,18 @@ valid_log_opt(max_crash_size, Size) ->
 valid_log_opt(_Key, _Value) ->
     false.
 
+%% One entry for all, which can be many when each route has one.
+-spec warn_unknown(atom(), roadrunner_unknown_opts:told()) -> ok.
+warn_unknown(_ListenerName, {0, []}) ->
+    ok;
+warn_unknown(ListenerName, {Count, Unknown}) ->
+    logger:warning(#{
+        msg => "roadrunner listener has options that it does not know, and ignores them",
+        listener => ListenerName,
+        count => Count,
+        unknown => Unknown
+    }).
+
 %% The options the listen sockets and the acceptors are made from, checked
 %% before the listener publishes anything, since they are read only once
 %% the routes are up: `port`, `ip`, `tls`, `num_acceptors`,
@@ -5032,6 +5057,7 @@ reload_compiled(State, Routes, Name, ProtoOpts, RouteBuckets, ListenerMws) ->
                 end,
             Settled = settle_route_keepers(Specs, Keepers, Started),
             persistent_term:put({roadrunner_routes, Name}, Compiled),
+            ok = warn_unknown(Name, roadrunner_unknown_opts:in_routes(Routes)),
             {ok, State#state{
                 route_buckets = RouteBuckets1,
                 route_keepers = Settled,
