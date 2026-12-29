@@ -3884,11 +3884,15 @@ retire_drained(#loop{streams = Streams} = State, StreamId) ->
     case Streams of
         #{StreamId := #stream{worker_ref = undefined, pending_sends = Pending} = Stream} ->
             case {queue:is_empty(Pending), Stream} of
-                {true, #stream{end_stream_seen = true}} ->
+                {true, #stream{state = closed, end_stream_seen = true}} ->
                     maybe_exit_when_drained(remove_stream(State, StreamId));
-                {true, _} ->
+                {true, #stream{state = closed}} ->
                     _ = send_rst_stream(State, StreamId, no_error),
                     maybe_exit_when_drained(remove_reset_stream(State, StreamId));
+                {true, _} ->
+                    %% The write of another process waited, and the worker ended
+                    %% without the end of the response (`finish_stream/3`).
+                    maybe_exit_when_drained(abort_stream(State, StreamId, internal_error));
                 {false, _} ->
                     State
             end;

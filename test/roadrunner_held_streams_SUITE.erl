@@ -36,6 +36,7 @@ as much as while none does. Counted in reductions, not in time.
     several_writers_of_a_stalled_stream_over_http3/1,
     every_writer_learns_that_its_client_is_gone/1,
     nobody_writes_to_a_response_that_is_over/1,
+    a_response_left_without_its_end_is_reset/1,
     a_stream_with_several_writers_is_reset/1,
     the_end_waits_for_what_is_held/1,
     every_response_comes_whole/1
@@ -72,6 +73,7 @@ all() ->
         several_writers_of_a_stalled_stream_over_http3,
         every_writer_learns_that_its_client_is_gone,
         nobody_writes_to_a_response_that_is_over,
+        a_response_left_without_its_end_is_reset,
         a_stream_with_several_writers_is_reset,
         the_end_waits_for_what_is_held,
         every_response_comes_whole
@@ -153,6 +155,18 @@ handle(#{path := <<"/gone/", When:4/binary, "/", Api/binary>>} = Req) ->
         Test ! {writers, Conn, [spawn(fun() -> Write(N) end) || N <- [1, 2]] ++ [self()]},
         Write(3)
     end);
+%% The handler's process ends, and not with an error, while the write of another
+%% is held. Nobody has ended the response.
+handle(#{path := ~"/left"} = Req) ->
+    Test = whereis(roadrunner_held_streams_client),
+    Stream = fun(Send) ->
+        Other = spawn(fun() -> ok = Send(binary:copy(~"a", 1000), nofin) end),
+        ok = until_it_waits(Other, 500),
+        Test ! {handler, self()},
+        go(),
+        exit(normal)
+    end,
+    {{stream, 200, [], Stream}, Req};
 %% The response ends, the process that wrote it too, and then another one writes.
 handle(#{path := <<"/over/", Api/binary>>} = Req) ->
     Test = whereis(roadrunner_held_streams_client),
@@ -880,6 +894,40 @@ nobody_writes_to_a_response_that_is_over(_Config) ->
      || Protocol <- [http1, http2, http3], Api <- [~"send", ~"push", ~"roadrunner_send"]
     ],
     true = unregister(roadrunner_held_streams_client).
+
+%% The client gets what was written, and learns that the rest is missing.
+a_response_left_without_its_end_is_reset(Config) ->
+    true = register(roadrunner_held_streams_client, self()),
+    [
+        begin
+            Socket = connect(Config, 0),
+            ok = gen_tcp:send(Socket, request(1, ~"/left")),
+            Handler =
+                receive
+                    {handler, Pid} -> Pid
+                after 5000 -> error(no_handler)
+                end,
+            Ref = monitor(process, Handler),
+            Handler ! go,
+            ok = until_down(left, Ref),
+            ok = gen_tcp:send(Socket, [frame({window_update, 1, Size}) || Size <- Steps]),
+            ?assertEqual({Steps, {1000, internal_error}}, {Steps, until_cut(Socket, ~"", 0)}),
+            %% Its place is free again, and the connection goes on.
+            ok = gen_tcp:send(Socket, [request(3, ~"/5"), frame({window_update, 3, 5})]),
+            ok = until_ended(3, Socket, ~""),
+            ok = gen_tcp:close(Socket)
+        end
+     || Steps <- [[1000], [400, 5000]]
+    ],
+    true = unregister(roadrunner_held_streams_client).
+
+%% The bytes of stream 1, and how it was cut.
+until_cut(Socket, Buffer, Bytes) ->
+    case next(Socket, Buffer) of
+        {{rst_stream, 1, Code}, _Rest} -> {Bytes, Code};
+        {{data, 1, 0, _, Size}, Rest} -> until_cut(Socket, Rest, Bytes + Size);
+        {_Frame, Rest} -> until_cut(Socket, Rest, Bytes)
+    end.
 
 whole_response(http1, Path) ->
     {ok, _} = roadrunner:start_listener(http1, #{port => 0, routes => ?MODULE}),
