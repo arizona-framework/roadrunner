@@ -85,10 +85,15 @@ streamed_response_to_non_reader_closes(Config) ->
 slow_steady_reader_is_not_closed(Config) ->
     %% Reading the 16 MB body takes far longer than `send_timeout`, but
     %% the client never stops taking bytes, so the last chunk, written
-    %% after the whole body, still goes out.
-    Port = start(Config, #{send_timeout => 300}),
-    {ok, Sock} = request(Port, ~"/stream", [{recbuf, 16384}], ~"Connection: close\r\n"),
+    %% after the whole body, still goes out. On a busy machine the client may
+    %% rest for some 100 ms, and with a receive buffer of 16 KB the kernel then
+    %% closes at a timeout of 1 s too, so both leave room.
+    Timeout = 1000,
+    Port = start(Config, #{send_timeout => Timeout}),
+    {ok, Sock} = request(Port, ~"/stream", [{recbuf, 131072}], ~"Connection: close\r\n"),
+    Start = erlang:monotonic_time(millisecond),
     Body = read_paced(Sock, <<>>, []),
+    ?assert(erlang:monotonic_time(millisecond) - Start > 2 * Timeout),
     ?assertMatch(<<_:(?SIZE)/binary, "\r\n3\r\nend\r\n0\r\n\r\n">>, chunk_tail(Body)),
     ok = gen_tcp:close(Sock).
 
@@ -456,13 +461,13 @@ request(Port, Path, SockOpts, Extra) ->
     ok = gen_tcp:send(Sock, [~"GET ", Path, ~" HTTP/1.1\r\nHost: x\r\n", Extra, ~"\r\n"]),
     {ok, Sock}.
 
-%% Everything until the server closes, read 16 KB at a time with a pause
-%% of 2 ms between reads: about 8 MB/s, so the body takes over a second.
+%% Everything until the server closes, with a pause after each read of 1 ms for
+%% each 5,000 bytes: at most 5 MB/s, so the body takes over three seconds.
 read_paced(Sock, Head, Acc) ->
     case gen_tcp:recv(Sock, 0, 5000) of
         {ok, Data} ->
             receive
-            after 2 -> ok
+            after byte_size(Data) div 5000 -> ok
             end,
             read_paced(Sock, Head, [Acc | Data]);
         {error, closed} ->

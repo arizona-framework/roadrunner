@@ -211,22 +211,30 @@ two_that_do_not_overlap_both_stay(_Config) ->
 one_at_another_address_is_not_in_the_way(_Config) ->
     %% An IPv6-only server has the port number, which the first round does not
     %% know. The second one does, and the kernel let it pass.
-    [
-        begin
-            {ok, Holder} = open(Proto, 0, [{ip, ?LOOPBACK6}, {ipv6_v6only, true}]),
-            {ok, Port} = inet:port(Holder),
-            Test = self(),
-            Open = fun(Free) ->
-                Test ! {bound, Proto},
-                open(Proto, Free, [{ip, ?LOOPBACK4}])
-            end,
-            {ok, Port, Claim} = roadrunner_port_claim:claim(Proto, Port, [{ip, ?LOOPBACK4}], Open),
-            ?assertEqual(2, bound(Proto)),
-            ok = inet:close(Claim),
-            ok = inet:close(Holder)
-        end
-     || Proto <- [tcp, udp]
-    ].
+    [ok = claimed_beside_another_address(Proto, 20) || Proto <- [tcp, udp]].
+
+%% The number is free at the server's address. At the other one some socket on this
+%% machine can have it, a client's connection for example, so another number is
+%% tried then.
+claimed_beside_another_address(Proto, Tries) ->
+    {ok, Holder} = open(Proto, 0, [{ip, ?LOOPBACK6}, {ipv6_v6only, true}]),
+    {ok, Port} = inet:port(Holder),
+    Test = self(),
+    Open = fun(Free) ->
+        Test ! {bound, Proto},
+        open(Proto, Free, [{ip, ?LOOPBACK4}])
+    end,
+    Claimed = roadrunner_port_claim:claim(Proto, Port, [{ip, ?LOOPBACK4}], Open),
+    ok = inet:close(Holder),
+    Bound = bound(Proto),
+    case Claimed of
+        {error, eaddrinuse} when Tries > 1 ->
+            claimed_beside_another_address(Proto, Tries - 1);
+        _ ->
+            {ok, Port, Claim} = Claimed,
+            ?assertEqual(2, Bound),
+            inet:close(Claim)
+    end.
 
 a_port_taken_after_the_check_is_tried_again(_Config) ->
     %% Another server's own check holds the port for a moment, so the claim

@@ -28,7 +28,8 @@ the request has to be reported as ended exactly once.
     event_handler/1,
     connection_processes/1,
     normal_ends_are_not_cleaned/1,
-    hibernated_connection_processes/1
+    hibernated_connection_processes/1,
+    connection_woken_between_requests/1
 ]).
 %% The handler, gRPC methods, the WebSocket handler, the logger handler and the
 %% event handler.
@@ -58,7 +59,8 @@ all() ->
         event_handler,
         connection_processes,
         normal_ends_are_not_cleaned,
-        hibernated_connection_processes
+        hibernated_connection_processes,
+        connection_woken_between_requests
     ].
 
 init_per_suite(Config) ->
@@ -328,6 +330,25 @@ crash_connections(Config, Hibernated) ->
         end
      || {Protocol, _} = Listener <- listeners(Config)
     ].
+
+%% An HTTP/1.1 connection that slept after a request, and crashes with what
+%% wakes it among the arguments of a call.
+connection_woken_between_requests(Config) ->
+    [Listener] = [Listener || {h1, _} = Listener <- listeners(Config)],
+    Client = connect(Listener),
+    [Pid] = connections(Listener),
+    ok = until(fun() -> rests(Pid, true) end),
+    {links, Links} = process_info(Pid, links),
+    [Socket] = [Port || Port <- Links, is_port(Port)],
+    Mon = monitor(process, Pid),
+    Pid ! {tcp, Socket, {no_binary, <<?COOKIE ?QUERY>>}},
+    receive
+        {'DOWN', Mon, process, Pid, {_Reason, [_ | _] = Stack}} ->
+            ?assertEqual(roadrunner_event:without_args(Stack), Stack)
+    after 5000 -> ct:fail(not_crashed)
+    end,
+    ?assertEqual([], found([report()])),
+    ok = close(Client).
 
 %% With another message that the process has not taken when it crashes. A
 %% process that hibernates does not always wake after `resume_process/1`, so
@@ -612,6 +633,7 @@ start(Case, Protocol, Opts) ->
     {Name, Port}.
 
 hibernate_after(hibernated_connection_processes) -> 10;
+hibernate_after(connection_woken_between_requests) -> 10;
 hibernate_after(_Case) -> infinity.
 
 protocol_opts(h1) ->

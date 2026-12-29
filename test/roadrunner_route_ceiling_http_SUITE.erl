@@ -333,13 +333,13 @@ route_slot_comes_before_the_listener_slot(Config) ->
     ?assertEqual(~"9", header(~"retry-after", CheapHeaders)),
     ?assertEqual(max_concurrent_requests, throttled_reason(Throttled1)),
     %% `/fast` has its route slot free but the listener has none: the route
-    %% slot it took goes back with the listener's 503.
+    %% slot it took goes back once the listener's 503 is sent.
     %% (The listener's 503 closed the connection.)
     Fast = connect(Config),
     ok = gen_tcp:send(Fast, get_request(~"/fast")),
     {503, FastHeaders, _} = recv_response(Fast),
     ?assertEqual(~"9", header(~"retry-after", FastHeaders)),
-    ?assertMatch(#{in_flight := 0}, route(Name, ~"/fast")),
+    ok = wait_route(Name, ~"/fast", in_flight, 0),
     Missing = connect(Config),
     ok = gen_tcp:send(Missing, get_request(~"/missing")),
     ?assertMatch(<<"HTTP/1.1 404 ", _/binary>>, recv_until_closed(Missing, <<>>)),

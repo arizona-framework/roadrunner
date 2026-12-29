@@ -45,7 +45,7 @@ route moved to a new key keeps its old table until it drains):
   an older one that cannot time out still waits, even when a new request,
   or a kept-alive connection's home, comes ahead of the release that
   freed the slot;
-- no request waits past its timeout, and a long wait is never dropped
+- no request is left waiting once its timeout is over, and a long wait is never dropped
   except by a keeper crash or the listener stopping;
 - a dropped route's keeper grants nothing once it has found the route
   drained, and its tables go only after that, never under a request still
@@ -66,17 +66,18 @@ is refused and every holder's release returns.
 -define(LISTENER, roadrunner_route_keeper_props_listener).
 -define(SHORT_MS, 25).
 -define(LONG_MS, 600000).
-%% How late a timeout may answer on a loaded machine.
--define(SLACK_MS, 2000).
+%% After so long without an answer a short wait is looked at in its keeper.
+-define(LATE_MS, 2000).
 %% How long a poll for a message to arrive waits before it fails.
 -define(AWAIT_MS, 5000).
 
 %% Where the keeper keeps what the model reads of it: its `#state{}` fields
-%% `counts`, `waiters` and `watched`, and a `#waiter{}`'s pid.
+%% `counts`, `waiters` and `watched`, and a `#waiter{}`'s pid and timer.
 -define(STATE_COUNTS, 5).
 -define(STATE_WAITERS, 9).
 -define(STATE_WATCHED, 11).
 -define(WAITER_PID, 2).
+-define(WAITER_TIMER, 5).
 
 -record(client, {
     mode :: shed | long | short | reset,
@@ -84,7 +85,6 @@ is refused and every holder's release returns.
     status :: asking | parked | running | idle | gone,
     %% Arrival order among the requests.
     seq :: non_neg_integer(),
-    t0 :: integer(),
     %% The tables and counts the request asked.
     table :: {{ets:tid(), ets:tid(), ets:tid()}, atomics:atomics_ref()},
     %% The fake connection a stream worker belongs to.
@@ -323,8 +323,7 @@ step({stream_then_kill_conn, N}, Model) ->
             Conns -> {lists:nth(N rem length(Conns) + 1, Conns), Model}
         end,
     {Pid, Model2} = stream(Conn, Model1),
-    exit(Conn, kill),
-    Model3 = Model2#model{conns = lists:delete(Conn, Model2#model.conns)},
+    Model3 = kill_conn(Conn, Model2),
     settle(apply_result(receive_result(Pid), Model3));
 step(crash_keeper, Model) ->
     Keeper = keeper(),
@@ -566,6 +565,9 @@ release(Pid, Model) ->
         worker -> set_status(Pid, gone, Model)
     end.
 
+%% Its waiting workers end with it. Until they have, the model would count them as
+%% waiting, and a keeper that rightly stops as the last of them goes as one that
+%% left them.
 kill_conn(Conn, #model{conns = Conns} = Model) ->
     Parked = [P || P <- pick(parked, Model), (client(P, Model))#client.conn =:= Conn],
     exit(Conn, kill),
@@ -648,7 +650,6 @@ h1_request_on(Pid, Table, Mode, Model) ->
         kind = h1,
         status = asking,
         seq = Model#model.seq,
-        t0 = erlang:monotonic_time(millisecond),
         table = Table
     },
     {Pid, Model#model{seq = Model#model.seq + 1, clients = (Model#model.clients)#{Pid => Client}}}.
@@ -710,7 +711,6 @@ stream(Conn, Model) ->
         kind = worker,
         status = asking,
         seq = Model#model.seq,
-        t0 = erlang:monotonic_time(millisecond),
         table = Table,
         conn = Conn
     },
@@ -760,14 +760,13 @@ after_answer(worker) -> gone.
 
 %% A refusal is fine for a request still asking (the route was full), one
 %% orphaned by a keeper crash, or a short wait that timed out; a long wait
-%% must never be dropped.
+%% must never be dropped. How late that refusal came says nothing: a loaded
+%% machine can stop the whole node for seconds (`expire_short_waits/1`).
 check_refusal(#client{status = asking}) ->
     ok;
 check_refusal(#client{orphaned = true}) ->
     ok;
-check_refusal(#client{mode = short, t0 = T0}) ->
-    Waited = erlang:monotonic_time(millisecond) - T0,
-    Waited =< ?SHORT_MS + ?SLACK_MS orelse error({waited_past_timeout, Waited}),
+check_refusal(#client{mode = short}) ->
     ok;
 check_refusal(#client{} = Client) ->
     error({wait_dropped, Client}).
@@ -858,6 +857,8 @@ view({{Slots, Regs, Intents}, Counts} = Table, Model, {Waiting, Watched, Queued}
     #{
         answering => [P || P <- Parked, not lists:member(P, Waiting)],
         waiting => Waiting,
+        %% Requests that ended, which the keeper has not heard of yet.
+        ended => Waiting -- Parked,
         %% Every row is covered: its holder is watched, or its owner is (a
         %% connection the keeper registered); so is every registration;
         %% every intent belongs to a worker holding its row.
@@ -884,6 +885,7 @@ quiet(gone) ->
 quiet(changing) ->
     false;
 quiet(#{
+    ended := [],
     unwatched_rows := [],
     unwatched_regs := [],
     stray_intents := [],
@@ -961,12 +963,40 @@ expire_short_waits(Model) ->
         fun(Pid, Acc) ->
             receive
                 {client, Pid, Result} -> apply_result({Pid, Result}, Acc)
-            after ?SHORT_MS + ?SLACK_MS -> error({wait_past_timeout, Pid})
+            after ?LATE_MS -> apply_result(late_result(Pid, table(Pid, Acc), 100), Acc)
             end
         end,
         Model,
         [P || P <- pick(parked, Model), mode(P, Model) =:= short]
     ).
+
+%% The answer to a short wait that is late by the clock. That alone proves no lost
+%% wait: when the machine stops the node, the driver's clock runs out together with
+%% the wait's timer. Lost it is when the keeper, with every message handled, still
+%% has it waiting and its timer is gone, or set for longer than the wait.
+late_result(Pid, {{_Slots, Regs, _Intents}, _Counts} = Table, Looks) ->
+    Keeper = ets:lookup_element(Regs, '$keeper', 2),
+    case waiter_timer(Pid, Keeper) of
+        none ->
+            receive_result(Pid);
+        Timer ->
+            Left = erlang:read_timer(Timer),
+            Left =:= false orelse Left =< ?SHORT_MS orelse
+                error({waits_too_long, Pid, Left}),
+            %% The message of a timer that is gone can still be on its way.
+            Looks > 0 orelse error({wait_lost, Pid, Left}),
+            receive
+                {client, Pid, Result} -> {Pid, Result}
+            after 10 -> late_result(Pid, Table, Looks - 1)
+            end
+    end.
+
+waiter_timer(Pid, Keeper) ->
+    Waiters = element(?STATE_WAITERS, sys:get_state(Keeper, infinity)),
+    case [W || _Token := W <- Waiters, element(?WAITER_PID, W) =:= Pid] of
+        [Waiter] -> element(?WAITER_TIMER, Waiter);
+        [] -> none
+    end.
 
 stop_with_requests(Model) ->
     Parked = pick(parked, Model),
