@@ -2,6 +2,7 @@
 -moduledoc false.
 
 -include("roadrunner_proto_opts.hrl").
+-include("roadrunner_crash.hrl").
 
 %% HTTP/2 (RFC 9113) connection process.
 %%
@@ -1315,13 +1316,19 @@ stream_update_count(_Old, _New, _Stream, State) ->
 -doc false.
 -spec recv_more_hib(#loop{}, reference()) -> no_return().
 recv_more_hib(State, TRef) ->
-    case erlang:cancel_timer(TRef) of
-        false ->
-            receive
-                {timeout, TRef, ?MODULE} -> idle_goaway(State)
-            end;
-        _Left ->
-            recv_more(State)
+    %% As in `roadrunner_conn_loop:init_loop/2`.
+    try
+        case erlang:cancel_timer(TRef) of
+            false ->
+                receive
+                    {timeout, TRef, ?MODULE} -> idle_goaway(State)
+                end;
+            _Left ->
+                recv_more(State)
+        end
+    catch
+        Class:Reason:Stack when ?IS_CRASH(Class, Reason) ->
+            roadrunner_redact:crash(Class, Reason, Stack)
     end.
 
 %% Begin a graceful drain: start the graceful close (`announce_goaway/2`)

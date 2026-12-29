@@ -106,9 +106,13 @@ tell listeners apart, match on the listener name the events carry.
   with the arguments of the first call left out, as they may hold the
   request and its credentials. In the `error_info` of a binary that could
   not be built, `redacted` stands for what may be a part of the request.
-  The connection then answers `500`, unless a `{send, ...}` fun had
-  already sent its final response; then the connection only closes (or,
-  on HTTP/2 and HTTP/3, the stream ends or is reset).
+  `Reason` is what the handler raised, and can hold the request, with its
+  cookies. Take out what you don't want in a log before you write it.
+  The connection then answers `500`, unless the head of a response was
+  already sent; then the connection only closes (or, on HTTP/2 and
+  HTTP/3, the stream ends or is reset). Over HTTP/2 and HTTP/3 the
+  stream is also reset for a returned `{sendfile, ...}` whose file cannot be
+  opened.
 - `request_rejected`, `{ListenerName, Peer, Reason}`: a request was
   dropped by the parser or a limit before any handler ran (malformed
   request line, header injection, header count or size limits,

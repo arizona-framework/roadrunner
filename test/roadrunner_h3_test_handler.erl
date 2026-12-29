@@ -123,9 +123,8 @@ handle(#{target := ~"/interim"} = Req) ->
 handle(#{target := ~"/crash"} = _Req) ->
     error(boom);
 handle(#{target := ~"/badheaders"} = Req) ->
-    %% Headers must be a `[{Name, Value}]` list; a non-list crashes the
-    %% worker inside `send_buffered/5` (QPACK encode), so the conn loop
-    %% resets the stream on the worker's abnormal `'DOWN'`.
+    %% Headers must be a `[{Name, Value}]` list; a non-list is a
+    %% crash of the handler, answered 500.
     {{200, not_a_list, ~"x"}, Req};
 handle(#{target := ~"/stream"} = Req) ->
     %% Empty `nofin` is a no-op; two real chunks then `fin`.

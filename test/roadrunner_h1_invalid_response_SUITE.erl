@@ -246,7 +246,11 @@ reports_a_crash(Config) ->
         {[roadrunner, request, exception], #{kind := error, reason := Reason}},
         request_event(Port)
     ),
-    ?assertMatch(#{handler := ?H, class := error, reason := Reason}, crash_log(Port)),
+    %% The log leaves out the value, which can be a part of the request.
+    ?assertMatch(
+        #{handler := ?H, class := error, reason := {header_injection, value, redacted}},
+        crash_log(Port)
+    ),
     %% Each of them fired before the close the client read.
     receive
         {telemetry_event, Event, #{peer := {_, Port}}} -> ct:fail({unexpected, Event})

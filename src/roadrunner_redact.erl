@@ -10,7 +10,7 @@
 %% It goes by the shape and by the names of options, and never looks for what
 %% could be a secret: what is new or unexpected is left out too.
 
--export([term/1, path/1, reason/1, raise/3]).
+-export([term/1, data/1, path/1, reason/1, handler_reason/1, raise/3, crash/3]).
 
 %% What stands for all that is left out.
 -define(HIDDEN, redacted).
@@ -34,6 +34,14 @@
 %% A number up to here is a limit, a size, a time or a line. A key has many more
 %% digits.
 -define(MAX_NUMBER, 16#1FFFFFFFFFFFFF).
+%% The same for what the user's code had at hand: the number of a card or a phone
+%% has more digits.
+-define(MAX_DATA_NUMBER, 999_999_999).
+%% The longest name that PostgreSQL has for a constraint or a table.
+-define(MAX_DB_NAME, 63).
+%% The longest key of a map that a crash shows, in bytes. A token of 128 random
+%% bits, as a map of sessions may have for its keys, takes at least 22.
+-define(MAX_KEY, 20).
 %% How many elements of lists, tuples and maps are looked at, in one term.
 -define(MAX_ELEMENTS, 1000).
 %% How deep a term is shown. An error of `ssl` has its options ten levels deep.
@@ -46,112 +54,139 @@
 %% has 64 of them in base64.
 -define(MAX_TEXT, 63).
 
+-define(IS_SMALL(Char), (Char >= $a andalso Char =< $z)).
+-define(IS_CAPITAL(Char), (Char >= $A andalso Char =< $Z)).
+%% The errors in which the runtime puts a value, and those of our own that hold
+%% what a handler returned or gave a cookie.
+-define(IS_VALUE_KIND(Kind),
+    (Kind =:= badmatch orelse Kind =:= case_clause orelse Kind =:= try_clause orelse
+        Kind =:= else_clause orelse Kind =:= badarg orelse Kind =:= badrecord orelse
+        Kind =:= badmap orelse Kind =:= badkey orelse Kind =:= badfun orelse
+        Kind =:= badarity orelse Kind =:= bad_generator orelse Kind =:= bad_generators orelse
+        Kind =:= bad_filter orelse Kind =:= nocatch orelse Kind =:= bad_return orelse
+        Kind =:= bad_return_value orelse Kind =:= unsupported_type orelse
+        Kind =:= unexpected_sequence orelse Kind =:= duplicate_key orelse
+        Kind =:= invalid_cookie_name orelse Kind =:= invalid_cookie_value)
+).
+%% Those of our own that name what is wrong and show what it was given, which
+%% often is a part of the request.
+-define(IS_RESPONSE_KIND(Kind),
+    (Kind =:= header_injection orelse Kind =:= invalid_cookie_attr orelse
+        Kind =:= invalid_close_payload orelse Kind =:= sse_line_break)
+).
+
 %% `Term` without its content.
 %%
-%% The term can be a body that a client sent, as large, as wide and as deep as
-%% it likes. So all is done in one walk that stops after `?MAX_ELEMENTS` of
-%% them: `Left` is how many it may still look at, and what comes later is
-%% hidden. So is what is deeper than `?MAX_DEPTH`, as each level is printed with
-%% more space in front.
+%% All is done in one walk that stops after `?MAX_ELEMENTS` elements: `Left` is
+%% how many it may still look at, and what comes later is hidden. So is what is
+%% deeper than `?MAX_DEPTH`, as each level is printed with more space in front.
+%%
+%% `From` is `options` for what a start or a call of our own was given, where the
+%% name of an option says what its value is, and `data` for what the user's code
+%% had at hand, where the same name can stand for anything.
 -spec term(term()) -> term().
 term(Term) ->
-    {Shown, _Left} = term(Term, ?MAX_DEPTH, ?MAX_ELEMENTS),
+    {Shown, _Left} = term(options, Term, ?MAX_DEPTH, ?MAX_ELEMENTS),
     Shown.
 
--spec term(term(), non_neg_integer(), non_neg_integer()) -> {term(), non_neg_integer()}.
-term(Empty, _Depth, Left) when Empty =:= []; Empty =:= <<>> ->
+-type source() :: options | data.
+
+-spec term(source(), term(), non_neg_integer(), non_neg_integer()) -> {term(), non_neg_integer()}.
+term(_From, Empty, _Depth, Left) when Empty =:= []; Empty =:= <<>> ->
     {Empty, Left};
-term([_ | _] = List, Depth, Left) ->
-    {Shown, _IsText, Left1} = list(List, Depth, Left),
+term(From, [_ | _] = List, Depth, Left) ->
+    {Shown, _IsText, Left1} = list(From, List, Depth, Left),
     {Shown, Left1};
-term(Term, Depth, Left) when
+term(_From, Term, Depth, Left) when
     is_tuple(Term) orelse is_map(Term), Depth =:= 0 orelse Left =:= 0
 ->
     {?HIDDEN, Left};
-term(Tuple, Depth, Left) when tuple_size(Tuple) >= 2 ->
-    {Name, Left1} = term(element(1, Tuple), Depth - 1, Left - 1),
-    {Value, Left2} = value(element(1, Tuple), element(2, Tuple), Depth - 1, Left1),
-    {Rest, Left3} = rest(3, Tuple, Depth - 1, Left2),
+term(From, Tuple, Depth, Left) when tuple_size(Tuple) >= 2 ->
+    {Name, Left1} = term(From, element(1, Tuple), Depth - 1, Left - 1),
+    {Value, Left2} = value(From, element(1, Tuple), element(2, Tuple), Depth - 1, Left1),
+    {Rest, Left3} = rest(From, 3, Tuple, Depth - 1, Left2),
     {list_to_tuple([Name, Value | Rest]), Left3};
-term({Element}, Depth, Left) ->
-    {Shown, Left1} = term(Element, Depth - 1, Left - 1),
+term(From, {Element}, Depth, Left) ->
+    {Shown, Left1} = term(From, Element, Depth - 1, Left - 1),
     {{Shown}, Left1};
-term(Map, _Depth, Left) when map_size(Map) > ?MAX_NAMES ->
+term(_From, Map, _Depth, Left) when map_size(Map) > ?MAX_NAMES ->
     %% So many names are data, such as those of all users.
     {#{?HIDDEN => ?HIDDEN}, Left - 1};
-term(Map, Depth, Left) when is_map(Map) ->
+term(From, Map, Depth, Left) when is_map(Map) ->
     {Pairs, Left1} = lists:mapfoldl(
-        fun(Pair, LeftNow) -> pair(Pair, Depth - 1, LeftNow) end, Left - 1, maps:to_list(Map)
+        fun(Pair, LeftNow) -> pair(From, Pair, Depth - 1, LeftNow) end, Left - 1, maps:to_list(Map)
     ),
     {maps:from_list(Pairs), Left1};
-term(Number, _Depth, Left) when is_number(Number), abs(Number) =< ?MAX_NUMBER ->
+term(options, Number, _Depth, Left) when is_number(Number), abs(Number) =< ?MAX_NUMBER ->
     {Number, Left};
-term(Term, _Depth, Left) when is_number(Term); is_bitstring(Term) ->
+term(data, Number, _Depth, Left) when is_number(Number), abs(Number) =< ?MAX_DATA_NUMBER ->
+    {Number, Left};
+term(_From, Term, _Depth, Left) when is_number(Term); is_bitstring(Term) ->
     {?HIDDEN, Left};
-term(Term, _Depth, Left) ->
+term(_From, Term, _Depth, Left) ->
     %% An atom, or what prints without its content: a fun, a pid, a port, a
     %% reference.
     {Term, Left}.
 
--spec pair({term(), term()}, non_neg_integer(), non_neg_integer()) ->
+-spec pair(source(), {term(), term()}, non_neg_integer(), non_neg_integer()) ->
     {{term(), term()}, non_neg_integer()}.
-pair(_Pair, _Depth, 0) ->
+pair(_From, _Pair, _Depth, 0) ->
     {{?HIDDEN, ?HIDDEN}, 0};
-pair({Name, Value}, Depth, Left) ->
-    {Name1, Left1} = term(Name, Depth, Left - 1),
-    {Value1, Left2} = value(Name, Value, Depth, Left1),
+pair(From, {Name, Value}, Depth, Left) ->
+    {Name1, Left1} = term(From, Name, Depth, Left - 1),
+    {Value1, Left2} = value(From, Name, Value, Depth, Left1),
     {{Name1, Value1}, Left2}.
 
 %% The elements of a tuple from the third on. A last `redacted` stands for all
 %% that there was no room for.
--spec rest(pos_integer(), tuple(), non_neg_integer(), non_neg_integer()) ->
+-spec rest(source(), pos_integer(), tuple(), non_neg_integer(), non_neg_integer()) ->
     {[term()], non_neg_integer()}.
-rest(Nth, Tuple, _Depth, Left) when Nth > tuple_size(Tuple) ->
+rest(_From, Nth, Tuple, _Depth, Left) when Nth > tuple_size(Tuple) ->
     {[], Left};
-rest(_Nth, _Tuple, _Depth, 0) ->
+rest(_From, _Nth, _Tuple, _Depth, 0) ->
     {[?HIDDEN], 0};
-rest(Nth, Tuple, Depth, Left) ->
-    {Element, Left1} = term(element(Nth, Tuple), Depth, Left - 1),
-    {Rest, Left2} = rest(Nth + 1, Tuple, Depth, Left1),
+rest(From, Nth, Tuple, Depth, Left) ->
+    {Element, Left1} = term(From, element(Nth, Tuple), Depth, Left - 1),
+    {Rest, Left2} = rest(From, Nth + 1, Tuple, Depth, Left1),
     {[Element | Rest], Left2}.
 
 %% A list, and whether all that was looked at of it is text or bytes, in pieces
 %% too: then nothing of it is shown, or its numbers would stay one by one.
--spec list(nonempty_maybe_improper_list(), non_neg_integer(), non_neg_integer()) ->
+-spec list(source(), nonempty_maybe_improper_list(), non_neg_integer(), non_neg_integer()) ->
     {term(), boolean(), non_neg_integer()}.
-list(_List, 0, Left) ->
+list(_From, _List, 0, Left) ->
     {?HIDDEN, true, Left};
-list([Head | _] = List, Depth, Left) ->
-    case elements(List, Depth - 1, Left) of
+list(From, [Head | _] = List, Depth, Left) ->
+    case elements(From, List, Depth - 1, Left) of
         {_Shown, true, Left1} -> {?HIDDEN, true, Left1};
         {_Shown, false, Left1} when is_integer(Head) -> {?HIDDEN, false, Left1};
         Mixed -> Mixed
     end.
 
 %% From two numbers in a row on it can be text.
--spec elements(term(), non_neg_integer(), non_neg_integer()) ->
+-spec elements(source(), term(), non_neg_integer(), non_neg_integer()) ->
     {term(), boolean(), non_neg_integer()}.
-elements([_ | _], _Depth, 0) ->
+elements(_From, [_ | _], _Depth, 0) ->
     {?HIDDEN, true, 0};
-elements([Head | Tail], Depth, Left) ->
-    {Head1, HeadIsText, Left1} = element_of(Head, Depth, Left - 1),
-    {Tail1, TailIsText, Left2} = elements(Tail, Depth, Left1),
+elements(From, [Head | Tail], Depth, Left) ->
+    {Head1, HeadIsText, Left1} = element_of(From, Head, Depth, Left - 1),
+    {Tail1, TailIsText, Left2} = elements(From, Tail, Depth, Left1),
     Shown =
         case Tail of
             [Next | _] when is_integer(Head), is_integer(Next) -> ?HIDDEN;
             _ -> [Head1 | Tail1]
         end,
     {Shown, HeadIsText andalso TailIsText, Left2};
-elements(End, Depth, Left) ->
-    {End1, Left1} = term(End, Depth, Left),
+elements(From, End, Depth, Left) ->
+    {End1, Left1} = term(From, End, Depth, Left),
     {End1, End =:= [] orelse is_binary(End), Left1}.
 
--spec element_of(term(), non_neg_integer(), non_neg_integer()) ->
+-spec element_of(source(), term(), non_neg_integer(), non_neg_integer()) ->
     {term(), boolean(), non_neg_integer()}.
-element_of([_ | _] = List, Depth, Left) ->
-    list(List, Depth, Left);
-element_of(Element, Depth, Left) ->
-    {Shown, Left1} = term(Element, Depth, Left),
+element_of(From, [_ | _] = List, Depth, Left) ->
+    list(From, List, Depth, Left);
+element_of(From, Element, Depth, Left) ->
+    {Shown, Left1} = term(From, Element, Depth, Left),
     {Shown, is_piece(Element), Left1}.
 
 -spec is_piece(term()) -> boolean().
@@ -163,33 +198,43 @@ is_piece(Element) -> Element =:= [] orelse is_binary(Element).
 %% any of them.
 -spec value(term(), term()) -> term().
 value(Name, Value) ->
-    {Shown, _Left} = value(Name, Value, ?MAX_DEPTH, ?MAX_ELEMENTS),
+    {Shown, _Left} = value(options, Name, Value, ?MAX_DEPTH, ?MAX_ELEMENTS),
     Shown.
 
--spec value(term(), term(), non_neg_integer(), non_neg_integer()) ->
+-spec value(source(), term(), term(), non_neg_integer(), non_neg_integer()) ->
     {term(), non_neg_integer()}.
-value(_Name, Value, _Depth, Left) when ?IS_UNSET(Value) ->
+value(_From, _Name, Value, _Depth, Left) when ?IS_UNSET(Value) ->
     {Value, Left};
-value(Name, _Value, _Depth, Left) when ?IS_SECRET_OPT(Name) ->
+value(_From, Name, _Value, _Depth, Left) when ?IS_SECRET_OPT(Name) ->
     {?HIDDEN, Left};
-value(Name, Value, _Depth, Left) when
+value(_From, Name, Value, _Depth, Left) when
     is_binary(Name) orelse is_list(Name), is_atom(Value) orelse is_number(Value)
 ->
     {?HIDDEN, Left};
-value(Name, {File, Fault}, Depth, Left) when ?IS_FILE_OPT(Name) ->
+value(options, Name, {File, Fault}, Depth, Left) when ?IS_FILE_OPT(Name) ->
     {File1, Left1} = path(File, Depth, Left),
-    {Fault1, Left2} = term(Fault, Depth, Left1),
+    {Fault1, Left2} = term(options, Fault, Depth, Left1),
     {{File1, Fault1}, Left2};
-value(Name, File, Depth, Left) when ?IS_FILE_OPT(Name) ->
+value(options, Name, File, Depth, Left) when ?IS_FILE_OPT(Name) ->
     path(File, Depth, Left);
-value(trusted_proxies, Networks, Depth, Left) when length(Networks) > 0 ->
+value(options, trusted_proxies, Networks, Depth, Left) when length(Networks) > 0 ->
     %% One of them is wrong, and a network is no secret.
     case lists:all(fun is_short_text/1, Networks) of
         true -> {Networks, Left};
-        false -> term(Networks, Depth, Left)
+        false -> term(options, Networks, Depth, Left)
     end;
-value(_Name, Value, Depth, Left) ->
-    term(Value, Depth, Left).
+value(data, Name, Text, _Depth, Left) when
+    Name =:= constraint orelse Name =:= table orelse Name =:= column,
+    is_binary(Text),
+    byte_size(Text) =< ?MAX_DB_NAME
+->
+    %% Of an error of a database.
+    case is_name(Text) of
+        true -> {Text, Left};
+        false -> {?HIDDEN, Left}
+    end;
+value(From, _Name, Value, Depth, Left) ->
+    term(From, Value, Depth, Left).
 
 %% The path of a file, as it was given. What belongs into the file is a common
 %% mistake there, and is not shown: PEM has line breaks, or at least the dashes
@@ -204,7 +249,7 @@ path(File) ->
 path(File, Depth, Left) ->
     case is_path(File) of
         true -> {File, Left};
-        false -> term(File, Depth, Left)
+        false -> term(options, File, Depth, Left)
     end.
 
 %% A character has up to four bytes in UTF-8.
@@ -241,6 +286,154 @@ is_path_char(Char) ->
 raise(Class, Reason, Stack) ->
     erlang:raise(Class, reason(Reason), roadrunner_event:without_args(Stack)).
 
+%% The same as the last thing that a process does, for one that serves requests.
+%% The report of its end shows its mailbox and its dictionary too, which a
+%% sensitive process does not give. `reason/1` shows a short text, as it can be
+%% a wrong option. Here it can be a part of a request.
+%%
+%% Only for a crash: the callers let a normal end pass (`?IS_CRASH`).
+-spec crash(error | exit | throw, term(), erlang:stacktrace()) -> no_return().
+crash(Class, Reason, Stack) ->
+    _ = process_flag(sensitive, true),
+    erlang:raise(
+        Class,
+        roadrunner_shorten:term(data(reason(Reason))),
+        roadrunner_shorten:stack(roadrunner_event:without_args(Stack))
+    ).
+
+%% What the user's own code met, for the log: without the values that it did not
+%% put there itself, as they often are the request. An error of the user's own
+%% is logged as it is, or nobody could find what went wrong.
+-spec handler_reason(term()) -> term().
+handler_reason({badkey, Key}) ->
+    {badkey, key(Key)};
+handler_reason({badkey, Key, _Map}) ->
+    %% `map.key` in Elixir.
+    {badkey, key(Key)};
+handler_reason({badbool, Operator, Value}) ->
+    %% `Value and ...` in Elixir.
+    {badbool, Operator, held(Value)};
+handler_reason({Kind, Value}) when ?IS_VALUE_KIND(Kind) ->
+    {Kind, held(Value)};
+handler_reason({Kind, What, Value}) when ?IS_RESPONSE_KIND(Kind) ->
+    {Kind, What, data(Value)};
+%% From a function that `erpc` called.
+handler_reason({exception, Reason, Stack}) ->
+    {Reason1, Stack1} = with_stack(Reason, Stack),
+    {exception, Reason1, Stack1};
+%% From a call to a process that is gone, or that died of it.
+handler_reason({Reason, {Module, Function, Args}}) when
+    is_atom(Module), is_atom(Function), length(Args) >= 0
+->
+    {handler_reason(Reason), {Module, Function, [data(Arg) || Arg <- Args]}};
+handler_reason({Reason, Stack}) when length(Stack) > 0 ->
+    with_stack(Reason, Stack);
+%% Plug puts the connection around what a route raised.
+handler_reason(#{'__struct__' := 'Elixir.Plug.Conn.WrapperError', reason := Reason}) ->
+    handler_reason(Reason);
+handler_reason(#{'__exception__' := true} = Exception) ->
+    maps:map(fun handler_field/2, Exception);
+handler_reason(#{gleam_error := _} = Error) ->
+    maps:map(fun gleam_field/2, Error);
+handler_reason(Reason) ->
+    Reason.
+
+%% An error of Gleam shows its message and where it was raised. All else, such
+%% as the `value` that did not match or the operands of an `assert`, shows what a
+%% value may show.
+-spec gleam_field(term(), term()) -> term().
+gleam_field(Field, Text) when
+    is_binary(Text),
+    Field =:= message orelse Field =:= file orelse Field =:= module orelse Field =:= function
+->
+    Text;
+gleam_field(Field, Value) ->
+    data(Field, Value).
+
+%% An Elixir exception shows its message, which is the text of who raised it,
+%% and of the rest only what a value may show: `KeyError` holds the map, and an
+%% error of a JSON library the body.
+-spec handler_field(term(), term()) -> term().
+handler_field(message, Message) when is_binary(Message) -> Message;
+handler_field(key, Key) ->
+    key(Key);
+handler_field(_Field, #{'__exception__' := true} = Cause) ->
+    handler_reason(Cause);
+handler_field(Field, Value) when Field =:= path; Field =:= env; Field =:= action ->
+    exception_field(Field, Value);
+handler_field(Field, Value) ->
+    data(Field, Value).
+
+%% `term/1` and `value/2` for what the user's code had at hand.
+-spec data(term()) -> term().
+data(Term) ->
+    {Shown, _Left} = term(data, Term, ?MAX_DEPTH, ?MAX_ELEMENTS),
+    Shown.
+
+-spec data(term(), term()) -> term().
+data(Name, Value) ->
+    {Shown, _Left} = value(data, Name, Value, ?MAX_DEPTH, ?MAX_ELEMENTS),
+    Shown.
+
+%% A value that an error holds. Of a small map, such as a decoded body that did
+%% not match, the names say what is missing in it.
+-spec held(term()) -> term().
+held({Tag, Value}) when is_atom(Tag), is_map(Value) ->
+    {Tag, held(Value)};
+held(Map) when is_map(Map), map_size(Map) =< ?MAX_NAMES ->
+    #{key(Name) => data(Name, Value) || Name := Value <- Map};
+held(Value) ->
+    data(Value).
+
+-spec key(term()) -> term().
+key(Key) when is_binary(Key), byte_size(Key) =< ?MAX_KEY ->
+    case is_name(Key) of
+        true -> Key;
+        false -> ?HIDDEN
+    end;
+key(Key) ->
+    data(Key).
+
+%% Whether a key reads like a name, as `user_id`, `userId` and `Content-Type`
+%% do: words of letters, each with a capital at most at its start, joined by
+%% nothing else than that capital or one of `_`, `-` and `.`. Digits are not
+%% taken, as short random keys nearly always have some. A short key that is a
+%% word, such as the name of a user, does show.
+-spec is_name(binary()) -> boolean().
+is_name(<<Capital, Small, Rest/binary>>) when ?IS_CAPITAL(Capital), ?IS_SMALL(Small) ->
+    is_name_end(Rest);
+is_name(<<Small, Rest/binary>>) when ?IS_SMALL(Small) ->
+    is_name_end(Rest);
+is_name(_) ->
+    false.
+
+-spec is_name_end(binary()) -> boolean().
+is_name_end(<<>>) ->
+    true;
+is_name_end(<<Small, Rest/binary>>) when ?IS_SMALL(Small) ->
+    is_name_end(Rest);
+is_name_end(<<Join, Rest/binary>>) when Join =:= $_; Join =:= $-; Join =:= $. ->
+    is_name(Rest);
+is_name_end(<<Capital, _/binary>> = Word) when ?IS_CAPITAL(Capital) ->
+    is_name(Word);
+is_name_end(_) ->
+    false.
+
+-spec with_stack(term(), term()) -> {term(), term()}.
+with_stack(Reason, Stack) when length(Stack) >= 0 ->
+    case lists:all(fun is_frame/1, Stack) of
+        true -> {handler_reason(Reason), without_args(Stack)};
+        false -> {Reason, Stack}
+    end;
+with_stack(Reason, NoStack) ->
+    {Reason, NoStack}.
+
+%% `roadrunner_event:without_args/1` takes them from the first call only, the
+%% only one that has them in a stack of its own process.
+-spec without_args([tuple()]) -> [tuple()].
+without_args(Stack) ->
+    [hd(roadrunner_event:without_args([Frame])) || Frame <- Stack].
+
 %% The runtime puts a value behind some names. A call to a process that is
 %% gone, or that died of it, has what it was asked in its reason, and the stack
 %% it ended with. What the user's own `init_route/1` or `init/1` met is shown as
@@ -249,23 +442,10 @@ raise(Class, Reason, Stack) ->
 %% number or a short text, and nothing of what is inside a value: the options of
 %% `ssl` can stand under the name of any other option, in any shape.
 -spec reason(term()) -> term().
-reason({Kind, Value}) when
-    Kind =:= badmatch;
-    Kind =:= case_clause;
-    Kind =:= try_clause;
-    Kind =:= else_clause;
-    Kind =:= badarg;
-    Kind =:= badrecord;
-    Kind =:= badmap;
-    Kind =:= badkey;
-    Kind =:= badfun;
-    Kind =:= badarity;
-    Kind =:= bad_generator;
-    Kind =:= bad_generators;
-    Kind =:= bad_filter;
-    Kind =:= nocatch
-->
+reason({Kind, Value}) when ?IS_VALUE_KIND(Kind) ->
     {Kind, term(Value)};
+reason({Kind, What, Value}) when ?IS_RESPONSE_KIND(Kind) ->
+    {Kind, What, term(Value)};
 reason({init_route_failed, _Path, _Handler, _Met} = Reason) ->
     Reason;
 reason({init_middleware_failed, _Module, _Met} = Reason) ->
@@ -291,7 +471,7 @@ reason({Reason, {Module, Function, Args}}) when
     {reason(Reason), {Module, Function, asked(Args)}};
 reason({Reason, Stack} = Pair) when length(Stack) > 0 ->
     case lists:all(fun is_frame/1, Stack) of
-        true -> {reason(Reason), [hd(roadrunner_event:without_args([Frame])) || Frame <- Stack]};
+        true -> {reason(Reason), without_args(Stack)};
         false -> parts(Pair)
     end;
 reason(Reason) when is_tuple(Reason) ->

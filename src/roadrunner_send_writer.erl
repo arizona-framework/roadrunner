@@ -269,8 +269,13 @@ log_unsafe(Kind) ->
 ) -> outcome().
 run(Handler, Fun, Headers, Req, Emit) ->
     _ = erase(?KEY),
-    try Fun(Req#{send => #writer{emit = Emit, headers = Headers, owner = self()}}) of
-        #{} = Req2 ->
+    try
+        case Fun(Req#{send => #writer{emit = Emit, headers = Headers, owner = self()}}) of
+            #{} = Returned -> Returned;
+            Other -> error({bad_return, Other})
+        end
+    of
+        Req2 ->
             Req3 = maps:remove(send, Req2),
             {done, finish(Handler, Emit, Req3), Req3}
     catch

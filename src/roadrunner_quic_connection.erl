@@ -46,6 +46,8 @@
 %% {quic, self(), Event}`). The connection only ever sends to the owner
 %% asynchronously, so it never blocks on it.
 
+-include("roadrunner_crash.hrl").
+
 -export([start/10]).
 -export([init/10]).
 %% Re-entered when a hibernated process wakes.
@@ -176,7 +178,8 @@ run(State) ->
     try
         loop(State)
     catch
-        Class:Reason:Stack -> roadrunner_redact:raise(Class, Reason, Stack)
+        Class:Reason:Stack when ?IS_CRASH(Class, Reason) ->
+            roadrunner_redact:crash(Class, Reason, Stack)
     end.
 
 -spec loop(#shell{}) -> ok | no_return().

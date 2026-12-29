@@ -635,3 +635,18 @@ drain(Sock) ->
         {ok, _} -> drain(Sock);
         {error, _} -> ok
     end.
+
+%% What a binary could not be built from is data of the user's code: a number
+%% as long as that of a card is left out.
+without_args_leaves_out_a_long_number_test() ->
+    Shown = fun(Number) ->
+        Stack = [
+            {m, f, 1, [
+                {error_info, #{function => format_bs_fail, cause => {1, binary, type, Number}}}
+            ]}
+        ],
+        [{m, f, 1, [{error_info, #{cause := {1, binary, type, Value}}}]}] =
+            roadrunner_event:without_args(Stack),
+        Value
+    end,
+    ?assertEqual([7, redacted], [Shown(7), Shown(4111111111111111)]).

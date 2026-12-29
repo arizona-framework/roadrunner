@@ -1,5 +1,6 @@
 -module(roadrunner_redact_tests).
 -include_lib("eunit/include/eunit.hrl").
+-include("roadrunner_crash.hrl").
 
 %% A term keeps its shape, its atoms and what prints without its content.
 term_test_() ->
@@ -200,7 +201,9 @@ large_terms_under_a_name_test_() ->
                  || Shown <- [
                         roadrunner_redact:term(Term),
                         roadrunner_redact:reason({invalid_listener_opt, Name, Term}),
-                        roadrunner_redact:reason({invalid_route, Term})
+                        roadrunner_redact:reason({invalid_route, Term}),
+                        roadrunner_redact:data(Term),
+                        roadrunner_redact:handler_reason({badmatch, Term})
                     ]
                 ]
             end}
@@ -267,6 +270,238 @@ nested(Levels, Innermost) ->
         lists:seq(1, Levels)
     ).
 
+%% The missing key, which most often is the whole mistake, but can be a token.
+missing_key_test_() ->
+    Shown = [
+        user_id,
+        7,
+        ~"id",
+        ~"x",
+        ~"user_id",
+        ~"userId",
+        ~"Content-Type",
+        ~"x-api-key",
+        ~"session.id",
+        ~"abcdefghijklmnopqrst"
+    ],
+    Hidden = [
+        ~"",
+        ~"abcdefghijklmnopqrstu",
+        ~"address2",
+        ~"userID",
+        ~"ID",
+        ~"A",
+        ~"_csrf",
+        ~"user_",
+        ~"user__id",
+        ~"alice@x.org",
+        ~"two words",
+        ~"q8Zt-3xYv_Lm0PwK",
+        <<255>>,
+        <<1:1>>,
+        "user_id"
+    ],
+    [?_assertEqual({badkey, K}, roadrunner_redact:handler_reason({badkey, K})) || K <- Shown] ++
+        [
+            ?_assertEqual({badkey, K}, roadrunner_redact:handler_reason({badkey, K, #{K => a}}))
+         || K <- Shown
+        ] ++
+        [
+            ?_assertEqual({badkey, redacted}, roadrunner_redact:handler_reason({badkey, K}))
+         || K <- Hidden
+        ].
+
+%% What the user's own code met: the values it did not put there are left out,
+%% and its own errors are as they were.
+handler_reason_test_() ->
+    Held = {state, ~"a key", [~"another"]},
+    Without = {state, redacted, redacted},
+    Stack = [{m, f, [Held], [{file, "m.erl"}, {line, 1}]}, {m, g, 0, []}],
+    StackWithout = [{m, f, 1, [{file, "m.erl"}, {line, 1}]}, {m, g, 0, []}],
+    [
+        ?_assertEqual(Expected, roadrunner_redact:handler_reason(Reason))
+     || {Expected, Reason} <- [
+            {{badmatch, Without}, {badmatch, Held}},
+            {{bad_return, Without}, {bad_return, Held}},
+            {{invalid_cookie_value, redacted}, {invalid_cookie_value, ~"a value"}},
+            {{header_injection, value, redacted}, {header_injection, value, ~"a value"}},
+            %% From a function that `erpc` called.
+            {{exception, {badmatch, Without}, StackWithout}, {exception, {badmatch, Held}, Stack}},
+            {{exception, Held, no_stack}, {exception, Held, no_stack}},
+            %% From a call to a process that is gone, or that died of it.
+            {
+                {timeout, {gen_server, call, [a_name, {get_user, 42, redacted}, 5000]}},
+                {timeout, {gen_server, call, [a_name, {get_user, 42, ~"alice"}, 5000]}}
+            },
+            {
+                {{bad_return_value, Without}, {gen_server, call, [a_name]}},
+                {{bad_return_value, Held}, {gen_server, call, [a_name]}}
+            },
+            %% The names in a small map say what it does not have.
+            {
+                {badmatch, #{~"name" => redacted, redacted => redacted}},
+                {badmatch, #{~"name" => ~"A", ~"a1" => 1}}
+            },
+            {
+                {badmatch, {ok, #{~"name" => redacted}}},
+                {badmatch, {ok, #{~"name" => ~"A"}}}
+            },
+            {
+                {badmatch, #{redacted => redacted}},
+                {badmatch,
+                    #{<<$a, ($a + N div 26), ($a + N rem 26)>> => ~"A" || N <- lists:seq(0, 32)}}
+            },
+            {{badmatch, {error, enoent}}, {badmatch, {error, enoent}}},
+            {{badmatch, {error, redacted}}, {badmatch, {error, ~"no such user"}}},
+            %% Errors of Elixir.
+            {{badbool, 'and', redacted}, {badbool, 'and', ~"a value"}},
+            {
+                #{
+                    '__struct__' => a,
+                    '__exception__' => true,
+                    message => ~"a text",
+                    term => Without
+                },
+                #{'__struct__' => a, '__exception__' => true, message => ~"a text", term => Held}
+            },
+            {
+                #{'__struct__' => a, '__exception__' => true, message => redacted, key => redacted},
+                #{'__struct__' => a, '__exception__' => true, message => "a text", key => ~"a key"}
+            },
+            %% The names of options mean nothing in the user's data.
+            {
+                {badmatch, #{local => redacted, domain => redacted, n => 999_999_999}},
+                {badmatch, #{local => ~"john.doe", domain => ~"example.com", n => 999_999_999}}
+            },
+            {{badmatch, [{cert, redacted}]}, {badmatch, [{cert, ~"/reset/a"}]}},
+            {{badmatch, {redacted, redacted}}, {badmatch, {1_000_000_000, [~"10.0.0.0/8"]}}},
+            {
+                {badmatch, #{trusted_proxies => redacted}},
+                {badmatch, #{trusted_proxies => [~"a b"]}}
+            },
+            %% Of a database.
+            {
+                {badmatch,
+                    {error, #{
+                        code => unique, constraint => ~"users_email_index", table => redacted
+                    }}},
+                {badmatch,
+                    {error, #{code => unique, constraint => ~"users_email_index", table => ~"a b"}}}
+            },
+            %% Of Gleam.
+            {
+                #{
+                    gleam_error => let_assert,
+                    message => ~"no match",
+                    file => ~"src/app/web.gleam",
+                    module => ~"app/web",
+                    function => ~"main",
+                    line => 7,
+                    value => {ok, redacted}
+                },
+                #{
+                    gleam_error => let_assert,
+                    message => ~"no match",
+                    file => ~"src/app/web.gleam",
+                    module => ~"app/web",
+                    function => ~"main",
+                    line => 7,
+                    value => {ok, ~"a value"}
+                }
+            },
+            {
+                #{
+                    gleam_error => assert,
+                    kind => binary_operator,
+                    operator => '==',
+                    left => #{kind => expression, value => redacted, start => 1, 'end' => 2},
+                    right => #{kind => expression, value => redacted, start => 1, 'end' => 2}
+                },
+                #{
+                    gleam_error => assert,
+                    kind => binary_operator,
+                    operator => '==',
+                    left => #{kind => expression, value => ~"a value", start => 1, 'end' => 2},
+                    right => #{kind => expression, value => ~"a value", start => 1, 'end' => 2}
+                }
+            },
+            {
+                #{
+                    gleam_error => assert,
+                    kind => function_call,
+                    arguments => [
+                        #{kind => expression, value => redacted, start => 1, 'end' => 2},
+                        #{kind => unevaluated, start => 3, 'end' => 4}
+                    ]
+                },
+                #{
+                    gleam_error => assert,
+                    kind => function_call,
+                    arguments => [
+                        #{kind => expression, value => ~"a value", start => 1, 'end' => 2},
+                        #{kind => unevaluated, start => 3, 'end' => 4}
+                    ]
+                }
+            },
+            {
+                #{
+                    gleam_error => assert,
+                    kind => expression,
+                    expression => #{kind => expression, value => redacted, start => 1, 'end' => 2}
+                },
+                #{
+                    gleam_error => assert,
+                    kind => expression,
+                    expression => #{kind => expression, value => ~"a value", start => 1, 'end' => 2}
+                }
+            },
+            {
+                #{gleam_error => new_form, new_key => redacted},
+                #{gleam_error => new_form, new_key => ~"a value"}
+            },
+            {
+                #{
+                    '__exception__' => true,
+                    action => ~"read file",
+                    path => ~"/srv/app/a.html",
+                    reason => enoent
+                },
+                #{
+                    '__exception__' => true,
+                    action => ~"read file",
+                    path => ~"/srv/app/a.html",
+                    reason => enoent
+                }
+            },
+            {
+                #{'__exception__' => true, cause => #{'__exception__' => true, term => Without}},
+                #{'__exception__' => true, cause => #{'__exception__' => true, term => Held}}
+            },
+            {
+                {badmatch, Without},
+                #{
+                    '__struct__' => 'Elixir.Plug.Conn.WrapperError',
+                    conn => Held,
+                    reason => {badmatch, Held}
+                }
+            },
+            {
+                {{{badmatch, Without}, StackWithout}, {gen_server, call, [a_name]}},
+                {{{badmatch, Held}, Stack}, {gen_server, call, [a_name]}}
+            }
+            | [
+                {Own, Own}
+             || Own <- [
+                    boom,
+                    ~"a text",
+                    {my_error, Held},
+                    {db_failed, #{message => ~"no such table"}},
+                    {my_errors, [Held, Held]}
+                ]
+            ]
+        ]
+    ].
+
 %% A crash keeps its class, its reason's kind and where it was.
 raise_test_() ->
     Held = {state, ~"a key", [~"another"]},
@@ -285,8 +520,12 @@ raise_test_() ->
         bad_generator,
         bad_generators,
         bad_filter,
+        bad_return,
+        invalid_cookie_name,
+        invalid_cookie_value,
         nocatch
     ],
+    ResponseKinds = [header_injection, invalid_cookie_attr, invalid_close_payload, sse_line_break],
     Kept = [
         {error, {invalid_listener_opt, port, "80"}},
         {error, {invalid_listener_opt, ip, ~"127.0.0.1"}},
@@ -339,6 +578,10 @@ raise_test_() ->
             {error, {cannot_start_ssl, {ssl, {bad_return, Without}}}},
             raised(error, {cannot_start_ssl, {ssl, {bad_return, Held}}})
         ),
+        [
+            ?_assertEqual({error, {K, value, redacted}}, raised(error, {K, value, ~"a value"}))
+         || K <- ResponseKinds
+        ],
         %% A call to a process that is gone, and to one that died of it.
         ?_assertEqual(
             {exit, {noproc, {gen_server, call, [a_name, redacted, redacted]}}},
@@ -533,3 +776,45 @@ bare_secret_test() ->
     {Class, Reason, Stack} = raised(fun() -> roadrunner_secret:reveal(~"a key") end),
     ?assertEqual({error, not_a_secret}, {Class, Reason}),
     ?assertEqual(nomatch, binary:match(term_to_binary(Stack), ~"a key")).
+
+%% A process that serves requests cleans what it crashes with, also where it
+%% goes on after it slept. Here each is given a state that it cannot take, with
+%% a text in it.
+the_ends_of_processes_test_() ->
+    Bad = #{state => ~"a key"},
+    Timer = fun() -> erlang:start_timer(60_000, self(), unused) end,
+    Starts = #{
+        sniff => fun() -> roadrunner_conn_loop:sniff_recv_hib(Bad, 0, Timer()) end,
+        http2 => fun() -> roadrunner_conn_loop_http2:recv_more_hib(Bad, Timer()) end,
+        http3 => fun() -> roadrunner_conn_loop_http3:awake(Bad) end,
+        quic => fun() -> roadrunner_quic_connection:run(Bad) end,
+        websocket => fun() -> roadrunner_ws_session:resume(Bad) end,
+        worker => fun() ->
+            roadrunner_stream_worker:run(no_worker, h2, self(), 1, Bad, Bad, undefined)
+        end
+    },
+    [{atom_to_list(Name), fun() -> cleaned(Start) end} || Name := Start <- Starts].
+
+cleaned(Start) ->
+    {Pid, Mon} = spawn_monitor(Start),
+    receive
+        {'DOWN', Mon, process, Pid, {Reason, [_ | _] = Stack}} ->
+            ?assertEqual(roadrunner_event:without_args(Stack), Stack),
+            ?assertEqual(nomatch, binary:match(term_to_binary({Reason, Stack}), ~"a key"))
+    after 5_000 -> error(not_ended)
+    end.
+
+%% An exit on purpose is no crash. The same reason as an error or a throw is one.
+is_crash_test_() ->
+    Ends = [normal, shutdown, {shutdown, why}],
+    [
+        [?_assertNot(is_crash(exit, Reason)) || Reason <- Ends],
+        [?_assert(is_crash(Class, Reason)) || Class <- [error, throw], Reason <- Ends],
+        [
+            ?_assert(is_crash(exit, Reason))
+         || Reason <- [killed, {}, {normal}, {shutdown, a, b}, {why, shutdown}, "shutdown"]
+        ]
+    ].
+
+is_crash(Class, Reason) when ?IS_CRASH(Class, Reason) -> true;
+is_crash(_Class, _Reason) -> false.

@@ -468,8 +468,8 @@ send_response(ConnPid, StreamId, Status, Headers, Body, Trailers) ->
 %% large binaries reach the socket with no copy, so it goes as it is. A body
 %% over one DATA frame is flattened either way, as the conn cuts its frames
 %% from one binary. The count stops past ?MAX_KEPT_PIECES. A non-iodata
-%% body crashes this worker, so the conn resets just its stream instead of
-%% crashing with every stream it carries.
+%% body crashes in this worker and ends just its stream, instead of the conn
+%% with every stream it carries.
 -spec handover(iodata()) -> {iodata(), non_neg_integer()}.
 handover(Body) ->
     case pieces_left(Body, ?MAX_KEPT_PIECES) of

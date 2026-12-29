@@ -2,6 +2,7 @@
 -moduledoc false.
 
 -include("roadrunner_proto_opts.hrl").
+-include("roadrunner_crash.hrl").
 -include("roadrunner_http3_control.hrl").
 
 %% HTTP/3 connection owner loop (RFC 9114) — the h3 analogue of
@@ -93,7 +94,7 @@
 -export([start/2, started/3]).
 -export([init/2]).
 %% Re-entered when a hibernated process wakes.
--export([wait/1]).
+-export([awake/1]).
 %% Exported for unit testing of the pure request-stream frame folding,
 %% the pure peer-uni-stream state machine, and the QUIC close-reason
 %% mapping; not part of any public surface.
@@ -469,8 +470,16 @@ init(Conn, ProtoOpts0) ->
     %% available from the start (idle / handshaking states). A connection
     %% whose first datagram closed it can be gone already.
     case while_up(fun roadrunner_quic:peername/1, Conn) of
-        {ok, Peer} -> run(Conn, Peer, ProtoOpts);
-        {error, closed} -> release_conn(ProtoOpts)
+        {ok, Peer} ->
+            %% The state holds requests, which a crash must not print.
+            try
+                run(Conn, Peer, ProtoOpts)
+            catch
+                Class:Reason:Stack when ?IS_CRASH(Class, Reason) ->
+                    roadrunner_redact:crash(Class, Reason, Stack)
+            end;
+        {error, closed} ->
+            release_conn(ProtoOpts)
     end.
 
 -spec run(pid(), {inet:ip_address(), inet:port_number()}, roadrunner_conn:proto_opts()) -> ok.
@@ -525,9 +534,19 @@ loop(#h3{cfg = #h3_cfg{busy = Busy}} = State) ->
     ok = roadrunner_busy_heap:count(Busy),
     wait(State).
 
-%% Without the count, for a hibernated process: the message that wakes it is
-%% counted once it is handled, as any other.
+%% Where a hibernated process goes on, without the count: the message that
+%% wakes it is counted once it is handled, as any other. Hibernation dropped
+%% the `try` of `init/2`.
 -doc false.
+-spec awake(#h3{}) -> ok.
+awake(State) ->
+    try
+        wait(State)
+    catch
+        Class:Reason:Stack when ?IS_CRASH(Class, Reason) ->
+            roadrunner_redact:crash(Class, Reason, Stack)
+    end.
+
 -spec wait(#h3{}) -> ok.
 wait(#h3{cfg = #h3_cfg{conn = Conn, busy = Busy, hibernate_after = HibernateAfter}} = State) ->
     receive
@@ -601,7 +620,7 @@ wait(#h3{cfg = #h3_cfg{conn = Conn, busy = Busy, hibernate_after = HibernateAfte
         %% `{quic, Conn, Event}` notifications matched above, so an unmatched
         %% message stays queued rather than being silently dropped.
     after HibernateAfter ->
-        proc_lib:hibernate(?MODULE, wait, [State])
+        proc_lib:hibernate(?MODULE, awake, [State])
     end.
 
 %% Go on with what an event left, or end on the error it found.

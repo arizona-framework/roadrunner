@@ -113,7 +113,7 @@ process with its own listener, mirroring `roadrunner_http2_*_SUITE`.
     max_concurrent_requests_queue_survives_drain/1,
     stream_cancel/1,
     response_to_cancelled_stream/1,
-    badheaders_reset/1,
+    badheaders_answered/1,
     fin_without_headers/1,
     malformed_request/1,
     connect_not_implemented/1,
@@ -256,7 +256,7 @@ all() ->
         max_concurrent_requests_queue_survives_drain,
         stream_cancel,
         response_to_cancelled_stream,
-        badheaders_reset,
+        badheaders_answered,
         fin_without_headers,
         malformed_request,
         connect_not_implemented,
@@ -2385,11 +2385,11 @@ response_to_cancelled_stream(Config) ->
     ?assertEqual({200, ~"ok"}, ll_get(Conn, ~"/")),
     ll_close(Conn).
 
-badheaders_reset(Config) ->
+badheaders_answered(Config) ->
     Conn = connect(?config(port, Config)),
-    %% The handler returns a malformed response, crashing the worker; the
-    %% conn resets that stream but stays up for later requests.
-    ?assertEqual(error, try_get(Conn, ~"/badheaders")),
+    %% The handler returns a malformed response: a 500, and the conn stays up
+    %% for later requests.
+    ?assertEqual({500, ~"Internal Server Error"}, status_body(get(Conn, ~"/badheaders"))),
     ?assertEqual({200, ~"ok"}, status_body(get(Conn, ~"/"))),
     close(Conn).
 
@@ -2953,18 +2953,18 @@ unfinished_request_refused_once_rate_limit_table_is_gone(_Config) ->
     end.
 
 crashed_worker_frees_its_slot(_Config) ->
-    %% A worker that crashes (a non-list header set fails its encode) gives
+    %% A worker that crashes after the head (on an unsafe trailer) gives
     %% its in-flight slot back exactly once, before its stream is reset: with
     %% a ceiling of one, the next request is served and the gauge reads zero.
     Name = listener_name(crashed_worker_frees_its_slot),
     {ok, _} = start_h3(Name, #{max_concurrent_requests => 1}),
     Conn = ll_connect(roadrunner_listener:port(Name)),
     try
-        Bad = ll_send(Conn, request_frame(~"/badheaders"), true),
+        Bad = ll_send(Conn, request_frame(~"/stream-bad-trailers"), true),
         ?assertEqual(16#102, ll_await_reset(Conn, Bad)),
         ?assertEqual(0, inflight(Name)),
         ?assertEqual({200, ~"ok"}, ll_get(Conn, ~"/")),
-        Again = ll_send(Conn, request_frame(~"/badheaders"), true),
+        Again = ll_send(Conn, request_frame(~"/stream-bad-trailers"), true),
         ?assertEqual(16#102, ll_await_reset(Conn, Again)),
         ?assertEqual(0, inflight(Name))
     after

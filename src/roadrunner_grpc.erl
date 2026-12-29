@@ -909,14 +909,17 @@ run(Kind, Service, Function, Stream) ->
             %% one to answer, nothing to log.
             exit(Gone);
         Class:Reason:Stacktrace ->
+            {Shown, ShownStack} = roadrunner_crash_log:shown(
+                roadrunner_req:listener_name(Stream#stream.req), Reason, Stacktrace
+            ),
             logger:error(
                 #{
                     msg => grpc_method_crashed,
                     service => Service,
                     function => Function,
                     class => Class,
-                    reason => Reason,
-                    stacktrace => roadrunner_event:without_args(Stacktrace)
+                    reason => Shown,
+                    stacktrace => ShownStack
                 },
                 #{domain => [roadrunner, grpc]}
             ),

@@ -2,6 +2,7 @@
 -moduledoc false.
 
 -include("roadrunner_proto_opts.hrl").
+-include("roadrunner_crash.hrl").
 -include("roadrunner_body_reader.hrl").
 
 %% Runs one HTTP/2 or HTTP/3 request inside its stream worker: route it,
@@ -74,11 +75,9 @@
 
 %% Send the handler's response, returning the status actually sent (which
 %% differs from the handler's when the worker overrides a response it
-%% cannot send, e.g. 500 for a returned 1xx). It runs in the `of` body of
-%% the handler's `try`, which does not catch: if it raises (a stream fun
-%% that fails, a sendfile that cannot open its file), no
-%% `request_exception` is emitted, the worker exits and the
-%% connection resets the stream.
+%% cannot send, e.g. 500 for a returned 1xx). An error that it raises (a
+%% stream fun that fails, a sendfile that cannot open its file) is reported
+%% as a crash of the handler (`run_response/10`).
 -callback emit_handler_response(
     pid(), non_neg_integer(), module(), roadrunner_handler:response()
 ) -> roadrunner_http:status().
@@ -117,8 +116,29 @@
     roadrunner_conn:dispatch(),
     heap_floor()
 ) -> ok.
-run(Worker, Protocol, Conn, StreamId, Req, Dispatch, HeapFloor0) ->
-    HeapFloor = start_heap_floor(HeapFloor0),
+run(Worker, Protocol, Conn, StreamId, Req, Dispatch, HeapFloor) ->
+    %% Nobody catches after this, and the arguments hold the request. An exit
+    %% with an atom passes, as it holds nothing and nothing reports it: a
+    %% stream that the client reset ends with one.
+    try
+        route(Worker, Protocol, Conn, StreamId, Req, Dispatch, start_heap_floor(HeapFloor))
+    catch
+        Class:Reason:Stack when
+            ?IS_CRASH(Class, Reason), (Class =/= exit orelse not is_atom(Reason))
+        ->
+            roadrunner_redact:crash(Class, Reason, Stack)
+    end.
+
+-spec route(
+    module(),
+    h2 | h3,
+    pid(),
+    non_neg_integer(),
+    roadrunner_req:request(),
+    roadrunner_conn:dispatch(),
+    heap_floor()
+) -> ok.
+route(Worker, Protocol, Conn, StreamId, Req, Dispatch, HeapFloor) ->
     %% `dispatch` is set by listener init and always present. The matched
     %% route's `Pipeline` is a pre-composed `next()` fun (listener mws ++
     %% per-route mws, with `state` injected up front if attached, ending in
@@ -506,41 +526,126 @@ invoke(
     Span,
     HeapFloor
 ) ->
-    try Pipeline(Req) of
-        {{send, Headers, Fun}, Req2} when is_list(Headers), is_function(Fun, 1) ->
+    try checked_result(Protocol, Handler, Method, roadrunner_conn:returned(Pipeline(Req))) of
+        {{send, Headers, Fun}, Req2} ->
             run_send(
                 Worker, Protocol, Conn, StreamId, Handler, Req2, Headers, Fun, Span, HeapFloor
             );
-        {Response0, Req2} ->
-            %% A handler-returned 1xx or unsafe header becomes a 500 here,
-            %% for every shape (`roadrunner_conn:final_response/3`,
-            %% `safe_response/3`). Telemetry reports the status actually
-            %% sent. RFC 9110 §9.3.2: a HEAD response carries no content, so
-            %% emit the body-stripped form; telemetry keeps the shape before
-            %% stripping (`roadrunner_conn:response_kind/1`).
-            Response = safe_response(
-                Protocol, Handler, roadrunner_conn:final_response(Protocol, Handler, Response0)
-            ),
-            Final = roadrunner_conn:head_response(Response, Method),
-            ok = continue_before(Final, Req2),
-            Kind = roadrunner_conn:response_kind(Response),
-            ok = body_ahead(Kind, HeapFloor),
-            Status = Worker:emit_handler_response(Conn, StreamId, Handler, Final),
-            request_stop(Span, Status, Kind, HeapFloor)
+        {Kind, Final, Req2} ->
+            run_response(
+                Worker, Protocol, Conn, StreamId, Handler, Req2, Kind, Final, Span, HeapFloor
+            )
     catch
         Class:Reason:Stack ->
-            ok = roadrunner_event:request_exception(Span, Class, Reason, Stack),
-            logger:error(#{
-                msg => crash_message(Protocol),
-                handler => Handler,
-                class => Class,
-                reason => Reason,
-                stacktrace => roadrunner_event:without_args(Stack)
-            }),
-            ok = Worker:send_buffered(
-                Conn, StreamId, 500, [{~"content-type", ~"text/plain"}], ~"Internal Server Error"
-            )
+            ok = report_crash(Protocol, Req, Handler, Span, Class, Reason, Stack),
+            crash_answer(none, Worker, Conn, StreamId)
     end.
+
+%% What the handler returned, ready to be sent. It runs under the handler's
+%% `try`, so a return of another shape is answered as a crash of the handler.
+%%
+%% A handler-returned 1xx or unsafe header becomes a 500 here, for every
+%% shape (`roadrunner_conn:final_response/3`, `safe_response/3`). Telemetry
+%% reports the status actually sent. RFC 9110 §9.3.2: a HEAD response carries
+%% no content, so the body-stripped form is sent; telemetry keeps the shape
+%% before stripping (`roadrunner_conn:response_kind/1`).
+-spec checked_result(h2 | h3, module(), binary(), roadrunner_handler:result()) ->
+    {{send, roadrunner_http:headers(), roadrunner_send:sender()}, roadrunner_req:request()}
+    | {
+        roadrunner_event_handler:response_kind(),
+        roadrunner_handler:response(),
+        roadrunner_req:request()
+    }.
+checked_result(_Protocol, _Handler, _Method, {{send, Headers, Fun}, _Req} = Result) when
+    is_list(Headers), is_function(Fun, 1)
+->
+    Result;
+checked_result(Protocol, Handler, Method, {Response0, Req}) ->
+    Response = safe_response(
+        Protocol,
+        Handler,
+        roadrunner_conn:checked_response(
+            roadrunner_conn:final_response(Protocol, Handler, Response0)
+        )
+    ),
+    {
+        roadrunner_conn:response_kind(Response),
+        roadrunner_conn:head_response(Response, Method),
+        Req
+    }.
+
+%% Send a returned response. An error while it is sent, in a stream's fun or a
+%% loop's `handle_info/3` too, is reported here: left to end the process, the
+%% emulator would print it with the request. A complete response is sent in
+%% one piece, so one that failed is answered 500; of the others the client
+%% may have a part, and the connection resets the stream.
+%%
+%% An exit on purpose is no crash, nor one of ours: the client is gone, or can
+%% take no more. It only ends this stream. Others are, such as that of a
+%% `gen_server:call/2` which got no answer.
+-spec run_response(
+    module(),
+    h2 | h3,
+    pid(),
+    non_neg_integer(),
+    module(),
+    roadrunner_req:request(),
+    roadrunner_event_handler:response_kind(),
+    roadrunner_handler:response(),
+    roadrunner_event_handler:span(),
+    heap_floor()
+) -> ok.
+run_response(Worker, Protocol, Conn, StreamId, Handler, Req, Kind, Final, Span, HeapFloor) ->
+    try
+        ok = continue_before(Final, Req),
+        ok = body_ahead(Kind, HeapFloor),
+        Worker:emit_handler_response(Conn, StreamId, Handler, Final)
+    of
+        Status -> request_stop(Span, Status, Kind, HeapFloor)
+    catch
+        exit:Reason when
+            Reason =:= normal;
+            Reason =:= shutdown;
+            Reason =:= stream_reset;
+            Reason =:= conn_down;
+            Reason =:= unfinished_response;
+            Reason =:= header_list_too_large;
+            Reason =:= field_section_too_large;
+            element(1, Reason) =:= shutdown;
+            element(1, Reason) =:= quic_conn_down
+        ->
+            exit(Reason);
+        Class:Reason:Stack ->
+            ok = report_crash(Protocol, Req, Handler, Span, Class, Reason, Stack),
+            Sent =
+                case Kind of
+                    buffered -> none;
+                    _ -> open
+                end,
+            crash_answer(Sent, Worker, Conn, StreamId)
+    end.
+
+-spec report_crash(
+    h2 | h3,
+    roadrunner_req:request(),
+    module(),
+    roadrunner_event_handler:span(),
+    error | exit | throw,
+    term(),
+    erlang:stacktrace()
+) -> ok.
+report_crash(Protocol, Req, Handler, Span, Class, Reason, Stack) ->
+    {Shown, ShownStack} = roadrunner_crash_log:shown(
+        roadrunner_req:listener_name(Req), Reason, Stack
+    ),
+    ok = roadrunner_event:request_exception(Span, Class, Reason, Stack),
+    logger:error(#{
+        msg => crash_message(Protocol),
+        handler => Handler,
+        class => Class,
+        reason => Shown,
+        stacktrace => ShownStack
+    }).
 
 %% Sample the heap before a streamed or file response goes out (see
 %% raise_heap_floor/1).
@@ -589,7 +694,7 @@ request_stop(Span, Status, Kind, HeapFloor) ->
 ) -> ok.
 run_send(Worker, Protocol, Conn, StreamId, Handler, Req, Headers, Fun, Span, HeapFloor) ->
     Emit = send_emit(Worker, Protocol, Conn, StreamId, Handler, HeapFloor),
-    case roadrunner_send_writer:run(Handler, Fun, Headers, Req, Emit) of
+    case run_sender(Handler, Fun, Headers, Req, Emit) of
         {closed, {Kind, Status, _SentHeaders}} ->
             %% The fun stopped on purpose (`{shutdown, _}`): only its stream
             %% ends.
@@ -609,15 +714,24 @@ run_send(Worker, Protocol, Conn, StreamId, Handler, Req, Headers, Fun, Span, Hea
             ok = roadrunner_event:request_exception(Span, exit, Reason, Stack),
             exit(Reason);
         {crashed, Class, Reason, Stack, Sent} ->
-            ok = roadrunner_event:request_exception(Span, Class, Reason, Stack),
-            logger:error(#{
-                msg => crash_message(Protocol),
-                handler => Handler,
-                class => Class,
-                reason => Reason,
-                stacktrace => roadrunner_event:without_args(Stack)
-            }),
+            ok = report_crash(Protocol, Req, Handler, Span, Class, Reason, Stack),
             crash_answer(Sent, Worker, Conn, StreamId)
+    end.
+
+%% Run a `{send, ...}` fun. One that caught a crash of the writer is a crash of
+%% the handler too, and what went out is unknown then.
+-spec run_sender(
+    module(),
+    roadrunner_send:sender(),
+    roadrunner_http:headers(),
+    roadrunner_req:request(),
+    roadrunner_send_writer:emit()
+) -> roadrunner_send_writer:outcome().
+run_sender(Handler, Fun, Headers, Req, Emit) ->
+    try
+        roadrunner_send_writer:run(Handler, Fun, Headers, Req, Emit)
+    catch
+        Class:Reason:Stack when Class =/= exit -> {crashed, Class, Reason, Stack, open}
     end.
 
 %% Whether the floor learns from a request as it ends. From a complete

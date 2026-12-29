@@ -2,6 +2,7 @@
 -moduledoc false.
 
 -include("roadrunner_proto_opts.hrl").
+-include("roadrunner_crash.hrl").
 -include("roadrunner_body_reader.hrl").
 -include("roadrunner_length.hrl").
 
@@ -304,7 +305,15 @@ start(Socket, #proto_opts{handler_spawn_opts = SpawnOpts} = ProtoOpts0) ->
     no_return().
 init_loop(Socket, #proto_opts{listener_name = ListenerName} = ProtoOpts) ->
     proc_lib:set_label({roadrunner_conn, awaiting_shoot, ListenerName}),
-    awaiting_shoot(Socket, ProtoOpts, ListenerName).
+    %% The state of the connection, HTTP/2's too, holds requests, which a
+    %% crash must not print. Hibernation drops this `try`, so each function
+    %% that a hibernated process wakes in has its own.
+    try
+        awaiting_shoot(Socket, ProtoOpts, ListenerName)
+    catch
+        Class:Reason:Stack when ?IS_CRASH(Class, Reason) ->
+            roadrunner_redact:crash(Class, Reason, Stack)
+    end.
 
 -spec awaiting_shoot(roadrunner_transport:socket(), roadrunner_conn:proto_opts(), atom()) ->
     no_return().
@@ -715,7 +724,12 @@ sniff_wait(
 -spec sniff_recv_hib(#loop_state{}, integer(), reference()) -> no_return().
 sniff_recv_hib(S, Deadline, TRef) ->
     ok = cancel_deadline_timer(TRef),
-    sniff_wait(S, Deadline, erlang:monotonic_time(millisecond)).
+    try
+        sniff_wait(S, Deadline, erlang:monotonic_time(millisecond))
+    catch
+        Class:Reason:Stack when ?IS_CRASH(Class, Reason) ->
+            roadrunner_redact:crash(Class, Reason, Stack)
+    end.
 
 -spec hibernate_after(recv_mode()) -> hibernate_after().
 hibernate_after({_Mode, HibernateAfter}) -> HibernateAfter;
@@ -1385,7 +1399,12 @@ rate_or_deadline_passed(S, _Wake, _Deadline) ->
 -spec recv_request_bytes_hib(#loop_state{}, integer(), reference()) -> no_return().
 recv_request_bytes_hib(#loop_state{recv_mode = {_Mode, HibernateAfter}} = S, Deadline, TRef) ->
     ok = cancel_deadline_timer(TRef),
-    recv_active(S, Deadline, HibernateAfter, erlang:monotonic_time(millisecond)).
+    try
+        recv_active(S, Deadline, HibernateAfter, erlang:monotonic_time(millisecond))
+    catch
+        Class:Reason:Stack when ?IS_CRASH(Class, Reason) ->
+            roadrunner_redact:crash(Class, Reason, Stack)
+    end.
 
 -spec cancel_deadline_timer(reference()) -> ok.
 cancel_deadline_timer(TRef) ->
@@ -2140,7 +2159,7 @@ run_pipeline(S, Handler, Req, Pipeline) ->
                     %% A stream fun or a loop's `handle_info/3` raised with
                     %% the head already sent, often on a write to a client
                     %% that is gone: the connection only closes.
-                    ok = report_crash(Handler, Span, Class, Reason, Stack),
+                    ok = report_crash(S3, Handler, Span, Class, Reason, Stack),
                     exit_unread(S3);
                 {cut, S3} ->
                     %% The file could not be sent to its end (it is shorter
@@ -2177,22 +2196,32 @@ run_pipeline(S, Handler, Req, Pipeline) ->
     erlang:stacktrace()
 ) -> no_return().
 handler_crashed(S0, Handler, Span, Class, Reason, Stack) ->
-    ok = report_crash(Handler, Span, Class, Reason, Stack),
+    ok = report_crash(S0, Handler, Span, Class, Reason, Stack),
     #loop_state{cfg = #h1_cfg{socket = Socket}} = S = flush_out(S0),
     _ = roadrunner_conn:send_internal_error(Socket),
     exit_unread(S).
 
 -spec report_crash(
-    module(), roadrunner_event_handler:span(), error | exit | throw, term(), erlang:stacktrace()
+    #loop_state{},
+    module(),
+    roadrunner_event_handler:span(),
+    error | exit | throw,
+    term(),
+    erlang:stacktrace()
 ) -> ok.
-report_crash(Handler, Span, Class, Reason, Stack) ->
+report_crash(
+    #loop_state{cfg = #h1_cfg{listener_name = ListenerName}}, Handler, Span, Class, Reason, Stack
+) ->
     ok = roadrunner_event:request_exception(Span, Class, Reason, Stack),
+    {Shown, ShownStack} = roadrunner_crash_log:shown(
+        ListenerName, Reason, Stack
+    ),
     logger:error(#{
         msg => "roadrunner handler crashed",
         handler => Handler,
         class => Class,
-        reason => Reason,
-        stacktrace => roadrunner_event:without_args(Stack)
+        reason => Shown,
+        stacktrace => ShownStack
     }).
 
 %% What every request map holds. A handler gives back the request it was
@@ -2217,27 +2246,12 @@ checked_result(_S, _Handler, {{send, Headers, Fun}, Req} = Result) when
 ->
     Result;
 checked_result(S, Handler, {Response0, Req}) when ?IS_REQUEST(Req) ->
-    Response = checked_response(roadrunner_conn:final_response(h1, Handler, Response0)),
-    {ensure_close_signaled(S, Req, Response), Req}.
-
-%% The shapes `dispatch_response/4` can send.
--spec checked_response(roadrunner_handler:response()) -> roadrunner_handler:response().
-checked_response({Status, _, _} = Response) when is_integer(Status) ->
-    Response;
-checked_response({stream, Status, _, Fun} = Response) when
-    is_integer(Status), is_function(Fun, 1)
-->
-    Response;
-checked_response({loop, Status, _, _} = Response) when is_integer(Status) ->
-    Response;
-checked_response({sendfile, Status, _, {_, Offset, Length}} = Response) when
-    is_integer(Status), is_integer(Offset), is_integer(Length)
-->
-    Response;
-checked_response({websocket, Mod, _} = Response) when is_atom(Mod) ->
-    Response;
-checked_response({websocket, Mod, _, Opts} = Response) when is_atom(Mod), is_map(Opts) ->
-    Response.
+    Response = roadrunner_conn:checked_response(
+        roadrunner_conn:final_response(h1, Handler, Response0)
+    ),
+    {ensure_close_signaled(S, Req, Response), Req};
+checked_result(_S, _Handler, Returned) ->
+    error({bad_return, Returned}).
 
 %% Run a `{send, ...}` fun. One that does not return the request, or that
 %% caught a crash of the writer, is a crash of the handler too, and what went
@@ -2298,7 +2312,7 @@ send_phase(S0, Handler, Req, Headers, Fun, Span) ->
             ok = roadrunner_event:request_stop(Span, Status, Kind),
             exit_unread(S);
         {crashed, Class, Reason, Stack, Sent} ->
-            ok = report_crash(Handler, Span, Class, Reason, Stack),
+            ok = report_crash(S, Handler, Span, Class, Reason, Stack),
             _ = crash_answer(Sent, Socket),
             exit_unread(S)
     end.

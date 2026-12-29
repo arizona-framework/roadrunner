@@ -993,10 +993,10 @@ handler_return_that_cannot_be_sent_is_answered_500_test_() ->
         ]
     ].
 
-send_fun_that_returns_no_request_closes_the_conn_test() ->
-    %% What went out is unknown, so nothing follows.
+send_fun_that_returns_no_request_is_answered_test() ->
+    %% It sent nothing, so the client is told.
     Handle = fun(Req) -> {{send, [], fun(_) -> not_a_request end}, Req} end,
-    ?assertEqual(~"", crash_answer(Handle, ~"")).
+    ?assertMatch(<<"HTTP/1.1 500", _/binary>>, crash_answer(Handle, ~"")).
 
 send_fun_that_answers_and_returns_no_request_closes_the_conn_test() ->
     Fun = fun(Req) ->

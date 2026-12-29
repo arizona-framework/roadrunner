@@ -523,6 +523,8 @@ recv_h2_loop(Sock, Buf, Sid, Dec, Status, Headers, Body) ->
                 true -> {ok, Status, Headers, Body1, Rest, Dec};
                 false -> recv_h2_loop(Sock, Rest, Sid, Dec, Status, Headers, Body1)
             end;
+        {ok, {rst_stream, Sid, Code}, _Rest} ->
+            {error, {stream_reset, Code}};
         {ok, {settings, 0, _}, Rest} ->
             ok = tsend(Sock, h2_settings_ack_frame()),
             recv_h2_loop(Sock, Rest, Sid, Dec, Status, Headers, Body);
