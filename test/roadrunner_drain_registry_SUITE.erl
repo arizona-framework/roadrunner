@@ -23,7 +23,8 @@ had in hand as the drain began is told like the others.
     an_acceptor_that_dies_in_a_drain_does_no_harm/1,
     a_stuck_acceptor_holds_no_drain_up/1,
     a_stuck_acceptor_holds_no_stop_up/1,
-    a_listen_socket_closed_from_outside_ends_the_listener/1
+    a_listen_socket_closed_from_outside_ends_the_listener/1,
+    a_listener_ends_quietly_as_the_node_stops/1
 ]).
 
 suite() ->
@@ -41,7 +42,8 @@ all() ->
         an_acceptor_that_dies_in_a_drain_does_no_harm,
         a_stuck_acceptor_holds_no_drain_up,
         a_stuck_acceptor_holds_no_stop_up,
-        a_listen_socket_closed_from_outside_ends_the_listener
+        a_listen_socket_closed_from_outside_ends_the_listener,
+        a_listener_ends_quietly_as_the_node_stops
     ].
 
 init_per_suite(Config) ->
@@ -205,6 +207,27 @@ a_listen_socket_closed_from_outside_ends_the_listener(_Config) ->
     receive
         {'EXIT', Listener, Reason} -> ?assertEqual(listen_socket_closed, Reason)
     end.
+
+a_listener_ends_quietly_as_the_node_stops(Config) ->
+    %% `ssl` stops first there, and closes nothing: the next client finds the
+    %% listen socket of no use. Nobody did anything wrong.
+    ?assertEqual(shutdown, roadrunner_listener:closed_from_outside({stopping, started})),
+    ?assertEqual(
+        listen_socket_closed, roadrunner_listener:closed_from_outside(init:get_status())
+    ),
+    Dir = ?config(priv_dir, Config),
+    PaArgs = lists:append([["-pa", Path] || Path <- code:get_path()]),
+    {ok, Peer, _Node} = peer:start_link(#{connection => standard_io, args => PaArgs}),
+    Monitor = monitor(process, Peer),
+    %% Not a call: the node could be gone before its answer is.
+    ok = peer:cast(Peer, roadrunner_test_node_stop, stop_node, [
+        Dir, #{tls => roadrunner_test_certs:server_opts()}
+    ]),
+    receive
+        {'DOWN', Monitor, process, Peer, _} -> ok
+    end,
+    ?assertEqual({ok, [{shutdown, undefined}]}, file:consult(filename:join(Dir, "ended.term"))),
+    ?assertEqual({ok, <<>>}, file:read_file(filename:join(Dir, "errors.log"))).
 
 %% --- helpers ---
 
