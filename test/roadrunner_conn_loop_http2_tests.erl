@@ -70,7 +70,7 @@ all_test_() ->
         fun interim_buffered_response_returns_500/0,
         fun unsafe_response_header_returns_500/0,
         fun unsafe_trailer_resets_stream/0,
-        fun non_iodata_body_resets_only_its_stream/0,
+        fun non_iodata_body_ends_only_its_stream/0,
         fun unfinished_response_on_normal_exit_resets_stream/0,
         fun peer_header_limit_buffered_over_returns_500/0,
         fun peer_header_limit_under_passes/0,
@@ -792,7 +792,7 @@ windows_refill_below_half_their_peak() ->
     {ok, {window_update, 1, 950465}, <<>>} = roadrunner_http2_frame:parse(expect_send(), 16384),
     %% 64000 bytes in: the connection has 76000 left, the stream 952000.
     [serve_recv(ConnPid, Data) || _ <- [2, 3, 4]],
-    ?assertEqual([], collect_response_frames()),
+    ?assertEqual([], collect_unexpected_frames()),
     %% 80000: the connection is down to 60000 and refills to its peak.
     serve_recv(ConnPid, Data),
     {ok, {window_update, 0, 80000}, <<>>} = roadrunner_http2_frame:parse(expect_send(), 16384),
@@ -1572,14 +1572,17 @@ unsafe_trailer_resets_stream() ->
     ?assert(is_process_alive(Pid)),
     cleanup(Pid, Ref).
 
-non_iodata_body_resets_only_its_stream() ->
+non_iodata_body_ends_only_its_stream() ->
     %% A body that is not iodata is a handler bug. The worker sizes every
-    %% body before handing it over, so it crashes there and the conn
-    %% resets just that stream (RST_STREAM, frame type 3), buffered or at
-    %% a stream's final chunk, instead of crashing on it with every stream
-    %% it carries.
+    %% body before handing it over, so it crashes there, and not the conn
+    %% with every stream it carries. A buffered response is answered 500, as
+    %% nothing of it is sent; at a stream's final chunk the conn resets just
+    %% that stream (RST_STREAM, frame type 3).
     {Pid1, Ref1} = run_stream_request(~"/bad-body"),
-    ?assertMatch([{other, 3, 1, false}], collect_response_frames()),
+    ?assertMatch(
+        [{headers, 1, false}, {data, 1, true, ~"Internal Server Error"}],
+        collect_response_frames()
+    ),
     ?assert(is_process_alive(Pid1)),
     cleanup(Pid1, Ref1),
     {Pid2, Ref2} = run_stream_request(~"/stream/bad-fin"),
@@ -5777,7 +5780,7 @@ stream_window_overflow_returns_conn_window() ->
     Data = iolist_to_binary(roadrunner_http2_frame:encode({data, 1, 0, binary:copy(~"x", 16384)})),
     %% 49152 bytes in: the stream has 16383 left (the connection refills).
     [serve_recv(ConnPid, Data) || _ <- [1, 2, 3]],
-    ?assertEqual([], [F || {other, 8, 1, _} = F <- collect_response_frames()]),
+    ?assertEqual([], [F || {other, 8, 1, _} = F <- collect_unexpected_frames()]),
     serve_recv(ConnPid, Data),
     Out = expect_send(),
     {ok, {rst_stream, 1, flow_control_error}, Rest} = roadrunner_http2_frame:parse(Out, 16384),
@@ -6982,13 +6985,23 @@ ends_stream(<<Len:24, _:6/binary, _:Len/binary, Rest/binary>>) ->
 ends_stream(_Partial) ->
     false.
 
+%% What the conn sends, up to the first quiet spell. The first of it can take long on
+%% a loaded machine, so only a test that expects something may call this.
+collect_send_bytes(~"") ->
+    collect_send_bytes(~"", 5000);
 collect_send_bytes(Acc) ->
+    collect_send_bytes(Acc, 300).
+
+collect_send_bytes(Acc, Wait) ->
     receive
         {roadrunner_fake_send, _Pid, Data} ->
             collect_send_bytes(<<Acc/binary, (iolist_to_binary(Data))/binary>>)
-    after 100 ->
-        Acc
+    after Wait -> Acc
     end.
+
+%% The same where nothing may come.
+collect_unexpected_frames() ->
+    parse_frames(collect_send_bytes(~"", 100)).
 
 parse_frames(<<>>) ->
     [];

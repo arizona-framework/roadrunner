@@ -541,7 +541,13 @@ listener_rejects_invalid_log_test() ->
         [{query, true}],
         #{query => foo},
         #{query => 1},
-        #{unknown => true}
+        #{unknown => true},
+        #{redact => foo},
+        #{max_crash_size => 0},
+        #{max_crash_size => -1},
+        #{max_crash_size => 1.5},
+        #{max_crash_size => foo},
+        #{max_crash_size => 1 bsl 50}
     ]).
 
 %% The error has the wrong key, and not the ones that are right.

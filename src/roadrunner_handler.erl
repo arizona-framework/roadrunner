@@ -100,6 +100,26 @@ counterpart of a middleware's `init/1`; the name differs because a module
 can also be a `roadrunner_ws_handler`, whose `init/1` runs per WebSocket
 session.
 
+## When a handler crashes
+
+The crash is logged with its class, its reason and its stack trace. What
+Erlang, Elixir or Gleam put into the reason can be a part of the request, such as
+a value that did not match. So its text, its bytes and its numbers of more than
+nine digits are logged as `redacted`: `{badmatch, {error, enoent}}` stays as it is, and
+`{badmatch, {error, ~"no such user"}}` ends in `{error, redacted}`. Where you
+need the text, match on the error and log it yourself. The key that a map
+does not have, and the names in a small map that did not match, are shown if
+they read like a name, as `~"user_id"` does, and have at most 20 bytes.
+
+An error, throw or exit of your own, as in `error({not_found, Req})`, and
+the message of an Elixir exception or a Gleam error are logged as they are.
+What you put in them stands in the log, so leave the request out.
+
+The log of a crash is cut at about 50 KB; deeply nested values can take up to
+three times that. Where it is cut, it says `'...'`, or `...` at the end of a text.
+The listener option `log` sets another size with `max_crash_size`, and for
+development its `redact => false` logs all values as they are.
+
 ## When the client cancels a request
 
 Over HTTP/2, when the client cancels a request (`RST_STREAM`), the

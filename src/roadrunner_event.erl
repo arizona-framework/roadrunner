@@ -89,7 +89,7 @@ without_args(Stack) ->
 without_content(
     {error_info, #{function := format_bs_fail, cause := {Segment, Type, Fault, Value}} = Info}
 ) ->
-    {error_info, Info#{cause := {Segment, Type, Fault, roadrunner_redact:term(Value)}}};
+    {error_info, Info#{cause := {Segment, Type, Fault, roadrunner_redact:data(Value)}}};
 without_content(Item) ->
     Item.
 
@@ -116,13 +116,15 @@ disable_handler(Handler, Event, Class, Reason, Stack) ->
     case handler() of
         Handler ->
             ok = persistent_term:put(?HANDLER_KEY, roadrunner_event_noop),
+            %% It belongs to no listener.
+            {Shown, ShownStack} = roadrunner_crash_log:shown(undefined, Reason, Stack),
             logger:error(#{
                 msg => "roadrunner event handler crashed, events are now dropped",
                 handler => Handler,
                 event => Event,
                 class => Class,
-                reason => Reason,
-                stacktrace => without_args(Stack)
+                reason => Shown,
+                stacktrace => ShownStack
             });
         _Replaced ->
             ok

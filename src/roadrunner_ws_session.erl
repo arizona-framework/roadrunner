@@ -2,6 +2,7 @@
 -moduledoc false.
 
 -include("roadrunner_proto_opts.hrl").
+-include("roadrunner_crash.hrl").
 
 %% Per-connection WebSocket session — runs the frame loop in the
 %% connection's own process (a hand-rolled loop, never a gen_statem,
@@ -227,6 +228,7 @@
 -record(ws_cfg, {
     socket :: roadrunner_transport:socket(),
     mod :: module(),
+    listener_name :: atom(),
     %% The event handler's WebSocket span, from `ws_upgrade`.
     span :: roadrunner_event_handler:span(),
     callbacks :: #callbacks{},
@@ -700,7 +702,7 @@ serve(Finish, {_Socket, Mod, _State, {ListenerName, _Span}, _Negotiated, _Buffer
         Data -> guarded(fun() -> start_session(Data) end, Data)
     catch
         Class:Reason:Stack ->
-            ok = log_crash(Class, Reason, Stack, Mod),
+            ok = log_crash(Class, Reason, Stack, Mod, ListenerName),
             Finish()
     end.
 
@@ -708,7 +710,7 @@ serve(Finish, {_Socket, Mod, _State, {ListenerName, _Span}, _Negotiated, _Buffer
 -spec session_data(finish(), serve_args()) -> #data{}.
 session_data(
     Finish,
-    {Socket, Mod, State, {_ListenerName, Span}, Negotiated, Buffered, ProtoOpts}
+    {Socket, Mod, State, {ListenerName, Span}, Negotiated, Buffered, ProtoOpts}
 ) ->
     #proto_opts{
         handler_spawn_opts = SpawnOpts,
@@ -729,6 +731,7 @@ session_data(
         cfg = #ws_cfg{
             socket = Socket,
             mod = Mod,
+            listener_name = ListenerName,
             span = Span,
             callbacks = #callbacks{
                 init = erlang:function_exported(Mod, init, 1),
@@ -797,7 +800,13 @@ guarded(Body, #data{cfg = #ws_cfg{finish = Finish}} = Data) ->
 -doc false.
 -spec resume(#data{}) -> no_return().
 resume(Data) ->
-    guarded(fun() -> recv_loop(Data) end, Data).
+    %% The connection's close path has no other `try` left around it.
+    try
+        guarded(fun() -> recv_loop(Data) end, Data)
+    catch
+        Class:Reason:Stack when ?IS_CRASH(Class, Reason) ->
+            roadrunner_redact:crash(Class, Reason, Stack)
+    end.
 
 %% Apply the session's garbage collection settings to the running
 %% process: `process_flag/2` takes the same keys a spawn would.
@@ -999,27 +1008,33 @@ exit_clean(
 %% goes back to the listener's budget first.
 -spec session_crashed(error | exit | throw, term(), list(), #data{}) -> ok.
 session_crashed(Class, Reason, Stack, #data{
-    cfg = #ws_cfg{mod = Mod, inflate_z = InflateZ, deflate_z = DeflateZ} = Cfg
+    cfg =
+        #ws_cfg{
+            mod = Mod, listener_name = ListenerName, inflate_z = InflateZ, deflate_z = DeflateZ
+        } = Cfg
 }) ->
     ok = release_unfinished(Cfg),
-    ok = log_crash(Class, Reason, Stack, Mod),
+    ok = log_crash(Class, Reason, Stack, Mod, ListenerName),
     close_zlib(InflateZ),
     close_zlib(DeflateZ).
 
--spec log_crash(error | exit | throw, term(), list(), module()) -> ok.
-log_crash(exit, normal, _Stack, _Mod) ->
+-spec log_crash(error | exit | throw, term(), list(), module(), atom()) -> ok.
+log_crash(exit, normal, _Stack, _Mod, _ListenerName) ->
     ok;
-log_crash(exit, shutdown, _Stack, _Mod) ->
+log_crash(exit, shutdown, _Stack, _Mod, _ListenerName) ->
     ok;
-log_crash(exit, {shutdown, _}, _Stack, _Mod) ->
+log_crash(exit, {shutdown, _}, _Stack, _Mod, _ListenerName) ->
     ok;
-log_crash(Class, Reason, Stack, Mod) ->
+log_crash(Class, Reason, Stack, Mod, ListenerName) ->
+    {Shown, ShownStack} = roadrunner_crash_log:shown(
+        ListenerName, Reason, Stack
+    ),
     logger:error(#{
         msg => "roadrunner websocket session crashed",
         handler => Mod,
         class => Class,
-        reason => Reason,
-        stacktrace => roadrunner_event:without_args(Stack)
+        reason => Shown,
+        stacktrace => ShownStack
     }).
 
 -spec terminate(roadrunner_ws_handler:terminate_reason(), #data{}) -> ok.

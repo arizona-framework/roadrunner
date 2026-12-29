@@ -130,6 +130,8 @@
     allow_header_value/1,
     response_status/1,
     final_response/3,
+    checked_response/1,
+    returned/1,
     response_kind/1,
     head_response/2,
     no_content_headers/2,
@@ -2676,6 +2678,35 @@ interim_message(h2) ->
 interim_message(h3) ->
     "roadrunner h3 handler returned an interim 1xx status as a final response".
 
+%% What a handler returned, if it is a response with a request.
+-doc false.
+-spec returned(term()) -> roadrunner_handler:result().
+returned({_Response, _Req} = Result) -> Result;
+returned(Other) -> error({bad_return, Other}).
+
+%% Whether a returned response has a shape that can be sent; another one is a
+%% crash of the handler, before any of it is sent.
+-doc false.
+-spec checked_response(roadrunner_handler:response()) -> roadrunner_handler:response().
+checked_response({Status, _, _} = Response) when is_integer(Status) ->
+    Response;
+checked_response({stream, Status, _, Fun} = Response) when
+    is_integer(Status), is_function(Fun, 1)
+->
+    Response;
+checked_response({loop, Status, _, _} = Response) when is_integer(Status) ->
+    Response;
+checked_response({sendfile, Status, _, {_, Offset, Length}} = Response) when
+    is_integer(Status), is_integer(Offset), is_integer(Length)
+->
+    Response;
+checked_response({websocket, Mod, _} = Response) when is_atom(Mod) ->
+    Response;
+checked_response({websocket, Mod, _, Opts} = Response) when is_atom(Mod), is_map(Opts) ->
+    Response;
+checked_response(Response) ->
+    error({bad_return, Response}).
+
 %% Order matters — `{websocket, _, _}` is a 3-tuple too, so the
 %% atom-tagged variants must precede the buffered catch-all.
 -doc false.
@@ -2685,7 +2716,8 @@ response_status({stream, Status, _, _}) -> Status;
 response_status({loop, Status, _, _}) -> Status;
 response_status({sendfile, Status, _, _}) -> Status;
 response_status({websocket, _, _}) -> 101;
-response_status({Status, _, _}) when is_integer(Status) -> Status.
+response_status({Status, _, _}) when is_integer(Status) -> Status;
+response_status(Response) -> error({bad_return, Response}).
 
 -doc false.
 -spec response_kind(roadrunner_handler:response()) ->

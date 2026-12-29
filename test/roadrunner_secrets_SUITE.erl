@@ -505,6 +505,7 @@ option_names() ->
         routes,
         middlewares,
         max_content_length,
+        log,
         ws,
         request_timeout,
         tls_handshake_timeout,

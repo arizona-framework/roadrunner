@@ -30,11 +30,10 @@
 %% (`roadrunner_quic:close_when_done/3`).
 %%
 %% Crash isolation: workers are spawn_monitored (NOT linked) by the
-%% conn loop. A handler crash is caught here and turned into a 500; any
-%% other failure (QPACK decompression, malformed pseudo-headers,
-%% response encoding) crashes the worker, and the conn loop resets the
-%% stream on the `'DOWN'` — leaving the connection's other streams
-%% untouched.
+%% conn loop. A handler crash is caught here and turned into a 500; one
+%% after the head of a response went out ends the worker, and the conn loop
+%% resets the stream on the `'DOWN'`, leaving the connection's other
+%% streams untouched.
 %%
 %% Client header limit (RFC 9114 §4.2.2): a client that sent
 %% SETTINGS_MAX_FIELD_SECTION_SIZE will likely refuse a header section
@@ -333,7 +332,7 @@ emit_501(Conn, StreamId) ->
 %% back-pressure: the write goes one way and the worker does not wait for
 %% the connection to take it. That saves the reply and the worker wake-up
 %% per request. The frames are encoded here, so a handler's non-iodata body
-%% crashes this worker (the conn loop resets just its stream), never the
+%% crashes in this worker and ends just its stream, never the
 %% connection.
 %%
 %% Only a worker holds the client's header limit, so it is checked here

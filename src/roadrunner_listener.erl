@@ -801,6 +801,30 @@ Optional middleware and timing knobs (durations in milliseconds):
     lasts, and roadrunner_telemetry adds it to its events. A request without a
     query has no `query` there. See "Logger metadata" in
     `roadrunner_event_handler`.
+  - `redact`: `false` logs the reason and the stack trace of a crash with the
+    values that stand as `redacted` otherwise, such as one that did not match
+    or the arguments of a function without a clause for them. Default `true`.
+    It is meant for development: the whole request can stand in the log then,
+    with its headers, cookies and body. It is for crashes of handlers, stream
+    funs, loops, WebSocket sessions and gRPC methods. The keys and passwords
+    of the listener's own options stay hidden in any case, and so does all in
+    a crash of an event handler or of a connection itself. See "When a handler
+    crashes" in `roadrunner_handler`.
+  - `max_crash_size`: at about how many bytes the log of one crash is cut, with
+    Erlang's default format. Default 50000. Deeply nested values can take up to
+    three times that. A longer reason is cut where there
+    is no more room: `'...'` stands for the rest, or `...` at the end of a
+    text. It is for the same crashes as `redact`; all others have the default.
+    `infinity` cuts nothing. Then a deeply nested term takes long to print, so
+    limit your formatter with both a `depth` and a `chars_limit`, as the depth
+    alone does not bound a text:
+    `{logger_formatter, #{depth => 100, chars_limit => 10000}}`. While
+    `redact` is `true`, at most
+    1,000 elements and 20 levels of a value that Erlang put into the reason are
+    logged, whatever the size.
+
+  To see all while you develop:
+  `log => #{query => true, redact => false, max_crash_size => infinity}`.
 - `proxy_protocol`: `true` reads and strips the PROXY protocol header
   (HAProxy v1 / v2) an L4 balancer prepends, so `roadrunner_req:peer/1`
   is the real client. On TLS listeners the header is read before the
@@ -1011,7 +1035,14 @@ ops-tuning rationale.
     graceful_drain => boolean(),
     %% `query` puts each request's query into its `logger` metadata. For
     %% development: links carry secrets there.
-    log => #{query => boolean()},
+    %% `redact => false` logs a crash of the user's code with the values that
+    %% Erlang put into it. `max_crash_size` is at about how many bytes the log
+    %% of one is cut.
+    log => #{
+        query => boolean(),
+        redact => boolean(),
+        max_crash_size => positive_limit_or_infinity()
+    },
     %% Opt in to the PROXY protocol (HAProxy v1 text / v2 binary). When `true`,
     %% the connection reads and strips the header an L4 balancer prepends before
     %% the first byte, so `roadrunner_req:peer/1` is the real client. On a TLS
@@ -2171,7 +2202,9 @@ init_opts(#{port := Port} = Opts) ->
     %% Read before anything is published too: a certificate that cannot
     %% be loaded raises here, leaving no routes behind.
     QuicCert = quic_cert(Protocols, Opts),
+    #{redact := Redact, max_crash_size := CrashSize} = log_opts(Opts),
     {RouteBuckets, RouteKeepers, RouteCeilings} = publish_routes(ListenerName, Opts, ProtoOpts),
+    ok = roadrunner_crash_log:set(ListenerName, Redact, CrashSize),
     proc_lib:set_label({roadrunner_listener, ListenerName, Port}),
     %% TCP (`http1`/`http2`) and QUIC (`http3`) are independent
     %% transports that co-listen on the same port number. Bring up
@@ -2203,12 +2236,12 @@ init_opts(#{port := Port} = Opts) ->
                     %% TCP bound but QUIC failed — release the TCP port
                     %% so the failed start doesn't leave it held.
                     ok = close_tcp(LSockets, UnixFile),
-                    ok = erase_routes(ProtoOpts),
+                    ok = unpublish(ProtoOpts),
                     {stop, {listen_failed, Reason}}
             end;
         {error, Reason} ->
             %% A failed start never reaches `terminate/2`.
-            ok = erase_routes(ProtoOpts),
+            ok = unpublish(ProtoOpts),
             {stop, {listen_failed, Reason}}
     end;
 init_opts(#{}) ->
@@ -3598,9 +3631,15 @@ graceful_drain(Opts) ->
         Other -> error({invalid_listener_opt, graceful_drain, Other})
     end.
 
+-type log_opts() :: #{
+    query := boolean(),
+    redact := boolean(),
+    max_crash_size := roadrunner_shorten:size()
+}.
+
 %% The `log` map over its defaults. The error has only the key that is wrong or
 %% unknown.
--spec log_opts(unchecked_opts()) -> #{query := boolean()}.
+-spec log_opts(unchecked_opts()) -> log_opts().
 log_opts(Opts) ->
     case maps:get(log, Opts, #{}) of
         Log when is_map(Log) ->
@@ -3616,13 +3655,21 @@ log_opts(Opts) ->
             error({invalid_listener_opt, log, Other})
     end.
 
--spec log_defaults() -> #{query := boolean()}.
+-spec log_defaults() -> log_opts().
 log_defaults() ->
-    #{query => false}.
+    #{query => false, redact => true, max_crash_size => roadrunner_shorten:default_size()}.
 
 -spec valid_log_opt(term(), term()) -> boolean().
-valid_log_opt(query, Query) -> is_boolean(Query);
-valid_log_opt(_Key, _Value) -> false.
+valid_log_opt(query, Query) ->
+    is_boolean(Query);
+valid_log_opt(redact, Redact) ->
+    is_boolean(Redact);
+valid_log_opt(max_crash_size, infinity) ->
+    true;
+valid_log_opt(max_crash_size, Size) ->
+    is_integer(Size) andalso Size >= 1 andalso Size =< ?MAX_LIMIT;
+valid_log_opt(_Key, _Value) ->
+    false.
 
 %% The options the listen sockets and the acceptors are made from, checked
 %% before the listener publishes anything, since they are read only once
@@ -5375,7 +5422,7 @@ terminate(_Reason, #state{
     ok = close_tcp(roadrunner_secret:reveal(LSockets), UnixFile),
     ok = await_acceptors([Pid || not told(Drain), Pid := _Number <- Acceptors], ?ACCEPTORS_END_MS),
     ok = tell_conns_of_stop(Phase, Table),
-    ok = erase_routes(ProtoOpts),
+    ok = unpublish(ProtoOpts),
     Loops = watch_http3_loops(QuicListener, ProtoOpts),
     ok = stop_quic(QuicListener),
     ok = await_http3_loops(Loops),
@@ -5473,6 +5520,12 @@ stop_slot_keeper(#proto_opts{slot_keeper = Pid}) ->
     catch
         exit:noproc -> ok
     end.
+
+%% Take back what `init/1` put where the connections read it.
+-spec unpublish(roadrunner_conn:proto_opts()) -> ok.
+unpublish(#proto_opts{listener_name = ListenerName} = ProtoOpts) ->
+    ok = roadrunner_crash_log:forget(ListenerName),
+    erase_routes(ProtoOpts).
 
 -spec erase_routes(roadrunner_conn:proto_opts()) -> ok.
 erase_routes(#proto_opts{dispatch = {router, Name}}) ->
