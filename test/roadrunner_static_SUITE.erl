@@ -30,6 +30,11 @@ code path so `code:priv_dir/1` finds its `priv` fixtures.
     a_file_without_a_sibling_does_not_vary/1,
     a_sibling_of_another_type_is_known_from_the_cache/1,
     types_worth_compressing_vary/1,
+    each_encoding_has_its_own_tag/1,
+    a_tag_of_another_encoding_is_no_match/1,
+    a_sibling_that_changes_gets_another_tag/1,
+    if_none_match_as_the_rfc_has_it/1,
+    if_range_with_the_tag_of_the_plain_file/1,
     file_route_carries_cache_control_and_mime_types/1,
     file_route_follows_a_symlinked_file/1,
     links_resolve_in_a_latin1_vm/1,
@@ -59,6 +64,11 @@ all() ->
         a_file_without_a_sibling_does_not_vary,
         a_sibling_of_another_type_is_known_from_the_cache,
         types_worth_compressing_vary,
+        each_encoding_has_its_own_tag,
+        a_tag_of_another_encoding_is_no_match,
+        a_sibling_that_changes_gets_another_tag,
+        if_none_match_as_the_rfc_has_it,
+        if_range_with_the_tag_of_the_plain_file,
         file_route_carries_cache_control_and_mime_types,
         file_route_follows_a_symlinked_file,
         links_resolve_in_a_latin1_vm,
@@ -273,15 +283,15 @@ a_file_without_a_sibling_does_not_vary(Config) ->
         not (maps:get(middlewares, Opts) =/= [] andalso Status =:= 304)
     ].
 
-%% Without the metadata cache only the compressed 200 of such a type shows that
-%% there is a sibling; with it every answer does.
+%% Without the metadata cache only the answers about the compressed file show, for
+%% such a type, that there is a sibling; with it every answer does.
 a_sibling_of_another_type_is_known_from_the_cache(Config) ->
     ok = file:write_file(file(Config, "packed.glb"), ~"glTF"),
     ok = file:write_file(file(Config, "packed.glb.gz"), zlib:gzip(~"glTF")),
     [
         begin
             Compressed =
-                Status =:= 200 andalso not lists:keymember(~"range", 1, Headers) andalso
+                not lists:keymember(~"range", 1, Headers) andalso
                     lists:member(
                         proplists:get_value(~"accept-encoding", Headers), [~"gzip", ~"gzip, br"]
                     ),
@@ -380,9 +390,9 @@ varies(Config, Name) ->
         Middlewares <- [[], [roadrunner_compress]],
         Opts <- [Cache#{dir => file(Config, "")}],
         Port <- [start_static(Opts, Middlewares)],
-        ETag <- [etag_of(Port, Path)],
         Method <- [~"GET", ~"HEAD"],
         Encoding <- [[], [~"br"], [~"gzip"], [~"gzip, br"], [~"identity"]],
+        ETag <- [etag_of(Port, Path, [{~"accept-encoding", Value} || Value <- Encoding])],
         {Status, Extra} <- [
             {200, []},
             %% Twice: the second one finds the file in memory.
@@ -413,9 +423,154 @@ start_static(#{dir := Dir} = Opts, Middlewares) ->
         }
     ]).
 
-etag_of(Port, Path) ->
-    {200, Headers, _} = http_get(Port, Path),
+etag_of(Port, Path, Asked) ->
+    {200, Headers, _} = request(Port, ~"GET", Path, Asked),
     header(~"etag", Headers).
+
+-define(PLAIN, ~"plain bytes of the page").
+-define(BR, ~"brotli bytes").
+-define(GZ, ~"gzip's bytes").
+
+%% `page.css` with both siblings, which are of one size and one mtime, from the
+%% disk and from the caches: `Fun` gets the port.
+with_page(Config, Fun) ->
+    ok = file:write_file(file(Config, "page.css"), ?PLAIN),
+    ok = file:write_file(file(Config, "page.css.br"), ?BR),
+    ok = file:write_file(file(Config, "page.css.gz"), ?GZ),
+    [
+        Fun(start_static(Opts#{dir => file(Config, "")}, []))
+     || Opts <- [#{}, #{cache_ttl_ms => infinity}]
+    ].
+
+page(Port, Asked) ->
+    request(Port, ~"GET", ~"/page.css", Asked).
+
+accepting(Encoding) ->
+    [{~"accept-encoding", Encoding} || Encoding =/= none].
+
+each_encoding_has_its_own_tag(Config) ->
+    with_page(Config, fun(Port) ->
+        Tags = [
+            begin
+                {200, Headers, Body} = page(Port, accepting(Encoding)),
+                ETag = header(~"etag", Headers),
+                %% Strong ones, and each finds its own again, by GET and HEAD.
+                ?assertMatch(<<$", _/binary>>, ETag),
+                [
+                    begin
+                        {304, Got, ~""} = request(Port, Method, ~"/page.css", [
+                            {~"if-none-match", ETag} | accepting(Encoding)
+                        ]),
+                        ?assertEqual(ETag, header(~"etag", Got)),
+                        ?assertEqual(~"accept-encoding", header(~"vary", Got))
+                    end
+                 || Method <- [~"GET", ~"HEAD"]
+                ],
+                ETag
+            end
+         || {Encoding, Body} <- [{none, ?PLAIN}, {~"br", ?BR}, {~"gzip", ?GZ}]
+        ],
+        ?assertEqual(3, length(lists:usort(Tags)))
+    end).
+
+%% The client has the page in another encoding than it would get, so it gets the
+%% page. That is also what a client sees once that has a compressed file from
+%% before the tags were apart, under the tag of the plain one. The date it sends
+%% beside the tag is the same for all and says nothing.
+a_tag_of_another_encoding_is_no_match(Config) ->
+    with_page(Config, fun(Port) ->
+        Encodings = [{none, ?PLAIN}, {~"br", ?BR}, {~"gzip", ?GZ}],
+        {200, Plain, _} = page(Port, []),
+        Date = {~"if-modified-since", header(~"last-modified", Plain)},
+        [
+            begin
+                Held = etag_of(Port, ~"/page.css", accepting(Holds)),
+                Asked = [{~"if-none-match", Held}, Date | accepting(Accepts)],
+                {200, Headers, Got} = page(Port, Asked),
+                ?assertEqual({Holds, Accepts, Body}, {Holds, Accepts, Got}),
+                ?assertNotEqual(Held, header(~"etag", Headers))
+            end
+         || {Holds, _} <- Encodings, {Accepts, Body} <- Encodings, Holds =/= Accepts
+        ],
+        %% The date alone still counts, and the answer names the tag it is about.
+        [
+            begin
+                {304, Headers, ~""} = page(Port, [Date | accepting(Accepts)]),
+                ?assertEqual(
+                    etag_of(Port, ~"/page.css", accepting(Accepts)), header(~"etag", Headers)
+                )
+            end
+         || {Accepts, _} <- Encodings
+        ]
+    end).
+
+%% Compressed anew at another level, say: other bytes for the same original. Also
+%% for a sibling that is a symlink, whose tag comes from the file it leads to.
+a_sibling_that_changes_gets_another_tag(Config) ->
+    ok = file:write_file(file(Config, "again.css"), ?PLAIN),
+    ok = file:write_file(file(Config, "again.css.br"), ?BR),
+    ok = file:write_file(file(Config, "target.gz"), ?GZ),
+    ok = file:make_symlink("target.gz", file(Config, "again.css.gz")),
+    Port = start_static(#{dir => file(Config, "")}, []),
+    Tags = fun() ->
+        [etag_of(Port, ~"/again.css", accepting(E)) || E <- [none, ~"br", ~"gzip"]]
+    end,
+    [Plain, Br, Gz] = Tags(),
+    ok = file:write_file(file(Config, "again.css.br"), <<?BR/binary, "more">>),
+    ok = file:write_file(file(Config, "target.gz"), <<?GZ/binary, "more">>),
+    [Plain, Br1, Gz1] = Tags(),
+    ?assertEqual(5, length(lists:usort([Plain, Br, Gz, Br1, Gz1]))).
+
+%% RFC 9110 §13.1.2 and §13.1.3.
+if_none_match_as_the_rfc_has_it(Config) ->
+    with_page(Config, fun(Port) ->
+        ETag = etag_of(Port, ~"/page.css", []),
+        Future = {~"if-modified-since", ~"Fri, 01 Jan 2100 00:00:00 GMT"},
+        [
+            ?assertMatch(
+                {Value, {Status, _, _}}, {Value, page(Port, [{~"if-none-match", Value}, Future])}
+            )
+         || {Status, Value} <- [
+                {304, ETag},
+                %% A proxy that compresses on its way makes the tag weak.
+                {304, <<"W/", ETag/binary>>},
+                {304, <<"\"other\", ", ETag/binary>>},
+                {304, ~"*"},
+                {200, ~"\"other\""},
+                {200, ~"other"}
+            ]
+        ]
+    end).
+
+%% A part is only sent to a client that holds a part of the same bytes.
+if_range_with_the_tag_of_the_plain_file(Config) ->
+    with_page(Config, fun(Port) ->
+        {200, Headers, _} = page(Port, []),
+        Plain = header(~"etag", Headers),
+        Br = etag_of(Port, ~"/page.css", accepting(~"br")),
+        Range = {~"range", ~"bytes=0-4"},
+        [
+            begin
+                {Got, _, Body} = page(Port, [Range, {~"if-range", Value} | accepting(Encoding)]),
+                ?assertEqual({Value, Encoding, Want}, {Value, Encoding, {Got, Body}})
+            end
+         || {Value, Encoding, Want} <- [
+                {Plain, none, {206, ~"plain"}},
+                {Plain, ~"br", {206, ~"plain"}},
+                {header(~"last-modified", Headers), ~"br", {206, ~"plain"}},
+                %% It holds a part of the compressed file, or of an older one.
+                {Br, ~"br", {200, ?BR}},
+                {Br, none, {200, ?PLAIN}},
+                {~"\"older\"", ~"br", {200, ?BR}},
+                {<<"W/", Plain/binary>>, none, {200, ?PLAIN}},
+                {~"Wed, 01 Jan 2020 00:00:00 GMT", none, {200, ?PLAIN}}
+            ]
+        ],
+        %% Without `If-Range` as before.
+        ?assertMatch({206, _, ~"plain"}, page(Port, [Range | accepting(~"br")])),
+        %% Nothing without a `Range` to go with it.
+        ?assertMatch({200, _, ?BR}, page(Port, [{~"if-range", Plain} | accepting(~"br")]))
+    end).
 
 file_route_carries_cache_control_and_mime_types(Config) ->
     Port = start([
