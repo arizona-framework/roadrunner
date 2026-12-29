@@ -311,8 +311,8 @@ missing_key_test_() ->
          || K <- Hidden
         ].
 
-%% Every error in which Erlang or Elixir puts a value by itself. The title is the code
-%% that raises it, for some only in an older version of either.
+%% Errors in which Erlang, its libraries or Elixir put a value by themselves. The title is
+%% the code that raises it, for some only in an older version.
 runtime_error_test_() ->
     V = ~"a secret",
     Stack = [{m, f, [V], [{file, "m.erl"}, {line, 1}]}],
@@ -365,6 +365,63 @@ runtime_error_test_() ->
                 {exception, {badmatch, redacted}, StackWithout},
                 {exception, {badmatch, V}, Stack}
             },
+            {
+                "erpc:call(Node, fun() -> gen_server:call(gone, V) end)",
+                {exception, {noproc, {gen_server, call, [gone, redacted]}}},
+                {exception, {noproc, {gen_server, call, [gone, V]}}}
+            },
+            {
+                "erpc:call(Node, Fun), whose process gets exit(Pid, {{badmatch, V}, Stack})",
+                {signal, {{badmatch, redacted}, StackWithout}},
+                {signal, {{badmatch, V}, Stack}}
+            },
+            {
+                "gen_statem:call(Pid, a), whose callback returns {oops, V}",
+                {
+                    {{bad_return_from_state_function, {oops, redacted}}, StackWithout},
+                    {gen_statem, call, [pid, a]}
+                },
+                {{{bad_return_from_state_function, {oops, V}}, Stack}, {gen_statem, call, [pid, a]}}
+            },
+            {
+                "gen_statem:call(Pid, a), whose callback has the action {oops, V}",
+                {
+                    {{bad_action_from_state_function, {oops, redacted}}, StackWithout},
+                    {gen_statem, call, [pid, a]}
+                },
+                {{{bad_action_from_state_function, {oops, V}}, Stack}, {gen_statem, call, [pid, a]}}
+            },
+            {"gb_trees:insert(V, a, Tree)", {key_exists, redacted}, {key_exists, V}},
+            {
+                "mnesia:dirty_read(gone, V)",
+                {aborted, {no_exists, [gone, redacted]}},
+                {aborted, {no_exists, [gone, V]}}
+            },
+            {
+                "mnesia:dirty_write(tab, {wrong, V})",
+                {aborted, {bad_type, {wrong, redacted}}},
+                {aborted, {bad_type, {wrong, V}}}
+            },
+            {
+                "mnesia:activity(transaction, fun() -> mnesia:write({tab, V}) end)",
+                {aborted, {bad_type, tab, {tab, redacted}}},
+                {aborted, {bad_type, tab, {tab, V}}}
+            },
+            {
+                "mnesia:activity(transaction, fun() -> gen_server:call(gone, V) end)",
+                {aborted, {noproc, {gen_server, call, [gone, redacted]}}},
+                {aborted, {noproc, {gen_server, call, [gone, V]}}}
+            },
+            {
+                "mnesia:activity(transaction, fun() -> a = V end)",
+                {aborted, {{badmatch, redacted}, StackWithout}},
+                {aborted, {{badmatch, V}, Stack}}
+            },
+            {
+                "mnesia:activity(transaction, fun() -> a = 1 end)",
+                {aborted, {{badmatch, 1}, StackWithout}},
+                {aborted, {{badmatch, 1}, StackWithout}}
+            },
             %% Of Elixir.
             {"V and true", {badbool, 'and', redacted}, {badbool, 'and', V}},
             {"V or true", {badbool, 'or', redacted}, {badbool, 'or', V}},
@@ -393,6 +450,29 @@ runtime_error_test_() ->
         ]
     ].
 
+%% What a function for a listener's options met. A password is at hand there.
+listener_opts_failed_with_a_value_test_() ->
+    V = ~"a secret",
+    [
+        {Raised,
+            ?_assertEqual(
+                {listener_opts_failed, Expected},
+                roadrunner_redact:reason({listener_opts_failed, Reason})
+            )}
+     || {Raised, Expected, Reason} <- [
+            {"V and true", {badbool, 'and', redacted}, {badbool, 'and', V}},
+            {"%User{V | a: 1}", {badstruct, 'Elixir.User', redacted},
+                {badstruct, 'Elixir.User', V}},
+            {"V.port", {badkey, port}, {badkey, port, V}},
+            {"map.port", {badkey, port}, {badkey, port, #{token => V}}},
+            {
+                "Task.await(task), which fails on V and true",
+                {{{badbool, 'and', redacted}, []}, {'Elixir.Task', await, [redacted, redacted]}},
+                {{{badbool, 'and', V}, []}, {'Elixir.Task', await, [~"task", 5000]}}
+            }
+        ]
+    ].
+
 elixir_error(Name, Field, Value, Term) ->
     #{'__struct__' => Name, '__exception__' => true, Field => Value, term => Term}.
 
@@ -413,6 +493,8 @@ handler_reason_test_() ->
             %% From a function that `erpc` called.
             {{exception, {badmatch, Without}, StackWithout}, {exception, {badmatch, Held}, Stack}},
             {{exception, Held, no_stack}, {exception, Held, no_stack}},
+            {{exception, Held}, {exception, Held}},
+            {{aborted, Held}, {aborted, Held}},
             %% From a call to a process that is gone, or that died of it.
             {
                 {timeout, {gen_server, call, [a_name, {get_user, 42, redacted}, 5000]}},
