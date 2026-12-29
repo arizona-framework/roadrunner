@@ -104,7 +104,7 @@
     framing :: framing(),
     expectation :: none | continue | unsupported,
     connection_lower :: binary(),
-    has_host :: boolean() | multiple | invalid,
+    has_host :: boolean() | multiple | invalid | empty,
     has_content_type :: boolean() | multiple
 }).
 -opaque cached_decisions() :: #cached_decisions{}.
@@ -943,7 +943,7 @@ compute_cached_decisions(Headers) ->
     Expectation :: none | continue | unsupported,
     ConnectionLower :: binary(),
     ContentLength :: none | {ok, non_neg_integer()} | {error, bad_content_length},
-    HasHost :: boolean() | multiple | invalid,
+    HasHost :: boolean() | multiple | invalid | empty,
     HasContentType :: boolean() | multiple
 ) -> cached_decisions().
 compute_cached_decisions_loop([], TE, Expect, Conn, CL, Host, CT) ->
@@ -1031,6 +1031,7 @@ compute_cached_decisions_loop([{~"host", V} | Rest], TE, Expect, Conn, CL, false
     Host =
         case roadrunner_http:valid_host(V) of
             true -> true;
+            false when V =:= <<>> -> empty;
             false -> invalid
         end,
     compute_cached_decisions_loop(Rest, TE, Expect, Conn, CL, Host, CT);
@@ -1181,7 +1182,7 @@ parse_request(Bin, {MaxReqLine, MaxHdrLine, MaxHdrBlock, MaxHdrCount}) when is_b
         {ok, Method, RawTarget, RawPath, Version, Rest} ?= parse_request_line_p(Bin, MaxReqLine),
         {ok, RawHeaders, Rest2} ?= parse_headers(Rest, {MaxHdrLine, MaxHdrBlock, MaxHdrCount}),
         Decisions = compute_cached_decisions(RawHeaders),
-        ok ?= validate_host(Version, Decisions),
+        ok ?= validate_host(Version, Decisions, RawTarget),
         ok ?= validate_content_type(Decisions),
         ok ?= validate_expectation(Decisions),
         {Target, Path, Headers} = origin_form(RawTarget, RawPath, RawHeaders),
@@ -1260,13 +1261,29 @@ validate_expectation(_Decisions) ->
 %% that is present must be a valid `uri-host [":" port]` with a non-empty
 %% host (`roadrunner_http:valid_host/1`, the check HTTP/2 and HTTP/3 apply
 %% to the authority): RFC 9112 §3.2 answers an invalid one with 400 too.
--spec validate_host(version(), cached_decisions()) ->
+%%
+%% An empty Host is a 400 with an origin-form target, as an `http` URI needs a
+%% host (RFC 9110 §4.2.1). With an absolute-form one it is ignored, as any other
+%% valid Host is there, and the target's authority takes its place
+%% (`origin_form/3`, RFC 9112 §3.2.2). That lets nothing through that a Host
+%% which names another host does not: a proxy that decides by Host and passes the
+%% target on unread is misled by that one already. What stays a 400 beside an
+%% absolute-form target is what §3.2 asks for whatever the target: no Host,
+%% two of them, equal or not, and one that is no host.
+-spec validate_host(version(), cached_decisions(), binary()) ->
     ok | {error, missing_host | duplicate_host | bad_host}.
-validate_host(_Version, #cached_decisions{has_host = multiple}) -> {error, duplicate_host};
-validate_host(_Version, #cached_decisions{has_host = invalid}) -> {error, bad_host};
-validate_host({1, 1}, #cached_decisions{has_host = true}) -> ok;
-validate_host({1, 1}, #cached_decisions{has_host = false}) -> {error, missing_host};
-validate_host({1, 0}, _Decisions) -> ok.
+validate_host(_Version, #cached_decisions{has_host = multiple}, _Target) ->
+    {error, duplicate_host};
+validate_host(_Version, #cached_decisions{has_host = invalid}, _Target) ->
+    {error, bad_host};
+validate_host(_Version, #cached_decisions{has_host = empty}, <<$/, _/binary>>) ->
+    {error, bad_host};
+validate_host(_Version, #cached_decisions{has_host = empty}, ~"*") ->
+    {error, bad_host};
+validate_host({1, 1}, #cached_decisions{has_host = false}, _Target) ->
+    {error, missing_host};
+validate_host(_Version, _Decisions, _Target) ->
+    ok.
 
 -doc """
 Parse a single chunk from a chunked transfer-encoded body.

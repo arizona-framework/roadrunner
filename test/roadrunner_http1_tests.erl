@@ -1846,6 +1846,91 @@ request_absolute_form_still_needs_a_valid_host_field_test() ->
         )
     ).
 
+request_absolute_form_ignores_an_empty_host_test() ->
+    %% RFC 9112 §3.2.2: the target's authority counts, on any version.
+    [
+        ?assertMatch(
+            {ok,
+                #{
+                    target := ~"/a?b",
+                    path := ~"/a",
+                    headers := [{~"x", ~"1"}, {~"host", ~"example.com:81"}]
+                },
+                ~""},
+            roadrunner_http1:parse_request(
+                <<"GET http://example.com:81/a?b HTTP/", Version/binary, "\r\nX: 1\r\n",
+                    Host/binary, "\r\n\r\n">>
+            )
+        )
+     || Version <- [~"1.1", ~"1.0"], Host <- [~"Host:", ~"Host: ", ~"Host: \t "]
+    ].
+
+request_empty_host_without_absolute_form_is_bad_test() ->
+    [
+        ?assertEqual({error, bad_host}, roadrunner_http1:parse_request(Request))
+     || Request <- [
+            ~"GET / HTTP/1.1\r\nHost:\r\n\r\n",
+            ~"GET //example.com/ HTTP/1.1\r\nHost:\r\n\r\n",
+            ~"OPTIONS * HTTP/1.1\r\nHost:\r\n\r\n"
+        ]
+    ].
+
+request_absolute_form_refuses_what_two_readers_may_read_apart_test() ->
+    %% A proxy in front may take another line, or another part of a value, for
+    %% the Host than we do, so none of these is guessed at (RFC 9112 §3.2).
+    [
+        ?assertEqual(
+            {Fields, {error, Reason}},
+            {Fields,
+                roadrunner_http1:parse_request(
+                    <<"GET http://a.example/ HTTP/1.1\r\n", Fields/binary, "\r\n">>
+                )}
+        )
+     || {Fields, Reason} <- [
+            {~"Host: a.example\r\nHost: b.example\r\n", duplicate_host},
+            {~"Host: a.example\r\nHost: a.example\r\n", duplicate_host},
+            {~"Host:\r\nHost: b.example\r\n", duplicate_host},
+            {~"Host: b.example\r\nHost:\r\n", duplicate_host},
+            {~"Host:\r\nHost:\r\n", duplicate_host},
+            {~"Host: a.example, b.example\r\n", bad_host},
+            {~"Host: user@a.example\r\n", bad_host},
+            {~"Host: a.example/b\r\n", bad_host},
+            {~"Host: :80\r\n", bad_host},
+            {~"", missing_host}
+        ]
+    ],
+    %% A line that is no field at all does not count as one.
+    [
+        ?assertMatch(
+            {Fields, {error, _}},
+            {Fields,
+                roadrunner_http1:parse_request(
+                    <<"GET http://a.example/ HTTP/1.1\r\n", Fields/binary, "\r\n">>
+                )}
+        )
+     || Fields <- [
+            ~"Host :\r\n",
+            ~" Host:\r\n",
+            ~"Host:\r\n b.example\r\n",
+            ~"Host:\n\r\n"
+        ]
+    ].
+
+request_absolute_form_replaces_another_host_test() ->
+    %% As before: a valid Host beside the target is ignored, whatever it names. A
+    %% comma is a byte of a host name (RFC 3986 §3.2.2), so the last one is one
+    %% name and no list.
+    [
+        ?assertMatch(
+            {Host, {ok, #{headers := [{~"host", ~"a.example"}]}, ~""}},
+            {Host,
+                roadrunner_http1:parse_request(
+                    <<"GET http://a.example/ HTTP/1.1\r\nHost: ", Host/binary, "\r\n\r\n">>
+                )}
+        )
+     || Host <- [~"b.example", ~"a.example:81", ~"b.example,c.example"]
+    ].
+
 request_line_connect_not_implemented_test() ->
     %% RFC 9110 §9.3.6: CONNECT asks for a tunnel, which roadrunner doesn't
     %% open, so it is a 501 whatever its target.

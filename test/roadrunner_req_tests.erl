@@ -630,7 +630,13 @@ host_from_absolute_form_target_test() ->
         ~"GET http://Target.example:8080/a HTTP/1.1\r\nHost: other.example\r\n\r\n"
     ),
     ?assertEqual(~"target.example", roadrunner_req:host(Req)),
-    ?assertEqual(8080, roadrunner_req:port(Req)).
+    ?assertEqual(8080, roadrunner_req:port(Req)),
+    %% And over an empty one.
+    {ok, Req1, <<>>} = roadrunner_http1:parse_request(
+        ~"GET http://Target.example:8080/a HTTP/1.1\r\nHost:\r\n\r\n"
+    ),
+    ?assertEqual(~"target.example", roadrunner_req:host(Req1)),
+    ?assertEqual(8080, roadrunner_req:port(Req1)).
 
 host_all_digits_test() ->
     %% A host made of digits alone has no port: the walk back from the end
