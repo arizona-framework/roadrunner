@@ -53,6 +53,21 @@ threading `Req` through the entire request lifecycle.
   or file response, or a WebSocket upgrade) and returns the request. `Headers` are added to the
   final response; middlewares add theirs there. See `roadrunner_send`.
 
+Over HTTP/1.1 all requests of a connection run in one process, one after
+the other, and behind a proxy they can come from different users. What a
+handler or a middleware leaves in the process dictionary, the random seed
+included, is taken out when its response is finished, and messages it did not
+receive are dropped. Process flags (such as `trap_exit` or the priority),
+the group leader, a registered name, links, monitors, timers and ETS tables
+stay, and a message that comes later still can reach the next handler. So
+undo those yourself, or do such work in a process of its own. Do not call
+`erase/0`: the connection has entries of its own there. HTTP/2 and HTTP/3
+run each request in a new process.
+
+So do not keep a connection to a database or a linked process in the process
+dictionary: each request would open a new one, and the old ones stay until the
+connection ends. Take it from a pool.
+
 If the handler did not call `roadrunner_req:read_body/1,2`, just thread
 the original `Req` back. Idiomatic shape:
 

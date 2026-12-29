@@ -231,6 +231,11 @@ Notable differences:
   `{cowboy_loop, Req, State}`, Roadrunner returns a `{websocket, ...}` or
   `{loop, ...}` response (see below)
 
+Cowboy runs each request in a process of its own. Roadrunner does so over
+HTTP/2 and HTTP/3, while all requests of an HTTP/1.1 connection share the
+connection's process. The process dictionary and the mailbox are cleared
+between them; process flags, links, monitors and timers are not.
+
 ## Reading the request
 
 Most `cowboy_req` readers have a `roadrunner_req` function with the same

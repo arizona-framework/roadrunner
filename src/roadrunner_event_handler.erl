@@ -118,7 +118,13 @@ tell listeners apart, match on the listener name the events carry.
   metadata (`request_id`, `peer`, `method`, `path`) is set in the
   calling process.
 - `listener_accept`, `{ListenerName, Peer}`: a connection's peer is
-  known and it is about to be served. Returns the connection span.
+  known and it is about to be served. Returns the connection span. Over
+  HTTP/1.1 the requests of the connection run in this process, and its
+  process dictionary goes back to what this event left after each of them:
+  what a later event puts there is gone with the request, and the random
+  seed and the `logger` process metadata always are. So `request_rejected`
+  and `listener_conn_close` do not come with the metadata of an earlier
+  request that had its answer.
 - `listener_conn_close`, `{Span, RequestsServed, Reason}`: the
   connection process is about to exit. `RequestsServed` counts the
   requests parsed on it (`0` on HTTP/2 and HTTP/3). `Reason` says why
