@@ -100,6 +100,15 @@ tell listeners apart, match on the listener name the events carry.
   is `buffered | stream | loop | sendfile | websocket`; a `{send, ...}`
   response reports the kind it sent. It also fires for a `{send, ...}`
   fun that stopped on purpose (`{shutdown, _}`), with what it sent.
+
+  Over HTTP/2 and HTTP/3 it also fires when a write ends the handler as
+  the client is gone, and when a stream fun or a loop ends with
+  `exit(normal)` or `exit({shutdown, _})`. When the client leaves in the
+  middle, `Status` is the one it was sent, also if the rest never arrived.
+  `Status` is `499`, and `Kind` `buffered`, when the client left before any
+  of the response was sent, for example while its request waited for its
+  route's `max_concurrent_requests`. No client ever gets it: it is the
+  number nginx logs for a request that its client closed.
 - `request_exception`, `{Span, Class, Reason, Stacktrace}`: the
   pipeline raised. `Class` is `error | exit | throw`, and `Stacktrace`
   is where it raised, as caught by `catch Class:Reason:Stacktrace`,

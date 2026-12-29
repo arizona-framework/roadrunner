@@ -163,11 +163,11 @@ expected(cut, h3) -> {stream_reset, 16#102};
 expected(Answer, _Protocol) -> Answer.
 
 %% An exit on purpose is no crash to report: over HTTP/2 and HTTP/3 it ends the
-%% stream.
+%% stream, and the request stops.
 exits_end_the_stream(Config) ->
     [
         ?assertEqual(
-            {Protocol, {expected(cut, Protocol), [], []}},
+            {Protocol, {expected(cut, Protocol), [stop], []}},
             {Protocol, follow(Listener, ~"/exit")}
         )
      || {Protocol, _} = Listener <- listeners(Config), Protocol =/= h1
