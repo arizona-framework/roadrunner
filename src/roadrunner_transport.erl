@@ -92,6 +92,7 @@
     handshake/3,
     controlling_process/2,
     recv/3,
+    catch_up/1,
     send/2,
     send/3,
     slice_sends/1,
@@ -323,6 +324,18 @@ recv({fake, Pid}, Len, Timeout) ->
     after Timeout ->
         {error, timeout}
     end.
+
+%% A wait for the messages of an armed socket has run out. Over TLS they come from the
+%% process that `ssl` runs the connection in, and that one may be as late for its turn as
+%% the caller. Once it has answered, all that had come for it by then is in the caller's
+%% mailbox.
+-doc false.
+-spec catch_up(socket()) -> ok.
+catch_up({ssl, S}) ->
+    _ = ask_ssl(S, fun() -> ssl:getopts(S, [active]) end),
+    ok;
+catch_up(_Socket) ->
+    ok.
 
 -doc """
 Send bytes on the socket.

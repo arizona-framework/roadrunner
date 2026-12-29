@@ -219,7 +219,9 @@
     %% of that request (per-request window, idle keep-alive gap excluded). A
     %% head that comes whole, the usual one, needs none, so the clock is only
     %% read for it once a head turns out to be incomplete (`anchored/2`).
-    recv_phase_start = undefined :: integer() | undefined,
+    %% `over` once the one read after the request's deadline is made
+    %% (`recv_passive/3`).
+    recv_phase_start = undefined :: integer() | undefined | over,
     recv_phase_bytes = 0 :: non_neg_integer(),
     %% The listener's in-flight ceiling, which an HTTP/1 request joins only
     %% in `shed` overload mode (`undefined` otherwise, the common case, a
@@ -706,6 +708,10 @@ sniff_wait(
             sniff_wait(S, Deadline, erlang:monotonic_time(millisecond))
     after min(HibernateAfter, Remaining) ->
         case Remaining =< HibernateAfter of
+            true when Remaining > 0 ->
+                %% Round again, for what came in time (`recv_active/4`).
+                ok = roadrunner_transport:catch_up(Socket),
+                sniff_wait(S, Deadline, erlang:monotonic_time(millisecond));
             true ->
                 %% A client that said nothing where only HTTP/2 is served is
                 %% not told so in HTTP/1.1.
@@ -723,8 +729,8 @@ sniff_wait(
 -doc false.
 -spec sniff_recv_hib(#loop_state{}, integer(), reference()) -> no_return().
 sniff_recv_hib(S, Deadline, TRef) ->
-    ok = cancel_deadline_timer(TRef),
     try
+        ok = cancel_deadline_timer(S, TRef),
         sniff_wait(S, Deadline, erlang:monotonic_time(millisecond))
     catch
         Class:Reason:Stack when ?IS_CRASH(Class, Reason) ->
@@ -963,6 +969,7 @@ await_proxy_bytes(Socket, Deadline, MinRate, OsPeer, Start, Acc) ->
         end,
     {DataTag, ClosedTag, ErrorTag} = roadrunner_transport:messages(Socket),
     Sock = roadrunner_transport:message_socket(Socket),
+    Left = time_left(Wake),
     receive
         {DataTag, Sock, Bytes} ->
             %% No rate check here: more bytes only raise the average, and
@@ -983,10 +990,15 @@ await_proxy_bytes(Socket, Deadline, MinRate, OsPeer, Start, Acc) ->
             {close, drained};
         _Stray ->
             await_proxy_bytes(Socket, Deadline, MinRate, OsPeer, Start, Acc)
-    after time_left(Wake) ->
+    after Left ->
         case Wake of
-            Deadline -> {close, timeout};
-            _RateDeadline -> {close, slow_client}
+            _ when Left > 0 ->
+                %% Round again, for what came in time (`recv_active/4`).
+                await_proxy_bytes(Socket, Deadline, MinRate, OsPeer, Start, Acc);
+            Deadline ->
+                {close, timeout};
+            _RateDeadline ->
+                {close, slow_client}
         end
     end.
 
@@ -1132,8 +1144,15 @@ recv_request_bytes(S0, Deadline, Now) ->
             %% must not cut an in-flight request short anyway.
             recv_passive(S, Deadline, Now);
         #loop_state{recv_mode = {once, Ms}} = S ->
-            arm_active_once(S),
-            recv_active(S, Deadline, Ms, Now);
+            case fast_enough(S, Now) of
+                true ->
+                    arm_active_once(S),
+                    recv_active(S, Deadline, Ms, Now);
+                false ->
+                    %% It would not wait, and an armed socket brings what is there a
+                    %% moment too late for that. A passive read takes it.
+                    recv_passive(S, Deadline, Now)
+            end;
         #loop_state{recv_mode = {_N, Ms}} = S ->
             %% `{active, N}`: the socket is already armed, every read is a
             %% message.
@@ -1176,8 +1195,15 @@ wait_idle(#loop_state{cfg = #h1_cfg{socket = Socket}, buffered = Buf} = S, Deadl
         _Stray ->
             wait_idle(S, Deadline, erlang:monotonic_time(millisecond))
     after max(0, Deadline - Now) ->
-        timeout_response(S),
-        exit_normal(S, timeout_reason(S))
+        case Deadline > Now of
+            true ->
+                %% Round again, for what came in time (`recv_active/4`).
+                ok = roadrunner_transport:catch_up(Socket),
+                wait_idle(S, Deadline, erlang:monotonic_time(millisecond));
+            false ->
+                timeout_response(S),
+                exit_normal(S, timeout_reason(S))
+        end
     end.
 
 %% Passive-mode recv path — reads the remainder of a request whose first
@@ -1209,72 +1235,78 @@ wait_idle(#loop_state{cfg = #h1_cfg{socket = Socket}, buffered = Buf} = S, Deadl
 %% timeout}` from recv with `Remaining =< ChunkTimeout` means the
 %% request_timeout actually fired; otherwise it's a drain-check tick
 %% and we loop.
+%%
+%% Anti-slowloris: a peer whose bytes average below `min_rate` after the 1 s
+%% grace gets no more time (`fast_enough/2`), silent or not. The window is
+%% already anchored at the request's first bytes, which `recv_idle/3` read, the
+%% only way into this path, so every chunk measured here is a genuine
+%% continuation of a request already in flight. What is there already is taken
+%% from it all the same: on a server with much to do this process may have got
+%% its turn late, long after the bytes came.
 -spec recv_passive(#loop_state{}, integer(), integer()) -> no_return().
-recv_passive(
-    #loop_state{
-        cfg = #h1_cfg{socket = Socket, min_rate = MinRate},
-        buffered = Buf,
-        recv_phase_start = PhaseStart,
-        recv_phase_bytes = PhaseBytes
-    } = S,
-    Deadline,
-    Now
-) ->
+recv_passive(#loop_state{recv_phase_start = over} = S, _Deadline, _Now) ->
+    %% The read after the deadline did not bring the rest.
+    timeout_response(S),
+    exit_normal(S, timeout_reason(S));
+recv_passive(#loop_state{cfg = #h1_cfg{socket = Socket}} = S, Deadline, Now) ->
     case drain_mailbox_check() of
         drain ->
             exit_normal(S, drained);
         ok ->
             Remaining = max(0, Deadline - Now),
-            ChunkTimeout = min(Remaining, roadrunner_conn:drain_check_interval_ms()),
-            case roadrunner_transport:recv(Socket, 0, ChunkTimeout) of
+            Wait =
+                case fast_enough(S, Now) of
+                    true -> min(Remaining, roadrunner_conn:drain_check_interval_ms());
+                    false -> 0
+                end,
+            case roadrunner_transport:recv(Socket, 0, Wait) of
                 {ok, Bytes} ->
-                    %% Anti-slowloris: track running bytes/sec and drop
-                    %% the conn if `min_rate` isn't met after the 1 s
-                    %% grace. Cheap when `min_rate = 0` because
-                    %% `roadrunner_conn:rate_ok/3` short-circuits at
-                    %% `MinRate * Elapsed = 0`. The window is already
-                    %% anchored at the request's first bytes, which
-                    %% `recv_idle/3` read, the only way into this
-                    %% path, so every chunk measured here is a genuine
-                    %% continuation of a request already in flight.
-                    NewBytes = PhaseBytes + byte_size(Bytes),
-                    case roadrunner_conn:rate_ok(Now - PhaseStart, NewBytes, MinRate) of
-                        true ->
-                            more_request_bytes(
-                                S#loop_state{
-                                    buffered = roadrunner_bin:append(Buf, Bytes),
-                                    recv_phase_bytes = NewBytes,
-                                    recv_phase_start = PhaseStart
-                                },
-                                byte_size(Bytes),
-                                Deadline
-                            );
-                        false ->
-                            %% Slowloris — silent close. No 408; the peer
-                            %% wasn't going to read it anyway.
-                            exit_normal(S, slow_client)
-                    end;
-                {error, timeout} when Remaining =< ChunkTimeout ->
+                    #loop_state{
+                        buffered = Buf, recv_phase_bytes = PhaseBytes, recv_phase_start = Start
+                    } = S,
+                    more_request_bytes(
+                        S#loop_state{
+                            buffered = roadrunner_bin:append(Buf, Bytes),
+                            recv_phase_bytes = PhaseBytes + byte_size(Bytes),
+                            recv_phase_start =
+                                case Remaining of
+                                    0 -> over;
+                                    _ -> Start
+                                end
+                        },
+                        byte_size(Bytes),
+                        Deadline
+                    );
+                {error, timeout} when Wait =:= Remaining ->
                     %% True request/keep-alive timeout — the deadline
                     %% has elapsed.
                     timeout_response(S),
                     exit_normal(S, timeout_reason(S));
+                {error, timeout} when Wait =:= 0 ->
+                    %% Slowloris: silent close. No 408; the peer wasn't going
+                    %% to read it anyway.
+                    exit_normal(S, slow_client);
                 {error, timeout} ->
-                    %% Drain-check tick. Silence counts toward the rate
-                    %% too: a peer that stopped sending mid-request is
-                    %% closed once the bytes so far fall below `min_rate`,
-                    %% not left until the deadline. Otherwise loop back to
-                    %% the mailbox drain + recv.
-                    Then = erlang:monotonic_time(millisecond),
-                    case roadrunner_conn:rate_ok(Then - PhaseStart, PhaseBytes, MinRate) of
-                        true -> recv_passive(S, Deadline, Then);
-                        false -> exit_normal(S, slow_client)
-                    end;
+                    %% Drain-check tick: loop back to the mailbox drain + recv.
+                    recv_passive(S, Deadline, erlang:monotonic_time(millisecond));
                 {error, Reason} ->
                     %% Peer close, kernel error, etc. Silent exit.
                     exit_normal(S, transport_reason(Reason))
             end
     end.
+
+%% Whether the bytes of the request so far are enough for the time since its first
+%% one. Cheap when `min_rate = 0`.
+-spec fast_enough(#loop_state{}, integer()) -> boolean().
+fast_enough(#loop_state{recv_phase_start = over}, _Now) ->
+    false;
+fast_enough(
+    #loop_state{
+        cfg = #h1_cfg{min_rate = MinRate}, recv_phase_start = Start, recv_phase_bytes = Bytes
+    },
+    Now
+) ->
+    Bytes =:= 0 orelse roadrunner_conn:rate_ok(Now - Start, Bytes, MinRate).
 
 %% Zero-timeout drain of the mailbox. Returns `drain` if a drain
 %% message was queued, otherwise drops every other message and
@@ -1306,6 +1338,11 @@ drain_mailbox_check() ->
 %% stalled one its rate, for as long as the peer stays silent. On wake
 %% the function re-enters via `recv_request_bytes_hib/3`, which drops
 %% that timer first.
+%%
+%% A wait that ran out goes round once more, without waiting. On a server
+%% with much to do this process may have got its turn late, and then it is
+%% given the timeout before the bytes that had come in time. Once only: a
+%% peer that sends too little gains no further wait by it.
 -spec recv_active(#loop_state{}, integer(), hibernate_after(), integer()) -> no_return().
 recv_active(
     #loop_state{
@@ -1366,8 +1403,11 @@ recv_active(
             recv_active(S, Deadline, HibernateAfter, erlang:monotonic_time(millisecond))
     after min(HibernateAfter, Remaining) ->
         case Remaining =< HibernateAfter of
-            true ->
+            true when Remaining =:= 0 ->
                 rate_or_deadline_passed(S, Wake, Deadline);
+            true ->
+                ok = roadrunner_transport:catch_up(Socket),
+                recv_active(S, Deadline, HibernateAfter, erlang:monotonic_time(millisecond));
             false ->
                 %% Idle window elapsed with the deadline still ahead.
                 %% The heap GCs and shrinks; the next inbound packet,
@@ -1398,22 +1438,22 @@ rate_or_deadline_passed(S, _Wake, _Deadline) ->
 -doc false.
 -spec recv_request_bytes_hib(#loop_state{}, integer(), reference()) -> no_return().
 recv_request_bytes_hib(#loop_state{recv_mode = {_Mode, HibernateAfter}} = S, Deadline, TRef) ->
-    ok = cancel_deadline_timer(TRef),
     try
+        ok = cancel_deadline_timer(S, TRef),
         recv_active(S, Deadline, HibernateAfter, erlang:monotonic_time(millisecond))
     catch
         Class:Reason:Stack when ?IS_CRASH(Class, Reason) ->
             roadrunner_redact:crash(Class, Reason, Stack)
     end.
 
--spec cancel_deadline_timer(reference()) -> ok.
-cancel_deadline_timer(TRef) ->
+-spec cancel_deadline_timer(#loop_state{}, reference()) -> ok.
+cancel_deadline_timer(#loop_state{cfg = #h1_cfg{socket = Socket}}, TRef) ->
     case erlang:cancel_timer(TRef) of
         false ->
             %% Already fired: its message is queued or on its way, and
             %% nothing else consumes it, so wait for it here.
             receive
-                {timeout, TRef, ?MODULE} -> ok
+                {timeout, TRef, ?MODULE} -> roadrunner_transport:catch_up(Socket)
             end;
         _Left ->
             ok
