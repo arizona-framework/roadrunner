@@ -10,9 +10,9 @@
 %%
 %% Each scenario answers with the same status, headers and body as roadrunner's
 %% fixture, and reads the prebuilt bodies those fixtures store in
-%% `persistent_term`. Handlers use Livery's own API where it has one. Livery
-%% has no call that returns every query pair or every cookie, so those two
-%% scenarios use `uri_string:dissect_query/1` and a split.
+%% `persistent_term`. Handlers use Livery's own API. The query and the
+%% cookies are parsed with `uri_string:dissect_query/1` and
+%% `roadrunner_cookie:parse/1`, as the fixtures count all pairs.
 
 -export([start/3]).
 
@@ -234,7 +234,7 @@ query(Req) ->
 
 -spec cookies(livery_req:req()) -> livery_resp:resp().
 cookies(Req) ->
-    count(binary:split(livery_req:header(~"cookie", Req, ~""), ~"; ", [global])).
+    count(roadrunner_cookie:parse(livery_req:header(~"cookie", Req, ~""))).
 
 -spec etag(livery_req:req()) -> livery_resp:resp().
 etag(Req) ->
