@@ -31,6 +31,9 @@ as much as while none does. Counted in reductions, not in time.
     a_write_after_a_settings_waits_for_what_is_held/1,
     pieces_of_several_writers_stay_whole/1,
     pieces_of_several_writers_stay_whole_over_http1/1,
+    pieces_of_several_writers_stay_whole_over_http3/1,
+    nothing_follows_the_end_over_http3/1,
+    several_writers_of_a_stalled_stream_over_http3/1,
     every_writer_learns_that_its_client_is_gone/1,
     nobody_writes_to_a_response_that_is_over/1,
     a_stream_with_several_writers_is_reset/1,
@@ -64,6 +67,9 @@ all() ->
         a_write_after_a_settings_waits_for_what_is_held,
         pieces_of_several_writers_stay_whole,
         pieces_of_several_writers_stay_whole_over_http1,
+        pieces_of_several_writers_stay_whole_over_http3,
+        nothing_follows_the_end_over_http3,
+        several_writers_of_a_stalled_stream_over_http3,
         every_writer_learns_that_its_client_is_gone,
         nobody_writes_to_a_response_that_is_over,
         a_stream_with_several_writers_is_reset,
@@ -161,6 +167,25 @@ handle(#{path := <<"/over/", Api/binary>>} = Req) ->
         end),
         ok = Send(~"all")
     end);
+%% Two write more than the client takes, and tell the test what they are told.
+handle(#{path := ~"/answers"} = Req) ->
+    Test = whereis(roadrunner_held_streams_client),
+    Stream = fun(Send) ->
+        Writers = [
+            spawn_monitor(fun() ->
+                Test ! {answer, N, Send(binary:copy(~"x", 5000), nofin)}
+            end)
+         || N <- [1, 2]
+        ],
+        [
+            receive
+                {'DOWN', Ref, process, Pid, _} -> ok
+            end
+         || {Pid, Ref} <- Writers
+        ],
+        Send(~"", fin)
+    end,
+    {{stream, 200, [], Stream}, Req};
 %% The end comes from one process while the piece of another is held, and a third
 %% writes after it.
 handle(#{path := <<"/end/", How/binary>>} = Req) ->
@@ -695,6 +720,73 @@ dechunked(Chunks) ->
             <<Chunk/binary, (dechunked(More))/binary>>
     end.
 
+%% With room for all of it, and with none until all have written.
+pieces_of_several_writers_stay_whole_over_http3(_Config) ->
+    Port = start_http3(#{}),
+    [
+        begin
+            {ok, Conn} = roadrunner_quic_test_h3:connect({127, 0, 0, 1}, Port, #{
+                stream_window => Window
+            }),
+            Path = iolist_to_binary([~"/writers/3/0/", integer_to_list(Seed)]),
+            {ok, Id} = roadrunner_quic_test_h3:open_request(Conn, http3_request(Path)),
+            receive
+            after 100 -> ok
+            end,
+            ok = roadrunner_quic_test_h3:grant_stream_credit(Conn, Id, ?MB),
+            {200, _, Body} = roadrunner_quic_test_h3:collect(Conn, Id),
+            ok = all_pieces({Window, Seed}, 3, 0, Body),
+            roadrunner_quic_test_h3:close(Conn)
+        end
+     || Window <- [?MB, 100], Seed <- [1, 2, 3]
+    ],
+    ok = roadrunner:stop_listener(http3).
+
+%% The client takes all of it, and what is written after the end is refused.
+nothing_follows_the_end_over_http3(_Config) ->
+    Port = start_http3(#{}),
+    true = register(roadrunner_held_streams_client, self()),
+    [
+        begin
+            {ok, Conn} = roadrunner_quic_test_h3:connect({127, 0, 0, 1}, Port, #{
+                stream_window => Window
+            }),
+            Path = <<"/end/", How/binary>>,
+            {ok, Id} = roadrunner_quic_test_h3:open_request(Conn, http3_request(Path)),
+            ok = until_late_waits(),
+            ok = roadrunner_quic_test_h3:grant_stream_credit(Conn, Id, ?MB),
+            {200, _, Body} = roadrunner_quic_test_h3:collect(Conn, Id),
+            ?assertEqual({Window, How, Tail}, {Window, How, tail(1000, Body)}),
+            receive
+                {after_the_end, Result} ->
+                    ?assertEqual({Window, How, {error, closed}}, {Window, How, Result})
+            after 5000 -> error({Window, How, no_answer})
+            end,
+            roadrunner_quic_test_h3:close(Conn)
+        end
+     || Window <- [?MB, 100], {How, Tail} <- [{~"trailers", ~""}, {~"empty", ~""}, {~"data", ~"c"}]
+    ],
+    true = unregister(roadrunner_held_streams_client),
+    ok = roadrunner:stop_listener(http3).
+
+%% Both get the answer that their response was reset, and so the handler ends.
+several_writers_of_a_stalled_stream_over_http3(_Config) ->
+    Port = start_http3(#{send_stall_timeout => 300}),
+    true = register(roadrunner_held_streams_client, self()),
+    {ok, Conn} = roadrunner_quic_test_h3:connect({127, 0, 0, 1}, Port, #{stream_window => 100}),
+    {ok, Id} = roadrunner_quic_test_h3:open_request(Conn, http3_request(~"/answers")),
+    [
+        receive
+            {answer, Writer, Result} -> ?assertMatch({Writer, {error, _}}, {Writer, Result})
+        after 5000 -> error({no_answer, Writer})
+        end
+     || Writer <- [1, 2]
+    ],
+    true = unregister(roadrunner_held_streams_client),
+    ?assertMatch({error, {stream_reset, _}}, roadrunner_quic_test_h3:collect(Conn, Id)),
+    roadrunner_quic_test_h3:close(Conn),
+    ok = roadrunner:stop_listener(http3).
+
 %% None waits for ever, and none is told that it wrote, however the stream or the
 %% connection ends. The client goes while all of them wait for it, or before any
 %% has written. The two others write once more when the handler has ended, so
@@ -702,7 +794,7 @@ dechunked(Chunks) ->
 every_writer_learns_that_its_client_is_gone(_Config) ->
     [
         client_goes({Protocol, Api, How, When})
-     || Protocol <- [http2],
+     || Protocol <- [http2, http3],
         Api <- [~"send", ~"push", ~"roadrunner_send"],
         How <- [closes, resets, crash, drain],
         When <- [~"held", ~"late"]
@@ -710,7 +802,10 @@ every_writer_learns_that_its_client_is_gone(_Config) ->
 
 client_goes({Protocol, Api, How, When} = Case) ->
     Port =
-        start_http2(),
+        case Protocol of
+            http2 -> start_http2();
+            http3 -> start_http3(#{})
+        end,
     true = register(roadrunner_held_streams_client, self()),
     Client = ask_for_gone(Protocol, Port, <<"/gone/", When/binary, "/", Api/binary>>),
     {Conn, [_, _, Handler] = Writers} =
@@ -764,7 +859,7 @@ until_it_waits(Writer, Times) when Times > 0 ->
             until_it_waits(Writer, Times - 1)
     end.
 
-%% The client takes the whole response. Over both protocols, and each way
+%% The client takes the whole response. Over all three protocols, and each way
 %% to write in parts.
 nobody_writes_to_a_response_that_is_over(_Config) ->
     true = register(roadrunner_held_streams_client, self()),
@@ -782,7 +877,7 @@ nobody_writes_to_a_response_that_is_over(_Config) ->
             after 5000 -> error({Protocol, Api, no_answer})
             end
         end
-     || Protocol <- [http1, http2], Api <- [~"send", ~"push", ~"roadrunner_send"]
+     || Protocol <- [http1, http2, http3], Api <- [~"send", ~"push", ~"roadrunner_send"]
     ],
     true = unregister(roadrunner_held_streams_client).
 
@@ -801,7 +896,18 @@ whole_response(http2, Path) ->
     ok = gen_tcp:send(Socket, request(1, Path)),
     ~"all" = body(Socket, ~"", ~""),
     %% The connection stays, as the write has to fail for its stream.
-    ok = roadrunner:stop_listener(http2).
+    ok = roadrunner:stop_listener(http2);
+whole_response(http3, Path) ->
+    Port = start_http3(#{}),
+    {ok, Conn} = roadrunner_quic_test_h3:connect({127, 0, 0, 1}, Port, #{}),
+    {ok, Id} = roadrunner_quic_test_h3:open_request(Conn, http3_request(Path)),
+    {200, _, ~"all"} = roadrunner_quic_test_h3:collect(Conn, Id),
+    receive
+        {over, _} = Over -> self() ! Over
+    after 5000 -> error({http3, Path, no_answer})
+    end,
+    roadrunner_quic_test_h3:close(Conn),
+    ok = roadrunner:stop_listener(http3).
 
 start_http2() ->
     {ok, _} = roadrunner:start_listener(http2, #{
@@ -812,18 +918,45 @@ start_http2() ->
 ask_for_gone(http2, Port, Path) ->
     Socket = connect([{port, Port}], 100),
     ok = gen_tcp:send(Socket, request(1, Path)),
-    Socket.
+    Socket;
+ask_for_gone(http3, Port, Path) ->
+    {ok, Conn} = roadrunner_quic_test_h3:connect({127, 0, 0, 1}, Port, #{stream_window => 100}),
+    {ok, Id} = roadrunner_quic_test_h3:open_request(Conn, http3_request(Path)),
+    {Conn, Id}.
 
 goes(closes, http2, Socket, _Conn) ->
     gen_tcp:close(Socket);
+goes(closes, http3, {Client, _Id}, _Conn) ->
+    _ = roadrunner_quic_test_h3:close(Client),
+    ok;
 goes(resets, http2, Socket, _Conn) ->
     gen_tcp:send(Socket, frame({rst_stream, 1, cancel}));
+goes(resets, http3, {Client, Id}, _Conn) ->
+    _ = roadrunner_quic_test_h3:cancel(Client, Id),
+    ok;
 goes(crash, _Protocol, _Client, Conn) ->
     true = exit(Conn, kill),
     ok;
 goes(drain, Protocol, _Client, _Conn) ->
     _ = roadrunner_listener:drain(Protocol, 200),
     ok.
+
+start_http3(Opts) ->
+    {ok, _} = roadrunner:start_listener(http3, #{
+        port => 0,
+        routes => ?MODULE,
+        protocols => [{http3, Opts}],
+        tls => roadrunner_test_certs:server_opts()
+    }),
+    roadrunner_listener:port(http3).
+
+http3_request(Path) ->
+    [
+        {~":method", ~"GET"},
+        {~":scheme", ~"https"},
+        {~":authority", ~"localhost"},
+        {~":path", Path}
+    ].
 
 %% A connection on which the next response has to wait, for the one or the other.
 held_by(stream, Config) ->

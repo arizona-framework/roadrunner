@@ -489,15 +489,15 @@
     %% of `#quic_cfg.send_timeout`, set while anything may be in flight
     %% (`watch_unacked/2`).
     unacked_at = undefined :: integer() | undefined,
-    %% Deferred send replies, one per stream id: a synchronous `send_data`
+    %% Deferred send replies, by stream id: a synchronous `send_data`
     %% whose bytes did not fully flush this pass (closed flow / congestion
     %% window) is parked here instead of replied, so the stream worker (and
     %% the loop handler's Push) blocks until the buffer drains — the HTTP/3
-    %% analogue of h2's defer-ack backpressure. At most one entry per stream:
-    %% the worker blocks in `roadrunner_quic:await/2`, so it cannot have a
-    %% second `send_data` outstanding. Released by `release_drained/1` (drain
+    %% analogue of h2's defer-ack backpressure. One entry for each process that
+    %% writes to the stream: it blocks in `roadrunner_quic:await/2`, so it
+    %% cannot have a second `send_data` outstanding. Released by `release_drained/1` (drain
     %% or abort) and `release_all/2` (connection teardown).
-    parked = #{} :: #{non_neg_integer() => {pid(), reference()}},
+    parked = #{} :: #{non_neg_integer() => [{pid(), reference()}, ...]},
     %% The owner's graceful close (`{close_when_done, Code, Reason}`): the
     %% application CONNECTION_CLOSE to send once every response is out, that
     %% is once no stream holds unsent bytes and no client request stream
@@ -1556,14 +1556,27 @@ Buffer outbound stream data and run a send pass: the shell forwards
 stream's send buffer (the stream is created on first reference), an optional
 FIN is flagged, then the queued bytes are flushed as STREAM frames within the
 connection and per-stream send-flow credit. Replies `ok`, or `{error, closed}`
-on a draining connection, which sends no application data (RFC 9000 §10.2.2).
+on a draining connection, which sends no application data (RFC 9000 §10.2.2),
+and for a stream that has ended, was reset or is gone.
 """.
 -spec handle_send(pid(), reference(), non_neg_integer(), iodata(), boolean(), integer(), t()) ->
     {t(), [effect()]}.
 handle_send(From, Ref, _Sid, _IoData, _Fin, _Now, #state{phase = draining} = State) ->
     {State, [{reply, From, Ref, {error, closed}}]};
 handle_send(From, Ref, Sid, IoData, Fin, Now, State) ->
-    State1 = enqueue_send(Sid, IoData, Fin, Now, State),
+    case takes_send(Sid, State) of
+        true ->
+            handle_taken_send(From, Ref, Sid, IoData, Fin, Now, State);
+        false ->
+            %% Another process than the one that ended the stream may still
+            %% write to it, and has to learn that nothing goes out.
+            {State, [{reply, From, Ref, {error, closed}}]}
+    end.
+
+-spec handle_taken_send(pid(), reference(), non_neg_integer(), iodata(), boolean(), integer(), t()) ->
+    {t(), [effect()]}.
+handle_taken_send(From, Ref, Sid, IoData, Fin, Now, State) ->
+    State1 = append_send(Sid, IoData, Fin, Now, State),
     {State2, SendEffects} = send_pass(Now, State1),
     case park_send(Sid, From, Ref, State2) of
         {parked, State3} ->
@@ -1639,8 +1652,12 @@ park_send(Sid, From, Ref, #state{streams = Streams, parked = Parked} = State) ->
                     {reply, {error, closed}};
                 false ->
                     case roadrunner_quic_stream:send_pending(Stream) of
-                        true -> {parked, State#state{parked = Parked#{Sid => {From, Ref}}}};
-                        false -> {reply, ok}
+                        true ->
+                            %% More than one process of a handler may write.
+                            Waiting = [{From, Ref} | maps:get(Sid, Parked, [])],
+                            {parked, State#state{parked = Parked#{Sid => Waiting}}};
+                        false ->
+                            {reply, ok}
                     end
             end;
         #{} ->
@@ -1649,7 +1666,7 @@ park_send(Sid, From, Ref, #state{streams = Streams, parked = Parked} = State) ->
 
 %% Append outbound bytes to a stream's send buffer (creating the stream on
 %% first reference) and flag the FIN when this is the final write. A write
-%% to a send side already over (FIN out, or reset) is dropped: nothing more
+%% after the final one, or to a send side that was reset, is dropped: nothing more
 %% may go on it (RFC 9000 §3.1), and keeping the bytes would only hold
 %% memory until the stream is pruned. So is one to a client request stream
 %% already pruned, which must not be opened again from offset 0 (§4.5).
@@ -1661,20 +1678,20 @@ unsent(Sid, #state{streams = Streams}) ->
     end.
 
 -spec enqueue_send(non_neg_integer(), iodata(), boolean(), integer(), t()) -> t().
-enqueue_send(Sid, IoData, Fin, Now, #state{streams = Streams} = State) ->
+enqueue_send(Sid, IoData, Fin, Now, State) ->
+    case takes_send(Sid, State) of
+        true -> append_send(Sid, IoData, Fin, Now, State);
+        false -> State
+    end.
+
+%% Whether a stream still takes data: it has not ended or been reset, and it is
+%% not one that was here before and is gone.
+-spec takes_send(non_neg_integer(), t()) -> boolean().
+takes_send(Sid, #state{streams = Streams} = State) ->
     case Streams of
-        #{Sid := {Stream, _Flow}} ->
-            case roadrunner_quic_stream:send_ended(Stream) of
-                true -> State;
-                false -> append_send(Sid, IoData, Fin, Now, State)
-            end;
-        #{} when Sid rem 4 =:= 0 ->
-            case opened_before(Sid, State) of
-                true -> State;
-                false -> append_send(Sid, IoData, Fin, Now, State)
-            end;
-        #{} ->
-            append_send(Sid, IoData, Fin, Now, State)
+        #{Sid := {Stream, _Flow}} -> roadrunner_quic_stream:takes_data(Stream);
+        #{} when Sid rem 4 =:= 0 -> not opened_before(Sid, State);
+        #{} -> true
     end.
 
 -spec append_send(non_neg_integer(), iodata(), boolean(), integer(), t()) -> t().
@@ -4085,16 +4102,21 @@ max_defined(A, B) -> max(A, B).
 -spec release_drained(t()) -> {t(), [effect()]}.
 release_drained(#state{parked = Parked, streams = Streams} = State) ->
     {Parked1, Effects} = maps:fold(
-        fun(Sid, {From, Ref}, {Acc, Eff}) ->
+        fun(Sid, Waiting, {Acc, Eff}) ->
             case release_result(Sid, Streams) of
-                keep -> {Acc#{Sid => {From, Ref}}, Eff};
-                Result -> {Acc, [{reply, From, Ref, Result} | Eff]}
+                keep -> {Acc#{Sid => Waiting}, Eff};
+                Result -> {Acc, replies(Waiting, Result, Eff)}
             end
         end,
         {#{}, []},
         Parked
     ),
     {State#state{parked = Parked1}, Effects}.
+
+%% The same reply for each process that waits on one stream, before `Effects`.
+-spec replies([{pid(), reference()}, ...], ok | {error, term()}, [effect()]) -> [effect()].
+replies(Waiting, Result, Effects) ->
+    lists:foldl(fun({From, Ref}, Acc) -> [{reply, From, Ref, Result} | Acc] end, Effects, Waiting).
 
 %% The reply value for a parked stream id, or `keep` to leave it parked.
 -spec release_result(non_neg_integer(), #{non_neg_integer() => stream()}) ->
@@ -4122,7 +4144,9 @@ release_result(Sid, Streams) ->
 %% until its conn monitor fires on the eventual process exit.
 -spec release_all(term(), t()) -> {t(), [effect()]}.
 release_all(Result, #state{parked = Parked} = State) ->
-    Effects = [{reply, From, Ref, Result} || {From, Ref} <- maps:values(Parked)],
+    Effects = maps:fold(
+        fun(_Sid, Waiting, Acc) -> replies(Waiting, Result, Acc) end, [], Parked
+    ),
     {State#state{parked = #{}}, Effects}.
 
 %% Build and send one datagram per iteration until nothing is pending, the
@@ -4846,9 +4870,11 @@ reset_stalled(Sid, {State, Releases}) ->
         {send_stalled, Sid}, Stream, reset_send_side(Sid, ErrorCode, Stream, Flow, State)
     ),
     case Parked of
-        #{Sid := {From, Ref}} ->
-            Release = {reply, From, Ref, {error, stalled}},
-            {State1#state{parked = maps:remove(Sid, Parked)}, [Release | Releases]};
+        #{Sid := Waiting} ->
+            {
+                State1#state{parked = maps:remove(Sid, Parked)},
+                replies(Waiting, {error, stalled}, Releases)
+            };
         #{} ->
             {State1, Releases}
     end.

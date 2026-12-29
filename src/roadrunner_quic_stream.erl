@@ -46,6 +46,7 @@
     send_owed/1,
     send_offset/1,
     send_ended/1,
+    takes_data/1,
     answered/1,
     recv_offset/1,
     is_terminal/1
@@ -308,6 +309,16 @@ reset). Nothing more may be sent on it, a RESET_STREAM included (RFC 9000
 -spec send_ended(t()) -> boolean().
 send_ended(#stream{fin_sent = FinSent, send_stopped = Stopped}) ->
     FinSent orelse Stopped.
+
+-doc """
+Whether more may be written: the last write (`finish/1`) has not come, though
+its FIN may still wait behind bytes that flow control holds back, and the send
+side was not abandoned. What follows a FIN would go out before it, behind the
+trailers of the response.
+""".
+-spec takes_data(t()) -> boolean().
+takes_data(#stream{send_fin = Fin, send_stopped = Stopped}) ->
+    not (Fin orelse Stopped).
 
 -doc """
 Whether the owner has given the whole response, its FIN queued if not yet on
