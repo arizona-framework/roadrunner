@@ -1,4 +1,26 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["github>arizona-framework/.github:renovate-config"]
+  "extends": ["github>arizona-framework/.github:renovate-config"],
+  "packageRules": [
+    {
+      "description": "The packages of the bench profile have to fit each other, and no CI job builds them, so they change together, by hand. On Hex, h1 and ws are erlang_h1 and erlang_ws.",
+      "matchFileNames": ["rebar.config"],
+      "matchDepNames": [
+        "certifi",
+        "h1",
+        "h2",
+        "hackney",
+        "idna",
+        "instrument",
+        "livery",
+        "mimerl",
+        "parse_trans",
+        "quic",
+        "ssl_verify_fun",
+        "webtransport",
+        "ws"
+      ],
+      "enabled": false
+    }
+  ]
 }

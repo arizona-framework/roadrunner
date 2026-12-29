@@ -48,13 +48,16 @@
 -define(DEFAULT_HOST, "127.0.0.1").
 -define(ECHO_BODY_SIZE, 256).
 -define(LARGE_BODY_SIZE, 65536).
+-define(VARIED_PATHS_COUNT, 100).
 -define(LARGE_POST_BODY_SIZE, 1048576).
 -define(HTTPARENA_UPLOAD_BODY_SIZE, 20 * 1024 * 1024).
 
 %% Servers known to the bench, in default-run order. Adding a new
 %% server is two steps: append it here and add a clause for it in
 %% `start_server/2` (plus any `scenario_*` config helpers below).
--define(KNOWN_SERVERS, [roadrunner, cowboy, elli, erlang_quic]).
+%% livery runs only when `--servers` names it.
+-define(DEFAULT_SERVERS, [roadrunner, cowboy, elli, erlang_quic]).
+-define(KNOWN_SERVERS, ?DEFAULT_SERVERS ++ [livery]).
 
 %% Wire protocols the bench can drive. `--protocols` accepts a
 %% comma-separated subset; omitting the flag iterates every protocol.
@@ -174,6 +177,7 @@ main(Args) ->
     Opts0 = parse_args(Args),
     ProjectDir = project_dir(),
     ok = setup_code_paths(ProjectDir),
+    ok = check_livery_built(Opts0),
     Protocols = expand_protocols(maps:get(protocols, Opts0)),
     Scenarios0 = maps:get(scenarios, Opts0),
     case maps:get(standalone, Opts0, false) of
@@ -181,6 +185,21 @@ main(Args) ->
             run_standalone_one(Opts0, Protocols, Scenarios0);
         false ->
             run_each_protocol(apply_scheduler_split(Opts0), Protocols, Scenarios0)
+    end.
+
+%% livery is a `bench`-profile dep, so a plain `rebar3 as test compile` leaves it
+%% out. It runs only when asked for, so that is an error.
+check_livery_built(#{servers := Servers}) ->
+    case lists:member(livery, Servers) andalso code:which(bench_livery_server) of
+        non_existing ->
+            io:format(
+                standard_error,
+                "error: livery is not built, run 'rebar3 as test,bench compile'~n",
+                []
+            ),
+            halt(1);
+        _ ->
+            ok
     end.
 
 %% Cap the loadgen (this BEAM) and the server peer to disjoint scheduler counts
@@ -358,7 +377,7 @@ preflight_scenario(#{scenario := gzip_response, servers := Servers} = Opts) ->
     filter_servers(gzip_response, [elli], Servers, Opts,
         ~"no built-in gzip middleware");
 preflight_scenario(#{scenario := backpressure_sustained, servers := Servers} = Opts) ->
-    filter_servers(backpressure_sustained, [elli], Servers, Opts,
+    filter_servers(backpressure_sustained, [elli, livery], Servers, Opts,
         ~"no max_connections cap; comparison would not be apples-to-apples");
 preflight_scenario(#{scenario := server_sent_events, servers := Servers} = Opts) ->
     filter_servers(server_sent_events, [elli], Servers, Opts,
@@ -403,19 +422,19 @@ preflight_scenario(#{scenario := cookies_heavy, servers := Servers} = Opts) ->
     filter_servers(cookies_heavy, [elli], Servers, Opts,
         ~"no /cookies handler in elli test fixture");
 preflight_scenario(#{scenario := httparena_baseline, servers := Servers} = Opts) ->
-    filter_servers(httparena_baseline, [cowboy, elli], Servers, Opts,
+    filter_servers(httparena_baseline, [cowboy, elli, livery], Servers, Opts,
         ~"roadrunner-only fixture; mirrors HttpArena's `baseline` profile");
 preflight_scenario(#{scenario := httparena_json, servers := Servers} = Opts) ->
-    filter_servers(httparena_json, [cowboy, elli], Servers, Opts,
+    filter_servers(httparena_json, [cowboy, elli, livery], Servers, Opts,
         ~"roadrunner-only fixture; mirrors HttpArena's `json` profile");
 preflight_scenario(#{scenario := httparena_upload_20mb_auto, servers := Servers} = Opts) ->
-    filter_servers(httparena_upload_20mb_auto, [cowboy, elli], Servers, Opts,
+    filter_servers(httparena_upload_20mb_auto, [cowboy, elli, livery], Servers, Opts,
         ~"roadrunner-only fixture; mirrors HttpArena's `upload` profile (auto-buffering)");
 preflight_scenario(#{scenario := httparena_upload_20mb_manual, servers := Servers} = Opts) ->
-    filter_servers(httparena_upload_20mb_manual, [cowboy, elli], Servers, Opts,
+    filter_servers(httparena_upload_20mb_manual, [cowboy, elli, livery], Servers, Opts,
         ~"roadrunner-only fixture; mirrors HttpArena's `upload` profile (manual streaming)");
 preflight_scenario(#{scenario := httparena_limited_conn, servers := Servers} = Opts) ->
-    filter_servers(httparena_limited_conn, [cowboy, elli], Servers, Opts,
+    filter_servers(httparena_limited_conn, [cowboy, elli, livery], Servers, Opts,
         ~"roadrunner-only fixture; mirrors HttpArena's `limited-conn` profile");
 preflight_scenario(#{scenario := httparena_static, servers := Servers} = Opts) ->
     filter_servers(httparena_static, [elli], Servers, Opts,
@@ -469,13 +488,13 @@ preflight_protocol(#{protocol := h2, servers := Servers} = Opts) ->
     Opts#{servers => Filtered, cert_dir => CertDir};
 preflight_protocol(#{protocol := h2c, servers := Servers} = Opts) ->
     %% Cleartext prior-knowledge HTTP/2: plain TCP, no certs. Only
-    %% roadrunner is wired for h2c here (cowboy/elli need their own
-    %% h2c listener setup); keep it roadrunner-only.
-    Filtered = [S || S <- Servers, S =:= roadrunner],
+    %% roadrunner and livery are wired for h2c here (cowboy/elli need
+    %% their own h2c listener setup).
+    Filtered = [S || S <- Servers, S =:= roadrunner orelse S =:= livery],
     case Filtered =/= Servers of
         true ->
             io:format(
-                "note: --protocols h2c is roadrunner-only here "
+                "note: --protocols h2c runs roadrunner + livery only here "
                 "(cowboy/elli h2c not wired)~n",
                 []
             );
@@ -484,16 +503,16 @@ preflight_protocol(#{protocol := h2c, servers := Servers} = Opts) ->
     end,
     Opts#{servers => Filtered};
 preflight_protocol(#{protocol := h3, servers := Servers} = Opts) ->
-    %% QUIC over UDP. Only roadrunner is wired for h3 (cowboy/elli have
-    %% no HTTP/3 listener here); QUIC mandates TLS 1.3 so it reuses the
-    %% generated cert, and the bench node needs `ssl` started for the
-    %% cert / crypto primitives the native client and server share.
+    %% QUIC over UDP. cowboy/elli have no HTTP/3 listener here; QUIC
+    %% mandates TLS 1.3 so it reuses the generated cert, and the bench
+    %% node needs `ssl` started for the cert / crypto primitives the
+    %% native client and server share.
     CertDir = generate_test_cert(),
-    Filtered = [S || S <- Servers, S =:= roadrunner orelse S =:= erlang_quic],
+    Filtered = [S || S <- Servers, S =/= cowboy, S =/= elli],
     case Filtered =/= Servers of
         true ->
             io:format(
-                "note: --protocols h3 runs roadrunner + erlang_quic only "
+                "note: --protocols h3 runs roadrunner + erlang_quic + livery only "
                 "(cowboy/elli have no HTTP/3)~n",
                 []
             );
@@ -917,14 +936,17 @@ cli() ->
                 name => servers,
                 long => "-servers",
                 type => {custom, fun parse_servers/1},
-                default => ?KNOWN_SERVERS,
+                default => ?DEFAULT_SERVERS,
                 help =>
                     """
                     Comma-separated list of servers to run (run order is
-                    preserved). Known: roadrunner, cowboy, elli. Use to
-                    compare a subset (e.g. `--servers roadrunner,elli`)
-                    or to drive load against a single server in
-                    isolation (`--servers roadrunner`).
+                    preserved). Known: roadrunner, cowboy, elli,
+                    erlang_quic (h3 only), livery. The last two need
+                    `rebar3 as test,bench compile`, and livery runs
+                    only when named here. Use to compare a
+                    subset (e.g. `--servers roadrunner,elli`) or to drive
+                    load against a single server in isolation
+                    (`--servers roadrunner`).
                     """
             },
             #{
@@ -1479,6 +1501,8 @@ start_server(cowboy, #{protocol := h1, scenario := Scenario}) ->
     start_cowboy_h1(Scenario);
 start_server(cowboy, #{protocol := h2, scenario := Scenario, cert_dir := CertDir}) ->
     start_cowboy_h2(Scenario, CertDir);
+start_server(livery, #{protocol := Protocol, scenario := Scenario} = Opts) ->
+    start_livery(Protocol, Scenario, maps:get(cert_dir, Opts, undefined));
 start_server(elli, #{scenario := Scenario}) ->
     start_elli(Scenario).
 
@@ -1660,6 +1684,28 @@ start_erlang_quic_h3(Scenario, CertDir) ->
     {ok, _} = peer:call(Peer, application, ensure_all_started, [quic]),
     {ok, Port} = peer:call(Peer, bench_erlang_quic_server, start, [CertDir, Scenario]),
     print_listener_config([{"server", "erlang_quic (quic dep) http3"}, {"port", Port}]),
+    {Peer, Port}.
+
+%% The livery-using starter lives in `bench/bench_livery_server.erl` (bench
+%% profile only). It serves every protocol, so one function covers them all.
+start_livery(Protocol, Scenario, CertDir) ->
+    {ok, Peer, _Node} = peer:start_link(#{
+        name => peer:random_name(),
+        connection => standard_io,
+        args => pa_args_for_peer(),
+        wait_boot => 10000
+    }),
+    Arg =
+        case Scenario of
+            varied_paths_router ->
+                {Scenario, [varied_path(N) || N <- lists:seq(1, ?VARIED_PATHS_COUNT)]};
+            httparena_static ->
+                {Scenario, filename:join([project_dir(), "test", "bench_static"])};
+            _ ->
+                Scenario
+        end,
+    {ok, Port} = peer:call(Peer, bench_livery_server, start, [Protocol, Arg, CertDir], 15000),
+    print_listener_config([{"server", "livery"}, {"port", Port}]),
     {Peer, Port}.
 
 start_cowboy_h2(Scenario, CertDir) ->
@@ -2943,7 +2989,6 @@ sse_drain(Sock, Buf, Bytes) ->
 %% single keep-alive conn. Tests router warmth under realistic
 %% API surface area — a 100-route table is closer to production
 %% than the 3-route `mixed_workload`.
--define(VARIED_PATHS_COUNT, 100).
 
 varied_paths_roadrunner_routes() ->
     [
