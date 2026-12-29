@@ -954,6 +954,62 @@ numbered(N) ->
      || I <- lists:seq(1, N)
     ].
 
+%% A header that is a part of something large, as a value taken from a request's body
+%% is, or a small binary that others were appended to: the table keeps only the header.
+%% With an index of its entries too, which comes with the 33rd.
+encoder_keeps_no_large_binary_alive_test_() ->
+    [
+        fun() ->
+            Header = View(binary:copy(~"0123456789", 100_000)),
+            ?assert(binary:referenced_byte_size(Header) >= 1_000_000),
+            {_, Enc0} = roadrunner_http2_hpack:encode(
+                numbered(Before), roadrunner_http2_hpack:new_encoder(4096)
+            ),
+            {_, Enc} = roadrunner_http2_hpack:encode([{~"etag", Header}, {Header, ~"v"}], Enc0),
+            %% OTP 27 tells eight times too many for a small binary.
+            ?assert(largest_binary(Enc) =< 8 * 100)
+        end
+     || View <- [fun a_part_of/1, fun one_that_grew_into/1], Before <- [0, 32, 33]
+    ].
+
+a_part_of(Large) ->
+    binary:part(Large, 10, 100).
+
+one_that_grew_into(Large) ->
+    Tag = <<(integer_to_binary(erlang:unique_integer([positive])))/binary, "-etag">>,
+    true = byte_size(<<Tag/binary, Large/binary>>) > byte_size(Large),
+    Tag.
+
+decoder_keeps_only_the_headers_alive_test() ->
+    %% Not even the block they came in, which is hardly larger than they are.
+    Value = binary:copy(~"v", 200),
+    Plain = <<16#40, 5, "x-one", 16#7F, (200 - 127), Value/binary>>,
+    Block = <<Plain/binary, 16#0F, 0, 5, "never">>,
+    Read = <<Block/binary, 0:(800 * 8)>>,
+    {ok, [{~"x-one", Value} | _], Dec} = roadrunner_http2_hpack:decode(
+        binary:part(Read, 0, byte_size(Block)), roadrunner_http2_hpack:new_decoder(4096)
+    ),
+    ?assertEqual(200, largest_binary(Dec)).
+
+encoder_keeps_a_header_as_it_is_test() ->
+    %% A value of its own is not copied, a large one neither.
+    Value = binary:copy(~"v", 3_000),
+    {_, Enc} = roadrunner_http2_hpack:encode(
+        [{~"x-one", Value}], roadrunner_http2_hpack:new_encoder(4096)
+    ),
+    ?assertEqual({3_000, 1}, {largest_binary(Enc), binaries_like(Value)}).
+
+%% How many binaries of that size this process holds, each counted once.
+binaries_like(Bin) ->
+    {binary, Binaries} = erlang:process_info(self(), binary),
+    length([Size || {_, Size, _} <- Binaries, Size =:= byte_size(Bin)]).
+
+largest_binary(Term) when is_binary(Term) -> binary:referenced_byte_size(Term);
+largest_binary(Term) when is_tuple(Term) -> largest_binary(tuple_to_list(Term));
+largest_binary(Term) when is_map(Term) -> largest_binary(maps:to_list(Term));
+largest_binary([Head | Tail]) -> max(largest_binary(Head), largest_binary(Tail));
+largest_binary(_Term) -> 0.
+
 encoder_index_lookups_match_table_positions_test() ->
     %% 40 entries fit a 4096-byte table; the index is built on the next
     %% encode and must give the same indices as a scan.
