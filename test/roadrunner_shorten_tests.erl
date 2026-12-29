@@ -65,7 +65,8 @@ cut_test_() ->
         ?_assertEqual('...', last(cut(lists:duplicate(5_000, a)))),
         ?_assertEqual('...', innermost(cut(Deep))),
         ?_assertEqual('...', cut(1 bsl 200_000)),
-        ?_assertEqual('...', cut(-(1 bsl 200_000)))
+        ?_assertEqual('...', cut(-(1 bsl 200_000))),
+        ?_assertEqual('...', roadrunner_shorten:term(a_name_that_does_not_fit, 10))
     ].
 
 cut(Term) ->
@@ -79,8 +80,8 @@ last(End) -> End.
 innermost([Term]) -> innermost(Term);
 innermost(Term) -> Term.
 
-%% What is printed with the format that Erlang has by default is about as large
-%% as the size, whatever the shape.
+%% What is printed with the format that Erlang has by default is about as large as
+%% the size at most. `{badmatch, '...'}` is the least there is.
 size_test_() ->
     Shapes = #{
         text => binary:copy(~"word ", 40_000),
@@ -92,7 +93,21 @@ size_test_() ->
         records => [{rec, N, ~"name", undefined} || N <- lists:seq(1, 10_000)],
         maps => [#{~"a" => #{~"b" => N}} || N <- lists:seq(1, 10_000)],
         side_by_side => [nested(16, fun(T) -> #{~"a" => T} end) || _ <- lists:seq(1, 1_000)],
+        long_atoms => lists:duplicate(5_000, binary_to_atom(binary:copy(~"a", 255))),
+        unicode_atoms => lists:duplicate(5_000, binary_to_atom(binary:copy(<<"\xC3\xB6">>, 100))),
+        floats => lists:duplicate(5_000, -1.234567890123e-101),
+        references => lists:duplicate(5_000, make_ref()),
+        funs => lists:duplicate(5_000, fun size_test_/0),
+        long_pairs => [
+            #{binary:copy(~"n", 30) => binary:copy(~"v", 30)}
+         || _ <- lists:seq(1, 5_000)
+        ],
         deep => nested(100_000, fun(T) -> #{~"a" => T} end),
+        deep_with_more_after => nested(5_000, fun(T) -> #{~"a" => T, ~"b" => 1} end),
+        deep_with_more_before => nested(5_000, fun(T) -> #{n => 1, z => T} end),
+        deep_in_a_list => nested(5_000, fun(T) -> #{~"a" => [T, 1], ~"b" => 1} end),
+        deep_in_a_tuple => nested(5_000, fun(T) -> {#{z => T, n => 1}, a} end),
+        deep_key => nested(5_000, fun(T) -> #{T => 1, ~"b" => 1} end),
         deep_text => nested(40, fun(T) -> #{~"a" => T} end, binary:copy(~"word ", 40_000)),
         deep_bytes => nested(40, fun(T) -> #{~"a" => T} end, binary:copy(<<0>>, 40_000)),
         deep_numbers => nested(40, fun(T) -> #{~"a" => T} end, lists:seq(1, 10_000)),
@@ -105,7 +120,7 @@ size_test_() ->
             lists:concat([Name, " in ", Size]),
             ?_assertEqual(
                 true,
-                printed(roadrunner_shorten:term({badmatch, Term}, Size)) < Size * 12 div 10 + 2_000
+                printed(roadrunner_shorten:term({badmatch, Term}, Size)) =< max(Size * 5 div 4, 20)
             )
         }
      || Name := Term <- Shapes, Size <- [1, 1_000, 50_000, 500_000]
