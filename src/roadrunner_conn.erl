@@ -1446,7 +1446,7 @@ resolve_handler({router, ListenerName}, Req) ->
             listener_gone;
         Compiled ->
             roadrunner_router:resolve(
-                roadrunner_req:method(Req), roadrunner_req:path(Req), Compiled
+                roadrunner_req:method(Req), roadrunner_req:raw_path(Req), Compiled
             )
     end.
 

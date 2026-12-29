@@ -34,6 +34,7 @@ Add a new property:
     loop_request_start_and_stop_share_request_id/1,
     router_param_bindings_round_trip/1,
     router_path_segments/1,
+    router_path_is_one_spelling/1,
     quic_varint_round_trips/1,
     quic_aead_round_trips/1,
     quic_amp_invariants/1,
@@ -80,6 +81,7 @@ all() ->
         loop_request_start_and_stop_share_request_id,
         router_param_bindings_round_trip,
         router_path_segments,
+        router_path_is_one_spelling,
         quic_varint_round_trips,
         quic_aead_round_trips,
         quic_amp_invariants,
@@ -203,6 +205,12 @@ loop_request_start_and_stop_share_request_id(Config) ->
 router_param_bindings_round_trip(Config) ->
     ct_property_test:quickcheck(
         roadrunner_router_props:prop_param_bindings_round_trip(),
+        Config
+    ).
+
+router_path_is_one_spelling(Config) ->
+    ct_property_test:quickcheck(
+        roadrunner_router_props:prop_path_is_one_spelling(),
         Config
     ).
 

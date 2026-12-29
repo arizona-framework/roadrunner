@@ -494,7 +494,7 @@ logs, set a handler:
 -export([handle_event/2]).
 
 handle_event(request_start, Req) ->
-    {erlang:monotonic_time(), roadrunner_req:method(Req), roadrunner_req:path(Req)};
+    {erlang:monotonic_time(), roadrunner_req:method(Req), roadrunner_req:raw_path(Req)};
 handle_event(request_stop, {{Start, Method, Path}, Status, _Kind}) ->
     Us = erlang:convert_time_unit(erlang:monotonic_time() - Start, native, microsecond),
     logger:info("~s ~s -> ~p (~p us)", [Method, Path, Status, Us]);

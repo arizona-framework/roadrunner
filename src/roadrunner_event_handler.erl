@@ -214,7 +214,7 @@ A handler that logs slow requests and ignores the rest:
 -export([handle_event/2]).
 
 handle_event(request_start, Req) ->
-    {erlang:monotonic_time(), roadrunner_req:path(Req)};
+    {erlang:monotonic_time(), roadrunner_req:raw_path(Req)};
 handle_event(request_stop, {{Start, Path}, Status, _Kind}) ->
     Ms = erlang:convert_time_unit(erlang:monotonic_time() - Start, native, millisecond),
     case Ms > 500 of

@@ -72,6 +72,43 @@ prop_path_segments_are_the_routers() ->
         end
     ).
 
+%% `roadrunner_req:path/1` is one spelling for every path the router takes for
+%% the same: it has the segments of the raw one, cleaning it again changes
+%% nothing, and whatever is routed to `/admin` starts with `/admin`.
+prop_path_is_one_spelling() ->
+    Guarded = roadrunner_router:compile([{~"/admin", h}, {~"/admin/*rest", h}], []),
+    ?FORALL(
+        Raw,
+        spelled_path(),
+        begin
+            Req = #{target => Raw, path => Raw},
+            Path = roadrunner_req:path(Req),
+            Clean = #{target => Path, path => Path},
+            Segments = roadrunner_req:path_segments(Req),
+            Reached = roadrunner_router:match(~"GET", Raw, Guarded) =/= not_found,
+            roadrunner_req:raw_path(Req) =:= Raw andalso
+                roadrunner_req:path(Clean) =:= Path andalso
+                roadrunner_req:path_segments(Clean) =:= Segments andalso
+                without_slash(Path) =:= without_slash(respelled(Segments)) andalso
+                (not Reached orelse starts_with(~"/admin", Path))
+        end
+    ).
+
+%% The segments spelled anew, with every byte escaped that may be: another
+%% spelling of the same path, so `path/1` gives the same for it.
+respelled(Segments) ->
+    Raw = iolist_to_binary([~"/" | lists:join(~"/", [escaped(S) || S <- Segments])]),
+    roadrunner_req:path(#{target => Raw, path => Raw}).
+
+escaped(Segment) ->
+    <<<<$%, (binary:encode_hex(<<C>>, lowercase))/binary>> || <<C>> <= Segment>>.
+
+without_slash(~"/") -> ~"/";
+without_slash(Path) -> string:trim(Path, trailing, [$/]).
+
+starts_with(Prefix, Path) ->
+    binary:longest_common_prefix([Prefix, Path]) =:= byte_size(Prefix).
+
 %% `/admin` and paths around it, spelled in every way a client may.
 spelled_path() ->
     ?LET(

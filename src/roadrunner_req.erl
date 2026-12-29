@@ -214,6 +214,7 @@ when there is none: no peer, or a Unix domain socket's client that
     method/1,
     method_is/2,
     path/1,
+    raw_path/1,
     path_segments/1,
     qs/1,
     target_path/1,
@@ -272,21 +273,119 @@ method_is(Method, #{method := M}) when is_binary(Method) ->
     Method =:= M.
 
 -doc """
-Return the path component of the request-target.
+Return the request's path, without the query string, in one spelling: every
+spelling the router takes for the same path gives the same here, apart from a
+`/` at the end.
 
-If the target contains a `?` query separator, only the bytes before it
-are returned. The path is **not** percent-decoded — that's the
-router's job. It is as the client spelled it: `/%61dmin`, `/./admin` and
-`//admin` reach the route of `/admin` too, so a check on this value is
-no way to protect one: use `path_segments/1`, or attach the middleware to
-the route (see `m:roadrunner_router`).
+| Sent | `path/1` |
+|---|---|
+| `/admin`, `/%61dmin`, `/./admin`, `//admin` | `/admin` |
+| `/caf%c3%a9` | `/caf%C3%A9` |
+| `/a+b`, `/a%2Bb` | `/a+b` |
+| `/a%2fb` | `/a%2Fb` |
+
+A byte is escaped only where a path needs it, `.` and empty segments are gone,
+and a `%` that begins no escape is `%25`. So a middleware for the whole
+listener can guard a part of an application by **the start of the path**:
+
+```erlang
+guard(Req, Next, _State) ->
+    case roadrunner_req:path(Req) of
+        <<"/admin", _/binary>> -> require_login(Req, Next);
+        _ -> Next(Req)
+    end.
+```
+
+Two things make such a check right, both pointed out by Zabrane:
+
+- **Write the start as `path/1` gives it.** Another spelling never matches, and
+  the route stays open without a warning: `/a%2Bb` is `/a+b` here, `/%7Eroot` is
+  `/~root`, `/user%40x` is `/user@x` and `/caf%c3%a9` is `/caf%C3%A9`. To see how
+  a start is written, ask in the shell:
+
+  ```erlang
+  1> roadrunner_req:path(#{path => ~"/a%2Bb"}).
+  <<"/a+b">>
+  ```
+
+- **Leave out a `/` at the end.** `<<"/admin/", _/binary>>` does not see `/admin`,
+  which the route `/admin/*rest` takes too. Without it the check sees more than
+  that route: `/administrator` starts with `/admin` as well. A check that asks
+  for a login then asks there too, which is safe. One that lets requests pass
+  without a login would let those pass too, which is not
+
+For exactly one part of an application, no more and no less, match on
+`path_segments/1`: `[~"admin" | _]` sees `/admin` and what is below it, and not
+`/administrator`. Simpler still is to attach the middleware to the routes, which
+cannot miss one (see `m:roadrunner_router`).
+
+Never compare a whole path to protect it. For the router a `/` at the end makes
+no difference, but it stays here: `/admin/` is not equal to `/admin`, and both
+reach the route of `/admin`. A `..` stays too, as it does for the router.
+
+For the bytes as the client sent them, which a signature, a proxy or an address
+inside the path needs, use `raw_path/1`.
 """.
 -spec path(request()) -> binary().
-path(#{path := P}) ->
+path(Req) ->
+    roadrunner_router:one_spelling(raw_path(Req)).
+
+-doc """
+Return the request's path as the client sent it, without the query string.
+
+It is the path to check a signature with, to pass on to another server, or to
+read an address from that is part of it: `/img/https://cdn.example/a.png` has
+lost a `/` in `path/1`. It is not one to decide access by: `/%61dmin`,
+`/./admin` and `//admin` reach the route of `/admin` too.
+
+nginx has a similar pair with `$uri` and `$request_uri`, and ASGI with `path`
+and `raw_path`.
+
+## Refusing or redirecting other spellings
+
+The two together tell whether a client used another spelling. This middleware
+answers such a request with 404:
+
+```erlang
+refuse_spellings(Req, Next, _State) ->
+    Path = roadrunner_req:path(Req),
+    case roadrunner_req:raw_path(Req) of
+        Path -> Next(Req);
+        _ -> {roadrunner_resp:not_found(), Req}
+    end.
+```
+
+Some clients send another spelling and mean no harm: a `//` from links put
+together by hand, `%7E` for `~` from older libraries. This one sends them to
+the one address of the page instead, and refuses a `..`, which a browser would
+take for another page:
+
+```erlang
+one_spelling(Req, Next, _State) ->
+    Path = roadrunner_req:path(Req),
+    case lists:member(~"..", roadrunner_req:path_segments(Req)) of
+        true ->
+            {roadrunner_resp:not_found(), Req};
+        false ->
+            case roadrunner_req:raw_path(Req) of
+                Path -> Next(Req);
+                _ -> {roadrunner_resp:redirect(308, with_qs(Path, roadrunner_req:qs(Req))), Req}
+            end
+    end.
+
+with_qs(Path, ~"") -> Path;
+with_qs(Path, Qs) -> <<Path/binary, "?", Qs/binary>>.
+```
+
+The idea to refuse them is Zabrane's, who also reported why it is needed
+([#761](https://github.com/arizona-framework/roadrunner/issues/761)).
+""".
+-spec raw_path(request()) -> binary().
+raw_path(#{path := P}) ->
     %% Fast path: the h1 parser and the h2/h3 request builders set the
     %% `?`-free path once.
     P;
-path(#{target := T}) ->
+raw_path(#{target := T}) ->
     %% Fallback for manually-built maps that carry no `path`.
     target_path(T).
 
@@ -319,7 +418,7 @@ has to refuse a `..` and a `/` in it, as `roadrunner_static` does.
 """.
 -spec path_segments(request()) -> [binary()].
 path_segments(Req) ->
-    roadrunner_router:path_segments(path(Req)).
+    roadrunner_router:path_segments(raw_path(Req)).
 
 -doc """
 Return the raw query string portion of the request-target, without the

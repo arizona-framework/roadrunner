@@ -1535,3 +1535,50 @@ match_no_pipeline(Method, Path, Compiled) ->
 
 empty_req() ->
     #{method => ~"GET", target => ~"/", version => {1, 1}, headers => []}.
+
+%% =============================================================================
+%% one_spelling/1 — what `roadrunner_req:path/1` gives.
+%% =============================================================================
+
+every_byte_of_a_segment_has_one_spelling_test() ->
+    %% What a segment holds unescaped, RFC 3986 §3.3.
+    Plain = ~"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+,;=:@",
+    [
+        begin
+            Upper = <<$%, (binary:encode_hex(<<C>>))/binary>>,
+            Lower = <<$%, (binary:encode_hex(<<C>>, lowercase))/binary>>,
+            Want =
+                case binary:match(Plain, <<C>>) of
+                    nomatch -> <<"/x", Upper/binary>>;
+                    _ -> <<"/x", C>>
+                end,
+            Sent =
+                [<<"/x", Upper/binary>>, <<"/x", Lower/binary>>] ++
+                    [<<"/x", C>> || C =/= $/, C =/= $%],
+            [?assertEqual({C, Want}, {C, roadrunner_router:one_spelling(P)}) || P <- Sent]
+        end
+     || C <- lists:seq(0, 255)
+    ].
+
+one_spelling_test() ->
+    [
+        ?assertEqual({Path, Want}, {Path, roadrunner_router:one_spelling(Path)})
+     || {Path, Want} <- [
+            {~"/", ~"/"},
+            {~"//", ~"/"},
+            {~"/.", ~"/"},
+            {~"/a/.", ~"/a"},
+            {~"/a/./", ~"/a/"},
+            {~"/a//", ~"/a/"},
+            {~"/.a/..b/...", ~"/.a/..b/..."},
+            {~"/a/../b", ~"/a/../b"},
+            {~"/a/%2e%2E", ~"/a/.."},
+            {~"/%", ~"/%25"},
+            %% The router keeps a segment with a malformed escape whole.
+            {~"/%61%zz", ~"/%2561%25zz"},
+            {~"/%2561", ~"/%2561"},
+            %% No path.
+            {~"*", ~"*"},
+            {~"", ~""}
+        ]
+    ].

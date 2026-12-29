@@ -240,7 +240,7 @@ name.
 |---|---|
 | `cowboy_req:method(Req)` | `roadrunner_req:method(Req)` |
 | `cowboy_req:version(Req)` | `roadrunner_req:version(Req)`, a tuple such as `{1, 1}` or `{2, 0}` |
-| `cowboy_req:path(Req)` | `roadrunner_req:path(Req)` |
+| `cowboy_req:path(Req)` | `roadrunner_req:raw_path(Req)`; `roadrunner_req:path(Req)` gives every spelling of a path as one |
 | `cowboy_req:qs(Req)` | `roadrunner_req:qs(Req)` |
 | `cowboy_req:parse_qs(Req)` | `roadrunner_req:parse_qs(Req)` |
 | `cowboy_req:binding(id, Req)` | `maps:get(~"id", roadrunner_req:bindings(Req))` |
@@ -513,8 +513,8 @@ Put `middlewares` on the listener to wrap every route, or on a map-form route
 to wrap only that route. Listener middlewares run outside route middlewares,
 and the first entry in a list runs outermost. A listener middleware that
 decides by path matches on `roadrunner_req:path_segments/1`, such as
-`[~"admin" | _]`: `roadrunner_req:path/1` is the path as the client spelled
-it, and `/%61dmin` reaches the route of `/admin` too. A fun works too:
+`[~"admin" | _]`, or on the start of `roadrunner_req:path/1`: `/%61dmin` reaches
+the route of `/admin` too, and both see it as `/admin`. A fun works too:
 `{fun ?MODULE:auth/3, State}`. A module can export an optional `init/1` that
 turns its config into state once, when the listener starts.
 
