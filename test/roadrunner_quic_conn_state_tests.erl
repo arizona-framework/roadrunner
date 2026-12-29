@@ -4051,6 +4051,24 @@ connected_precedes_stream_events_in_coalesced_datagram_test() ->
         emits(Effects)
     ).
 
+shortened_packet_numbers_are_restored_test() ->
+    %% A client sends as few bytes of a packet number as its unacknowledged
+    %% packets need, and the server restores the rest from the largest it has
+    %% received (RFC 9000 §17.1, §A.3): past 255, one byte is not all of it.
+    {State, ClientApSecret, _ServerApSecret} = connect_owned(),
+    Keys = roadrunner_quic_keys:traffic_keys(aes_128_gcm, ClientApSecret),
+    lists:foldl(
+        fun(PN, Acc) ->
+            Datagram = ?TC:seal_shortened(PN, Keys, [{stream, 0, PN, ~"x", false}], ?SCID),
+            {Acc1, Effects} = ?M:handle_datagram(?NOW, ?PEER, Datagram, Acc),
+            Delivered = [Data || {emit, _, {stream_data, 0, Data, false}} <- emits(Effects)],
+            ?assertEqual({PN, [~"x"]}, {PN, Delivered}),
+            Acc1
+        end,
+        State,
+        lists:seq(0, 600)
+    ).
+
 stream_without_owner_not_emitted_test() ->
     %% A connection that reached connected with no owner installed drops
     %% stream events rather than crashing.

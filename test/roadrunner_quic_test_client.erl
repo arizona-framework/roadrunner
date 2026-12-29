@@ -15,7 +15,7 @@
 
 -export([key_material/0, signer/1, gen_keypair/0]).
 -export([client_hello_framed/1, client_hello_framed/3, client_hello_framed/4]).
--export([seal/6, seal_initial/6, seal_raw/6, seal_raw_reserved/6]).
+-export([seal/6, seal_initial/6, seal_raw/6, seal_raw_reserved/6, seal_shortened/4]).
 -export([crypto_bytes/4, frames/4]).
 -export([server_hello_key_share/1, deframe_all/1]).
 -export([
@@ -329,6 +329,21 @@ seal_raw_reserved(Level, PN, #quic_keys{key = Key, iv = IV, hp = HP}, Plaintext,
     Header = <<(FirstByte bor 16#0c), HeaderRest/binary>>,
     Sealed = roadrunner_quic_aead:seal(Key, IV, PN, Header, Plaintext),
     Protected = roadrunner_quic_aead:protect_header(HP, Header, Sealed, byte_size(Header) - PNLen),
+    <<Protected/binary, Sealed/binary>>.
+
+-doc """
+A 1-RTT datagram with one byte of its packet number, all that one with fewer
+than 128 packets unacknowledged has to send (RFC 9000 §17.1). `seal/6` always
+sends the whole number.
+""".
+-spec seal_shortened(
+    non_neg_integer(), roadrunner_quic_keys:keys(), [roadrunner_quic_frame:frame()], binary()
+) -> binary().
+seal_shortened(PN, #quic_keys{key = Key, iv = IV, hp = HP}, Frames, DCID) ->
+    Header = <<2#01000000, DCID/binary, PN:8>>,
+    Plaintext = iolist_to_binary([roadrunner_quic_frame:encode(F) || F <- Frames]),
+    Sealed = roadrunner_quic_aead:seal(Key, IV, PN, Header, Plaintext),
+    Protected = roadrunner_quic_aead:protect_header(HP, Header, Sealed, byte_size(Header) - 1),
     <<Protected/binary, Sealed/binary>>.
 
 %% =============================================================================
