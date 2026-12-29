@@ -270,6 +270,8 @@ reason({init_route_failed, _Path, _Handler, _Met} = Reason) ->
     Reason;
 reason({init_middleware_failed, _Module, _Met} = Reason) ->
     Reason;
+reason({cannot_start_ssl, {App, Met}}) when is_atom(App) ->
+    {cannot_start_ssl, {App, start_fault(Met)}};
 reason({unreachable_route, _Position, _Path, _ShadowedBy} = Reason) ->
     Reason;
 reason({invalid_route_path, _Path, _Fault} = Reason) ->
@@ -324,6 +326,17 @@ words(Text) when is_binary(Text), byte_size(Text) =< ?MAX_WORDS ->
     end;
 words(Text) ->
     term(Text).
+
+%% Why an application did not start: mostly two texts, that a file is not there and
+%% its name. Without them nobody knows what the release lacks.
+-spec start_fault(term()) -> term().
+start_fault({What, File} = Fault) ->
+    case is_short_text(What) andalso is_short_text(File) of
+        true -> Fault;
+        false -> reason(Fault)
+    end;
+start_fault(Fault) ->
+    reason(Fault).
 
 %% Of what a call was given only the first, which says what process was asked.
 -spec asked([term()]) -> [term()].
