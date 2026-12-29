@@ -954,6 +954,137 @@ numbered(N) ->
      || I <- lists:seq(1, N)
     ].
 
+encoder_finds_a_header_behind_the_dates_of_each_second_test() ->
+    %% A `date` for each second goes into the table. The other headers move back
+    %% behind them and are found there, one byte each, as are older values.
+    Date = fun(N) -> {~"date", <<"Mon, 28 Dec 2026 12:00:", (integer_to_binary(N))/binary>>} end,
+    Type = {~"content-type", ~"text/plain"},
+    Length = fun(N) -> {~"content-length", integer_to_binary(N)} end,
+    {_, Enc, _} = encode_blocks(
+        [Type, Length(2), Length(3) | [Date(N) || N <- lists:seq(10, 30)]],
+        roadrunner_http2_hpack:new_encoder(4096)
+    ),
+    Encode = fun(H) -> iolist_to_binary(element(1, roadrunner_http2_hpack:encode([H], Enc))) end,
+    %% 24 entries, the newest at index 62.
+    ?assertEqual(<<(16#80 bor 62)>>, Encode(Date(30))),
+    ?assertEqual(<<(16#80 bor 82)>>, Encode(Date(10))),
+    ?assertEqual(<<(16#80 bor 83)>>, Encode(Length(3))),
+    ?assertEqual(<<(16#80 bor 84)>>, Encode(Length(2))),
+    ?assertEqual(<<(16#80 bor 85)>>, Encode(Type)).
+
+encoder_takes_the_places_of_an_earlier_block_test() ->
+    %% The same headers again are one byte each, and one that changes takes its own
+    %% place from then on. Trailers and another status come between.
+    Head = fun(Length) ->
+        [{~":status", ~"200"}, {~"content-type", ~"text/plain"}, {~"content-length", Length}]
+    end,
+    Trailers = [{~"grpc-status", ~"0"}],
+    NotFound = [{~":status", ~"404"}, {~"content-length", ~"2"}],
+    [_, _, _, Again, TrailersAgain, NotFoundAgain, _, Changed, Back] = encoded(4096, [
+        Head(~"2"),
+        Trailers,
+        NotFound,
+        Head(~"2"),
+        Trailers,
+        NotFound,
+        Head(~"3"),
+        Head(~"3"),
+        Head(~"2")
+    ]),
+    %% :status is static, the others by age: content-type, content-length: 2, grpc-status.
+    ?assertEqual(<<16#88, (16#80 bor 64), (16#80 bor 63)>>, Again),
+    ?assertEqual(<<(16#80 bor 62)>>, TrailersAgain),
+    ?assertEqual(<<16#8D, (16#80 bor 63)>>, NotFoundAgain),
+    ?assertEqual(<<16#88, (16#80 bor 65), (16#80 bor 62)>>, Changed),
+    ?assertEqual(<<16#88, (16#80 bor 65), (16#80 bor 64)>>, Back).
+
+encoder_searches_only_for_what_an_earlier_block_had_not_test_() ->
+    %% How often it searched for a header in a block, after one with a to f, and then in
+    %% that one again. A header more or less, or with another value, costs only itself.
+    %% After two in a row that do not fit it searches for all that follow, and knows the
+    %% first block still.
+    [A, B, C, D, E, F] = Known = [{<<"x-", N>>, ~"v"} || N <- "abcdef"],
+    [X, Y, Other] = Others = [{~"x-x", ~"v"}, {~"x-y", ~"v"}, {~"x-c", ~"other"}],
+    Status = {~":status", ~"200"},
+    [
+        ?_test(begin
+            {_, Enc0} = roadrunner_http2_hpack:encode(
+                Others, roadrunner_http2_hpack:new_encoder(4096)
+            ),
+            {_, Enc1} = roadrunner_http2_hpack:encode([Status | Known], Enc0),
+            {First, Enc2} = searches([Status | Headers], Enc1),
+            {Again, _} = searches([Status | Known], Enc2),
+            ?assertEqual({Headers, Expected}, {Headers, {First, Again}})
+        end)
+     || {Expected, Headers} <- [
+            {{0, 0}, Known},
+            {{1, 1}, [A, B, Other, D, E, F]},
+            {{1, 0}, [A, B, X, C, D, E, F]},
+            {{0, 1}, [A, B, D, E, F]},
+            {{1, 0}, [A, B, C, D, E, F, X]},
+            {{1, 1}, [X, B, C, D, E, F]},
+            {{3, 0}, [X, Y, A]}
+        ]
+    ].
+
+encoder_remembers_another_block_when_the_first_does_not_come_again_test() ->
+    %% Up to eight in a row may have other headers.
+    One = [{~":status", ~"200"} | [{<<"x-", N>>, ~"v"} || N <- "abc"]],
+    Other = [{~":status", ~"200"} | [{<<"x-", N>>, ~"v"} || N <- "xyz"]],
+    {Counts, _Enc} = lists:mapfoldl(
+        fun searches/2,
+        roadrunner_http2_hpack:new_encoder(4096),
+        [One | lists:duplicate(7, Other)] ++ [One | lists:duplicate(10, Other)] ++ [One]
+    ),
+    ?assertEqual(
+        [3 | lists:duplicate(7, 3)] ++ [0 | lists:duplicate(9, 3)] ++ [0, 3], Counts
+    ).
+
+encoder_does_not_use_the_place_of_an_evicted_header_test() ->
+    %% The table holds one of the two headers, so each time the other one is gone.
+    A = {~"x-a", binary:copy(~"a", 60)},
+    B = {~"x-b", binary:copy(~"b", 60)},
+    [First, Second, Third] = encoded(100, [[A, B], [A, B], [B, B]]),
+    ?assertEqual(First, Second),
+    ?assertEqual(<<(16#80 bor 62), (16#80 bor 62)>>, Third).
+
+encoder_remembers_no_header_that_is_not_in_the_table_test() ->
+    %% One that is larger than it, and those of a block that pushed them out again.
+    Size = fun(Block) ->
+        {_, Enc} = roadrunner_http2_hpack:encode(Block, roadrunner_http2_hpack:new_encoder(4096)),
+        erlang:external_size(Enc)
+    end,
+    Large = {~"set-cookie", binary:copy(~"c", 100_000)},
+    Many = [{<<"x-", N>>, binary:copy(~"v", 3_000)} || N <- "abcdefghijklmnopqrstuvwxyz"],
+    ?assert(Size([{~":status", ~"200"}, Large]) < 1_000),
+    ?assert(Size([{~":status", ~"200"} | Many]) < 5_000).
+
+encoder_forgets_when_its_table_gets_smaller_test() ->
+    %% A client that takes the table away gets all its memory back.
+    Block = [{~":status", ~"200"} | numbered(20)],
+    New = roadrunner_http2_hpack:new_encoder(4096),
+    {_, Enc0} = roadrunner_http2_hpack:encode(Block, New),
+    {_, Enc1} = roadrunner_http2_hpack:encode([{~":status", ~"404"} | numbered(20)], Enc0),
+    {_, Enc2} = roadrunner_http2_hpack:encode(numbered(20), Enc1),
+    Size = fun(Enc) -> erts_debug:flat_size(roadrunner_http2_hpack:set_max_table_size(0, Enc)) end,
+    ?assert(erts_debug:flat_size(Enc2) > 100),
+    ?assertEqual(Size(New), Size(Enc2)).
+
+%% How often the encoder searches its tables for a header of a block.
+searches(Block, Enc) ->
+    MFA = {roadrunner_http2_hpack, full_match, 3},
+    1 = erlang:trace_pattern(MFA, true, [call_count]),
+    {_, Enc1} = roadrunner_http2_hpack:encode(Block, Enc),
+    {call_count, Count} = erlang:trace_info(MFA, call_count),
+    1 = erlang:trace_pattern(MFA, false, [call_count]),
+    {Count, Enc1}.
+
+encoded(MaxSize, Blocks) ->
+    {Encoded, _Enc} = lists:mapfoldl(
+        fun roadrunner_http2_hpack:encode/2, roadrunner_http2_hpack:new_encoder(MaxSize), Blocks
+    ),
+    [iolist_to_binary(Block) || Block <- Encoded].
+
 %% A header that is a part of something large, as a value taken from a request's body
 %% is, or a small binary that others were appended to: the table keeps only the header.
 %% With an index of its entries too, which comes with the 33rd.

@@ -20,6 +20,7 @@ Add a new property:
     percent_roundtrip/1,
     encode_output_is_unreserved_or_percent/1,
     qs_parse_encode_roundtrip/1,
+    hpack_encoder_finds_what_a_full_search_finds/1,
     cookie_parse_never_crashes/1,
     cookie_parse_returns_well_formed_pairs/1,
     http1_parse_request_line_never_crashes/1,
@@ -67,6 +68,7 @@ all() ->
         percent_roundtrip,
         encode_output_is_unreserved_or_percent,
         qs_parse_encode_roundtrip,
+        hpack_encoder_finds_what_a_full_search_finds,
         cookie_parse_never_crashes,
         cookie_parse_returns_well_formed_pairs,
         http1_parse_request_line_never_crashes,
@@ -121,6 +123,12 @@ percent_roundtrip(Config) ->
 encode_output_is_unreserved_or_percent(Config) ->
     ct_property_test:quickcheck(
         roadrunner_uri_props:prop_encode_output_is_unreserved_or_percent(),
+        Config
+    ).
+
+hpack_encoder_finds_what_a_full_search_finds(Config) ->
+    ct_property_test:quickcheck(
+        roadrunner_hpack_props:prop_encoder_finds_what_a_full_search_finds(),
         Config
     ).
 

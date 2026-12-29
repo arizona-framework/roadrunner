@@ -69,6 +69,9 @@
 %% linearly, barely faster than the tuple scan; from 33 they are hash
 %% tries, where a lookup is ~12 ns against ~640 ns to scan 64 entries.
 -define(INDEX_MIN, 32).
+%% How many blocks in a row may have other headers than the one that the encoder
+%% remembers, until it remembers another one instead (`encode_kind/4`).
+-define(OTHERS_MOST, 8).
 
 -record(hpack_ctx, {
     %% Dynamic-table entries, newest at element 1 (lowest dynamic
@@ -102,21 +105,30 @@
     %% emit a Size Update before any other representation on the
     %% next `encode/2` call.
     pending_update = false :: boolean(),
-    %% Encoder-only, counted once `index` exists (starting from the
-    %% entry count at that moment): the entry at table position `I` has
-    %% sequence number `inserted - I + 1`, which stays put while newer
-    %% entries push the entry's position up.
+    %% How many entries were inserted, for the encoder: the entry at table
+    %% position `I` has sequence number `inserted - I + 1`, which stays put
+    %% while newer entries push the entry's position up.
     inserted = 0 :: non_neg_integer(),
     %% Encoder-only lookup index, built once the table outgrows
     %% `?INDEX_MIN` entries and kept in step from then on:
     %% `{Name, Value}` and `Name` to the sequence number of their newest
     %% entry, which is what the linear scan from position 1 finds. The
     %% decoder never matches on content, so it never builds one.
-    index = none :: none | {#{header() => pos_integer()}, #{binary() => pos_integer()}}
+    index = none :: none | {#{header() => pos_integer()}, #{binary() => pos_integer()}},
+    %% Encoder-only: a block of each kind with the places of its headers, and how many
+    %% there were since then that had others (`encode_kind/4`). The kinds are the
+    %% responses with status 200, those with another one or requests, and trailers.
+    ok = {0, []} :: remembered(),
+    other = {0, []} :: remembered(),
+    trailers = {0, []} :: remembered()
 }).
 
 -opaque context() :: #hpack_ctx{}.
 -type header() :: {Name :: binary(), Value :: binary()}.
+%% A header the encoder sent, and its place: the sequence number of its entry, or its
+%% index in the static table as a negative number.
+-type placed() :: {header(), Place :: integer()}.
+-type remembered() :: {Others :: non_neg_integer(), [placed()]}.
 
 -type decode_error() ::
     invalid_index
@@ -165,7 +177,9 @@ set_max_table_size(NewLimit, #hpack_ctx{} = Ctx) ->
         case NewLimit < Ctx#hpack_ctx.max_size of
             true ->
                 Evicted = evict_to(NewLimit, Ctx),
-                Evicted#hpack_ctx{max_size = NewLimit};
+                Evicted#hpack_ctx{
+                    max_size = NewLimit, ok = {0, []}, other = {0, []}, trailers = {0, []}
+                };
             false ->
                 Ctx
         end,
@@ -371,7 +385,7 @@ phase).
 -spec encode([header()], context()) -> {iodata(), context()}.
 encode(Headers, Ctx0) ->
     {SizeUpdate, Ctx1} = take_pending_update(ensure_index(Ctx0)),
-    {Body, Ctx2} = encode_each(Headers, Ctx1),
+    {Body, Ctx2} = encode_block(Headers, Ctx1),
     {[SizeUpdate, Body], Ctx2}.
 
 -spec take_pending_update(context()) -> {iodata(), context()}.
@@ -380,43 +394,165 @@ take_pending_update(#hpack_ctx{pending_update = false} = Ctx) ->
 take_pending_update(#hpack_ctx{pending_update = true, max_size = N} = Ctx) ->
     {encode_size_update(N), Ctx#hpack_ctx{pending_update = false}}.
 
--spec encode_each([header()], context()) -> {iodata(), context()}.
-encode_each(Headers, Ctx) ->
-    encode_each(Headers, Ctx, []).
+%% By kind, so that a 404, a 100 Continue or the trailers of a gRPC response do not take
+%% the place of what comes again after them. What a block begins with needs no place:
+%% `:status 200`, by far the most common one, is number 8 of the static table, and the
+%% others are found there at once.
+-spec encode_block([header()], context()) -> {iodata(), context()}.
+encode_block([{~":status", ~"200"} | Headers], Ctx) ->
+    encode_kind(#hpack_ctx.ok, Headers, Ctx, [<<(16#80 bor 8)>>]);
+encode_block([{<<$:, _/binary>>, _} = First | Headers], Ctx0) ->
+    {Bytes, Ctx} = encode_each([First], Ctx0, []),
+    encode_kind(#hpack_ctx.other, Headers, Ctx, Bytes);
+encode_block(Trailers, Ctx) ->
+    encode_kind(#hpack_ctx.trailers, Trailers, Ctx, []).
 
+%% Most blocks have the headers of one before, but for a few. So the encoder remembers
+%% where those of a block are, and only searches for a header that was not among them.
+%% The search would find the same place: the table holds no header twice.
+%%
+%% A block with other headers is encoded with searches alone, which costs what it did
+%% before, and the one that is remembered stays: where two kinds take turns, at least
+%% one is found. If it does not come again for a while, the next one is remembered.
+-spec encode_kind(pos_integer(), [header()], context(), [iodata()]) -> {iodata(), context()}.
+encode_kind(_Kind, [], Ctx, Acc) ->
+    {lists:reverse(Acc), Ctx};
+encode_kind(Kind, Headers, Ctx0, Acc0) ->
+    {Others, Last} = element(Kind, Ctx0),
+    Known =
+        case Others of
+            ?OTHERS_MOST -> [];
+            _Fewer -> Last
+        end,
+    case encode_like(Headers, Known, same, Ctx0, Acc0, []) of
+        {Body, Ctx, same} when Others =:= 0 -> {Body, Ctx};
+        {Body, Ctx, same} -> {Body, setelement(Kind, Ctx, {0, Known})};
+        {Body, Ctx, others} -> {Body, setelement(Kind, Ctx, {Others + 1, Last})};
+        {Body, Ctx, Placed} -> {Body, setelement(Kind, Ctx, {0, still_there(Placed, Ctx0, Ctx)})}
+    end.
+
+%% A block with more headers than the table holds pushed some of its own out again. They
+%% would be found gone next time, and be kept alive for nothing until then.
+-spec still_there([placed()], context(), context()) -> [placed()].
+still_there(Placed, #hpack_ctx{inserted = Before}, #hpack_ctx{inserted = Now, count = Count}) ->
+    case Now - Before =< Count of
+        true -> Placed;
+        false -> []
+    end.
+
+%% `Last` is what is left of the block that is remembered. It goes along by name, so a
+%% header more or less costs only itself. Two in a row that do not fit say that this
+%% block has other headers.
+%%
 %% Tail-recursive: the dynamic-table context threads forward as an
 %% argument and the per-header iodata conses in reverse (flipped once
 %% at the end), rather than unpacking and repacking the
 %% `{iodata(), context()}` tuple on every frame as body recursion does.
+%% So do the headers with their places, to be remembered instead, unless
+%% all are the `same`. `more` says that the last one did not fit.
+-spec encode_like(
+    [header()], [placed()], same | changed | more, context(), [iodata()], [placed()]
+) -> {iodata(), context(), same | others | [placed()]}.
+encode_like(
+    [{Name, Value} = Header | Rest], [{{Name, Known}, Place} = Placed | Last], Fit, Ctx, Acc, Now
+) ->
+    case Value =:= Known andalso index_at(Place, Ctx) of
+        Idx when is_integer(Idx) ->
+            NextFit =
+                case Fit of
+                    same -> same;
+                    _ -> changed
+                end,
+            encode_like(Rest, Last, NextFit, Ctx, [encode_indexed(Idx) | Acc], [Placed | Now]);
+        _OtherValueOrEvicted ->
+            search(Header, Rest, Last, changed, Ctx, Acc, Now)
+    end;
+encode_like([Header | _] = Headers, [_Gone | [{Header, _} | _] = Last], _Fit, Ctx, Acc, Now) ->
+    encode_like(Headers, Last, changed, Ctx, Acc, Now);
+encode_like([Header | Rest], [], _Fit, Ctx, Acc, Now) ->
+    search(Header, Rest, [], changed, Ctx, Acc, Now);
+encode_like([_ | _] = Headers, _Last, more, Ctx0, Acc, _Now) ->
+    {Body, Ctx} = encode_each(Headers, Ctx0, Acc),
+    {Body, Ctx, others};
+encode_like([Header | Rest], Last, _Fit, Ctx, Acc, Now) ->
+    search(Header, Rest, Last, more, Ctx, Acc, Now);
+encode_like([], [], same, Ctx, Acc, _Now) ->
+    {lists:reverse(Acc), Ctx, same};
+encode_like([], _Last, _Fit, Ctx, Acc, Now) ->
+    {lists:reverse(Acc), Ctx, lists:reverse(Now)}.
+
+%% A header whose place is not known goes the usual way, and is remembered with the
+%% place it has then, unless it is too large for the table.
+-spec search(
+    header(), [header()], [placed()], changed | more, context(), [iodata()], [placed()]
+) -> {iodata(), context(), same | others | [placed()]}.
+search({Name, Value} = Header, Rest, Last, Fit, Ctx0, Acc, Now) ->
+    case full_match(Name, Value, Ctx0) of
+        none ->
+            {Bytes, Ctx} = encode_literal(Header, Ctx0),
+            Placed =
+                case Ctx0 of
+                    #hpack_ctx{inserted = Before} when Before =:= Ctx#hpack_ctx.inserted -> Now;
+                    _ -> [placed(?STATIC_TABLE_LEN + 1, Ctx) | Now]
+                end,
+            encode_like(Rest, Last, Fit, Ctx, [Bytes | Acc], Placed);
+        Idx ->
+            Placed = [placed(Idx, Ctx0) | Now],
+            encode_like(Rest, Last, Fit, Ctx0, [encode_indexed(Idx) | Acc], Placed)
+    end.
+
+%% What is at an index, with its place: the table's own, so that remembering it keeps
+%% nothing more alive.
+-spec placed(pos_integer(), context()) -> placed().
+placed(Idx, _Ctx) when Idx =< ?STATIC_TABLE_LEN ->
+    {lookup_static(Idx), -Idx};
+placed(Idx, #hpack_ctx{table = Table, inserted = Inserted}) ->
+    Position = Idx - ?STATIC_TABLE_LEN,
+    {element(Position, Table), Inserted - Position + 1}.
+
+%% The index of what has that place, `none` once its entry was evicted.
+-spec index_at(integer(), context()) -> pos_integer() | none.
+index_at(Place, _Ctx) when Place < 0 ->
+    -Place;
+index_at(Place, #hpack_ctx{inserted = Inserted, count = Count}) ->
+    case Inserted - Place + 1 of
+        Position when Position =< Count -> ?STATIC_TABLE_LEN + Position;
+        _Evicted -> none
+    end.
+
 -spec encode_each([header()], context(), [iodata()]) -> {iodata(), context()}.
 encode_each([], Ctx, Acc) ->
     {lists:reverse(Acc), Ctx};
-encode_each([{Name, Value} = H | Rest], Ctx, Acc) ->
+encode_each([{Name, Value} = Header | Rest], Ctx, Acc) ->
     %% `full_match/3` and `name_match/2` return a bare
     %% `pos_integer() | none` — skipping the prior `{ok, _}` tuple
     %% wrapper avoids a per-lookup heap alloc on the dyn-table hit
     %% path (static-table hits are literal constants in the BEAM
     %% pool, so the saving is on dynamic lookups specifically).
-    {Bytes, Ctx1} =
-        case full_match(Name, Value, Ctx) of
-            none ->
-                Bs =
-                    case name_match(Name, Ctx) of
-                        none -> encode_literal_new_name(Name, Value);
-                        NameIdx -> encode_literal_indexed_name(NameIdx, Value)
-                    end,
-                {Bs, insert(encoded, H, Ctx)};
-            Idx ->
-                {encode_indexed(Idx), Ctx}
+    case full_match(Name, Value, Ctx) of
+        none ->
+            {Bytes, Ctx1} = encode_literal(Header, Ctx),
+            encode_each(Rest, Ctx1, [Bytes | Acc]);
+        Idx ->
+            encode_each(Rest, Ctx, [encode_indexed(Idx) | Acc])
+    end.
+
+%% A header that is in neither table, and is in the encoder's own from now on.
+-spec encode_literal(header(), context()) -> {iodata(), context()}.
+encode_literal({Name, Value} = Header, Ctx) ->
+    Bytes =
+        case name_match(Name, Ctx) of
+            none -> encode_literal_new_name(Name, Value);
+            NameIdx -> encode_literal_indexed_name(NameIdx, Value)
         end,
-    encode_each(Rest, Ctx1, [Bytes | Acc]).
+    {Bytes, insert(encoded, Header, Ctx)}.
 
 %% Build the encoder's lookup index on the first `encode/2` that finds
-%% its table holding more than `?INDEX_MIN` entries. Sequence numbers
-%% start from the entry count, so the eldest entry is number 1.
+%% its table holding more than `?INDEX_MIN` entries.
 -spec ensure_index(context()) -> context().
 ensure_index(#hpack_ctx{index = none, count = Count} = Ctx) when Count > ?INDEX_MIN ->
-    Ctx#hpack_ctx{inserted = Count, index = build_index(Ctx#hpack_ctx.table, Count, Count)};
+    #hpack_ctx{table = Table, inserted = Inserted} = Ctx,
+    Ctx#hpack_ctx{index = build_index(Table, Count, Inserted)};
 ensure_index(Ctx) ->
     Ctx.
 
@@ -647,16 +783,16 @@ insert(From, {Name, Value} = Header, #hpack_ctx{max_size = Max} = Ctx) ->
         false ->
             Evicted = evict_to(Max - EntrySize, Ctx),
             Entry = entry(From, Header),
+            Seq = Evicted#hpack_ctx.inserted + 1,
             Added = Evicted#hpack_ctx{
                 table = erlang:insert_element(1, Evicted#hpack_ctx.table, Entry),
                 size = Evicted#hpack_ctx.size + EntrySize,
-                count = Evicted#hpack_ctx.count + 1
+                count = Evicted#hpack_ctx.count + 1,
+                inserted = Seq
             },
             case Added of
-                #hpack_ctx{index = none} ->
-                    Added;
-                #hpack_ctx{inserted = Last, index = Index} ->
-                    Added#hpack_ctx{inserted = Last + 1, index = index_put(Entry, Last + 1, Index)}
+                #hpack_ctx{index = none} -> Added;
+                #hpack_ctx{index = Index} -> Added#hpack_ctx{index = index_put(Entry, Seq, Index)}
             end
     end.
 
