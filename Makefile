@@ -4,7 +4,7 @@ SHELL := /bin/bash
 
 .PHONY: all help compile test precommit doc fmt fmt-check \
 	xref hank dialyzer eunit ct cover lint \
-	bench bench-quick cost attacks wrk2 wrk2-quick h2spec h3spec h3interop autobahn redbot \
+	bench bench-quick cost attacks wrk2 wrk2-quick h2spec h3spec h3interop http11probe autobahn redbot \
 	clean clean-doc clean-build distclean
 
 all: precommit
@@ -30,6 +30,7 @@ help:
 	@echo "  h2spec        scripts/h2spec.sh"
 	@echo "  h3spec        scripts/h3spec.sh"
 	@echo "  h3interop     scripts/h3interop.sh"
+	@echo "  http11probe   scripts/http11probe.escript"
 	@echo "  autobahn      scripts/autobahn.escript"
 	@echo "  redbot        scripts/redbot.escript"
 	@echo ""
@@ -106,6 +107,10 @@ h3spec:
 
 h3interop:
 	./scripts/h3interop.sh
+
+http11probe:
+	rebar3 as test compile
+	./scripts/http11probe.escript
 
 autobahn:
 	./scripts/autobahn.escript

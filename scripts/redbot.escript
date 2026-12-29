@@ -13,8 +13,8 @@
 %%% Usage:
 %%%   ./scripts/redbot.escript [--port N]
 %%%
-%%% Exit 0 always — REDbot's findings are advisory; the script is
-%%% useful as a one-shot audit, not a CI gate.
+%%% Exit 0 whatever REDbot finds, as its findings are advisory; the script
+%%% is useful as a one-shot audit, not a CI gate. Exit 2 when it did not run.
 
 -mode(compile).
 
@@ -96,14 +96,30 @@ setup_code_paths(ProjectDir) ->
 run_probe(Port, Path, Reports) ->
     Url = io_lib:format("http://127.0.0.1:~B~s", [Port, Path]),
     Cmd = io_lib:format(
-        "docker run --rm --network host --entrypoint redbot ~s ~s -o text",
+        "docker run --rm --tty --network host --entrypoint redbot ~s ~s -o text",
         [?DOCKER_IMAGE, Url]
     ),
-    Out = os:cmd(Cmd),
+    Out = with_levels(os:cmd(Cmd)),
     Filename = report_filename(Path),
     OutPath = filename:join(Reports, Filename),
-    ok = file:write_file(OutPath, Out),
-    {Path, count_findings(Out)}.
+    ok = file:write_file(OutPath, unicode:characters_to_binary(Out)),
+    case count_findings(Out) of
+        #{warn := 0, bad := 0, good := 0, info := 0} ->
+            io:format(standard_error, "error: REDbot did not run on ~s:~n~ts", [Path, Out]),
+            halt(2);
+        Counts ->
+            {Path, Counts}
+    end.
+
+%% REDbot says how bad a finding is by its colour alone, and gives colours to a
+%% terminal only (`--tty`). As words they can be counted, and read in the report.
+with_levels(Out) ->
+    Marked = lists:foldl(
+        fun({Colour, Level}, Acc) -> string:replace(Acc, "* \e[1;" ++ Colour ++ "m", "* " ++ Level, all) end,
+        string:replace(Out, "\r\n", "\n", all),
+        [{"32", "GOOD: "}, {"34", "INFO: "}, {"33", "WARN: "}, {"31", "BAD: "}]
+    ),
+    re:replace(Marked, "\e\\[[0-9;]*m", "", [global, unicode, {return, list}]).
 
 %% Map a URL path to a flat filename — `/` → `root.txt`, `/json` →
 %% `json.txt`, `/last-modified` → `last-modified.txt`, etc.
@@ -112,8 +128,7 @@ report_filename(Path) ->
     Stripped = string:trim(Path, leading, "/"),
     Stripped ++ ".txt".
 
-%% REDbot's text output marks issues as `WARN:`, `BAD:`, `INFO:`, or
-%% `GOOD:`. Count the actionable ones.
+%% One count for each level `with_levels/1` wrote.
 count_findings(Out) ->
     Lines = string:split(Out, "\n", all),
     lists:foldl(
@@ -133,10 +148,10 @@ count_findings(Out) ->
 classify_line(Line) ->
     Trimmed = string:trim(Line),
     case Trimmed of
-        "WARN:" ++ _ -> warn;
-        "BAD:" ++ _ -> bad;
-        "GOOD:" ++ _ -> good;
-        "INFO:" ++ _ -> info;
+        "* WARN: " ++ _ -> warn;
+        "* BAD: " ++ _ -> bad;
+        "* GOOD: " ++ _ -> good;
+        "* INFO: " ++ _ -> info;
         _ -> none
     end.
 

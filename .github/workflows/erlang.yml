@@ -4,7 +4,7 @@
 # 100 % line-coverage) is split here into parallel, independently-named jobs
 # so each signal lands as its own check on the PR dashboard and the wall time
 # is the slowest single job instead of the serial sum. External conformance
-# harnesses (h2spec, h3spec, h3interop, Autobahn) back the README's
+# harnesses (h2spec, h3spec, h3interop, Http11Probe, Autobahn) back the README's
 # Conformance claims; the cost job checks that the server's work grows in step
 # with its input; the wrk2 smoke checks that the bench pipeline still runs.
 #
@@ -16,7 +16,7 @@
 # - Test:      eunit + ct (both with cover), then the aggregated 100 %
 #              coverage gate — kept in one job because the gate sums the
 #              eunit + ct coverdata, which must share a workspace.
-# - h2spec / h3spec / h3interop / autobahn / cost / attacks / wrk2-smoke:
+# - h2spec / h3spec / h3interop / http11probe / autobahn / cost / attacks / wrk2-smoke:
 #   conformance, cost, attack and smoke harnesses.
 #
 # The shared checkout + setup-beam + cache-restore boilerplate lives in the
@@ -319,6 +319,34 @@ jobs:
 
       - name: Run h3interop with 5% packet loss
         run: H3INTEROP_LOSS=5 ./scripts/h3interop.sh
+
+  # HTTP/1.1 conformance: malformed and ambiguous requests of Http11Probe, at a
+  # fixed commit, which Renovate raises. Each case has to pass, but for those
+  # in `test/http11probe/known.eterm`, listed there with their reasons. On one
+  # OTP version, as the parser is the same on all. Needs Docker for the .NET SDK.
+  http11probe:
+    name: Http11Probe
+
+    needs: cache-erlang
+
+    runs-on: ubuntu-26.04
+
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup-erlang
+        with:
+          build-cache-key: ${{ needs.cache-erlang.outputs.build-cache-key }}
+          build-cache-prefix: ${{ needs.cache-erlang.outputs.build-cache-prefix }}
+          rebar-cache-key: ${{ needs.cache-erlang.outputs.rebar-cache-key }}
+
+      - name: Compile test profile
+        run: rebar3 as test compile
+
+      - name: Run Http11Probe
+        run: ./scripts/http11probe.escript
 
   # WebSocket conformance — backs the README "Autobahn fuzzingclient
   # strict 100 %" claim, on every supported OTP. Slow (~5 min/version) but

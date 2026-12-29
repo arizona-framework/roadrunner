@@ -76,7 +76,7 @@ dynamic table, responses use the static table). Remaining work:
   client advertises a non-zero `SETTINGS_QPACK_MAX_TABLE_CAPACITY`
 - HttpArena `baseline-h3` / `static-h3` profiles (the local
   `scripts/bench.escript` h3 path is wired and measured; these live in
-  the separate `MDA2AV/HttpArena` repo)
+  the separate `http-arena/HttpArena` repo)
 - WebTransport / Extended CONNECT (RFC 9220) and HTTP datagrams
   (RFC 9297)
 - `connection_age` on h3 (small to medium): HTTP/2 connections can close
