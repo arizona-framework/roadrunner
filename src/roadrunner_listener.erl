@@ -1392,7 +1392,11 @@ HTTP/2 listener tunables (under `{http2, ThisMap}` in `protocols`).
   blocks on a stream the server reset. DATA the client sent on a stream
   before it saw the server reset it is not counted, up to the receive
   window the stream had left (each frame charged at least 16 KB), nor is
-  a WINDOW_UPDATE that lets out DATA the server was holding back.
+  a WINDOW_UPDATE that lets out DATA the server was holding back. A
+  SETTINGS frame that changes the initial window counts more: with up to 100
+  open streams once more for each, with more 100 times, or a quarter of their
+  number if that is more, up to 500, and never less than once for each stream
+  whose window it closes.
   Each HEADERS or
   DATA frame the server sends takes 4 off the count, so a client that
   opens its windows as it reads a response (a WINDOW_UPDATE or two per
