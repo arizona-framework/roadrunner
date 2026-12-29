@@ -161,6 +161,19 @@ emits one chunk on the wire:
 
 Returns `ok` on success or `{error, Reason}` if the wire write
 failed (peer close, kernel error, etc.).
+
+Processes that the stream fun starts may call it too, a heartbeat beside
+the one that writes the data for example, but not where
+`roadrunner_compress` compresses the response. What one process writes
+arrives in its order, and a chunk is never split by that of another (over
+HTTP/1.1 on systems other than Linux, a chunk of up to 256 KB).
+
+The process that runs the stream fun writes the end, once the others are
+done. A write after the end, or once the client is gone, fails: with
+`{error, closed}`, or over HTTP/2, and over HTTP/3 once the connection is
+gone, with an exit of the process that writes (`stream_reset` or `conn_down`,
+and `{quic_conn_down, _}`). Over HTTP/1.1 that is once the connection has
+closed.
 """.
 -type send_fun() ::
     fun((iodata(), nofin | fin | {fin, roadrunner_http:headers()}) -> ok | {error, term()}).
