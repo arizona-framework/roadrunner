@@ -56,8 +56,9 @@ start(Protocol, Scenario, CertDir) ->
 wire(h2c) -> h2;
 wire(Protocol) -> Protocol.
 
-%% Same limits as the other servers: 10 acceptors, 60 s keep-alive and 1M
-%% requests per connection, or 1000 for `large_keepalive_session`.
+%% Limits as for the other servers: 10 acceptors over TCP, 60 s without traffic
+%% over h1 and h3, and over h1 1M requests per connection, or 1000 for
+%% `large_keepalive_session`.
 -spec listener(h1 | h2 | h2c | h3, scenario(), file:filename() | undefined) -> map().
 listener(h1, Scenario, _CertDir) ->
     MaxRequests =
@@ -86,7 +87,7 @@ listener(h2c, _Scenario, _CertDir) ->
     #{https => #{port => 0, acceptors => 10, transport => tcp}};
 listener(h3, _Scenario, CertDir) ->
     {Cert, Key} = load_keypair(CertDir),
-    #{http3 => #{port => 0, cert => Cert, key => Key}}.
+    #{http3 => #{port => 0, cert => Cert, key => Key, quic_opts => #{idle_timeout => 60000}}}.
 
 %% The h3 listener takes the leaf cert as DER and the key as a decoded term.
 -spec load_keypair(file:filename()) -> {binary(), term()}.
