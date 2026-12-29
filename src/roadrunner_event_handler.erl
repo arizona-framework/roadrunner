@@ -55,6 +55,20 @@ for a WebSocket upgrade the connection process hibernates holding it
 for the whole session, so a span that keeps the request keeps its
 headers and body alive too.
 
+## Logger metadata
+
+While a request runs, the `logger` metadata of its process has its
+`request_id`, `method`, `path` and `peer`, and its `client_ip` where
+`real_ip` finds one. So every line that is logged for it can be told apart.
+`path` is the path as the client sent it, as `roadrunner_req:raw_path/1` gives
+it: `/%61dmin` stays `/%61dmin`. It has no query, because a query often holds
+secrets, such as the token in a link to reset a password. For development, the listener option `log => #{query => true}` adds
+it as `query`. Otherwise log it where you know what is in it:
+
+```erlang
+logger:info(#{what => search, query => roadrunner_req:qs(Req)})
+```
+
 ## How a handler runs
 
 `handle_event/2` runs synchronously in the process that emits the
@@ -115,8 +129,9 @@ tell listeners apart, match on the listener name the events carry.
   (a `roadrunner_send:inform/3`), `stream_response_head`, `loop_response_head`,
   `sendfile_response_head`, `sendfile_body`, or
   `websocket_upgrade_response`. The connection's `logger` process
-  metadata (`request_id`, `peer`, `method`, `path`) is set in the
-  calling process.
+  metadata (see "Logger metadata" above) is set in the
+  calling process, except where one write had the responses of several
+  pipelined HTTP/1.1 requests.
 - `listener_accept`, `{ListenerName, Peer}`: a connection's peer is
   known and it is about to be served. Returns the connection span. Over
   HTTP/1.1 the requests of the connection run in this process, and its

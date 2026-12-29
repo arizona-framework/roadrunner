@@ -775,6 +775,16 @@ Optional middleware and timing knobs (durations in milliseconds):
   (`true` default; `false` trades the notice `drain/2` and `stop/1`
   send each conn for a little less per-conn work on short-lived
   workloads).
+- `log`: what Roadrunner logs, as a map in which each key may be left out. A
+  key that is not one of these stops the listener from starting:
+  - `query`: `true` puts the query of each request, the part after the `?`,
+    into the `logger` metadata of its process as `query`, beside `path`.
+    Default `false`. It is meant for development: a query often holds secrets,
+    such as the token in a link to reset a password, and a log that prints all
+    metadata then has them on every line. A WebSocket session keeps it while it
+    lasts, and roadrunner_telemetry adds it to its events. A request without a
+    query has no `query` there. See "Logger metadata" in
+    `roadrunner_event_handler`.
 - `proxy_protocol`: `true` reads and strips the PROXY protocol header
   (HAProxy v1 / v2) an L4 balancer prepends, so `roadrunner_req:peer/1`
   is the real client. On TLS listeners the header is read before the
@@ -983,6 +993,9 @@ ops-tuning rationale.
     %% WebSocket) still rely on this — keep `true` if your handlers
     %% have those.
     graceful_drain => boolean(),
+    %% `query` puts each request's query into its `logger` metadata. For
+    %% development: links carry secrets there.
+    log => #{query => boolean()},
     %% Opt in to the PROXY protocol (HAProxy v1 text / v2 binary). When `true`,
     %% the connection reads and strips the header an L4 balancer prepends before
     %% the first byte, so `roadrunner_req:peer/1` is the real client. On a TLS
@@ -3564,6 +3577,32 @@ graceful_drain(Opts) ->
         Other -> error({invalid_listener_opt, graceful_drain, Other})
     end.
 
+%% The `log` map over its defaults. The error has only the key that is wrong or
+%% unknown.
+-spec log_opts(unchecked_opts()) -> #{query := boolean()}.
+log_opts(Opts) ->
+    case maps:get(log, Opts, #{}) of
+        Log when is_map(Log) ->
+            maps:foreach(
+                fun(Key, Value) ->
+                    valid_log_opt(Key, Value) orelse
+                        error({invalid_listener_opt, log, #{Key => Value}})
+                end,
+                Log
+            ),
+            maps:merge(log_defaults(), Log);
+        Other ->
+            error({invalid_listener_opt, log, Other})
+    end.
+
+-spec log_defaults() -> #{query := boolean()}.
+log_defaults() ->
+    #{query => false}.
+
+-spec valid_log_opt(term(), term()) -> boolean().
+valid_log_opt(query, Query) -> is_boolean(Query);
+valid_log_opt(_Key, _Value) -> false.
+
 %% The options the listen sockets and the acceptors are made from, checked
 %% before the listener publishes anything, since they are read only once
 %% the routes are up: `port`, `ip`, `tls`, `num_acceptors`,
@@ -3829,6 +3868,7 @@ build_proto_opts(Opts, ListenerName) ->
         body_buffering = body_buffering(Opts),
         listener_name = ListenerName,
         graceful_drain = graceful_drain(Opts),
+        log_query = maps:get(query, log_opts(Opts)),
         handler_spawn_opts = HandlerSpawnOpts,
         floor_spawn_opts = roadrunner_stream_worker:floor_spawn_opts(HandlerSpawnOpts),
         proxy_protocol = validate_proxy_protocol(maps:get(proxy_protocol, Opts, false), Protocols),

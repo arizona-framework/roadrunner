@@ -93,6 +93,9 @@ care which protocol delivered the bytes.
     %% whose peer is a trusted proxy. Absent otherwise; read it through
     %% `client_ip/1`, which falls back to the peer.
     client_ip => inet:ip_address(),
+    %% Set, and `true`, only on a listener with `log => #{query => true}`: the query may
+    %% go into logs and events that name the request.
+    log_query => true,
     %% Connection scheme — `http` for plain TCP, `https` for TLS.
     %% Set once per connection by `roadrunner_conn` from the
     %% transport tag.

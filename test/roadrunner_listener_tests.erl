@@ -535,6 +535,28 @@ inet_backend_test() ->
     ?assertEqual([socket, inet, inet, inet], Backends),
     ?assertEqual(inet, Unset).
 
+listener_rejects_invalid_log_test() ->
+    rejects(log, [
+        foo,
+        [{query, true}],
+        #{query => foo},
+        #{query => 1},
+        #{unknown => true}
+    ]).
+
+%% The error has the wrong key, and not the ones that are right.
+listener_names_the_wrong_key_of_log_test() ->
+    process_flag(trap_exit, true),
+    ?assertMatch(
+        {error, {{invalid_listener_opt, log, #{querry := true} = Wrong}, _}} when
+            map_size(Wrong) =:= 1,
+        roadrunner_listener:start_link(listener_test_wrong_log_key, #{
+            port => 0,
+            routes => roadrunner_hello_handler,
+            log => #{query => true, querry => true}
+        })
+    ).
+
 listener_rejects_invalid_graceful_drain_test() ->
     rejects(graceful_drain, [foo, 1]).
 

@@ -2736,8 +2736,11 @@ new_request(#h3{peer = Peer, real_ip = RealIp} = State, Headers, Body, HeadersAt
     ),
     State1 = State#h3{req_id_buffer = NewBuf},
     case build_request(Headers, Body, RequestContext) of
-        {ok, Req} -> {{ok, roadrunner_conn:with_client_ip(Req, RealIp, Peer)}, State1};
-        {error, _} = Error -> {Error, State1}
+        {ok, Req0} ->
+            Req = roadrunner_conn:with_client_ip(Req0, RealIp, Peer),
+            {{ok, roadrunner_conn:with_logged_query(Req, State#h3.cfg#h3_cfg.proto_opts)}, State1};
+        {error, _} = Error ->
+            {Error, State1}
     end.
 
 -spec build_request(
