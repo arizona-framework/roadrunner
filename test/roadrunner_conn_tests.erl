@@ -2072,10 +2072,11 @@ make_recv_armed_reads_socket_messages_test_() ->
     end,
     [
         {spawn, fun() ->
+            %% The bytes come only once the socket is armed again.
             Recv = Armed(Far(), 0),
             self() ! {push, ~"for the handler"},
             self() ! {roadrunner_fake_passive, fake},
-            self() ! {roadrunner_fake_data, fake, ~"body"},
+            _ = erlang:send_after(50, self(), {roadrunner_fake_data, fake, ~"body"}),
             ?assertEqual({ok, ~"body"}, Recv()),
             ?assertEqual(
                 [{active, 4}],
@@ -2182,6 +2183,92 @@ make_recv_waits_longer_for_the_first_body_byte_test_() ->
                 ?assertEqual({ok, ~"body"}, Recv())
             end}
         ].
+
+%% The deadline passes while the reader waits for its turn, in a tick that began before it.
+%% What came by then is taken with one last read. With a real socket, whose driver ends the
+%% tick, and not the reader's own clock.
+make_recv_reads_once_after_a_late_turn_test_() ->
+    [
+        {spawn, fun() -> ?assertEqual(Expected, read_after_a_late_turn(MinRate, Meanwhile)) end}
+     || MinRate <- [0, 100],
+        {Meanwhile, Expected} <- [
+            {fun(Client) -> gen_tcp:send(Client, ~"rest") end, {ok, ~"rest"}},
+            {fun(_Client) -> ok end, {error, request_timeout}},
+            {fun(Client) -> gen_tcp:close(Client) end, {error, closed}}
+        ]
+    ].
+
+%% The reader stands still from a tick that began in time until the deadline has passed. On
+%% a machine that was too slow for that another one begins.
+read_after_a_late_turn(MinRate, Meanwhile) ->
+    {Client, Sock} = tcp_pair(),
+    Deadline = erlang:monotonic_time(millisecond) + 400,
+    {Reader, Monitor} = spawn_monitor(fun() ->
+        Recv = roadrunner_conn:make_recv({gen_tcp, Sock}, Deadline, MinRate, {60, 1}),
+        exit({read, Recv()})
+    end),
+    Read =
+        case waits_in_a_read(Reader) andalso stands_still(Reader) of
+            true ->
+                %% The driver says when the tick is over.
+                InTime =
+                    erlang:monotonic_time(millisecond) < Deadline - 100 andalso
+                        until(fun() -> message_queue(Reader) > 0 end),
+                ok = until_after(Deadline),
+                ok = Meanwhile(Client),
+                true = erlang:resume_process(Reader),
+                receive
+                    {'DOWN', Monitor, process, Reader, {read, Result}} when InTime -> Result;
+                    {'DOWN', Monitor, process, Reader, _} -> too_late
+                end;
+            false ->
+                too_late
+        end,
+    [ok = gen_tcp:close(S) || S <- [Client, Sock]],
+    case Read of
+        too_late -> read_after_a_late_turn(MinRate, Meanwhile);
+        _ -> Read
+    end.
+
+tcp_pair() ->
+    {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {ip, {127, 0, 0, 1}}]),
+    {ok, Port} = inet:port(Listen),
+    {ok, Client} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}]),
+    {ok, Sock} = gen_tcp:accept(Listen),
+    ok = gen_tcp:close(Listen),
+    {Client, Sock}.
+
+waits_in_a_read(Reader) ->
+    case erlang:process_info(Reader, [status, current_stacktrace]) of
+        undefined ->
+            false;
+        [{status, waiting}, {current_stacktrace, [{prim_inet, _, _, _} | _]}] ->
+            true;
+        _NotYet ->
+            ok = until_after(erlang:monotonic_time(millisecond)),
+            waits_in_a_read(Reader)
+    end.
+
+stands_still(Reader) ->
+    try
+        erlang:suspend_process(Reader)
+    catch
+        error:badarg -> false
+    end.
+
+message_queue(Pid) ->
+    {message_queue_len, Length} = erlang:process_info(Pid, message_queue_len),
+    Length.
+
+until_after(Time) ->
+    case erlang:monotonic_time(millisecond) > Time of
+        true ->
+            ok;
+        false ->
+            receive
+            after 5 -> until_after(Time)
+            end
+    end.
 
 %% An HTTP/1.1 manual-mode reader keeps its deadline: one already passed
 %% is moved by `set_body_timeout/2` (here to never) before the read, which

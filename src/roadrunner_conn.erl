@@ -1205,12 +1205,16 @@ recv_body_queued(Socket, Deadline, MinRate, Sent, Now) ->
     Sock = roadrunner_transport:message_socket(Socket),
     receive
         {DataTag, Sock, Data} ->
-            rate_checked(Data, 0, MinRate, Sent)
+            counted(Data, 0, MinRate, Sent)
     after 0 ->
         recv_body_passive(Socket, Deadline, MinRate, Sent, Now)
     end.
 
 %% `Now`, in microseconds, is when this read started waiting.
+%%
+%% Bytes that have come are never held against the client. One that sent too little so
+%% far gets no more time (`standing/2`), but what is there already is taken: on a server
+%% with much to do this process may have got its turn late, long after they came.
 -spec recv_body_passive(
     roadrunner_transport:socket(),
     roadrunner_req:deadline(),
@@ -1227,25 +1231,39 @@ recv_body_passive(Socket, Deadline, MinRate, Sent, Now) ->
         ok when Remaining =:= 0 ->
             {error, request_timeout};
         ok ->
-            ChunkTimeout = min(Remaining, ?DRAIN_CHECK_INTERVAL_MS),
-            Result = roadrunner_transport:recv(Socket, 0, ChunkTimeout),
+            Standing = standing(MinRate, Sent),
+            Wait =
+                case Standing of
+                    ok -> min(Remaining, ?DRAIN_CHECK_INTERVAL_MS);
+                    {error, _} -> 0
+                end,
+            Result = roadrunner_transport:recv(Socket, 0, Wait),
             Then = erlang:monotonic_time(microsecond),
             case Result of
                 {ok, Data} ->
-                    rate_checked(Data, Then - Now, MinRate, Sent);
-                {error, timeout} when Remaining =< ChunkTimeout ->
+                    counted(Data, Then - Now, MinRate, Sent);
+                {error, timeout} when Wait =:= Remaining ->
                     {error, request_timeout};
+                {error, timeout} when Wait =:= 0 ->
+                    Standing;
                 {error, timeout} ->
                     %% A drain-check tick, where silence counts toward the
                     %% rate as well.
-                    case silence(Then - Now, MinRate, Sent) of
-                        ok -> recv_body_passive(Socket, Deadline, MinRate, Sent, Then);
-                        {error, _} = E -> E
+                    ok = add_wait(Then - Now, MinRate, Sent),
+                    case remaining(Deadline, Then div 1000) of
+                        0 -> after_the_deadline(roadrunner_transport:recv(Socket, 0, 0));
+                        _ -> recv_body_passive(Socket, Deadline, MinRate, Sent, Then)
                     end;
                 {error, _} = E ->
                     E
             end
     end.
+
+%% The deadline passed while this process waited for its turn. What came before it is
+%% taken with one last read. The next one finds that the time is up.
+-spec after_the_deadline({ok, binary()} | {error, term()}) -> {ok, binary()} | {error, term()}.
+after_the_deadline({error, timeout}) -> {error, request_timeout};
+after_the_deadline(Result) -> Result.
 
 %% A body read on a socket armed with `{active, N}`: the bytes arrive as
 %% messages, so it waits in `receive`, which also sees a drain the moment
@@ -1256,6 +1274,10 @@ recv_body_passive(Socket, Deadline, MinRate, Sent, Now) ->
 %% rate the wait wakes every `?DRAIN_CHECK_INTERVAL_MS` to hold a silent
 %% peer to it, which the bytes alone cannot do once they stop. `Now`, in
 %% microseconds, is when this wait started.
+%%
+%% As a passive read does, it takes bytes that are there also from a client that sent
+%% too little so far, or whose time is up. A process that gets its turn late is given
+%% the end of its wait before them.
 -spec recv_body_active(
     roadrunner_transport:socket(),
     roadrunner_req:deadline(),
@@ -1270,10 +1292,15 @@ recv_body_active(Socket, Deadline, MinRate, Sent, N, Now) ->
     Sock = roadrunner_transport:message_socket(Socket),
     PassiveTag = roadrunner_transport:passive_message(Socket),
     Remaining = remaining(Deadline, Now div 1000),
-    Wait = rate_tick(Remaining, MinRate),
+    Standing = standing(MinRate, Sent),
+    Wait =
+        case Standing of
+            ok -> rate_tick(Remaining, MinRate);
+            {error, _} -> 0
+        end,
     receive
         {DataTag, Sock, Data} ->
-            rate_checked(Data, erlang:monotonic_time(microsecond) - Now, MinRate, Sent);
+            counted(Data, erlang:monotonic_time(microsecond) - Now, MinRate, Sent);
         {PassiveTag, Sock} ->
             case roadrunner_transport:setopts(Socket, [{active, N}]) of
                 ok ->
@@ -1290,15 +1317,24 @@ recv_body_active(Socket, Deadline, MinRate, Sent, N, Now) ->
         {roadrunner_drain, _DrainDeadline} ->
             {error, drained}
     after Wait ->
-        case Remaining of
-            Wait ->
-                {error, request_timeout};
-            _ ->
+        case Wait of
+            Remaining ->
+                ok = roadrunner_transport:catch_up(Socket),
+                receive
+                    {DataTag, Sock, Data} -> {ok, Data}
+                after 0 -> {error, request_timeout}
+                end;
+            0 ->
+                Standing;
+            _Tick ->
                 Then = erlang:monotonic_time(microsecond),
-                case silence(Then - Now, MinRate, Sent) of
-                    ok -> recv_body_active(Socket, Deadline, MinRate, Sent, N, Then);
-                    {error, _} = E -> E
-                end
+                ok = add_wait(Then - Now, MinRate, Sent),
+                ok =
+                    case standing(MinRate, Sent) of
+                        ok -> ok;
+                        {error, _} -> roadrunner_transport:catch_up(Socket)
+                    end,
+                recv_body_active(Socket, Deadline, MinRate, Sent, N, Then)
         end
     end.
 
@@ -1310,17 +1346,16 @@ rate_tick(Remaining, 0) ->
 rate_tick(Remaining, _MinRate) ->
     min(Remaining, ?DRAIN_CHECK_INTERVAL_MS).
 
-%% A body read with no new bytes after `Waited` more microseconds of
-%% waiting: whether it may go on. The wait for the body's first byte ends
+%% Whether a body read may wait for more, by the bytes that came so far and
+%% the time spent waiting for them. The wait for the body's first byte ends
 %% as the request's deadline does, a later one by the rate. Without a
 %% minimum rate only the deadline ends either.
--spec silence(integer(), non_neg_integer(), sent()) ->
-    ok | {error, request_timeout | slow_client}.
-silence(_Waited, 0, _Sent) ->
+-spec standing(non_neg_integer(), sent()) -> ok | {error, request_timeout | slow_client}.
+standing(0, _Sent) ->
     ok;
-silence(Waited, MinRate, Sent) ->
+standing(MinRate, Sent) ->
     Counter = recv_byte_counter(Sent),
-    WaitedMs = atomics:add_get(Counter, 2, Waited) div 1000,
+    WaitedMs = atomics:get(Counter, 2) div 1000,
     Total = atomics:get(Counter, 1),
     case body_begun(Total, Sent) of
         false when WaitedMs =< ?FIRST_BODY_BYTE_TIMEOUT -> ok;
@@ -1342,8 +1377,7 @@ hold_to_rate(WaitedMs, Total, MinRate) ->
         false -> {error, slow_client}
     end.
 
-%% Waiting that ended without bytes or a rate check (an armed socket's
-%% passive message): it counts toward the next check.
+%% Waiting that ended without bytes counts toward the next check.
 -spec add_wait(integer(), non_neg_integer(), sent()) -> ok.
 add_wait(_Waited, 0, _Sent) ->
     ok;
@@ -1361,23 +1395,18 @@ remaining(Deadline, Now) ->
 %% `Waited` more microseconds of waiting for them. The body's first ones
 %% start the count of that time, so the wait for them is not in it.
 %% Without a minimum rate there is nothing to count.
--spec rate_checked(binary(), integer(), non_neg_integer(), sent()) ->
-    {ok, binary()} | {error, slow_client}.
-rate_checked(Data, _Waited, 0, _Sent) ->
+-spec counted(binary(), integer(), non_neg_integer(), sent()) -> {ok, binary()}.
+counted(Data, _Waited, 0, _Sent) ->
     {ok, Data};
-rate_checked(Data, Waited, MinRate, Sent) ->
+counted(Data, Waited, _MinRate, Sent) ->
     Counter = recv_byte_counter(Sent),
     Total = atomics:add_get(Counter, 1, byte_size(Data)),
-    case body_begun(Total - byte_size(Data), Sent) of
-        false ->
-            ok = atomics:put(Counter, 2, 0),
-            {ok, Data};
-        true ->
-            case hold_to_rate(atomics:add_get(Counter, 2, Waited) div 1000, Total, MinRate) of
-                ok -> {ok, Data};
-                {error, _} = E -> E
-            end
-    end.
+    ok =
+        case body_begun(Total - byte_size(Data), Sent) of
+            false -> atomics:put(Counter, 2, 0);
+            true -> atomics:add(Counter, 2, Waited)
+        end,
+    {ok, Data}.
 
 %% Zero-timeout look for a queued drain. Unlike
 %% `roadrunner_conn_loop:drain_mailbox_check/0`, which also discards
