@@ -303,10 +303,10 @@
     scid :: binary(),
     %% The key the stateless reset token of each issued id derives from
     %% (`roadrunner_quic_cid_registry:reset_token/2`, RFC 9000 §10.3.2).
-    reset_key :: binary(),
+    reset_key :: roadrunner_secret:t(binary()),
     %% The key the address validation tokens we send with NEW_TOKEN are
     %% sealed under (`roadrunner_quic_token`, RFC 9000 §8.1.3).
-    token_key :: <<_:256>>,
+    token_key :: roadrunner_secret:t(<<_:256>>),
     %% The negotiated ALPN protocol, the `connected` payload.
     alpn :: binary(),
     %% Our advertised transport parameters (RFC 9000 §18.2), which set the
@@ -592,12 +592,12 @@
 %% What every connection of a listener shares (`settings/9`).
 -record(settings, {
     cert_chain :: [binary()],
-    priv_key :: public_key:private_key(),
+    signer :: roadrunner_quic_tls_auth:signer(),
     alpn :: binary(),
     %% The base transport parameters; each connection adds its own ids.
     transport_params :: roadrunner_quic_transport_params:params(),
-    reset_key :: binary(),
-    token_key :: <<_:256>>,
+    reset_key :: roadrunner_secret:t(binary()),
+    token_key :: roadrunner_secret:t(<<_:256>>),
     stream_credit :: on_receipt | on_read,
     send_stall :: send_stall(),
     send_timeout :: pos_integer() | infinity
@@ -664,7 +664,7 @@
 
 -doc """
 The settings every connection of a listener shares: the server's DER
-certificate chain (leaf first) and private key, the ALPN protocol, the base
+certificate chain (leaf first) and what signs for it, the ALPN protocol, the base
 transport parameters (each connection adds its connection ids and reset
 token), the key the stateless reset tokens of its connection ids derive from,
 the key its NEW_TOKEN tokens are sealed under, and when a request stream's
@@ -678,18 +678,18 @@ flight before the connection closes, or `infinity`.
 """.
 -spec settings(
     [binary()],
-    public_key:private_key(),
+    roadrunner_quic_tls_auth:signer(),
     binary(),
     roadrunner_quic_transport_params:params(),
-    binary(),
-    <<_:256>>,
+    roadrunner_secret:t(binary()),
+    roadrunner_secret:t(<<_:256>>),
     on_receipt | on_read,
     send_stall(),
     pos_integer() | infinity
 ) -> settings().
 settings(
     CertChain,
-    PrivKey,
+    Signer,
     Alpn,
     TransportParams,
     ResetKey,
@@ -700,7 +700,7 @@ settings(
 ) ->
     #settings{
         cert_chain = CertChain,
-        priv_key = PrivKey,
+        signer = Signer,
         alpn = Alpn,
         transport_params = TransportParams,
         reset_key = ResetKey,
@@ -738,7 +738,7 @@ the idle-timeout deadline anchored at `Now`.
 new(
     #settings{
         cert_chain = CertChain,
-        priv_key = PrivKey,
+        signer = Signer,
         alpn = Alpn,
         transport_params = BaseParams,
         reset_key = ResetKey,
@@ -756,7 +756,7 @@ new(
 ) ->
     TransportParams = connection_params(Validated, DCID, SCID, ResetKey, BaseParams),
     Tls = roadrunner_quic_tls_server:new(
-        CertChain, PrivKey, Alpn, TransportParams, crypto:strong_rand_bytes(32), PeerSCID
+        CertChain, Signer, Alpn, TransportParams, crypto:strong_rand_bytes(32), PeerSCID
     ),
     %% Seed the connection receive window and the stream-count limits from the
     %% values we advertise, so what is enforced (RFC 9000 §4.1 / §4.6) is exactly
@@ -825,7 +825,11 @@ initial_amp(_Validated) ->
 %% NEW_CONNECTION_ID. After a Retry the client also checks for the id that
 %% packet came from, and the original destination id is the one before it.
 -spec connection_params(
-    validated(), binary(), binary(), binary(), roadrunner_quic_transport_params:params()
+    validated(),
+    binary(),
+    binary(),
+    roadrunner_secret:t(binary()),
+    roadrunner_quic_transport_params:params()
 ) ->
     roadrunner_quic_transport_params:params().
 connection_params({retry, ODCID}, DCID, SCID, ResetKey, BaseParams) ->
@@ -2840,7 +2844,8 @@ confirm_address(Now, #state{amp = Amp, peer = {Ip, _Port}, prev_path = Prev} = S
 %% path, validated by now (RFC 9000 §8.1.3, §19.7).
 -spec queue_new_token(t()) -> t().
 queue_new_token(#state{cfg = #quic_cfg{token_key = Key}, peer = {Ip, _Port}} = State) ->
-    queue_frame(application, {new_token, roadrunner_quic_token:new(Key, Ip)}, State).
+    Token = roadrunner_quic_token:new(roadrunner_secret:reveal(Key), Ip),
+    queue_frame(application, {new_token, Token}, State).
 
 %% Send one queued probing packet ahead of the send pass's other packets. A
 %% `challenge` is a fresh PATH_CHALLENGE (RFC 9000 §8.2.1 MUST: unpredictable

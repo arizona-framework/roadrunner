@@ -14,6 +14,15 @@
 %% covered here with crafted headers; the side-effecting spawn, the Version
 %% Negotiation send, and the process loop live in roadrunner_quic_listener_SUITE.
 
+%% The options of a listener, which its start does not take: they are an
+%% argument of what fails.
+failed_start_does_not_show_the_options_test() ->
+    _ = process_flag(trap_exit, true),
+    ?assertMatch(
+        {error, {function_clause, [{?M, start, 1, _} | _]}},
+        ?M:start_link(#{port => 0, signer => ~"a key"})
+    ).
+
 classify_forwards_to_registered_connection_test() ->
     Registry = ?REG:new(),
     ok = ?REG:register_pair(Registry, ?DCID, <<9, 9, 9, 9, 9, 9, 9, 9>>, self(), backlog),

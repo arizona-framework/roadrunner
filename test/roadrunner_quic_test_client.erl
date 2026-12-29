@@ -13,7 +13,7 @@
 -include_lib("public_key/include/public_key.hrl").
 -include("../include/roadrunner_quic.hrl").
 
--export([key_material/0, gen_keypair/0]).
+-export([key_material/0, signer/1, gen_keypair/0]).
 -export([client_hello_framed/1, client_hello_framed/3, client_hello_framed/4]).
 -export([seal/6, seal_initial/6, seal_raw/6, seal_raw_reserved/6]).
 -export([crypto_bytes/4, frames/4]).
@@ -69,6 +69,12 @@ key_material() ->
         PrivKey ->
             {16#0804, PrivKey}
     end.
+
+-doc "What a server signs with, for a private key.".
+-spec signer(public_key:private_key()) -> roadrunner_quic_tls_auth:signer().
+signer(PrivKey) ->
+    {ok, Signer} = roadrunner_quic_tls_auth:signer(PrivKey),
+    Signer.
 
 -doc "A fresh x25519 ephemeral key pair.".
 -spec gen_keypair() -> {Pub :: binary(), Priv :: binary()}.
@@ -486,19 +492,31 @@ verify_server_certificate_verify(Scheme, Signature, PublicKey, TranscriptHash) -
     crypto:verify(SigAlg, HashAlg, Content, Signature, crypto_pubkey(Scheme, PublicKey), Options).
 
 -spec verify_params(non_neg_integer()) -> {atom(), atom(), [{atom(), atom() | integer()}]}.
-verify_params(?SIG_RSA_PSS_RSAE_SHA256) ->
+verify_params(Pss) when Pss =:= ?SIG_RSA_PSS_RSAE_SHA256; Pss =:= 16#0809 ->
     {rsa, sha256, [{rsa_padding, rsa_pkcs1_pss_padding}, {rsa_pss_saltlen, -1}]};
 verify_params(?SIG_ECDSA_SECP256R1_SHA256) ->
     {ecdsa, sha256, []};
-verify_params(?SIG_ED25519) ->
+verify_params(16#0503) ->
+    {ecdsa, sha384, []};
+verify_params(16#0603) ->
+    {ecdsa, sha512, []};
+verify_params(Eddsa) when Eddsa =:= ?SIG_ED25519; Eddsa =:= 16#0808 ->
     {eddsa, none, []}.
 
 %% Convert the public_key public-key term into the key form crypto:verify
 %% expects for the scheme (mirror of the server-side crypto_key/2).
 -spec crypto_pubkey(non_neg_integer(), public_key:public_key()) -> [integer() | binary() | atom()].
-crypto_pubkey(?SIG_RSA_PSS_RSAE_SHA256, #'RSAPublicKey'{publicExponent = E, modulus = N}) ->
+crypto_pubkey(Pss, #'RSAPublicKey'{publicExponent = E, modulus = N}) when
+    Pss =:= ?SIG_RSA_PSS_RSAE_SHA256; Pss =:= 16#0809
+->
     [E, N];
 crypto_pubkey(?SIG_ECDSA_SECP256R1_SHA256, {#'ECPoint'{point = Point}, _Params}) ->
     [Point, secp256r1];
+crypto_pubkey(16#0503, {#'ECPoint'{point = Point}, _Params}) ->
+    [Point, secp384r1];
+crypto_pubkey(16#0603, {#'ECPoint'{point = Point}, _Params}) ->
+    [Point, secp521r1];
+crypto_pubkey(16#0808, {#'ECPoint'{point = Point}, _Params}) ->
+    [Point, ed448];
 crypto_pubkey(?SIG_ED25519, {#'ECPoint'{point = Point}, _Params}) ->
     [Point, ed25519].

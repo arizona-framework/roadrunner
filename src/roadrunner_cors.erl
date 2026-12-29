@@ -32,7 +32,8 @@ middlewares => [
 
 The policy is validated and compiled once when the listener starts (and on
 `reload_routes/2`), so a bad value crashes at startup with
-`{invalid_cors_opt, Key, Value}` rather than failing silently on a request.
+`{init_middleware_failed, roadrunner_cors, {invalid_cors_opt, Key, Value}}`
+rather than failing silently on a request.
 
 ## Behaviour
 

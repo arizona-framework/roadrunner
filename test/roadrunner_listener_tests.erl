@@ -545,7 +545,7 @@ listener_rejects_invalid_port_test() ->
     rejects(port, [foo, -1, 65536]).
 
 listener_rejects_invalid_ip_test() ->
-    rejects(ip, [foo, "127.0.0.1", {1, 2, 3}, {local, 1}, {remote, "x"}]).
+    rejects(ip, [foo, "127.0.0.1", {1, 2, 3}, {local, 1}, {remote, x}]).
 
 %% `infinity`, as for `ws.hibernate_after`, is never: the same as unset.
 listener_hibernate_after_infinity_is_off_test() ->
@@ -1613,7 +1613,7 @@ listener_socket_buffer_by_transport_test() ->
             State = sys:get_state(ListenerPid),
             _ = [
                 ?assertEqual({ok, [{buffer, SocketBuffer}]}, listen_buffer(LSocket))
-             || LSocket <- element(2, State)
+             || LSocket <- roadrunner_secret:reveal(element(2, State))
             ],
             ?assertEqual(Grow, roadrunner_test_proto_opts:get(grow_recv_buffer, element(4, State))),
             ok = roadrunner_listener:stop(Name)
@@ -2318,6 +2318,137 @@ parse_cl(Head) ->
     ),
     binary_to_integer(Cl).
 
+%% What a start says about ordinary mistakes, word for word, as it has to be
+%% enough to find each one. The last ones say where it is and not what it was: a
+%% value inside of an option can be a secret.
+ordinary_mistakes_test_() ->
+    Certs = roadrunner_test_certs:server_opts(),
+    Missing = [{certfile, "/no/such.pem"}, {keyfile, "/no/such.key"}],
+    Long = <<"/", (binary:copy(~"segment/", 12))/binary, "*rest/more">>,
+    [
+        {spawn,
+            {What, fun() ->
+                process_flag(trap_exit, true),
+                Defaults = #{port => 0, routes => roadrunner_hello_handler},
+                Result = roadrunner_listener:start_link(
+                    listener_test_mistake, maps:merge(Defaults, Opts)
+                ),
+                Said =
+                    case Result of
+                        {error, {Reason, [{_, _, _, _} | _]}} -> Reason;
+                        {error, Reason} -> Reason
+                    end,
+                ?assertEqual(Expected, Said)
+            end}}
+     || {What, Expected, Opts} <- [
+            {"a port as text", {invalid_listener_opt, port, "8080"}, #{port => "8080"}},
+            {"an empty port", {invalid_listener_opt, port, ~""}, #{port => ~""}},
+            {"a port that is not set", {invalid_listener_opt, port, false}, #{port => false}},
+            {"a port that is too high", {invalid_listener_opt, port, 70000}, #{port => 70000}},
+            {"an address as text", {invalid_listener_opt, ip, "0.0.0.0"}, #{ip => "0.0.0.0"}},
+            {"no acceptors", {invalid_listener_opt, num_acceptors, 0}, #{num_acceptors => 0}},
+            {"a limit as text", {invalid_listener_opt, max_clients, ~"many"}, #{
+                max_clients => ~"many"
+            }},
+            {"a time as text", {invalid_listener_opt, send_timeout, "5s"}, #{send_timeout => "5s"}},
+            {"an unknown protocol", {invalid_listener_opt, protocols, [http4]}, #{
+                protocols => [http4]
+            }},
+            {"a protocol as a number", {invalid_listener_opt, protocols, [http1, 2]}, #{
+                protocols => [http1, 2]
+            }},
+            {"a misspelled option of a protocol",
+                {invalid_listener_opt, protocols, [{http2, #{max_stream => 1}}]}, #{
+                    protocols => [{http2, #{max_stream => 1}}]
+                }},
+            {"HTTP/3 without tls", {listener_opt_conflict, protocols, [http3], http3_requires_tls},
+                #{
+                    protocols => [http3]
+                }},
+            {"a missing certificate with HTTP/3",
+                {invalid_listener_opt, tls, {certfile, "/no/such.pem", enoent}}, #{
+                    tls => Missing, protocols => [http1, http3]
+                }},
+            {"tls as a list with a wrong end",
+                {invalid_listener_opt, tls, [{certfile, "cert.pem"} | keyfile]}, #{
+                    tls => [{certfile, "cert.pem"} | keyfile]
+                }},
+            {"a path with a line break",
+                {invalid_listener_opt, tls, {certfile, "/no/such.pem\n", enoent}}, #{
+                    tls => [{certfile, "/no/such.pem\n"}], protocols => [http3]
+                }},
+            {"a password that is not set", {listen_failed, {options, {password, false}}}, #{
+                tls => [{password, false} | Certs]
+            }},
+            {"a path that is no binary", {invalid_route, {"/users", roadrunner_hello_handler}}, #{
+                routes => [{"/users", roadrunner_hello_handler}]
+            }},
+            {"a handler as text", {invalid_route, {~"/users", "a_handler"}}, #{
+                routes => [{~"/users", "a_handler"}]
+            }},
+            {"methods as text", {invalid_route_methods, ["GET"]}, #{
+                routes => [
+                    #{path => ~"/", handler => roadrunner_hello_handler, methods => ["GET"]}
+                ]
+            }},
+            {"a wildcard inside of a long path", {invalid_route_path, Long, wildcard_not_last}, #{
+                routes => [{Long, roadrunner_hello_handler}]
+            }},
+            {"an unknown option of static files",
+                {init_route_failed, ~"/files/*path", roadrunner_static, {unknown_static_opt, dirr}},
+                #{routes => [{~"/files/*path", roadrunner_static, #{dirr => "x"}}]}},
+            {"a middleware that is not there",
+                {invalid_middleware, no_such_middleware, {not_loaded, nofile}}, #{
+                    middlewares => [no_such_middleware]
+                }},
+            {"a middleware as text", {invalid_middleware, "compress", not_a_middleware}, #{
+                middlewares => ["compress"]
+            }},
+            {"a wrong option of a middleware",
+                {init_middleware_failed, roadrunner_cors, {invalid_cors_opt, origins, wrong}}, #{
+                    middlewares => [{roadrunner_cors, #{origins => wrong}}]
+                }},
+            {"tls as a map", {invalid_listener_opt, tls, #{certfile => redacted}}, #{
+                tls => #{certfile => "cert.pem"}
+            }},
+            {"a wrong value of HTTP/3",
+                {invalid_listener_opt, protocols, [{http3, #{listeners => redacted}}]}, #{
+                    tls => Certs, protocols => [{http3, #{listeners => "2"}}]
+                }},
+            {"a rate as text", {invalid_listener_opt, rate_limit, #{rps => redacted}}, #{
+                rate_limit => #{rps => ~"10"}
+            }},
+            {"a wrong network",
+                {invalid_listener_opt, real_ip, #{trusted_proxies => [~"::1", ~"10.0.0.0/33"]}}, #{
+                    real_ip => #{trusted_proxies => [~"::1", ~"10.0.0.0/33"]}
+                }},
+            {"a wrong value of WebSocket", {invalid_listener_opt, ws, #{idle_timeout => redacted}},
+                #{
+                    ws => #{idle_timeout => "5"}
+                }}
+            %% On OTP 27 `ssl` looks at the files only when a client comes.
+            | [
+                {"a missing certificate",
+                    {listen_failed, {options, {certfile, {"/no/such.pem", enoent}}}}, #{
+                        tls => Missing
+                    }}
+             || list_to_integer(erlang:system_info(otp_release)) >= 28
+            ]
+        ]
+    ].
+
+%% A function that returns the options may fail itself.
+opts_that_fail_test_() ->
+    {spawn,
+        ?_test(begin
+            process_flag(trap_exit, true),
+            Opts = fun() -> error({badkey, ~"port"}) end,
+            ?assertMatch(
+                {error, {{listener_opts_failed, {badkey, ~"port"}}, [_ | _]}},
+                roadrunner_listener:start_link(listener_test_opts_that_fail, Opts)
+            )
+        end)}.
+
 unreachable_route_stops_the_listener_from_starting_test_() ->
     %% The reachability check runs in `init/1`, so a table with a dead route
     %% fails the boot instead of registering a listener that 404s the route.
@@ -2434,6 +2565,22 @@ reload_routes_rebakes_listener_middlewares_test_() ->
             end}
         end}.
 
+reload_routes_with_no_proper_list_test() ->
+    Name = listener_test_reload_no_list,
+    Routes = [{~"/x", roadrunner_hello_handler}],
+    {ok, Listener} = roadrunner_listener:start_link(Name, #{port => 0, routes => Routes}),
+    try
+        [
+            ?assertEqual(
+                {error, routes_are_no_list}, roadrunner_listener:reload_routes(Name, NoList)
+            )
+         || NoList <- [#{}, Routes ++ {~"/y", roadrunner_hello_handler}]
+        ],
+        ?assertEqual(Listener, whereis(Name))
+    after
+        ok = roadrunner_listener:stop(Name)
+    end.
+
 reload_routes_on_handler_listener_returns_no_routes_error_test() ->
     Name = listener_test_reload_no_routes,
     {ok, _} = roadrunner_listener:start_link(Name, #{
@@ -2443,6 +2590,9 @@ reload_routes_on_handler_listener_returns_no_routes_error_test() ->
         ?assertEqual(
             {error, no_routes},
             roadrunner_listener:reload_routes(Name, [{~"/x", roadrunner_hello_handler, #{}}])
+        ),
+        ?assertEqual(
+            {error, no_routes}, roadrunner_listener:reload_routes(Name, roadrunner_hello_handler)
         )
     after
         ok = roadrunner_listener:stop(Name)

@@ -379,11 +379,14 @@ when it answered with something other than SETTINGS.
 -spec connect(inet:hostname() | inet:ip_address() | binary(), inet:port_number(), connect_opts()) ->
     {ok, conn()} | {error, term()}.
 connect(Host, Port, Opts) when is_map(Opts) ->
+    ok = check_tls(Opts),
     ok = check_opts(Opts, fun connect_opt/2),
     Authority = opt(authority, Opts, authority(Host, Port)),
     UserAgent = user_agent(),
     Timeout = opt(connect_timeout, Opts, ?CONNECT_TIMEOUT),
-    case proc_lib:start(?MODULE, init, [self(), Host, Port, Opts], Timeout) of
+    %% As a secret: a call that fails shows its arguments.
+    Args = [self(), Host, Port, roadrunner_secret:new(Opts)],
+    case proc_lib:start(?MODULE, init, Args, Timeout) of
         {ok, Pid} ->
             {ok, #grpc_conn{
                 pid = Pid,
@@ -396,7 +399,10 @@ connect(Host, Port, Opts) when is_map(Opts) ->
             }};
         {error, _} = Error ->
             Error
-    end.
+    end;
+connect(_Host, _Port, _Opts) ->
+    %% A clause that nothing matched would show the options.
+    error(grpc_opts_are_no_map).
 
 -doc """
 Close the connection: the calls still on it end with `closed`. Closing a
@@ -679,13 +685,28 @@ reply(Reply) -> Reply.
 %% Options
 %% =============================================================================
 
+-spec check_tls(map()) -> ok.
+check_tls(#{tls := Tls}) when length(Tls) >= 0 ->
+    %% A proper list.
+    ok;
+check_tls(#{tls := Tls}) ->
+    refuse_opt(tls, Tls);
+check_tls(#{}) ->
+    ok.
+
+%% The options of `ssl` can hold a key or a password, also under the name of
+%% another option. The error leaves them out.
+-spec refuse_opt(term(), term()) -> no_return().
+refuse_opt(Key, Value) ->
+    error(roadrunner_redact:reason({invalid_grpc_opt, Key, Value})).
+
 -spec check_opts(map(), fun((term(), term()) -> boolean() | unknown)) -> ok.
 check_opts(Opts, Check) ->
     maps:foreach(
         fun(Key, Value) ->
             case Check(Key, Value) of
                 true -> ok;
-                false -> error({invalid_grpc_opt, Key, Value});
+                false -> refuse_opt(Key, Value);
                 unknown -> error({unknown_grpc_opt, Key})
             end
         end,
@@ -693,7 +714,7 @@ check_opts(Opts, Check) ->
     ).
 
 -spec connect_opt(term(), term()) -> boolean() | unknown.
-connect_opt(tls, Value) -> is_list(Value);
+connect_opt(tls, _Checked) -> true;
 connect_opt(codec, Value) -> is_atom(Value);
 connect_opt(compression, Value) -> is_encoding(Value);
 connect_opt(max_message_size, Value) -> is_integer(Value) andalso Value >= 0;
@@ -874,11 +895,15 @@ unbase64(Name, Part) ->
 %% server's SETTINGS before `connect/3` returns.
 -doc false.
 -spec init(
-    pid(), inet:hostname() | inet:ip_address() | binary(), inet:port_number(), connect_opts()
+    pid(),
+    inet:hostname() | inet:ip_address() | binary(),
+    inet:port_number(),
+    roadrunner_secret:t(connect_opts())
 ) ->
     ok.
-init(Owner, Host, Port, Opts) ->
+init(Owner, Host, Port, Secret) ->
     proc_lib:set_label({?MODULE, Host, Port}),
+    Opts = roadrunner_secret:reveal(Secret),
     Conn = self(),
     Guard = spawn(fun() -> guard_connect(Owner, Conn) end),
     MaxList = opt(max_header_list_size, Opts, ?MAX_HEADER_LIST),
@@ -890,7 +915,7 @@ init(Owner, Host, Port, Opts) ->
                 roadrunner_http2_frame:encode({settings, 0, Settings}),
                 roadrunner_http2_frame:encode({window_update, 0, ?CONN_WINDOW - ?DEFAULT_WINDOW})
             ]),
-            handshake(Socket, Owner, Guard, Opts, MaxList, <<>>);
+            handshake(Socket, Owner, Guard, maps:remove(tls, Opts), MaxList, <<>>);
         {error, _} = Error ->
             proc_lib:init_ack(Error)
     end.
@@ -929,19 +954,18 @@ open_socket(Host, Port, #{tls := TlsOpts}) ->
      || Opt <- TlsOpts, not (is_tuple(Opt) andalso element(1, Opt) =:= alpn_advertised_protocols)
     ],
     case
-        ssl:connect(
+        roadrunner_transport:connect_tls(
             Host,
             Port,
-            [binary, {active, false}, {nodelay, true}, {alpn_advertised_protocols, [~"h2"]} | Opts],
-            infinity
+            [binary, {active, false}, {nodelay, true}, {alpn_advertised_protocols, [~"h2"]} | Opts]
         )
     of
         {ok, Socket} ->
-            case ssl:negotiated_protocol(Socket) of
+            case roadrunner_transport:negotiated_alpn(Socket) of
                 {ok, ~"h2"} ->
-                    {ok, {ssl, Socket}};
+                    {ok, Socket};
                 _NotH2 ->
-                    ok = ssl:close(Socket),
+                    ok = roadrunner_transport:close(Socket),
                     {error, h2_not_negotiated}
             end;
         {error, _} = Error ->

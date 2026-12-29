@@ -49,7 +49,7 @@
 -export([start/10]).
 -export([init/10]).
 %% Re-entered when a hibernated process wakes.
--export([loop/1]).
+-export([run/1]).
 
 -export_type([opts/0]).
 
@@ -147,7 +147,7 @@ start(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated, Backlog
 init(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated, Backlog, Opts) ->
     proc_lib:set_label({?MODULE, Peer}),
     Now = erlang:monotonic_time(millisecond),
-    loop(#shell{
+    run(#shell{
         socket = Socket,
         peer = Peer,
         conn = roadrunner_quic_conn_state:new(
@@ -167,7 +167,18 @@ init(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated, Backlog,
 %% Loop
 %% =============================================================================
 
+%% The loop, from the start and from each time the process wakes from
+%% hibernation. Its state holds the connection's keys, which a crash must not
+%% print.
 -doc false.
+-spec run(#shell{}) -> ok | no_return().
+run(State) ->
+    try
+        loop(State)
+    catch
+        Class:Reason:Stack -> roadrunner_redact:raise(Class, Reason, Stack)
+    end.
+
 -spec loop(#shell{}) -> ok | no_return().
 loop(#shell{hibernate_after = HibernateAfter} = State) ->
     receive
@@ -243,7 +254,7 @@ loop(#shell{hibernate_after = HibernateAfter} = State) ->
             loop(State)
     after HibernateAfter ->
         %% The armed timer wakes it as any other message does.
-        proc_lib:hibernate(?MODULE, loop, [State])
+        proc_lib:hibernate(?MODULE, run, [State])
     end.
 
 %% A final write and those that wait here behind it, up to `Room` bytes, to go

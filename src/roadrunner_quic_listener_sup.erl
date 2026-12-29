@@ -50,7 +50,7 @@
 
 -type pool_opts() :: #{
     cert := binary(),
-    key := public_key:private_key(),
+    signer := roadrunner_quic_tls_auth:signer(),
     cert_chain := [binary()],
     alpn := [binary(), ...],
     max_streams_bidi := non_neg_integer(),
@@ -85,7 +85,7 @@
     %% keys derive from (at least 32 bytes, `roadrunner_quic_cid_registry:new/1`).
     %% Unset, a random one is drawn per pool, so a restarted pool can neither
     %% reset the connections of the one before it nor accept its tokens.
-    secret => binary()
+    secret => roadrunner_secret:t(binary())
 }.
 
 %% =============================================================================
@@ -153,8 +153,10 @@ init({Port, #{pool_size := PoolSize} = PoolOpts}) ->
     %% table and keys.
     Registry =
         case PoolOpts of
-            #{secret := Secret} -> roadrunner_quic_cid_registry:new(Secret);
-            #{} -> roadrunner_quic_cid_registry:new()
+            #{secret := Secret} ->
+                roadrunner_quic_cid_registry:new(roadrunner_secret:reveal(Secret));
+            #{} ->
+                roadrunner_quic_cid_registry:new()
         end,
     Count = PoolSize + 1,
     ReusePort = Count > 1 orelse maps:get(reuseport, PoolOpts, false),
@@ -193,7 +195,7 @@ listener_spec(N, Port, PoolOpts, Registry, ReusePort) ->
 listener_opts(Port, PoolOpts, Registry, ReusePort) ->
     #{
         cert := Cert,
-        key := Key,
+        signer := Signer,
         cert_chain := CertChain,
         alpn := [Alpn | _],
         max_streams_bidi := MaxStreamsBidi,
@@ -206,7 +208,7 @@ listener_opts(Port, PoolOpts, Registry, ReusePort) ->
         %% The native listener takes the full chain leaf-first; pool_opts keeps
         %% the leaf and intermediates separate (the dep's split).
         cert_chain => [Cert | CertChain],
-        priv_key => Key,
+        signer => Signer,
         %% QUIC v1 negotiates a single ALPN; the listener carries the chosen one.
         alpn => Alpn,
         transport_params => transport_params(MaxStreamsBidi, MaxIdleTimeout),

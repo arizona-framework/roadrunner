@@ -69,16 +69,29 @@ enabled() ->
 handler() ->
     persistent_term:get(?HANDLER_KEY, roadrunner_event_noop).
 
-%% A stacktrace to log or report. The frame of a call that matched no
-%% clause, or that has no function, holds the arguments: a request there
-%% would put its `Authorization` and `Cookie` headers in the log. Their
-%% number takes their place, as in every other frame.
+%% A stacktrace to log or report. Its first frame can hold values: the
+%% arguments of a call that matched no clause, or that has no function, and
+%% in `error_info` what a binary could not be built from. A request there
+%% would put its `Authorization` and `Cookie` headers in the log. The number
+%% of the arguments takes their place, as in every other frame, and that value
+%% goes without its content. All else in `error_info` is what the error's author
+%% put there to explain it.
 -doc false.
 -spec without_args(erlang:stacktrace()) -> erlang:stacktrace().
 without_args([{Mod, Fun, Args, Location} | Rest]) when is_list(Args) ->
-    [{Mod, Fun, length(Args), Location} | Rest];
+    without_args([{Mod, Fun, length(Args), Location} | Rest]);
+without_args([{Mod, Fun, Arity, Location} | Rest]) when is_list(Location) ->
+    [{Mod, Fun, Arity, [without_content(Item) || Item <- Location]} | Rest];
 without_args(Stack) ->
     Stack.
+
+-spec without_content(Item) -> Item when Item :: {atom(), term()}.
+without_content(
+    {error_info, #{function := format_bs_fail, cause := {Segment, Type, Fault, Value}} = Info}
+) ->
+    {error_info, Info#{cause := {Segment, Type, Fault, roadrunner_redact:term(Value)}}};
+without_content(Item) ->
+    Item.
 
 %% Hand one event to the handler. The handler is someone else's code
 %% running in a connection process, so a raise is contained here: an

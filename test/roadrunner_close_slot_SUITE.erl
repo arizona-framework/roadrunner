@@ -185,7 +185,9 @@ failed_handshake_keeps_the_slot_until_closed(_Config) ->
     {ok, TcpListen} = roadrunner_transport:listen(0, [binary, {active, false}]),
     [
         failed_handshake(Listen, Upgrade)
-     || {Listen, Upgrade} <- [{TlsListen, undefined}, {TcpListen, TlsOpts}]
+     || {Listen, Upgrade} <- [
+            {TlsListen, undefined}, {TcpListen, roadrunner_secret:new(TlsOpts)}
+        ]
     ],
     ok = roadrunner_transport:close(TlsListen),
     ok = roadrunner_transport:close(TcpListen).

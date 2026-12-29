@@ -16,10 +16,11 @@ compile, never per request.
 %% Runs once when the pipeline is compiled. Bumps the caller's counter
 %% (when one is configured) so a test can prove it fires exactly once, and
 %% compiles the raw `tag` into a `{compiled, Tag}` state distinct from the
-%% input config.
+%% input config. With `broken` it fails, as on a config it cannot read.
 init(Config) ->
     case Config of
         #{counter := Ref} -> ok = counters:add(Ref, 1, 1);
+        #{broken := Value} -> error({badmatch, Value});
         #{} -> ok
     end,
     Tag =

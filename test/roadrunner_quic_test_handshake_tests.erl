@@ -26,7 +26,7 @@ full_handshake_round_trip_test() ->
     ]),
     ServerState = ?SERVER:new(
         [~"leaf-der"],
-        PrivKey,
+        roadrunner_quic_test_client:signer(PrivKey),
         ~"h3",
         ServerParams,
         crypto:strong_rand_bytes(32),
@@ -72,7 +72,7 @@ rejects_bad_certificate_verify_test() ->
     ClientSCID = <<1, 2, 3, 4>>,
     ServerState = ?SERVER:new(
         [~"leaf-der"],
-        PrivKey,
+        roadrunner_quic_test_client:signer(PrivKey),
         ~"h3",
         roadrunner_quic_transport_params:new([{initial_source_connection_id, <<9, 9, 9, 9>>}]),
         crypto:strong_rand_bytes(32),

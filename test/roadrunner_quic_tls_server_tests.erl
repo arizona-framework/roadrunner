@@ -558,7 +558,7 @@ server_only_transport_param_rejected_test() ->
 server_state(PrivKey) ->
     ?M:new(
         [~"leaf-cert-der", ~"intermediate-cert-der"],
-        PrivKey,
+        roadrunner_quic_test_client:signer(PrivKey),
         ~"h3",
         server_transport_params(),
         server_random(),

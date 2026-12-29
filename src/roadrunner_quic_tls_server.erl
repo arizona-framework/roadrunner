@@ -55,8 +55,7 @@
 %% key share, a second ClientHello that does not answer the HelloRetryRequest,
 %% a ClientHello after the server flight, no common signature scheme, no
 %% offered ALPN match, a missing transport-parameters extension, a
-%% connection-id mismatch, a client Finished mismatch); a cert/key whose type
-%% is unsupported is server config and legitimately crashes.
+%% connection-id mismatch, a client Finished mismatch).
 %%
 %% The ServerHello random is an input (the connection loop generates it per
 %% connection). The server's ephemeral key pair is generated here, once the
@@ -84,14 +83,9 @@
 -define(GROUP_SECP256R1, 16#0017).
 -define(GROUP_X25519, 16#001D).
 
-%% Signature schemes (RFC 8446 §4.2.3) supported in v1, one per key type.
--define(SIG_RSA_PSS_RSAE_SHA256, 16#0804).
--define(SIG_ECDSA_SECP256R1_SHA256, 16#0403).
--define(SIG_ED25519, 16#0807).
-
 -record(server, {
     cert_chain :: [binary()],
-    priv_key :: public_key:private_key(),
+    signer :: roadrunner_quic_tls_auth:signer(),
     alpn :: binary(),
     transport_params :: roadrunner_quic_transport_params:params(),
     server_random :: binary(),
@@ -137,7 +131,7 @@
 
 -doc """
 Build the handshake state for one connection: the server's DER certificate
-chain (leaf first) and private key, the selected ALPN protocol, the server
+chain (leaf first) and what signs for it, the selected ALPN protocol, the server
 transport parameters (already carrying the
 `original_destination_connection_id` and `initial_source_connection_id`
 the loop fills in), the ServerHello random, and the client's Initial Source
@@ -147,16 +141,16 @@ Connection ID (`PeerSCID`, the value the client's
 """.
 -spec new(
     [binary()],
-    public_key:private_key(),
+    roadrunner_quic_tls_auth:signer(),
     binary(),
     roadrunner_quic_transport_params:params(),
     binary(),
     binary()
 ) -> t().
-new(CertChain, PrivKey, Alpn, TransportParams, ServerRandom, PeerSCID) ->
+new(CertChain, Signer, Alpn, TransportParams, ServerRandom, PeerSCID) ->
     #server{
         cert_chain = CertChain,
-        priv_key = PrivKey,
+        signer = Signer,
         alpn = Alpn,
         transport_params = TransportParams,
         server_random = ServerRandom,
@@ -213,7 +207,7 @@ process_client_hello(_ClientHelloBody, #server{stage = flight_sent}) ->
     %% the server flight is out is an unexpected_message.
     {error, unexpected_message};
 process_client_hello(
-    ClientHelloBody, #server{priv_key = PrivKey, alpn = Alpn, peer_scid = PeerSCID} = State
+    ClientHelloBody, #server{signer = Signer, alpn = Alpn, peer_scid = PeerSCID} = State
 ) ->
     maybe
         {ok, ClientHello} ?= roadrunner_quic_tls_hello:parse_client_hello(ClientHelloBody),
@@ -225,13 +219,12 @@ process_client_hello(
                 roadrunner_quic_tls_hello:supported_groups(ClientHello),
                 roadrunner_quic_tls_hello:key_shares(ClientHello)
             ),
-        {ok, Scheme} ?=
-            negotiate_scheme(PrivKey, roadrunner_quic_tls_hello:signature_algorithms(ClientHello)),
+        ok ?= check_scheme(Signer, roadrunner_quic_tls_hello:signature_algorithms(ClientHello)),
         ok ?= check_alpn(Alpn, roadrunner_quic_tls_hello:alpn_protocols(ClientHello)),
         PeerParams = roadrunner_quic_tls_hello:transport_params(ClientHello),
         ok ?= check_transport_params(PeerParams),
         ok ?= check_initial_scid(PeerParams, PeerSCID),
-        respond(ClientHelloBody, ClientHello, CipherSuite, KeyExchange, Scheme, State)
+        respond(ClientHelloBody, ClientHello, CipherSuite, KeyExchange, State)
     end.
 
 -doc """
@@ -345,7 +338,6 @@ shared_group([], _Shares, Preferred) ->
     roadrunner_quic_tls_hello:client_hello(),
     cipher_suite(),
     key_exchange(),
-    non_neg_integer(),
     t()
 ) ->
     {ok, iolist(), iolist(), [install()], roadrunner_quic_transport_params:params(), t()}
@@ -356,16 +348,14 @@ respond(
     ClientHello,
     CipherSuite,
     {share, Group, ClientShare},
-    Scheme,
     #server{stage = client_hello} = State
 ) ->
-    flight([], ClientHelloBody, ClientHello, CipherSuite, Group, ClientShare, Scheme, State);
+    flight([], ClientHelloBody, ClientHello, CipherSuite, Group, ClientShare, State);
 respond(
     ClientHelloBody,
     ClientHello,
     CipherSuite,
     {retry, Group},
-    _Scheme,
     #server{stage = client_hello} = State
 ) ->
     hello_retry_request(
@@ -380,7 +370,6 @@ respond(
     ClientHello,
     CipherSuite,
     {share, Group, ClientShare},
-    Scheme,
     #server{stage = {retried, Transcript, CipherSuite, Group}} = State
 ) ->
     case roadrunner_quic_tls_hello:key_shares(ClientHello) of
@@ -392,13 +381,12 @@ respond(
                 CipherSuite,
                 Group,
                 ClientShare,
-                Scheme,
                 State
             );
         _ ->
             {error, illegal_parameter}
     end;
-respond(_ClientHelloBody, _ClientHello, _CipherSuite, _KeyExchange, _Scheme, _State) ->
+respond(_ClientHelloBody, _ClientHello, _CipherSuite, _KeyExchange, _State) ->
     {error, illegal_parameter}.
 
 %% Ask for a key share in the selected group with a HelloRetryRequest (RFC
@@ -433,7 +421,6 @@ hello_retry_request(
     cipher_suite(),
     group(),
     binary(),
-    non_neg_integer(),
     t()
 ) ->
     {ok, iolist(), iolist(), [install()], roadrunner_quic_transport_params:params(), t()}
@@ -445,7 +432,6 @@ flight(
     CipherSuite,
     {Codepoint, _Curve} = Group,
     ClientShare,
-    Scheme,
     State
 ) ->
     maybe
@@ -457,7 +443,6 @@ flight(
             CipherSuite,
             {Codepoint, ServerShare},
             SharedSecret,
-            Scheme,
             State
         ),
         PeerParams = roadrunner_quic_tls_hello:transport_params(ClientHello),
@@ -512,16 +497,13 @@ check_initial_scid(Params, PeerSCID) ->
         _ -> {error, transport_parameter_error}
     end.
 
-%% The CertificateVerify scheme for the cert key, if the client offered it
-%% in its signature_algorithms. The scheme is fixed by the key type (v1
-%% supports one per type); a cert key of an unsupported type is server
-%% config and crashes here.
--spec negotiate_scheme(public_key:private_key(), [non_neg_integer()]) ->
-    {ok, non_neg_integer()} | {error, no_common_sig_alg}.
-negotiate_scheme(PrivKey, Offered) ->
-    Scheme = scheme_for_key(PrivKey),
-    case lists:member(Scheme, Offered) of
-        true -> {ok, Scheme};
+%% The certificate's key signs with one scheme, which the client has to offer
+%% in its signature_algorithms.
+-spec check_scheme(roadrunner_quic_tls_auth:signer(), [non_neg_integer()]) ->
+    ok | {error, no_common_sig_alg}.
+check_scheme(Signer, Offered) ->
+    case lists:member(roadrunner_quic_tls_auth:scheme_code(Signer), Offered) of
+        true -> ok;
         false -> {error, no_common_sig_alg}
     end.
 
@@ -534,14 +516,6 @@ check_alpn(Configured, Offered) ->
         true -> ok;
         false -> {error, no_application_protocol}
     end.
-
--spec scheme_for_key(public_key:private_key()) -> non_neg_integer().
-scheme_for_key(#'RSAPrivateKey'{}) ->
-    ?SIG_RSA_PSS_RSAE_SHA256;
-scheme_for_key(#'ECPrivateKey'{parameters = {namedCurve, ?'id-Ed25519'}}) ->
-    ?SIG_ED25519;
-scheme_for_key(#'ECPrivateKey'{parameters = {namedCurve, ?'secp256r1'}}) ->
-    ?SIG_ECDSA_SECP256R1_SHA256.
 
 %% Build the full server flight, threading the transcript across the four
 %% hash boundaries and deriving the handshake then application traffic
@@ -558,7 +532,6 @@ scheme_for_key(#'ECPrivateKey'{parameters = {namedCurve, ?'secp256r1'}}) ->
     cipher_suite(),
     {non_neg_integer(), binary()},
     binary(),
-    non_neg_integer(),
     t()
 ) -> {iolist(), iolist(), [install()], t()}.
 build_flight(
@@ -568,10 +541,9 @@ build_flight(
     {CipherSuite, Aead, Hash},
     ServerShare,
     SharedSecret,
-    Scheme,
     #server{
         cert_chain = CertChain,
-        priv_key = PrivKey,
+        signer = Signer,
         alpn = Alpn,
         transport_params = TransportParams,
         server_random = ServerRandom
@@ -608,7 +580,7 @@ build_flight(
     %% emitted (randomized) bytes feed the transcript, not a rebuild.
     CertificateHash = roadrunner_quic_tls_crypto:transcript_hash(Hash, ThroughCertificate),
     CertificateVerify = roadrunner_quic_tls_auth:build_certificate_verify(
-        Scheme, PrivKey, CertificateHash
+        Signer, CertificateHash
     ),
     ThroughCertificateVerify = [ThroughCertificate, CertificateVerify],
 

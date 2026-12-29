@@ -4,28 +4,29 @@
 %% TLS 1.3 server authentication flight (RFC 8446 §4.4) for a server-only
 %% QUIC v1 endpoint: build the Certificate (§4.4.2), CertificateVerify
 %% (§4.4.3), and Finished (§4.4.4) messages, and verify the client's
-%% Finished. v1 signs with one of rsa_pss_rsae_sha256, ecdsa_secp256r1_sha256,
-%% or ed25519. A signature scheme names its own hash (RFC 8446 §4.2.3), so
-%% the CertificateVerify hashing does not change with the cipher suite; the
+%% Finished. A signature scheme names its own hash (RFC 8446 §4.2.3), so the
+%% CertificateVerify hashing does not change with the cipher suite; the
 %% transcript hash it signs and the Finished MAC do, and the Finished
 %% functions take the suite's hash.
 %%
 %% `roadrunner_quic_tls_handshake` frames the messages, and
 %% `roadrunner_quic_tls_crypto` (finished_key/2 + verify_data/3) backs the
-%% Finished MAC. The chosen signature scheme and the signing key come from
-%% the connection layer (which owns negotiation), and the certificate chain
-%% from `roadrunner_listener:quic_cert_key/1`. Builders return the framed
-%% handshake message as an iolist.
+%% Finished MAC. The certificate chain comes from `roadrunner_quic_cert:load/1`.
+%% Builders return the framed handshake message as an iolist.
 %%
-%% Signing legitimately crashes on an out-of-contract scheme or key (a
-%% function clause), unlike the pure wire codecs: the caller passes a
-%% negotiated, supported scheme with a matching key.
+%% The certificate's private key signs here. `signer/1` takes it once, as the
+%% listener starts, picks the scheme that goes with it and holds it as a
+%% secret; a kind of key that it has no scheme for is refused then, by its
+%% name.
 
 -include_lib("public_key/include/public_key.hrl").
 
 -export([
+    signer/1,
+    is_key_in/2,
+    scheme_code/1,
     build_certificate/1,
-    build_certificate_verify/3,
+    build_certificate_verify/2,
     build_finished/3,
     verify_client_finished/4
 ]).
@@ -35,13 +36,116 @@
 -define(CERTIFICATE_VERIFY, 15).
 -define(FINISHED, 20).
 
-%% Signature schemes (RFC 8446 §4.2.3) supported in v1.
--define(SIG_RSA_PSS_RSAE_SHA256, 16#0804).
--define(SIG_ECDSA_SECP256R1_SHA256, 16#0403).
--define(SIG_ED25519, 16#0807).
-
 %% The server CertificateVerify signature context (RFC 8446 §4.4.3).
 -define(CERT_VERIFY_CONTEXT, ~"TLS 1.3, server CertificateVerify").
+
+-export_type([signer/0]).
+
+%% The signature schemes a certificate's key can have in TLS 1.3 (RFC 8446
+%% §4.2.3), by the names `ssl` gives them.
+-type scheme() ::
+    rsa_pss_rsae_sha256
+    | rsa_pss_pss_sha256
+    | rsa_pss_pss_sha384
+    | rsa_pss_pss_sha512
+    | ecdsa_secp256r1_sha256
+    | ecdsa_secp384r1_sha384
+    | ecdsa_secp521r1_sha512
+    | eddsa_ed25519
+    | eddsa_ed448.
+
+%% A private key, as `crypto` takes it, and the scheme it signs with.
+-opaque signer() :: {scheme(), roadrunner_secret:t([integer() | binary() | atom()])}.
+
+%% =============================================================================
+%% signer/1 + scheme_code/1
+%% =============================================================================
+
+-doc """
+What signs with a decoded private key. TLS 1.3 ties the scheme to the kind
+of key (RFC 8446 §4.2.3), so there is one for each. `{error, Kind}` names a
+kind that there is none for here, such as `secp256k1`. `cannot_sign` is a key
+of the right kind that signs nothing, as it is too short for the hash of its
+scheme or OpenSSL was built without it.
+""".
+-spec signer(term()) -> {ok, signer()} | {error, cannot_sign | atom() | {curve, tuple()}}.
+signer(Key) ->
+    maybe
+        {ok, Signer} ?= signer_for(Key),
+        %% Better to know at the start than with each connection.
+        ok ?= try_out(Signer),
+        {ok, Signer}
+    end.
+
+-spec try_out(signer()) -> ok | {error, cannot_sign}.
+try_out(Signer) ->
+    try sign(Signer, <<>>) of
+        _Signature -> ok
+    catch
+        error:{signing_failed, _Scheme} -> {error, cannot_sign}
+    end.
+
+-spec signer_for(term()) -> {ok, signer()} | {error, atom() | {curve, tuple()}}.
+signer_for(#'RSAPrivateKey'{} = Key) ->
+    {ok, rsa_signer(rsa_pss_rsae_sha256, Key)};
+signer_for({#'RSAPrivateKey'{} = Key, #'RSASSA-PSS-params'{hashAlgorithm = Algorithm}}) ->
+    %% A key for RSA-PSS alone may be tied to one hash. One that is not is
+    %% read as if it were to SHA-1, the default of its parameters (RFC 4055
+    %% §3.1), which TLS 1.3 does not have.
+    case Algorithm#'HashAlgorithm'.algorithm of
+        ?'id-sha1' -> {ok, rsa_signer(rsa_pss_pss_sha256, Key)};
+        ?'id-sha256' -> {ok, rsa_signer(rsa_pss_pss_sha256, Key)};
+        ?'id-sha384' -> {ok, rsa_signer(rsa_pss_pss_sha384, Key)};
+        ?'id-sha512' -> {ok, rsa_signer(rsa_pss_pss_sha512, Key)};
+        _ -> {error, rsa_pss_with_another_hash}
+    end;
+signer_for(#'ECPrivateKey'{privateKey = Private, parameters = {namedCurve, Curve}}) ->
+    case Curve of
+        ?'secp256r1' -> {ok, ec_signer(ecdsa_secp256r1_sha256, Private, secp256r1)};
+        ?'secp384r1' -> {ok, ec_signer(ecdsa_secp384r1_sha384, Private, secp384r1)};
+        ?'secp521r1' -> {ok, ec_signer(ecdsa_secp521r1_sha512, Private, secp521r1)};
+        ?'id-Ed25519' -> {ok, ec_signer(eddsa_ed25519, Private, ed25519)};
+        ?'id-Ed448' -> {ok, ec_signer(eddsa_ed448, Private, ed448)};
+        _ -> {error, curve_name(Curve)}
+    end;
+signer_for(#'ECPrivateKey'{}) ->
+    %% With the numbers of its curve in place of the name.
+    {error, curve_without_name};
+signer_for(Key) when is_atom(element(1, Key)) ->
+    {error, element(1, Key)}.
+
+%% The name of a curve, or its number where OTP has no name for it.
+-spec curve_name(tuple()) -> atom() | {curve, tuple()}.
+curve_name(Curve) ->
+    try
+        pubkey_cert_records:namedCurves(Curve)
+    catch
+        error:function_clause -> {curve, Curve}
+    end.
+
+-doc "Whether the private part of the key that signs is somewhere in `Bytes`.".
+-spec is_key_in(binary(), signer()) -> boolean().
+is_key_in(Bytes, {_Scheme, Key}) ->
+    Private =
+        case roadrunner_secret:reveal(Key) of
+            [Number, _Curve] -> Number;
+            [_E, _N, D] -> binary:encode_unsigned(D)
+        end,
+    binary:match(Bytes, Private) =/= nomatch.
+
+-spec rsa_signer(scheme(), #'RSAPrivateKey'{}) -> signer().
+rsa_signer(Scheme, #'RSAPrivateKey'{publicExponent = E, modulus = N, privateExponent = D}) ->
+    {Scheme, roadrunner_secret:new([E, N, D])}.
+
+-spec ec_signer(scheme(), binary(), atom()) -> signer().
+ec_signer(Scheme, Private, Curve) ->
+    {Scheme, roadrunner_secret:new([Private, Curve])}.
+
+-doc "The code of the scheme it signs with, as clients list it in signature_algorithms.".
+-spec scheme_code(signer()) -> 0..16#FFFF.
+scheme_code({Scheme, _Key}) ->
+    {Code, _Algorithm, _Hash, _Options} = scheme(Scheme),
+    Code.
 
 %% =============================================================================
 %% build_certificate/1
@@ -60,22 +164,21 @@ build_certificate(Certs) ->
     roadrunner_quic_tls_handshake:encode(?CERTIFICATE, Body).
 
 %% =============================================================================
-%% build_certificate_verify/3
+%% build_certificate_verify/2
 %% =============================================================================
 
 -doc """
 Build a CertificateVerify message (RFC 8446 §4.4.3), framed as an iolist.
 Signs the server CertificateVerify content (64 spaces, the context
 string, a 0 separator, then `TranscriptHash` through the Certificate
-message) with `PrivateKey` under `Scheme` (rsa_pss_rsae_sha256,
-ecdsa_secp256r1_sha256, or ed25519). RSA-PSS and ECDSA signatures are
-randomized, so the output is not reproducible byte-for-byte.
+message) with `Signer`. RSA-PSS and ECDSA signatures are randomized, so the
+output is not reproducible byte-for-byte.
 """.
--spec build_certificate_verify(non_neg_integer(), public_key:private_key(), binary()) -> iolist().
-build_certificate_verify(Scheme, PrivateKey, TranscriptHash) ->
+-spec build_certificate_verify(signer(), binary()) -> iolist().
+build_certificate_verify(Signer, TranscriptHash) ->
     Content = [binary:copy(<<16#20>>, 64), ?CERT_VERIFY_CONTEXT, 0, TranscriptHash],
-    Signature = sign(Scheme, PrivateKey, iolist_to_binary(Content)),
-    Body = [<<Scheme:16, (byte_size(Signature)):16>>, Signature],
+    Signature = sign(Signer, iolist_to_binary(Content)),
+    Body = [<<(scheme_code(Signer)):16, (byte_size(Signature)):16>>, Signature],
     roadrunner_quic_tls_handshake:encode(?CERTIFICATE_VERIFY, Body).
 
 %% =============================================================================
@@ -127,29 +230,33 @@ finished_verify_data(Hash, TrafficSecret, TranscriptHash) ->
     FinishedKey = roadrunner_quic_tls_crypto:finished_key(Hash, TrafficSecret),
     roadrunner_quic_tls_crypto:verify_data(Hash, FinishedKey, TranscriptHash).
 
-%% Sign the CertificateVerify content under the negotiated scheme, using
-%% the same OTP crypto primitives as the dep.
--spec sign(non_neg_integer(), public_key:private_key(), binary()) -> binary().
-sign(Scheme, PrivateKey, Content) ->
-    {SigAlg, HashAlg, Options} = signature_params(Scheme),
-    crypto:sign(SigAlg, HashAlg, Content, crypto_key(Scheme, PrivateKey), Options).
+%% `crypto` names its arguments in what it raises, the key among them, so its
+%% errors end here.
+-spec sign(signer(), binary()) -> binary().
+sign({Scheme, Key}, Content) ->
+    {_Code, Algorithm, Hash, Options} = scheme(Scheme),
+    try
+        crypto:sign(Algorithm, Hash, Content, roadrunner_secret:reveal(Key), Options)
+    catch
+        _:_ -> error({signing_failed, Scheme})
+    end.
 
--spec signature_params(non_neg_integer()) -> {atom(), atom(), [{atom(), atom() | integer()}]}.
-signature_params(?SIG_RSA_PSS_RSAE_SHA256) ->
-    {rsa, sha256, [{rsa_padding, rsa_pkcs1_pss_padding}, {rsa_pss_saltlen, -1}]};
-signature_params(?SIG_ECDSA_SECP256R1_SHA256) ->
-    {ecdsa, sha256, []};
-signature_params(?SIG_ED25519) ->
-    {eddsa, none, []}.
+%% A scheme's code in TLS (RFC 8446 §4.2.3), and how `crypto` signs with it.
+-spec scheme(scheme()) ->
+    {Code :: 0..16#FFFF, rsa | ecdsa | eddsa, sha256 | sha384 | sha512 | none, [
+        {atom(), atom() | integer()}
+    ]}.
+scheme(rsa_pss_rsae_sha256) -> {16#0804, rsa, sha256, pss()};
+scheme(rsa_pss_pss_sha256) -> {16#0809, rsa, sha256, pss()};
+scheme(rsa_pss_pss_sha384) -> {16#080A, rsa, sha384, pss()};
+scheme(rsa_pss_pss_sha512) -> {16#080B, rsa, sha512, pss()};
+scheme(ecdsa_secp256r1_sha256) -> {16#0403, ecdsa, sha256, []};
+scheme(ecdsa_secp384r1_sha384) -> {16#0503, ecdsa, sha384, []};
+scheme(ecdsa_secp521r1_sha512) -> {16#0603, ecdsa, sha512, []};
+scheme(eddsa_ed25519) -> {16#0807, eddsa, none, []};
+scheme(eddsa_ed448) -> {16#0808, eddsa, none, []}.
 
-%% Convert the public_key private-key record into the key form crypto:sign
-%% expects for the scheme.
--spec crypto_key(non_neg_integer(), public_key:private_key()) -> [integer() | binary() | atom()].
-crypto_key(?SIG_RSA_PSS_RSAE_SHA256, #'RSAPrivateKey'{
-    publicExponent = E, modulus = N, privateExponent = D
-}) ->
-    [E, N, D];
-crypto_key(?SIG_ECDSA_SECP256R1_SHA256, #'ECPrivateKey'{privateKey = Priv}) ->
-    [Priv, secp256r1];
-crypto_key(?SIG_ED25519, #'ECPrivateKey'{privateKey = Priv}) ->
-    [Priv, ed25519].
+%% The salt is as long as the hash (RFC 8446 §4.2.3).
+-spec pss() -> [{atom(), atom() | integer()}].
+pss() ->
+    [{rsa_padding, rsa_pkcs1_pss_padding}, {rsa_pss_saltlen, -1}].

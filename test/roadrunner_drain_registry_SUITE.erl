@@ -200,7 +200,7 @@ a_listen_socket_closed_from_outside_ends_the_listener(_Config) ->
     {ok, Listener} = roadrunner_listener:start_link(drain_registry_closed, #{
         port => 0, num_acceptors => 1, routes => roadrunner_hello_handler
     }),
-    [LSocket] = element(2, sys:get_state(Listener)),
+    [LSocket] = roadrunner_secret:reveal(element(2, sys:get_state(Listener))),
     ok = roadrunner_transport:close(LSocket),
     receive
         {'EXIT', Listener, Reason} -> ?assertEqual(listen_socket_closed, Reason)

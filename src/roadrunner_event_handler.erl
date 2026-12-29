@@ -90,7 +90,8 @@ tell listeners apart, match on the listener name the events carry.
   pipeline raised. `Class` is `error | exit | throw`, and `Stacktrace`
   is where it raised, as caught by `catch Class:Reason:Stacktrace`,
   with the arguments of the first call left out, as they may hold the
-  request and its credentials.
+  request and its credentials. In the `error_info` of a binary that could
+  not be built, `redacted` stands for what may be a part of the request.
   The connection then answers `500`, unless a `{send, ...}` fun had
   already sent its final response; then the connection only closes (or,
   on HTTP/2 and HTTP/3, the stream ends or is reset).

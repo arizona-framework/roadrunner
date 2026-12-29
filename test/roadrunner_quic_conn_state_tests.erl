@@ -1,6 +1,7 @@
 -module(roadrunner_quic_conn_state_tests).
 
 -include_lib("eunit/include/eunit.hrl").
+-include_lib("public_key/include/public_key.hrl").
 -include("../include/roadrunner_quic.hrl").
 
 -define(M, roadrunner_quic_conn_state).
@@ -603,6 +604,30 @@ no_common_group_closes_test() ->
         #{key_shares => [{16#0018, crypto:strong_rand_bytes(97)}]}, no_common_group, 16#0128
     ).
 
+%% A client that offers no scheme the certificate's key signs with closes with
+%% the TLS handshake_failure alert (40), 0x0128 (RFC 8446 §4.4.2.2), whatever
+%% kind the key is.
+no_common_sig_alg_closes_test_() ->
+    Rsa = public_key:generate_key({rsa, 2048, 65537}),
+    Pss = {Rsa, #'RSASSA-PSS-params'{hashAlgorithm = #'HashAlgorithm'{algorithm = ?'id-sha256'}}},
+    Curves = [secp256r1, secp384r1, secp521r1, ed25519, ed448],
+    Keys = [
+        {rsa, Rsa}, {rsa_pss, Pss} | [{C, public_key:generate_key({namedCurve, C})} || C <- Curves]
+    ],
+    %% rsa_pss_pss_sha512 and ecdsa_sha1, which no key here signs with.
+    Offer = #{signature_algorithms => [16#080B, 16#0203]},
+    [
+        {
+            atom_to_list(Kind),
+            ?_test(
+                assert_client_hello_closes(
+                    #{signer => ?TC:signer(Key)}, Offer, no_common_sig_alg, 16#0128
+                )
+            )
+        }
+     || {Kind, Key} <- Keys
+    ].
+
 %% A ClientHello without supported_groups closes with the TLS
 %% missing_extension alert (109), 0x016d (RFC 8446 §9.2).
 missing_supported_groups_closes_test() ->
@@ -616,7 +641,10 @@ invalid_key_share_closes_test() ->
     ).
 
 assert_client_hello_closes(HelloOpts, Reason, Code) ->
-    {State0, Ctx} = new_conn([~"leaf-cert-der"]),
+    assert_client_hello_closes(#{}, HelloOpts, Reason, Code).
+
+assert_client_hello_closes(ConnOpts, HelloOpts, Reason, Code) ->
+    {State0, Ctx} = new_conn([~"leaf-cert-der"], ConnOpts),
     {Datagram, _Framed} = client_hello_datagram(Ctx, HelloOpts),
     {State1, Effects} = ?M:handle_datagram(?NOW, ?PEER, Datagram, with_owner(State0)),
     ?assertEqual(closed, ?M:phase(State1)),
@@ -917,7 +945,9 @@ spare_connection_id_issued_on_confirmation_test() ->
     [{new_connection_id, 1, 0, CID, Token}] = new_cids(Effects, ServerApSecret),
     ?assertEqual(8, byte_size(CID)),
     ?assertNotEqual(?SCID, CID),
-    ?assertEqual(roadrunner_quic_cid_registry:reset_token(?RESET_KEY, CID), Token),
+    ?assertEqual(
+        roadrunner_quic_cid_registry:reset_token(roadrunner_secret:new(?RESET_KEY), CID), Token
+    ),
     ?assertEqual([{register_cid, CID}], registers(Effects)),
     ?assert(index_of({register_cid, CID}, Effects) < index_of(first_send(Effects), Effects)).
 
@@ -6858,11 +6888,11 @@ new_conn(CertChain, Extra) ->
     {ClientPub, ClientPriv} = ?TC:gen_keypair(),
     Settings = ?M:settings(
         CertChain,
-        PrivKey,
+        maps:get(signer, Extra, ?TC:signer(PrivKey)),
         ~"h3",
         maps:get(transport_params, Extra, transport_params()),
-        ?RESET_KEY,
-        ?TOKEN_KEY,
+        roadrunner_secret:new(?RESET_KEY),
+        roadrunner_secret:new(?TOKEN_KEY),
         maps:get(stream_credit, Extra, on_receipt),
         maps:get(send_stall, Extra, infinity),
         maps:get(send_timeout, Extra, infinity)

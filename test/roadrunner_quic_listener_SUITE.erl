@@ -595,7 +595,8 @@ restarted_listener_resets_forgotten_connection(_Config) ->
 returning_client_token_validates_its_address(_Config) ->
     {CertChain, PrivKey} = cert_key(),
     Opts = (listener_opts(0, drain_handler()))#{
-        cert_chain => CertChain ++ [binary:copy(<<0>>, 5000)], priv_key => PrivKey
+        cert_chain => CertChain ++ [binary:copy(<<0>>, 5000)],
+        signer => roadrunner_quic_test_client:signer(PrivKey)
     },
     {ok, Listener} = roadrunner_quic_listener:start_link(Opts),
     Port = roadrunner_quic_listener:get_port(Listener),
@@ -887,7 +888,7 @@ invalid_retry_token_is_refused(_Config) ->
     {ok, {_Ip, ClientPort}} = roadrunner_quic_socket:sockname(Client),
     DCID = ~"retryscd",
     Token = roadrunner_quic_token:new_retry(
-        roadrunner_quic_cid_registry:token_key(Registry),
+        roadrunner_secret:reveal(roadrunner_quic_cid_registry:token_key(Registry)),
         {?LOOPBACK, ClientPort bxor 1},
         DCID,
         ~"original"
@@ -1202,7 +1203,7 @@ listener_opts(Port, Handler) ->
     #{
         port => Port,
         cert_chain => CertChain,
-        priv_key => PrivKey,
+        signer => roadrunner_quic_test_client:signer(PrivKey),
         alpn => ~"h3",
         transport_params => roadrunner_quic_transport_params:new([
             {initial_max_data, 1048576},

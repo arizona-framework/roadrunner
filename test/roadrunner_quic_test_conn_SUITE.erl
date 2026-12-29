@@ -151,7 +151,7 @@ start_shell(Socket, Peer, FirstDatagram) ->
     {CertChain, PrivKey} = cert_key(),
     Settings = roadrunner_quic_conn_state:settings(
         CertChain,
-        PrivKey,
+        roadrunner_quic_test_client:signer(PrivKey),
         ~"h3",
         roadrunner_quic_transport_params:new([
             {initial_max_data, 1048576},
@@ -162,8 +162,8 @@ start_shell(Socket, Peer, FirstDatagram) ->
             {initial_max_streams_uni, 100},
             {max_idle_timeout, 30000}
         ]),
-        crypto:strong_rand_bytes(32),
-        crypto:strong_rand_bytes(32),
+        roadrunner_secret:new(crypto:strong_rand_bytes(32)),
+        roadrunner_secret:new(crypto:strong_rand_bytes(32)),
         on_receipt,
         infinity,
         infinity

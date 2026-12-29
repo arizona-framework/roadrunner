@@ -486,7 +486,7 @@ http3_request(Port) ->
     ok.
 
 listen_sockets(Pid) ->
-    element(2, sys:get_state(Pid)).
+    roadrunner_secret:reveal(element(2, sys:get_state(Pid))).
 
 %% The linked processes among the listener's own list of its acceptors, the
 %% last field of its state. An acceptor sets its label only once it runs, so

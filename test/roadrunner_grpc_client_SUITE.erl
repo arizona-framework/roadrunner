@@ -873,7 +873,14 @@ options_are_checked(_Config) ->
         [
             {#{nope => 1}, {unknown_grpc_opt, nope}},
             {#{tls => x}, {invalid_grpc_opt, tls, x}},
+            {#{tls => #{key => ~"a key"}}, {invalid_grpc_opt, tls, #{key => redacted}}},
+            {
+                #{tls => [{verify, verify_none} | {password, "p"}]},
+                {invalid_grpc_opt, tls, [{verify, verify_none} | {password, redacted}]}
+            },
+            {[{tls, []}], grpc_opts_are_no_map},
             {#{codec => "x"}, {invalid_grpc_opt, codec, "x"}},
+            {#{codec => [{password, "p"}]}, {invalid_grpc_opt, codec, [{password, redacted}]}},
             {#{compression => zstd}, {invalid_grpc_opt, compression, zstd}},
             {#{max_message_size => -1}, {invalid_grpc_opt, max_message_size, -1}},
             {#{connect_timeout => -1}, {invalid_grpc_opt, connect_timeout, -1}},
@@ -911,6 +918,14 @@ connect_failures(_Config) ->
         {error, _},
         roadrunner_grpc_client:connect({127, 0, 0, 1}, ClosedPort, #{tls => [{verify, verify_none}]})
     ),
+    %% An option that `ssl` does not know: the names, and not what they are set to.
+    {error, {badarg, {ssl, connect, [{127, 0, 0, 1}, ClosedPort, Names]}}} = roadrunner_grpc_client:connect(
+        {127, 0, 0, 1}, ClosedPort, #{
+            tls => [{verify, verify_none}, {cacert_file, "ca.pem"}, {password, "p"}]
+        }
+    ),
+    ?assertEqual([], [verify, cacert_file, password] -- Names),
+    ?assertEqual([], [Name || Name <- Names, not is_atom(Name)]),
     %% No SETTINGS in time.
     Silent = fake(fun(P) -> drain(P) end, none),
     ?assertEqual(

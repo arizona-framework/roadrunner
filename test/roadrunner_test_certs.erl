@@ -7,6 +7,7 @@ share certs across tests.
 """.
 
 -export([server_opts/0, client_opts/0, chained/2]).
+-export([encrypted_key/2, pem_file/3]).
 
 -include_lib("public_key/include/public_key.hrl").
 
@@ -45,6 +46,38 @@ chained(Intermediates, Bytes) ->
         }
     }),
     {Server, Client}.
+
+-doc """
+A private key as an entry for a PEM file, encrypted as
+`openssl pkcs8 -topk8 -v2 aes-256-cbc` does.
+""".
+-spec encrypted_key(public_key:private_key(), Password :: string()) -> public_key:pem_entry().
+encrypted_key(Key, Password) ->
+    Salt = crypto:strong_rand_bytes(16),
+    Iv = crypto:strong_rand_bytes(16),
+    Null = {asn1_OPENTYPE, <<5, 0>>},
+    Params = #'PBES2-params'{
+        keyDerivationFunc = #'PBES2-params_keyDerivationFunc'{
+            algorithm = ?'id-PBKDF2',
+            parameters = #'PBKDF2-params'{
+                salt = {specified, Salt},
+                iterationCount = 2048,
+                prf = #'PBKDF2-params_prf'{algorithm = ?'id-hmacWithSHA256', parameters = Null}
+            }
+        },
+        encryptionScheme = #'PBES2-params_encryptionScheme'{
+            algorithm = {2, 16, 840, 1, 101, 3, 4, 1, 42},
+            parameters = {asn1_OPENTYPE, <<4, 16, Iv/binary>>}
+        }
+    },
+    public_key:pem_entry_encode('PrivateKeyInfo', Key, {{"AES-256-CBC", Params}, Password}).
+
+-doc "Write entries as `Name.pem` in `Dir`, and return the file's path.".
+-spec pem_file(file:filename(), string(), [public_key:pem_entry()]) -> file:filename().
+pem_file(Dir, Name, Entries) ->
+    File = filename:join(Dir, Name ++ ".pem"),
+    ok = file:write_file(File, public_key:pem_encode(Entries)),
+    File.
 
 certs() ->
     case persistent_term:get({?MODULE, certs}, undefined) of

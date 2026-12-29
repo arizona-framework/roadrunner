@@ -109,7 +109,7 @@
 -type opts() :: #{
     port := inet:port_number(),
     cert_chain := [binary()],
-    priv_key := public_key:private_key(),
+    signer := roadrunner_quic_tls_auth:signer(),
     alpn := binary(),
     transport_params := roadrunner_quic_transport_params:params(),
     connection_handler := fun((pid()) -> {ok, pid()} | {error, term()}),
@@ -259,11 +259,20 @@ close_connections(Listeners) ->
 
 -doc false.
 -spec init(opts()) -> no_return().
-init(
+init(Opts) ->
+    try
+        start(Opts)
+    catch
+        %% Its state holds the keys of the pool, which a crash must not print.
+        Class:Reason:Stack -> roadrunner_redact:raise(Class, Reason, Stack)
+    end.
+
+-spec start(opts()) -> no_return().
+start(
     #{
         port := Port,
         cert_chain := CertChain,
-        priv_key := PrivKey,
+        signer := Signer,
         alpn := Alpn,
         transport_params := TransportParams,
         connection_handler := Handler
@@ -295,7 +304,7 @@ init(
                 end,
             Settings = roadrunner_quic_conn_state:settings(
                 CertChain,
-                PrivKey,
+                Signer,
                 Alpn,
                 TransportParams,
                 roadrunner_quic_cid_registry:reset_key(Registry),
@@ -536,7 +545,7 @@ opens(Datagram, DCID) ->
 ) -> #listener{}.
 admit(Datagram, {Ip, _Port} = Peer, DCID, SCID, #listener{registry = Registry} = State) ->
     Token = initial_token(Datagram),
-    Key = roadrunner_quic_cid_registry:token_key(Registry),
+    Key = token_key(Registry),
     case roadrunner_quic_token:open_retry(Key, Token, Peer, DCID, erlang:system_time(second)) of
         {ok, ODCID} ->
             spawn_connection(Datagram, Peer, DCID, SCID, {retry, ODCID}, State);
@@ -626,7 +635,7 @@ initial_token(Datagram) ->
 send_retry(ClientDCID, ClientSCID, {Ip, Port} = Peer, #listener{socket = Socket} = State) ->
     RetrySCID = crypto:strong_rand_bytes(?SCID_LEN),
     Token = roadrunner_quic_token:new_retry(
-        roadrunner_quic_cid_registry:token_key(State#listener.registry), Peer, RetrySCID, ClientDCID
+        token_key(State#listener.registry), Peer, RetrySCID, ClientDCID
     ),
     Retry = roadrunner_quic_packet:encode_retry(ClientSCID, RetrySCID, ClientDCID, Token),
     _ = roadrunner_quic_socket:send(Socket, Ip, Port, Retry),
@@ -862,6 +871,11 @@ spawn_connection(
     ok = install_owner(ConnPid, Handler),
     forward(Datagram, Peer, ConnPid, Backlog, State).
 
+%% The key address validation tokens are sealed under.
+-spec token_key(roadrunner_quic_cid_registry:t()) -> <<_:256>>.
+token_key(Registry) ->
+    roadrunner_secret:reveal(roadrunner_quic_cid_registry:token_key(Registry)).
+
 %% RFC 9000 §8.1.3: whether the Initial's NEW_TOKEN token validates the client's
 %% address: one of ours, sealed for the IP the datagram came from, still
 %% within its lifetime, and not spent before (§8.1.4: replay MUST be
@@ -875,9 +889,7 @@ token_validates(Token, Ip, Registry) ->
     maybe
         Now = erlang:system_time(second),
         {ok, Id} ?=
-            roadrunner_quic_token:open(
-                roadrunner_quic_cid_registry:token_key(Registry), Token, Ip, Now
-            ),
+            roadrunner_quic_token:open(token_key(Registry), Token, Ip, Now),
         roadrunner_quic_cid_registry:spend_token(
             Registry, Id, roadrunner_quic_token:oldest(Now)
         )

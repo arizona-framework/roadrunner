@@ -80,13 +80,13 @@
 
 -record(registry, {
     table :: ets:table(),
-    reset_key :: binary(),
+    reset_key :: roadrunner_secret:t(binary()),
     %% The key the client's stateless reset tokens are stored under. Those
     %% rows live only as long as their connections, so it is random per
     %% namespace and never derived from the secret.
-    peer_reset_key :: binary(),
+    peer_reset_key :: roadrunner_secret:t(binary()),
     %% The key address validation tokens are sealed under.
-    token_key :: <<_:256>>,
+    token_key :: roadrunner_secret:t(<<_:256>>),
     %% The tokens spent, as `{{IssuedAt, Nonce}}` rows of an ordered set.
     spent :: ets:table()
 }).
@@ -114,9 +114,13 @@ new(Secret) when byte_size(Secret) >= 32 ->
         table = ets:new(?MODULE, [
             set, public, {read_concurrency, true}, {write_concurrency, auto}
         ]),
-        reset_key = roadrunner_quic_hkdf:expand(sha256, Prk, ?RESET_LABEL, 32),
-        peer_reset_key = crypto:strong_rand_bytes(32),
-        token_key = roadrunner_quic_hkdf:expand(sha256, Prk, ?TOKEN_LABEL, 32),
+        reset_key = roadrunner_secret:new(
+            roadrunner_quic_hkdf:expand(sha256, Prk, ?RESET_LABEL, 32)
+        ),
+        peer_reset_key = roadrunner_secret:new(crypto:strong_rand_bytes(32)),
+        token_key = roadrunner_secret:new(
+            roadrunner_quic_hkdf:expand(sha256, Prk, ?TOKEN_LABEL, 32)
+        ),
         spent = ets:new(?MODULE, [ordered_set, public, {write_concurrency, auto}])
     }.
 
@@ -211,12 +215,12 @@ lookup_reset(#registry{table = Table, peer_reset_key = Key}, Tail) ->
 
 %% A client token's row key: its HMAC under the namespace's key (RFC 9000
 %% §10.3.1), never the token itself.
--spec reset_row(binary(), <<_:128>>) -> {reset, binary()}.
+-spec reset_row(roadrunner_secret:t(binary()), <<_:128>>) -> {reset, binary()}.
 reset_row(Key, Token) ->
-    {reset, crypto:macN(hmac, sha256, Key, Token, ?TOKEN_LEN)}.
+    {reset, crypto:macN(hmac, sha256, roadrunner_secret:reveal(Key), Token, ?TOKEN_LEN)}.
 
 -doc "The key the namespace's address validation tokens are sealed under.".
--spec token_key(t()) -> <<_:256>>.
+-spec token_key(t()) -> roadrunner_secret:t(<<_:256>>).
 token_key(#registry{token_key = Key}) ->
     Key.
 
@@ -246,7 +250,7 @@ forget_spent(Spent, Oldest) ->
     end.
 
 -doc "The namespace's stateless reset key, which `reset_token/2` derives tokens from.".
--spec reset_key(t()) -> binary().
+-spec reset_key(t()) -> roadrunner_secret:t(binary()).
 reset_key(#registry{reset_key = Key}) ->
     Key.
 
@@ -254,6 +258,6 @@ reset_key(#registry{reset_key = Key}) ->
 The stateless reset token for a connection id (RFC 9000 §10.3.2): the
 HMAC-SHA256 of the id under the namespace's reset key, truncated to 16 bytes.
 """.
--spec reset_token(binary(), binary()) -> <<_:128>>.
+-spec reset_token(roadrunner_secret:t(binary()), binary()) -> <<_:128>>.
 reset_token(Key, CID) ->
-    crypto:macN(hmac, sha256, Key, CID, ?TOKEN_LEN).
+    crypto:macN(hmac, sha256, roadrunner_secret:reveal(Key), CID, ?TOKEN_LEN).
