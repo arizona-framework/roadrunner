@@ -123,6 +123,7 @@
     route_body_cap/3,
     expect_answer/3,
     with_client_ip/3,
+    with_logged_query/2,
     allow_header_value/1,
     response_status/1,
     final_response/3,
@@ -944,32 +945,30 @@ generate_request_id(_Empty) ->
 %% `client_ip`.
 -doc false.
 -spec set_request_logger_metadata(roadrunner_req:request()) -> ok.
-set_request_logger_metadata(#{
-    request_id := RequestId,
-    method := Method,
-    target := Target,
-    peer := Peer,
-    client_ip := ClientIP
-}) ->
-    logger:set_process_metadata(#{
+set_request_logger_metadata(#{client_ip := ClientIP} = Req) ->
+    logger:set_process_metadata((request_logger_metadata(Req))#{client_ip => ClientIP});
+set_request_logger_metadata(Req) ->
+    logger:set_process_metadata(request_logger_metadata(Req)).
+
+%% The path as the client sent it, without the query, as
+%% `roadrunner_req:raw_path/1` has it: a log shows how a path was written, but
+%% many a log prints all metadata on each line, and links carry secrets behind
+%% the `?`.
+%% A listener with `log => #{query => true}` has the query beside it.
+-spec request_logger_metadata(roadrunner_req:request()) -> logger:metadata().
+request_logger_metadata(#{log_query := true} = Req) ->
+    Metadata = request_logger_metadata(maps:remove(log_query, Req)),
+    case roadrunner_req:qs(Req) of
+        ~"" -> Metadata;
+        Query -> Metadata#{query => Query}
+    end;
+request_logger_metadata(#{request_id := RequestId, method := Method, peer := Peer} = Req) ->
+    #{
         request_id => RequestId,
         method => Method,
-        path => Target,
-        peer => Peer,
-        client_ip => ClientIP
-    });
-set_request_logger_metadata(#{
-    request_id := RequestId,
-    method := Method,
-    target := Target,
-    peer := Peer
-}) ->
-    logger:set_process_metadata(#{
-        request_id => RequestId,
-        method => Method,
-        path => Target,
+        path => roadrunner_req:raw_path(Req),
         peer => Peer
-    }).
+    }.
 
 -define(RECV_BYTES_PDKEY, {?MODULE, recv_bytes}).
 
@@ -1566,6 +1565,13 @@ with_client_ip(#{headers := Headers} = Req, RealIp, undefined) ->
     end;
 with_client_ip(#{headers := Headers} = Req, RealIp, {PeerIP, _Port}) ->
     Req#{client_ip => roadrunner_real_ip:resolve(RealIp, PeerIP, Headers)}.
+
+%% Mark a request of a listener with `log => #{query => true}`, so that what tells of the
+%% request, here and in an event handler, knows it may name the query.
+-doc false.
+-spec with_logged_query(roadrunner_req:request(), proto_opts()) -> roadrunner_req:request().
+with_logged_query(Req, #proto_opts{log_query = false}) -> Req;
+with_logged_query(Req, #proto_opts{log_query = true}) -> Req#{log_query => true}.
 
 %% The `Allow` header value for a `405`, built from the methods
 %% `roadrunner_router:match/3` reports as accepted on the path. Flattened here

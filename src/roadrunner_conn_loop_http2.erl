@@ -2994,7 +2994,8 @@ admission(
     ),
     case roadrunner_http2_request:from_headers(Headers, buffered_body(Body), RequestContext) of
         {ok, Req0} ->
-            Req = roadrunner_conn:with_client_ip(Req0, RealIp, Peer),
+            Req1 = roadrunner_conn:with_client_ip(Req0, RealIp, Peer),
+            Req = roadrunner_conn:with_logged_query(Req1, State#loop.cfg#h2_cfg.proto_opts),
             case rate_limit_refused(State, StreamId, Req) of
                 ok ->
                     {ok, Req, NewBuf};

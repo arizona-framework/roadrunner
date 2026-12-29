@@ -1451,7 +1451,8 @@ handle_request_bytes(
                 request_id => RequestId,
                 listener_name => ListenerName
             },
-            Req = roadrunner_conn:with_client_ip(Req1, S#loop_state.cfg#h1_cfg.real_ip, Peer),
+            Req2 = roadrunner_conn:with_client_ip(Req1, S#loop_state.cfg#h1_cfg.real_ip, Peer),
+            Req = roadrunner_conn:with_logged_query(Req2, S#loop_state.cfg#h1_cfg.proto_opts),
             ok = roadrunner_conn:set_request_logger_metadata(Req),
             %% Counted on the connection as on the listener, once the head
             %% parses: whatever answers the request from here on (its

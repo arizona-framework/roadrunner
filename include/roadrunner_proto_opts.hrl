@@ -121,6 +121,9 @@
     %% WebSocket handlers depend on it. Short-lived h1 workloads can opt out
     %% to skip the insert and delete per conn.
     graceful_drain = true :: boolean(),
+    %% Whether a request's query goes into its `logger` metadata
+    %% (`roadrunner_conn:with_logged_query/2`).
+    log_query = false :: boolean(),
     %% Acceptor process priority (`roadrunner_acceptor`): `high` accepts
     %% promptly and drops to `normal` while rejecting at `max_clients`;
     %% `normal` keeps the acceptor at `normal`.
