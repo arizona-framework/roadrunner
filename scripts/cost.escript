@@ -19,12 +19,14 @@
 %%       words. With `--base DIR`, another checkout built
 %%       the same way, both are run in turn and the difference is printed.
 %%       A count is the lowest of the runs, as other work on the machine and a
-%%       collection more or less only add. The words are the highest, as chance
-%%       takes away more than it adds there: those of a process that ends
-%%       without a collection are missing, and whether it comes to one can
-%%       differ from run to run. `--gate` fails the run
-%%       (exit 1) when a request needs more than ?MAX_MORE allows, for which
-%%       three runs are meant.
+%%       collection more or less only add. The words are the highest: over
+%%       HTTP/3 a run comes out too low more often than too high. They are
+%%       counted in a pass of their own, in which each request ends with a
+%%       collection in the process that served it. Else a process that ends
+%%       without one takes its words along uncounted, and whether it comes to
+%%       one changes with things that cost nothing, such as one more function
+%%       in a module. `--gate` fails the run (exit 1) when a request needs
+%%       more than ?MAX_MORE allows, for which three runs are meant.
 %%
 %%   ./scripts/cost.escript turns
 %%       How often a connection of a busy server goes to the end of its
@@ -39,8 +41,8 @@
 %%       ?MAX_TURNS on average fails it (exit 1).
 %%
 %% What `count --gate` does not see:
-%%   - the words of a request's own process over HTTP/2 and HTTP/3, unless it
-%%     comes to a collection;
+%%   - the words that a request's own process still holds at the event of its
+%%     end, or allocates after it;
 %%   - one message more per request, which is lost in the spread;
 %%   - a copied body that grew: binaries are counted, not their bytes;
 %%   - one binary more in h3_large, which makes 2000 of them;
@@ -73,13 +75,8 @@
 %% runners differed by up to 2.7% in reductions, 1.4% in words and 0.01
 %% binaries (1.3 in h3_large).
 -define(MAX_MORE, [{reductions, 5.0, 0}, {words, 3.0, 0}, {binaries, 0.2, 0.5}]).
-%% Counts that do not gate, as they differ more than that in the same build:
-%% words jump between two values 9% to 19% apart, reductions differ by 4.5%.
-%% In h1_close each connection ends with its request, and garbage that was
-%% never collected is not counted.
--define(VARY, [
-    {h1_close, words}, {h2c_json, words}, {h2c_static, words}, {h1_json, reductions}
-]).
+%% A count that does not gate, as it differs by 4.5% in the same build.
+-define(VARY, [{h1_json, reductions}]).
 
 main(["growth" | Args]) ->
     #{runs := Runs, names := Names} = opts(Args, #{runs => 3, names => []}),
@@ -127,7 +124,12 @@ main(["count" | Args]) ->
          || Column <- ["reductions", "words", "binaries", "gcs", "peak bin MB", "peak all MB"]
         ]
     ]),
-    More = lists:append([count(Case, Arms, Runs) || Case <- Cases]),
+    Results = lists:append([count(Case, Arms, Runs) || Case <- Cases]),
+    {Lost, More} = lists:partition(fun(Result) -> element(1, Result) =:= not_compared end, Results),
+    Lost =:= [] orelse
+        io:format("~n~B of ~B cases not compared, as the base cannot run them: ~s~n", [
+            length(Lost), length(Cases), lists:join(", ", [atom_to_list(Name) || {_, Name} <- Lost])
+        ]),
     case Opts of
         #{gate := true} -> gate(More);
         #{} -> ok
@@ -257,17 +259,25 @@ count_cases() ->
     ].
 
 %% Prints the counts of a case and returns what it needs more of than allowed.
-%% A case of something new, which the base cannot run, is only counted here.
-count(Case, [{base, _} = Base, This], Runs) ->
+%% A case of something new, which the base cannot run, is only counted here. A
+%% case that failed by chance runs once more, and a second failure ends the
+%% script: a case that is left out must not look like one that is fine.
+count({Name, _, _, _, _} = Case, [{base, _} = Base, This], Runs) ->
     try
         compare(Case, [Base, This], Runs)
     catch
         Class:Reason ->
-            [] = compare(Case, [This], Runs),
-            io:format("~-16s not compared, the base cannot run it: ~0p~n", [
-                element(1, Case), {Class, Reason}
+            io:format("~-16s FAILED, looking whether the base can run it: ~0tp~n", [
+                Name, {Class, Reason}
             ]),
-            []
+            case can_run(Case, Base) of
+                true ->
+                    once_more(Case, [Base, This], Runs);
+                {false, Met} ->
+                    [] = compare(Case, [This], Runs),
+                    io:format("~-16s not compared, the base cannot run it: ~0tp~n", [Name, Met]),
+                    [{not_compared, Name}]
+            end
     end;
 count(Case, Arms, Runs) ->
     compare(Case, Arms, Runs).
@@ -291,6 +301,22 @@ compare({Name, Proto, Opts, N, Work}, Arms, Runs) ->
             more(Name, Base, This);
         _ ->
             []
+    end.
+
+once_more({Name, _, _, _, _} = Case, Arms, Runs) ->
+    try
+        compare(Case, Arms, Runs)
+    catch
+        Class:Reason ->
+            io:format("~-16s FAILED again: ~0tp~n", [Name, {Class, Reason}]),
+            halt(2)
+    end.
+
+can_run(Case, Arm) ->
+    try compare(Case, [Arm], 1) of
+        [] -> true
+    catch
+        Class:Reason -> {false, {Class, Reason}}
     end.
 
 %% What stands for all runs of a count: the lowest, and of the words the highest.
@@ -331,14 +357,23 @@ transpose(Rows) -> [[hd(Row) || Row <- Rows] | transpose([tl(Row) || Row <- Rows
 counts(Dir, Proto, Opts, N, Work) ->
     {Server, Port} = start(Dir, Proto, Opts),
     ok = Work(Port, min(N, max(?WARM_UP, N div 10))),
-    {Gcs0, Words0, _} = peer:call(Server, erlang, statistics, [garbage_collection]),
+    {Gcs0, _, _} = peer:call(Server, erlang, statistics, [garbage_collection]),
     Binaries0 = binaries(Server),
     {Reds0, _} = peer:call(Server, erlang, statistics, [exact_reductions]),
     ok = Work(Port, N),
     {Reds1, _} = peer:call(Server, erlang, statistics, [exact_reductions]),
     Binaries1 = binaries(Server),
-    {Gcs1, Words1, _} = peer:call(Server, erlang, statistics, [garbage_collection]),
-    %% The memory in a pass of its own: the sampler's work would count above.
+    {Gcs1, _, _} = peer:call(Server, erlang, statistics, [garbage_collection]),
+    %% The words in a pass of their own: its collections would count above.
+    ok = peer:call(Server, roadrunner_event, put_handler, [roadrunner_cost_handler]),
+    ok = Work(Port, min(N, ?WARM_UP)),
+    {_, Words0, _} = peer:call(Server, erlang, statistics, [garbage_collection]),
+    ok = Work(Port, N),
+    {_, Words1, _} = peer:call(Server, erlang, statistics, [garbage_collection]),
+    %% An event handler that crashes is taken out, and the words would be too few.
+    true = peer:call(Server, roadrunner_event, enabled, []),
+    ok = peer:call(Server, roadrunner_event, put_handler, [roadrunner_event_noop]),
+    %% The memory in a pass of its own as well: so would the sampler's work.
     Sampler = peer:call(Server, roadrunner_cost_handler, start_sampler, []),
     ok = Work(Port, min(N, max(?WARM_UP, N div 4))),
     {Binary, Total} = peer:call(Server, roadrunner_cost_handler, stop_sampler, [Sampler]),
