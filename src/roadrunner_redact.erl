@@ -56,6 +56,14 @@
 
 -define(IS_SMALL(Char), (Char >= $a andalso Char =< $z)).
 -define(IS_CAPITAL(Char), (Char >= $A andalso Char =< $Z)).
+%% What a callback of `gen_statem` returned, in the reason that its caller gets.
+-define(IS_STATEM_KIND(Kind),
+    (Kind =:= bad_return_from_state_function orelse Kind =:= bad_action_from_state_function orelse
+        Kind =:= bad_reply_action_from_state_function orelse
+        Kind =:= bad_state_enter_return_from_state_function orelse
+        Kind =:= bad_state_enter_action_from_state_function orelse
+        Kind =:= bad_return_from_callback_mode orelse Kind =:= bad_return_from_init)
+).
 %% The errors in which the runtime puts a value, and those of our own that hold
 %% what a handler returned or gave a cookie.
 -define(IS_VALUE_KIND(Kind),
@@ -66,6 +74,7 @@
         Kind =:= bad_filter orelse Kind =:= nocatch orelse Kind =:= bad_return orelse
         Kind =:= bad_return_value orelse Kind =:= unsupported_type orelse
         Kind =:= unexpected_sequence orelse Kind =:= duplicate_key orelse
+        Kind =:= key_exists orelse ?IS_STATEM_KIND(Kind) orelse
         Kind =:= invalid_cookie_name orelse Kind =:= invalid_cookie_value)
 ).
 %% Those of our own that name what is wrong and show what it was given, which
@@ -324,6 +333,18 @@ handler_reason({Kind, What, Value}) when ?IS_RESPONSE_KIND(Kind) ->
 handler_reason({exception, Reason, Stack}) ->
     {Reason1, Stack1} = with_stack(Reason, Stack),
     {exception, Reason1, Stack1};
+%% The same when it ended with an exit, or by a signal.
+handler_reason({Ended, Reason}) when Ended =:= exception; Ended =:= signal ->
+    {Ended, handler_reason(Reason)};
+%% From Mnesia: what a call was asked, and what the function of an activity met.
+handler_reason({aborted, Asked}) when
+    element(1, Asked) =:= no_exists;
+    element(1, Asked) =:= bad_type;
+    element(1, Asked) =:= badarg
+->
+    {aborted, data(Asked)};
+handler_reason({aborted, Met}) ->
+    {aborted, handler_reason(Met)};
 %% From a call to a process that is gone, or that died of it.
 handler_reason({Reason, {Module, Function, Args}}) when
     is_atom(Module), is_atom(Function), length(Args) >= 0
@@ -448,6 +469,12 @@ without_args(Stack) ->
 reason({Kind, Value}) when ?IS_VALUE_KIND(Kind) ->
     {Kind, term(Value)};
 reason({Kind, What, Value}) when ?IS_RESPONSE_KIND(Kind) ->
+    {Kind, What, term(Value)};
+%% Of Elixir, as in `handler_reason/1`. A function for the options may well trip over
+%% a password: `System.get_env("PASSWORD") and ...`.
+reason({badkey, Key, _Map}) ->
+    {badkey, term(Key)};
+reason({Kind, What, Value}) when Kind =:= badbool; Kind =:= badstruct ->
     {Kind, What, term(Value)};
 reason({init_route_failed, _Path, _Handler, _Met} = Reason) ->
     Reason;
