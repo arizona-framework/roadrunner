@@ -27,7 +27,7 @@ near the peak.
 ### Connection model
 
 Each scenario starts the chosen server in a peer BEAM (one peer per
-server: roadrunner, cowboy, elli — kept isolated) via
+server: roadrunner, cowboy, elli, livery — kept isolated) via
 `peer:start_link/1`. The driver's main BEAM then spawns **one
 worker process per `--clients` slot** (default 50). Each worker
 opens **one keep-alive TCP connection** and reuses it for every
