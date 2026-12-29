@@ -122,11 +122,16 @@ they are.
 
 ## When the client cancels a request
 
+Over HTTP/1.1 a client cancels a request by closing its connection. The
+handler is not told, but one of its next writes returns `{error,
+closed}`; a `{loop, ...}` handler gets `{roadrunner_disconnect, closed}`
+(see `c:handle_info/3`).
+
 Over HTTP/2, when the client cancels a request (`RST_STREAM`), the
 handler is told, not stopped. Its next write ends its process there,
 without a crash report; a body read that waits on the client fails with
 `{error, closed}`; a `{loop, ...}` handler gets
-`{roadrunner_disconnect, reset}` (see `c:handle_info/3`).
+`{roadrunner_disconnect, reset}`.
 
 Over HTTP/3, when the client cancels a request (`RESET_STREAM`, or
 `STOP_SENDING` when it will not read the answer), the server resets its
@@ -138,14 +143,36 @@ that waits on the client fails with `{error, closed}`; a `{loop, ...}`
 handler gets `{roadrunner_disconnect, reset}`. A body the client still
 sends after its `STOP_SENDING` is discarded.
 
-On both, work the handler is in the middle of runs on, so a long
+On all three, work the handler is in the middle of runs on, so a long
 computation should check in between, and whatever it answers is dropped.
-While the connection lasts, the request still counts toward
-`max_concurrent_requests` until the handler returns, and, if its
-response was not complete, it also counts toward the connection's stream
-limit (`max_concurrent_streams` on HTTP/2, `max_streams_bidi` on
+Over HTTP/2 and HTTP/3, while the connection lasts, the request still
+counts toward `max_concurrent_requests` until the handler returns, and,
+if its response was not complete, it also counts toward the connection's
+stream limit (`max_concurrent_streams` on HTTP/2, `max_streams_bidi` on
 HTTP/3), so these limits also bound the handlers a client leaves running
 by opening streams and resetting them.
+
+So the fun of a `{stream, ...}` response returns when `Send` does not
+return `ok`:
+
+```erlang
+ticks(Send) ->
+    case Send(~"tick\n", nofin) of
+        ok ->
+            timer:sleep(1000),
+            ticks(Send);
+        {error, _Reason} ->
+            ok
+    end.
+```
+
+One that goes on runs without a client, and over HTTP/1.1 it keeps its
+place in `max_clients`. `ok = Send(...)` stops it too, but over HTTP/1.1
+and HTTP/3 with a crash in the log each time a client leaves. One that
+waits long for something to send notices nothing, over any protocol: use
+`{loop, ...}` for that, which is told, or write a heartbeat now and
+then. Behind `roadrunner_compress` short writes are held back, so a
+heartbeat does not help there.
 """.
 
 -export_type([send_fun/0, stream_fun/0, push_fun/0, sendfile_spec/0, response/0, result/0]).

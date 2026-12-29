@@ -560,6 +560,12 @@ def prep_stop(state) do
 end
 ```
 
+A client that has stopped reading a large response can hold the end of the
+node until `send_timeout`, 60 seconds by default, and longer if it takes
+some of it now and then. The emulator flag `+zhft 2000`, in `vm.args`,
+ends that last wait after 2 seconds, also for clients that are still
+reading. The exit status is 255 then.
+
 ## Configuration
 
 Every option of a listener, with its default, is in the
