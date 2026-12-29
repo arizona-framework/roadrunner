@@ -138,6 +138,13 @@ jobs:
       - name: Run lint (fmt-check, xref, hank, doc)
         run: make lint
 
+      # ex_doc fails on a reference to a function that does not exist, but not
+      # on a link to an anchor that does not.
+      - name: Check the links in the docs
+        uses: arizona-framework/.github/.github/actions/check-doc-links@8a8d14d9c066814e050e6077b4d6b9cd704be4ff # main
+        with:
+          folder: doc
+
       - name: Check the Hex package
         uses: arizona-framework/.github/.github/actions/check-package@cd7de4e63d5b08ad69406cc33471db7cb3029432 # main
 
