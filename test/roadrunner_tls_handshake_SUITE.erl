@@ -27,6 +27,7 @@ the next.
     parked_handshakes_do_not_block_accepting/1,
     client_refused_at_max_clients_is_closed/1,
     tls_listener_starts_ssl/1,
+    tls_listener_says_that_ssl_is_missing/1,
     plain_listener_leaves_ssl_stopped/1,
     too_long_message_is_refused_at_its_start/1,
     client_hello_over_several_records/1,
@@ -47,6 +48,7 @@ all() ->
         parked_handshakes_do_not_block_accepting,
         client_refused_at_max_clients_is_closed,
         tls_listener_starts_ssl,
+        tls_listener_says_that_ssl_is_missing,
         plain_listener_leaves_ssl_stopped,
         too_long_message_is_refused_at_its_start,
         client_hello_over_several_records,
@@ -183,6 +185,27 @@ tls_listener_starts_ssl(_Config) ->
     Port = start_listener(#{}),
     ?assert(lists:keymember(ssl, 1, application:which_applications())),
     ?assertMatch(<<"HTTP/1.1 200 OK", _/binary>>, tls_get(Port, 5000)).
+
+tls_listener_says_that_ssl_is_missing(_Config) ->
+    %% As in a release without `ssl`: its directory is not in the code path.
+    Tls = roadrunner_test_certs:server_opts(),
+    _ = process_flag(trap_exit, true),
+    Ebin = filename:join(code:lib_dir(ssl), "ebin"),
+    ok = application:stop(ssl),
+    ok = application:unload(ssl),
+    true = code:del_path(Ebin),
+    try
+        ?assertMatch(
+            {error, {{cannot_start_ssl, {ssl, {"no such file or directory", "ssl.app"}}}, _Stack}},
+            roadrunner_listener:start_link(
+                ?MODULE, #{port => 0, tls => Tls, routes => roadrunner_hello_handler}
+            )
+        )
+    after
+        true = code:add_pathz(Ebin)
+    end,
+    %% With `ssl` back the same listener starts.
+    start_listener(#{}).
 
 plain_listener_leaves_ssl_stopped(_Config) ->
     ok = application:stop(ssl),

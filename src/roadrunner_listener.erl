@@ -879,7 +879,8 @@ Optional middleware and timing knobs (durations in milliseconds):
   HTTP/2 on the one port.
 - `tls`: `[ssl:tls_server_option()]` for HTTPS. Absent for plain
   HTTP. The listener starts the `ssl` application when it is set, so
-  a release that serves TLS must include `ssl`. Roadrunner's errors about
+  a release that serves TLS must include `ssl`; without it the start
+  fails with `{cannot_start_ssl, Reason}`. Roadrunner's errors about
   these options say `redacted` where a key or a password could stand.
   Prefer an ECDSA P-256 certificate: every new TLS or QUIC connection
   signs with the certificate's key, and an ECDSA P-256 signature costs
@@ -2187,12 +2188,40 @@ init_opts(_) ->
 %% would load its modules for nothing, and code loading is most of the time
 %% to a first response. A listener with `tls` (every `http3` one has it)
 %% starts it here instead, so a release serving TLS must include `ssl`.
+%%
+%% The application controller is asked only when `ssl` is not up. Before
+%% OTP 29 it answers nobody while `application:stop/1` stops an application,
+%% and stopping the one this listener is supervised in waits for a restart
+%% that is in here: both would wait for ever. So let nothing else in the
+%% start of a listener call it (`application:get_env/2,3` reads a table and
+%% is fine).
+%%
+%% Still open before OTP 29: when `ssl` is not up, at a first start or after
+%% `ssl` was stopped, the call below can meet such a stop. So can one that a
+%% handler's `init_route/1` or a middleware's `init/1` makes.
 -spec ensure_ssl_started(opts()) -> ok.
 ensure_ssl_started(#{tls := _}) ->
-    {ok, _} = application:ensure_all_started(ssl),
-    ok;
+    case ssl_runs() of
+        true ->
+            ok;
+        false ->
+            case application:ensure_all_started(ssl) of
+                {ok, _} -> ok;
+                {error, Reason} -> error({cannot_start_ssl, Reason})
+            end
+    end;
 ensure_ssl_started(#{}) ->
     ok.
+
+%% Asked of the supervisor of `ssl` itself, which has its name before its
+%% children run and answers once they do.
+-spec ssl_runs() -> boolean().
+ssl_runs() ->
+    try supervisor:count_children(ssl_sup) of
+        _ -> true
+    catch
+        exit:_ -> false
+    end.
 
 %% Open the TCP listen sockets + acceptor pool when the listener serves
 %% any TCP protocol (`http1`/`http2`). An HTTP/3-only listener skips

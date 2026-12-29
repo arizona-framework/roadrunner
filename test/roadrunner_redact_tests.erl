@@ -307,6 +307,9 @@ raise_test_() ->
         {error, {invalid_listener_opt, password, undefined}},
         {error, {init_route_failed, ~"/a", a_handler, {badmatch, [~"what", {it, ~"met"}]}}},
         {error, {init_middleware_failed, a_middleware, {badmatch, #{line => "3 of the config"}}}},
+        {error, {cannot_start_ssl, {ssl, {"no such file or directory", "ssl.app"}}}},
+        {error, {cannot_start_ssl, {public_key, {not_running, crypto}}}},
+        {error, {cannot_start_ssl, {ssl, a_reason}}},
         {error, {listener_opts_failed, {badkey, ~"tls_cert"}}},
         {error, {listener_opts_failed, {badmatch, {error, enoent}}}},
         {error, {listener_opts_failed, #{'__exception__' => true, env => ~"TLS_KEY"}}},
@@ -331,6 +334,11 @@ raise_test_() ->
     [
         [?_assertEqual({error, {K, Without}}, raised(error, {K, Held})) || K <- ValueKinds],
         [?_assertEqual({Class, Reason}, raised(Class, Reason)) || {Class, Reason} <- Kept],
+        %% Another fault than a file that is not there goes the way of all others.
+        ?_assertEqual(
+            {error, {cannot_start_ssl, {ssl, {bad_return, Without}}}},
+            raised(error, {cannot_start_ssl, {ssl, {bad_return, Held}}})
+        ),
         %% A call to a process that is gone, and to one that died of it.
         ?_assertEqual(
             {exit, {noproc, {gen_server, call, [a_name, redacted, redacted]}}},
