@@ -109,7 +109,9 @@ Notable differences:
 - A listener with `tls` starts `ssl` itself; add `ssl` to your application's
   `applications` list so releases include it
 - To stop gracefully, `roadrunner_listener:drain/2` stops accepting, lets open
-  requests finish up to a deadline, then stops the listener
+  requests finish up to a deadline, then stops the listener. Call it in your
+  application's `prep_stop/1`: a stop of the node does not wait for open
+  requests by itself
 - With the default `graceful_drain`, `roadrunner:stop_listener/1` tells the
   open connections to wind down, as a drain does, and returns without
   waiting for them, and `roadrunner_listener:drain/2` with a timeout of `0`
