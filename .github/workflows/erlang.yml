@@ -19,6 +19,9 @@
 # - h2spec / h3spec / h3interop / http11probe / autobahn / cost / attacks / wrk2-smoke:
 #   conformance, cost, attack and smoke harnesses.
 #
+# Each job has a time limit, well over what it takes: one that hangs, on a
+# download for example, would go on for GitHub's six hours without it.
+#
 # The shared checkout + setup-beam + cache-restore boilerplate lives in the
 # `./.github/actions/setup-erlang` composite action.
 name: Erlang
@@ -45,6 +48,8 @@ jobs:
     name: Cache Erlang
 
     runs-on: ubuntu-26.04
+
+    timeout-minutes: 10
 
     outputs:
       build-cache-key: ${{ steps.set-build-key.outputs.key }}
@@ -119,6 +124,8 @@ jobs:
 
     runs-on: ubuntu-26.04
 
+    timeout-minutes: 10
+
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -143,6 +150,8 @@ jobs:
     needs: cache-erlang
 
     runs-on: ubuntu-26.04
+
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -171,6 +180,8 @@ jobs:
 
     runs-on: ubuntu-26.04
 
+    timeout-minutes: 30
+
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -194,6 +205,8 @@ jobs:
     name: Test (OTP ${{ matrix.otp }})
 
     runs-on: ubuntu-26.04
+
+    timeout-minutes: 30
 
     strategy:
       fail-fast: false
@@ -239,6 +252,8 @@ jobs:
 
     runs-on: ubuntu-26.04
 
+    timeout-minutes: 10
+
     strategy:
       fail-fast: false
       matrix:
@@ -267,6 +282,8 @@ jobs:
     name: h3spec (OTP ${{ matrix.otp }})
 
     runs-on: ubuntu-26.04
+
+    timeout-minutes: 10
 
     strategy:
       fail-fast: false
@@ -297,6 +314,8 @@ jobs:
     name: h3interop (OTP ${{ matrix.otp }})
 
     runs-on: ubuntu-26.04
+
+    timeout-minutes: 10
 
     strategy:
       fail-fast: false
@@ -360,6 +379,8 @@ jobs:
 
     runs-on: ubuntu-26.04
 
+    timeout-minutes: 30
+
     strategy:
       fail-fast: false
       matrix:
@@ -402,6 +423,8 @@ jobs:
     needs: cache-erlang
 
     runs-on: ubuntu-26.04
+
+    timeout-minutes: 15
 
     permissions:
       contents: read
@@ -503,6 +526,8 @@ jobs:
     needs: cache-erlang
 
     runs-on: ubuntu-26.04
+
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
