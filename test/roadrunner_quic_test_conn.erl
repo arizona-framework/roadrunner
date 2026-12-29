@@ -27,6 +27,11 @@
 %% `ignore_credit` option turns this off, so a test can make the server see a
 %% client send past its limits.
 %%
+%% It sends each packet once, and never again if it gets lost. So it has no more
+%% than ?MAX_IN_FLIGHT packets of stream data on their way: the server's socket can
+%% hold these, and the kernel drops nothing. Data past that waits for the server's
+%% acknowledgments, as it waits for credit.
+%%
 %% The client keeps the server's stateless reset tokens (the handshake id's
 %% from its transport parameters, the rest from NEW_CONNECTION_ID) and tells
 %% the owner of a datagram that does not decrypt and ends in one, as
@@ -72,7 +77,8 @@
     new_connection_id/1,
     rebind/1,
     sockname/1,
-    server_keys/1
+    server_keys/1,
+    status/1
 ]).
 
 %% v1 connection-id length and the offered signature schemes: RSA and RSA-PSS
@@ -84,6 +90,12 @@
 %% Max stream bytes per 1-RTT packet, leaving room for the short header,
 %% STREAM frame header, and AEAD tag within the MTU.
 -define(MAX_STREAM_CHUNK, 1000).
+%% The packets of stream data that may be on their way at once. A real client keeps
+%% to a congestion window (RFC 9002 §7) and sends again what got lost. Without
+%% either, a server that is late for a moment is enough: the credit it gave lets
+%% some 2000 small packets go out, and a socket's buffer holds some 300 of them where
+%% Linux keeps to its default (`net.core.rmem_max`, 208 KB). It drops the rest.
+-define(MAX_IN_FLIGHT, 64).
 -define(RECV_TIMEOUT, 3000).
 %% Until the server's first datagram arrives, the client resends its Initial
 %% after each wait this long (RFC 9002 §6.2.4: a client with no reply probes
@@ -139,6 +151,11 @@
     next_uni = 2 :: non_neg_integer(),
     send_pn = 0 :: non_neg_integer(),
     send_offsets = #{} :: #{non_neg_integer() => non_neg_integer()},
+    %% The packets of stream data that the server has not acknowledged, by their
+    %% numbers, oldest first (?MAX_IN_FLIGHT).
+    in_flight = queue:new() :: queue:queue(non_neg_integer()),
+    %% Those it has passed over: it acknowledged a later one, and these not.
+    missing = [] :: [non_neg_integer()],
     recv_streams = #{} :: #{non_neg_integer() => roadrunner_quic_stream:t()},
     %% Connection-level receive flow control (RFC 9000 §4.1): tracks received
     %% bytes and replenishes the limit with MAX_DATA so the server's send window
@@ -284,10 +301,11 @@ open_uni(Pid) ->
 -doc """
 Send `Data` on `StreamId` in 1-RTT packets, with the FIN bit when `Fin`.
 Data past the server's flow-control limits waits for its credit (RFC 9000
-§4.1), so this returns `ok` once all of it is sent, or once the stream ends
-first: `reset_stream/3` or the server's STOP_SENDING drops what is left. It
-returns `{error, closed}` when the connection closes first, at once when
-the server had already closed it, and `{error, timeout}` after 5 s still
+§4.1), and data past ?MAX_IN_FLIGHT packets on their way waits for its
+acknowledgments. So this returns `ok` once all of it is sent, or once the
+stream ends first: `reset_stream/3` or the server's STOP_SENDING drops what is
+left. It returns `{error, closed}` when the connection closes first, at once
+when the server had already closed it, and `{error, timeout}` after 5 s still
 waiting, the rest still going out as credit comes. What a STOP_SENDING
 drops leaves the stream open, with no FIN or RESET_STREAM sent for it, and
 a send made after it still waits for credit. Received stream data is
@@ -431,6 +449,17 @@ test can send some as another server would.
 -spec server_keys(pid()) -> {roadrunner_quic_recv:keys(), binary()}.
 server_keys(Pid) ->
     call(Pid, server_keys).
+
+-doc """
+What the client knows of the connection, for a test that waits in vain: for each
+stream the bytes `sent`, how far the server lets it go (`limit`) and the bytes
+`received`; the same `sent` and `limit` for all streams together; the sends that
+wait, the packets on their way, and those that never reached the server, by its
+acknowledgments (`missing`).
+""".
+-spec status(pid()) -> map().
+status(Pid) ->
+    call(Pid, status).
 
 cast_frame(Pid, Frame) ->
     Ref = make_ref(),
@@ -903,6 +932,9 @@ connected_loop(#conn{socket = Socket, unacked = Unacked} = Conn) ->
         {server_keys, From, Ref} ->
             From ! {Ref, {Conn#conn.app_server_keys, Conn#conn.scid}},
             connected_loop(Conn);
+        {status, From, Ref} ->
+            From ! {Ref, status_of(Conn)},
+            connected_loop(Conn);
         {{drop_fin, StreamId}, From, Ref} ->
             From ! {Ref, ok},
             connected_loop(Conn#conn{drop_fin = StreamId});
@@ -988,8 +1020,8 @@ send_part(Conn, StreamId, Part) ->
     send_stream_bin(Conn, StreamId, Part, false).
 
 %% How many of the next `Size` bytes of `StreamId` the client may send now:
-%% those within both the stream's and the connection's credit, or all of them
-%% with `ignore_credit`.
+%% those within both the stream's and the connection's credit that may join what
+%% is on its way, or all of them with `ignore_credit`.
 -spec sendable(#conn{}, non_neg_integer(), non_neg_integer()) -> non_neg_integer().
 sendable(#conn{ignore_credit = true}, _StreamId, Size) ->
     Size;
@@ -999,7 +1031,15 @@ sendable(
     Size
 ) ->
     StreamCredit = stream_limit(StreamId, Conn) - maps:get(StreamId, Offsets, 0),
-    max(0, lists:min([Size, MaxData - DataSent, StreamCredit])).
+    max(0, lists:min([Size, MaxData - DataSent, StreamCredit, in_flight_room(Conn)])).
+
+%% How many bytes may join what is on its way. With `blocked_events` there is no
+%% limit, as the owner then wants to hear of a lack of credit and of nothing else.
+-spec in_flight_room(#conn{}) -> integer() | infinity.
+in_flight_room(#conn{blocked_events = true}) ->
+    infinity;
+in_flight_room(#conn{in_flight = InFlight}) ->
+    (?MAX_IN_FLIGHT - queue:len(InFlight)) * ?MAX_STREAM_CHUNK.
 
 %% The server's limit on the data the client may send on `StreamId`: the one
 %% its last MAX_STREAM_DATA for it set, else the initial one for the stream's
@@ -1088,7 +1128,8 @@ send_stream_packet(
         app_client_keys = Keys,
         send_pn = Pn,
         send_offsets = Offsets,
-        data_sent = DataSent
+        data_sent = DataSent,
+        in_flight = InFlight
     } = Conn,
     StreamId,
     Chunk,
@@ -1103,7 +1144,8 @@ send_stream_packet(
     Conn#conn{
         send_pn = Pn + 1,
         send_offsets = Offsets#{StreamId => Offset + byte_size(Chunk)},
-        data_sent = DataSent + byte_size(Chunk)
+        data_sent = DataSent + byte_size(Chunk),
+        in_flight = queue:in(Pn, InFlight)
     }.
 
 %% Send a single non-STREAM frame (RESET_STREAM, STOP_SENDING) on a 1-RTT
@@ -1262,6 +1304,16 @@ handle_app_frame({stop_sending, StreamId, ErrorCode}, #conn{owner = Owner} = Con
 handle_app_frame({connection_close, _Domain, ErrorCode, _FrameType, _Reason}, Conn) ->
     _ = Conn#conn.owner ! {quic_test_closed, self(), ErrorCode},
     close_sends(Conn#conn{server_closed = true});
+%% What the server acknowledges is on its way no more. A packet below the largest one
+%% that it leaves out is late or lost, and this client does not send it again.
+handle_app_frame({ack, Largest, _Delay, First, Gaps, _Ecn}, Conn) ->
+    #conn{in_flight = Sent, missing = Missing} = Conn,
+    Acked = acked(Largest, First, Gaps),
+    Passed = [Pn || Pn <- queue:to_list(Sent), Pn =< Largest],
+    Conn#conn{
+        in_flight = queue:filter(fun(Pn) -> Pn > Largest end, Sent),
+        missing = [Pn || Pn <- Missing ++ Passed, not is_acked(Pn, Acked)]
+    };
 %% The server's credit for the client's sends only grows: a MAX_DATA or
 %% MAX_STREAM_DATA that would lower a limit is ignored (RFC 9000 §4.1).
 handle_app_frame({max_data, Max}, #conn{max_data = MaxData} = Conn) ->
@@ -1289,6 +1341,43 @@ handle_app_frame({new_token, Token}, #conn{new_tokens = Tokens} = Conn) ->
     Conn#conn{new_tokens = [Token | Tokens]};
 handle_app_frame(_Other, Conn) ->
     Conn.
+
+%% The ranges of an ACK frame, as the first and last packet of each (RFC 9000 §19.3.1).
+-spec acked(non_neg_integer(), non_neg_integer(), [{non_neg_integer(), non_neg_integer()}]) ->
+    [{non_neg_integer(), non_neg_integer()}].
+acked(Last, Length, Gaps) ->
+    First = Last - Length,
+    case Gaps of
+        [] -> [{First, Last}];
+        [{Gap, Next} | Rest] -> [{First, Last} | acked(First - Gap - 2, Next, Rest)]
+    end.
+
+-spec is_acked(non_neg_integer(), [{non_neg_integer(), non_neg_integer()}]) -> boolean().
+is_acked(Pn, Ranges) ->
+    lists:any(fun({First, Last}) -> Pn >= First andalso Pn =< Last end, Ranges).
+
+-spec status_of(#conn{}) -> map().
+status_of(#conn{send_offsets = Offsets, recv_streams = Streams} = Conn) ->
+    #{
+        streams =>
+            #{
+                Id => #{
+                    sent => Sent,
+                    limit => stream_limit(Id, Conn),
+                    received =>
+                        case Streams of
+                            #{Id := Stream} -> roadrunner_quic_stream:recv_offset(Stream);
+                            #{} -> 0
+                        end
+                }
+             || Id := Sent <- Offsets
+            },
+        sent => Conn#conn.data_sent,
+        limit => Conn#conn.max_data,
+        sends_waiting => queue:len(Conn#conn.sends),
+        in_flight => queue:len(Conn#conn.in_flight),
+        missing => Conn#conn.missing
+    }.
 
 -spec deliver_stream(#conn{}, non_neg_integer(), non_neg_integer(), binary(), boolean()) -> #conn{}.
 deliver_stream(#conn{recv_streams = Streams, owner = Owner} = Conn, StreamId, Offset, Data, Fin) ->

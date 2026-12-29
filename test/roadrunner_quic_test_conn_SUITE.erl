@@ -12,7 +12,8 @@
     native_client_completes_p256_handshake/1,
     lost_initial_is_resent/1,
     duplicate_initial_is_one_connection/1,
-    shortened_packet_numbers_are_restored/1
+    shortened_packet_numbers_are_restored/1,
+    packets_on_their_way_are_limited/1
 ]).
 
 %% A unidirectional stream of the server's that HTTP/3 does not use here.
@@ -29,7 +30,8 @@ all() ->
         native_client_completes_p256_handshake,
         lost_initial_is_resent,
         duplicate_initial_is_one_connection,
-        shortened_packet_numbers_are_restored
+        shortened_packet_numbers_are_restored,
+        packets_on_their_way_are_limited
     ].
 
 init_per_suite(Config) ->
@@ -113,6 +115,81 @@ shortened_packet_numbers_are_restored(_Config) ->
         ok = roadrunner_quic_test_conn:close(Conn)
     after
         ok = roadrunner_listener:stop(?MODULE)
+    end.
+
+%% The client sends each packet once, so one that the server's full socket drops would
+%% be missing for good. While the server's process is held up, no more than 64 packets
+%% are on their way, though its credit lets a hundred go. The rest follows later.
+packets_on_their_way_are_limited(_Config) ->
+    {ok, _} = roadrunner_listener:start_link(?MODULE, #{
+        port => 0,
+        protocols => [http3],
+        tls => roadrunner_test_certs:server_opts(),
+        routes => roadrunner_h3_test_handler
+    }),
+    try
+        {ok, Conn} = roadrunner_quic_test_h3:connect(
+            {127, 0, 0, 1}, roadrunner_listener:port(?MODULE)
+        ),
+        Request = [
+            {~":method", ~"POST"},
+            {~":scheme", ~"https"},
+            {~":authority", ~"localhost"},
+            {~":path", ~"/echo"}
+        ],
+        {ok, StreamId} = roadrunner_quic_test_h3:open_request(Conn, Request, false),
+        Server = server_process(Conn),
+        ok = sys:suspend(Server),
+        _ = erlang:trace_pattern({roadrunner_quic_socket, send, 4}, true, [global]),
+        1 = erlang:trace(Conn, true, [call]),
+        Body = binary:copy(~"x", 100_000),
+        Data = iolist_to_binary(roadrunner_quic_h3_frame:encode_data(Body)),
+        Ref = make_ref(),
+        _ = Conn ! {send, self(), Ref, StreamId, Data, true},
+        %% Answered once the send before it has gone as far as it may.
+        {ok, _} = roadrunner_quic_test_conn:sockname(Conn),
+        Sent = full_packets_sent(Conn),
+        ?assert(Sent > 0),
+        ?assert(Sent =< 64),
+        ?assertMatch(#{sends_waiting := 1, missing := []}, roadrunner_quic_test_conn:status(Conn)),
+        ok = sys:resume(Server),
+        receive
+            {Ref, Result} -> ?assertEqual(ok, Result)
+        after 5000 -> ct:fail(the_rest_never_went_out)
+        end,
+        ?assertMatch({200, _, Body}, roadrunner_quic_test_h3:collect(Conn, StreamId)),
+        ok = roadrunner_quic_test_h3:close(Conn)
+    after
+        _ = erlang:trace_pattern({roadrunner_quic_socket, send, 4}, false, [global]),
+        ok = roadrunner_listener:stop(?MODULE)
+    end.
+
+%% The server's process of the connection.
+server_process(Conn) ->
+    {ok, {_Ip, Port}} = roadrunner_quic_test_conn:sockname(Conn),
+    Label = {roadrunner_quic_connection, {{127, 0, 0, 1}, Port}},
+    [Pid] = [P || P <- processes(), proc_lib:get_label(P) =:= Label],
+    Pid.
+
+%% How many packets full of stream data `Conn` has sent since it is traced. An
+%% acknowledgment is a small one.
+full_packets_sent(Conn) ->
+    1 = erlang:trace(Conn, false, [call]),
+    Delivered = erlang:trace_delivered(Conn),
+    receive
+        {trace_delivered, Conn, Delivered} -> ok
+    end,
+    count_full_packets(Conn, 0).
+
+count_full_packets(Conn, Count) ->
+    receive
+        {trace, Conn, call, {roadrunner_quic_socket, send, [_Socket, _Ip, _Port, Datagram]}} ->
+            case iolist_size(Datagram) > 500 of
+                true -> count_full_packets(Conn, Count + 1);
+                false -> count_full_packets(Conn, Count)
+            end
+    after 0 ->
+        Count
     end.
 
 assert_one_connection(Opts) ->
