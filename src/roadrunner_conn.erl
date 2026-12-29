@@ -87,6 +87,7 @@
     forget_reader/0,
     stream_body_reader/5,
     with_body_reader/5,
+    kept_headers/1,
     with_arrived_body_reader/4,
     continue_before_stream/1,
     skip_continue/1,
@@ -1548,6 +1549,22 @@ route_body_cap({router, ListenerName}, Headers, Default) ->
     end;
 route_body_cap({handler, _Mod, _Pipeline, _State}, _Headers, Default) ->
     Default.
+
+%% What an HTTP/2 or HTTP/3 stream keeps of its request's headers once the request
+%% is built, for its body still to come: what `route_body_cap/3` looks at, and the
+%% length it is held to. The request has all of them, and the stream can outlive
+%% it, for as long as its client leaves the response. A value can be a slice of all
+%% that came with it, so it gets bytes of its own.
+-doc false.
+-spec kept_headers(roadrunner_http:headers()) -> roadrunner_http:headers().
+kept_headers(Headers) ->
+    [{Name, roadrunner_bin:own(Value, 1)} || {Name, Value} <- Headers, is_kept(Name)].
+
+-spec is_kept(binary()) -> boolean().
+is_kept(~":method") -> true;
+is_kept(~":path") -> true;
+is_kept(~"content-length") -> true;
+is_kept(_Name) -> false.
 
 %% How an HTTP/2 or HTTP/3 request whose body is still to come is answered
 %% for its `Expect` field (RFC 9110 §10.1.1, HTTP/2 and HTTP/3 being "HTTP/1.1
