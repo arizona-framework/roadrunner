@@ -204,7 +204,7 @@ echo(Req) ->
             end
     end.
 
-%% Livery leaves the interim 100 to the handler.
+%% The handler sends the interim 100.
 -spec echo_after_continue(livery_req:req()) -> livery_resp:resp().
 echo_after_continue(Req) ->
     ok = livery_req:inform(100, [], Req),
@@ -258,7 +258,7 @@ cors() ->
         )
     end.
 
-%% Without `content-length`, livery frames the empty body as chunked.
+%% With `content-length: 0`, as roadrunner's fixture.
 -spec redirect() -> livery_middleware:handler().
 redirect() ->
     fun(_Req) ->
