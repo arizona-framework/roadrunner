@@ -220,7 +220,9 @@
     header_block = undefined :: undefined | binary(),
     %% The decoded field section, once decoded: as the HEADERS frame
     %% arrives for a request with a body to come (`await_body/4`), else
-    %% at dispatch.
+    %% at dispatch. Once the request is built with its body still to come,
+    %% only what that needs of it (`roadrunner_conn:kept_headers/1`), and
+    %% `header_block` is empty.
     headers = undefined :: undefined | roadrunner_http:headers(),
     body = [] :: iodata(),
     body_len = 0 :: non_neg_integer(),
@@ -1360,7 +1362,12 @@ request_arriving(
             #{StreamId := Stream} = Streams,
             case new_request(State, Headers, reading, headers_at(Stream)) of
                 {{ok, Req}, State1} ->
-                    Arriving = Stream#h3_stream{request = Req, declared = Declared},
+                    Arriving = Stream#h3_stream{
+                        header_block = <<>>,
+                        headers = roadrunner_conn:kept_headers(Headers),
+                        request = Req,
+                        declared = Declared
+                    },
                     charge_arriving(
                         State1#h3{streams = Streams#{StreamId := Arriving}}, StreamId, Headers, Req
                     );
@@ -1480,8 +1487,10 @@ dispatch_reading(State, StreamId, Headers, ContinueOwed) ->
     #h3{}, non_neg_integer(), none | error | {ok, non_neg_integer()}, boolean()
 ) -> #h3{}.
 reading(#h3{streams = Streams} = State, StreamId, Declared, ContinueOwed) ->
-    #{StreamId := Stream} = Streams,
+    #{StreamId := #h3_stream{headers = Headers} = Stream} = Streams,
     Reading = Stream#h3_stream{
+        header_block = <<>>,
+        headers = roadrunner_conn:kept_headers(Headers),
         manual = true,
         reader = undefined,
         continue_owed = ContinueOwed,
