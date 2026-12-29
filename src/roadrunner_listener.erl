@@ -810,11 +810,12 @@ Optional middleware and timing knobs (durations in milliseconds):
     of the listener's own options stay hidden in any case, and so does all in
     a crash of an event handler or of a connection itself. See "When a handler
     crashes" in `roadrunner_handler`.
-  - `max_crash_size`: at about how many bytes the log of one crash is cut, with
-    Erlang's default format. Default 50000. Deeply nested values can take up to
-    three times that. A longer reason is cut where there
-    is no more room: `'...'` stands for the rest, or `...` at the end of a
-    text. It is for the same crashes as `redact`; all others have the default.
+  - `max_crash_size`: about how many bytes the log of one crash takes at most,
+    with Erlang's default format. Default 50000. It is often less: a long text
+    is cut at about a fifth of it, as each character counts with the most that
+    it can take. Where there is no more room, `'...'` stands for the rest, or
+    `...` at the end of a text. It is for the same crashes as `redact`; all
+    others have the default.
     `infinity` cuts nothing. Then a deeply nested term takes long to print, so
     limit your formatter with both a `depth` and a `chars_limit`, as the depth
     alone does not bound a text:
@@ -1036,8 +1037,8 @@ ops-tuning rationale.
     %% `query` puts each request's query into its `logger` metadata. For
     %% development: links carry secrets there.
     %% `redact => false` logs a crash of the user's code with the values that
-    %% Erlang put into it. `max_crash_size` is at about how many bytes the log
-    %% of one is cut.
+    %% Erlang put into it. `max_crash_size` is about how many bytes the log of
+    %% one takes at most.
     log => #{
         query => boolean(),
         redact => boolean(),

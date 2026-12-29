@@ -115,10 +115,10 @@ An error, throw or exit of your own, as in `error({not_found, Req})`, and
 the message of an Elixir exception or a Gleam error are logged as they are.
 What you put in them stands in the log, so leave the request out.
 
-The log of a crash is cut at about 50 KB; deeply nested values can take up to
-three times that. Where it is cut, it says `'...'`, or `...` at the end of a text.
-The listener option `log` sets another size with `max_crash_size`, and for
-development its `redact => false` logs all values as they are.
+The log of a crash takes about 50 KB at most. Where it is cut, it says `'...'`,
+or `...` at the end of a text. The listener option `log` sets another size with
+`max_crash_size`, and for development its `redact => false` logs all values as
+they are.
 
 ## When the client cancels a request
 

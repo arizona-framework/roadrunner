@@ -23,10 +23,13 @@
 %% what each level adds to it.
 -define(ELEMENT, 14).
 -define(INDENTATION, 6).
+%% From this level on the indentation leaves less than half of a line of 80.
+-define(DEEP, 7).
 %% What a character of a text can take, `\\n` say, or a byte that is none, `255,`.
 -define(CHAR, 4).
-%% A number up to here is within `?ELEMENT`.
+%% A number up to here is within `?ELEMENT`, and as many characters of an atom.
 -define(SHORT_NUMBER, 16#FFFFFFFF).
+-define(SHORT_NAME, 10).
 
 %% A list of these prints as a text.
 -define(IS_CHAR(Char),
@@ -101,13 +104,36 @@ term(Tuple, Level, Left) when is_tuple(Tuple) ->
 term(Map, Level, Left) when is_map(Map) ->
     {Pairs, Left1} = map(maps:next(maps:iterator(Map)), Level + 1, Left),
     {maps:from_list(Pairs), Left1};
+term(Number, _Level, Left) when is_integer(Number) ->
+    {Number, Left};
 term(Term, _Level, Left) ->
-    {Term, Left}.
+    %% An atom, a float, a fun, a process.
+    case byte_size(unicode:characters_to_binary(io_lib:write(Term))) - ?SHORT_NAME of
+        More when More =< 0 -> {Term, Left};
+        More when More =< Left -> {Term, Left - More};
+        _ -> {'...', Left}
+    end.
 
 %% What is left after one more element, without what is in it.
 -spec element_at(non_neg_integer(), non_neg_integer()) -> non_neg_integer().
 element_at(Level, Left) ->
     max(0, Left - ?ELEMENT - ?INDENTATION * Level).
+
+%% Deep down the value of a pair stands on a line of its own. Further up most
+%% pairs fit on one line, and the few that do not take a little more than counted.
+-spec value_line(non_neg_integer()) -> non_neg_integer().
+value_line(Level) when Level >= ?DEEP -> ?INDENTATION * Level;
+value_line(_Level) -> 0.
+
+%% The room for the lines of `'...'`, kept while an element is cut that has more
+%% behind it: once there is none left, each level above says `'...'` as well.
+-spec rest_at(boolean(), pos_integer(), non_neg_integer()) -> non_neg_integer().
+rest_at(true, Lines, Level) -> Lines * (?ELEMENT + ?INDENTATION * Level);
+rest_at(false, _Lines, _Level) -> 0.
+
+-spec unused(non_neg_integer(), non_neg_integer()) -> non_neg_integer().
+unused(0, _Rest) -> 0;
+unused(Left, Rest) -> Left + Rest.
 
 %% A long text is broken into lines, each with the indentation. Other bytes can
 %% stand on a line of their own.
@@ -146,8 +172,9 @@ chars(_, _Room) ->
 list([_ | _], _Level, 0) ->
     {'...', 0};
 list([Head | Tail], Level, Left) ->
-    {Head1, Left1} = term(Head, Level, element_at(Level, Left)),
-    {Tail1, Left2} = list(Tail, Level, Left1),
+    Rest = rest_at(Tail =/= [], 1, Level),
+    {Head1, Left1} = term(Head, Level, max(0, element_at(Level, Left) - Rest)),
+    {Tail1, Left2} = list(Tail, Level, unused(Left1, Rest)),
     {[Head1 | Tail1], Left2};
 list(End, Level, Left) ->
     term(End, Level, Left).
@@ -159,9 +186,10 @@ tuple(Nth, Tuple, _Level, Left) when Nth > tuple_size(Tuple) ->
 tuple(_Nth, _Tuple, _Level, 0) ->
     {['...'], 0};
 tuple(Nth, Tuple, Level, Left) ->
-    {Element, Left1} = term(element(Nth, Tuple), Level, element_at(Level, Left)),
-    {Rest, Left2} = tuple(Nth + 1, Tuple, Level, Left1),
-    {[Element | Rest], Left2}.
+    Rest = rest_at(Nth < tuple_size(Tuple), 1, Level),
+    {Element, Left1} = term(element(Nth, Tuple), Level, max(0, element_at(Level, Left) - Rest)),
+    {Elements, Left2} = tuple(Nth + 1, Tuple, Level, unused(Left1, Rest)),
+    {[Element | Elements], Left2}.
 
 -spec map(none | {term(), term(), maps:iterator()}, non_neg_integer(), non_neg_integer()) ->
     {[{term(), term()}], non_neg_integer()}.
@@ -170,7 +198,9 @@ map(none, _Level, Left) ->
 map(_Next, _Level, 0) ->
     {[{'...', '...'}], 0};
 map({Key, Value, Iterator}, Level, Left) ->
-    {Key1, Left1} = term(Key, Level, element_at(Level, Left)),
-    {Value1, Left2} = term(Value, Level, Left1),
-    {Rest, Left3} = map(maps:next(Iterator), Level, Left2),
-    {[{Key1, Value1} | Rest], Left3}.
+    Next = maps:next(Iterator),
+    Rest = rest_at(Next =/= none, 2, Level),
+    {Key1, Left1} = term(Key, Level, max(0, element_at(Level, Left) - Rest)),
+    {Value1, Left2} = term(Value, Level, max(0, Left1 - value_line(Level))),
+    {Pairs, Left3} = map(Next, Level, unused(Left2, Rest)),
+    {[{Key1, Value1} | Pairs], Left3}.
