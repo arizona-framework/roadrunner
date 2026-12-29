@@ -313,6 +313,9 @@ handler_reason({badkey, Key, _Map}) ->
 handler_reason({badbool, Operator, Value}) ->
     %% `Value and ...` in Elixir.
     {badbool, Operator, held(Value)};
+handler_reason({badstruct, Struct, Value}) ->
+    %% `%Struct{Value | ...}` in Elixir before 1.20.
+    {badstruct, Struct, held(Value)};
 handler_reason({Kind, Value}) when ?IS_VALUE_KIND(Kind) ->
     {Kind, held(Value)};
 handler_reason({Kind, What, Value}) when ?IS_RESPONSE_KIND(Kind) ->

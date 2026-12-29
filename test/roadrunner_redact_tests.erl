@@ -311,6 +311,91 @@ missing_key_test_() ->
          || K <- Hidden
         ].
 
+%% Every error in which Erlang or Elixir puts a value by itself. The title is the code
+%% that raises it, for some only in an older version of either.
+runtime_error_test_() ->
+    V = ~"a secret",
+    Stack = [{m, f, [V], [{file, "m.erl"}, {line, 1}]}],
+    StackWithout = [{m, f, 1, [{file, "m.erl"}, {line, 1}]}],
+    Fun = fun erlang:is_map/1,
+    [
+        {Raised, ?_assertEqual(Expected, roadrunner_redact:handler_reason(Reason))}
+     || {Raised, Expected, Reason} <- [
+            %% Of Erlang.
+            {"{ok, _} = V", {badmatch, redacted}, {badmatch, V}},
+            {"case V of a -> b end", {case_clause, redacted}, {case_clause, V}},
+            {"try V of a -> b after c end", {try_clause, redacted}, {try_clause, V}},
+            {"maybe a ?= V else b -> c end", {else_clause, redacted}, {else_clause, V}},
+            {"V andalso true", {badarg, redacted}, {badarg, V}},
+            {"V#{a => b}", {badmap, redacted}, {badmap, V}},
+            {"Map#{V := a}", {badkey, redacted}, {badkey, V}},
+            {"V#user.name", {badrecord, redacted}, {badrecord, V}},
+            {"V()", {badfun, redacted}, {badfun, V}},
+            {"Fun(V, a)", {badarity, {Fun, [redacted, a]}}, {badarity, {Fun, [V, a]}}},
+            {"[a || _ <- V]", {bad_generator, redacted}, {bad_generator, V}},
+            {
+                "[a || _ <- V && _ <- []]",
+                {bad_generators, {redacted, []}},
+                {bad_generators, {V, []}}
+            },
+            {"[a || V]", {bad_filter, redacted}, {bad_filter, V}},
+            {"json:encode({V})", {unsupported_type, {redacted}}, {unsupported_type, {V}}},
+            {
+                "gen_server:call(gone, {login, V})",
+                {noproc, {gen_server, call, [gone, {login, redacted}]}},
+                {noproc, {gen_server, call, [gone, {login, V}]}}
+            },
+            {
+                "gen_server:call(Pid, a), which fails on V",
+                {{{badmatch, redacted}, StackWithout}, {gen_server, call, [pid, a]}},
+                {{{badmatch, V}, Stack}, {gen_server, call, [pid, a]}}
+            },
+            {
+                "gen_server:call(Pid, a), which throws V",
+                {{{nocatch, redacted}, StackWithout}, {gen_server, call, [pid, a]}},
+                {{{nocatch, V}, Stack}, {gen_server, call, [pid, a]}}
+            },
+            {
+                "gen_server:call(Pid, a), whose callback returns V",
+                {{bad_return_value, redacted}, {gen_server, call, [pid, a]}},
+                {{bad_return_value, V}, {gen_server, call, [pid, a]}}
+            },
+            {
+                "erpc:call(Node, fun() -> a = V end)",
+                {exception, {badmatch, redacted}, StackWithout},
+                {exception, {badmatch, V}, Stack}
+            },
+            %% Of Elixir.
+            {"V and true", {badbool, 'and', redacted}, {badbool, 'and', V}},
+            {"V or true", {badbool, 'or', redacted}, {badbool, 'or', V}},
+            {
+                "%User{V | name: a}",
+                {badstruct, 'Elixir.User', redacted},
+                {badstruct, 'Elixir.User', V}
+            },
+            {"map.name", {badkey, name}, {badkey, name, #{~"name" => V}}},
+            {"V.name", {badkey, name}, {badkey, name, V}},
+            {
+                "Task.await(task), which fails on V",
+                {{{badmatch, redacted}, StackWithout}, {'Elixir.Task', await, [task, 5000]}},
+                {{{badmatch, V}, Stack}, {'Elixir.Task', await, [task, 5000]}}
+            },
+            {
+                "Keyword.fetch!(list, :name)",
+                elixir_error('KeyError', key, name, redacted),
+                elixir_error('KeyError', key, name, V)
+            },
+            {
+                "reraise of {:ok, _} = V",
+                elixir_error('MatchError', message, nil, redacted),
+                elixir_error('MatchError', message, nil, V)
+            }
+        ]
+    ].
+
+elixir_error(Name, Field, Value, Term) ->
+    #{'__struct__' => Name, '__exception__' => true, Field => Value, term => Term}.
+
 %% What the user's own code met: the values it did not put there are left out,
 %% and its own errors are as they were.
 handler_reason_test_() ->
