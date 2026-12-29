@@ -43,6 +43,8 @@ where skipping the body on revalidation is worth the hash.
 -behaviour(roadrunner_middleware).
 
 -export([call/3]).
+%% For `roadrunner_static`, which has tags of its own.
+-export([if_none_match/2]).
 
 %% No per-instance config — the validator is derived from the response body
 %% and the request's `If-None-Match` per request. With no `init/1`, the entry's
@@ -126,6 +128,7 @@ not_modified(Headers, ETag) ->
 %% RFC 7232 §3.2: If-None-Match is `*` (matches any current representation) or
 %% a comma-separated entity-tag list, matched with the weak comparison
 %% (§2.3.2) — opaque-tags compared, the `W/` prefix ignored on either side.
+-doc false.
 -spec if_none_match(binary(), binary()) -> boolean().
 if_none_match(IfNoneMatch, ETag) ->
     case roadrunner_bin:trim_ows(IfNoneMatch) of

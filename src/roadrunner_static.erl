@@ -148,11 +148,15 @@ beside, say, a `.glb`.
 rather than full RFC 9110 §12.5.3 qvalue ranking. Browsers and
 clients that reach the static path send these tokens plainly.
 
-The original file's ETag is reused for every variant, so a follow-up
-`If-None-Match` returns 304 regardless of which variant was first
-served. A `Range` request disables the precompressed path on that
+Each variant has an ETag of its own, made from its own size and mtime: a
+strong tag names one sequence of bytes. `If-None-Match` is compared with the
+one of the variant that would go out, and `If-Modified-Since` counts only
+without it. A `Range` request disables the precompressed path on that
 request — byte offsets over a compressed representation have subtle
 semantics and the simple "Range wins" rule matches what nginx does.
+With an `If-Range` that is neither the original's ETag nor its
+`Last-Modified`, the `Range` is ignored: the client gets the whole file, in the
+encoding it accepts, and never a part that does not fit what it holds.
 The `Content-Type` always reflects the original file's extension,
 not the sibling's.
 
@@ -320,7 +324,7 @@ under way. `max_clients` and `send_timeout` bound those.
 %% The same for a file that changes while it is read, which no test can time.
 -export([unchanged/5]).
 
--export_type([opts/0, path/0, state/0, siblings/0]).
+-export_type([opts/0, path/0, state/0, siblings/0, sibling_mtime/0]).
 
 %% Every option `init_route/1` accepts.
 -define(OPTS, [
@@ -397,10 +401,16 @@ reads on each request. Treat as opaque.
 -doc """
 Precompressed siblings found on disk for a regular file, keyed by
 encoding. A key is present only when that sibling is a regular file;
-the value is its size in bytes and its mtime, or `linked` for one that is a
-symlink. `#{}` means neither sibling exists.
+the value is its size in bytes and its mtime (`t:sibling_mtime/0`). `#{}`
+means neither sibling exists.
 """.
--type siblings() :: #{br | gz => {Size :: non_neg_integer(), Mtime :: integer() | linked}}.
+-type siblings() :: #{br | gz => {Size :: non_neg_integer(), Mtime :: sibling_mtime()}}.
+
+-doc """
+A precompressed sibling's mtime, marked for one that is a symlink: the mtime is
+then that of the file it leads to.
+""".
+-type sibling_mtime() :: integer() | {linked, integer()}.
 
 %% On the answers for a file that may go out as a precompressed sibling. In
 %% lower case it is an entry of HTTP/3's static table.
@@ -790,16 +800,58 @@ serve_and_maybe_cache(FilePath, Size, Mtime, ETag, LastMod, TtlMs, State, Req) -
     roadrunner_req:request()
 ) -> roadrunner_handler:response().
 serve_regular_file(FilePath, Size, Mtime, ETag, LastMod, Known, Req) ->
-    case is_cached(Req, ETag, Mtime) of
-        true ->
-            %% No `content-length`: only that of the 200 is allowed (RFC 9110
-            %% §8.6), and a `0` is not.
-            Headers = [{~"etag", ETag}, {~"last-modified", LastMod}],
-            {304, with_vary(Headers, content_type(FilePath, Req), Known), ~""};
-        false ->
-            case maybe_serve_precompressed(FilePath, ETag, LastMod, Known, Req) of
-                {ok, Resp} -> Resp;
-                none -> serve_with_range(FilePath, Known, Size, Mtime, ETag, LastMod, Req)
+    %% The conditions are about what would go out (RFC 9110 §13.1.2), so that is
+    %% chosen first.
+    Range = requested_range(Req, ETag, LastMod),
+    case chosen_sibling(Range, FilePath, Known, Req) of
+        none ->
+            case is_cached(Req, ETag, Mtime) of
+                true ->
+                    not_modified(ETag, LastMod, content_type(FilePath, Req), Known);
+                false ->
+                    serve_with_range(FilePath, Known, Size, Mtime, ETag, LastMod, Range, Req)
+            end;
+        {Variant, Encoding, SiblingPath, SiblingSize, SiblingMtime} ->
+            SiblingETag = sibling_etag(Variant, SiblingSize, SiblingMtime),
+            case is_cached(Req, SiblingETag, Mtime) of
+                true ->
+                    {304, [{~"etag", SiblingETag}, {~"last-modified", LastMod}, ?VARY], ~""};
+                false ->
+                    precompressed_response(
+                        FilePath,
+                        Encoding,
+                        source(SiblingPath, Variant, SiblingSize, SiblingMtime, Known, Req),
+                        SiblingSize,
+                        SiblingETag,
+                        LastMod,
+                        Req
+                    )
+            end
+    end.
+
+%% No `content-length`: only that of the 200 is allowed (RFC 9110 §8.6), and a
+%% `0` is not.
+-spec not_modified(binary(), binary(), binary(), known()) -> roadrunner_handler:response().
+not_modified(ETag, LastMod, Type, Known) ->
+    Headers = [{~"etag", ETag}, {~"last-modified", LastMod}],
+    {304, with_vary(Headers, Type, Known), ~""}.
+
+%% The `Range` to serve, `undefined` for none. An `If-Range` that does not name
+%% the plain file, which ranges are cut from, says that the client holds a part
+%% of something else: an older version, or a compressed one. It then gets all of
+%% the file as if it had sent no `Range` (RFC 9110 §13.1.5). The comparison is the
+%% strong one, so a weak tag never matches, and a date has to be the very one.
+-spec requested_range(roadrunner_req:request(), binary(), binary()) -> binary() | undefined.
+requested_range(Req, ETag, LastMod) ->
+    case roadrunner_req:header_normalized(~"range", Req) of
+        undefined ->
+            undefined;
+        Range ->
+            case roadrunner_req:header_normalized(~"if-range", Req) of
+                undefined -> Range;
+                ETag -> Range;
+                LastMod -> Range;
+                _Other -> undefined
             end
     end.
 
@@ -832,48 +884,23 @@ compressible(<<"font/otf", _/binary>>) -> true;
 %% `image/svg+xml`, `application/manifest+json` and the like.
 compressible(Type) -> binary:match(Type, [~"+json", ~"+xml"]) =/= nomatch.
 
-%% Serve a precompressed `<file>.br` / `<file>.gz` sibling when the
-%% client accepts a matching encoding and the sibling is on disk, brotli
-%% preferred. `Range` requests skip this path — byte offsets over a
-%% compressed representation have subtle semantics, so we let Range win
-%% and serve the raw file.
--spec maybe_serve_precompressed(
-    file:filename_all(),
-    binary(),
-    binary(),
-    known(),
-    roadrunner_req:request()
-) -> {ok, roadrunner_handler:response()} | none.
-maybe_serve_precompressed(FilePath, ETag, LastMod, Known, Req) ->
-    case roadrunner_req:header_normalized(~"range", Req) of
-        undefined ->
-            case choose_sibling(FilePath, Known, Req) of
-                {Variant, Encoding, SiblingPath, SiblingSize, SiblingMtime} ->
-                    {ok,
-                        precompressed_response(
-                            FilePath,
-                            Encoding,
-                            source(
-                                SiblingPath, Variant, SiblingSize, SiblingMtime, Known, Req
-                            ),
-                            SiblingSize,
-                            ETag,
-                            LastMod,
-                            Req
-                        )};
-                none ->
-                    none
-            end;
-        _ ->
-            none
-    end.
+%% The precompressed `<file>.br` / `<file>.gz` sibling to serve, when the client
+%% accepts a matching encoding and the sibling is on disk, brotli preferred.
+%% `Range` requests get none: byte offsets over a compressed representation have
+%% subtle semantics, so we let Range win and serve the raw file.
+-spec chosen_sibling(
+    binary() | undefined, file:filename_all(), known(), roadrunner_req:request()
+) ->
+    {br | gz, binary(), binary(), non_neg_integer(), sibling_mtime()} | none.
+chosen_sibling(undefined, FilePath, Known, Req) -> choose_sibling(FilePath, Known, Req);
+chosen_sibling(_Range, _FilePath, _Known, _Req) -> none.
 
 %% Negotiate which precompressed sibling (if any) to serve. Brotli wins
 %% over gzip when the client accepts both and the `.br` sibling exists.
 %% Returns `{Variant, ContentEncoding, SiblingPath, SiblingSize,
 %% SiblingMtime}` or `none`.
 -spec choose_sibling(file:filename_all(), known(), roadrunner_req:request()) ->
-    {br | gz, binary(), binary(), non_neg_integer(), integer() | linked} | none.
+    {br | gz, binary(), binary(), non_neg_integer(), sibling_mtime()} | none.
 choose_sibling(FilePath, Known, Req) ->
     AcceptEnc = roadrunner_req:header_normalized(~"accept-encoding", Req),
     case try_encoding(FilePath, br, ~"br", AcceptEnc, Known) of
@@ -887,7 +914,7 @@ choose_sibling(FilePath, Known, Req) ->
 %% accepts. The accept token doubles as the `Content-Encoding` value.
 -spec try_encoding(
     file:filename_all(), br | gz, binary(), binary() | undefined, known()
-) -> {br | gz, binary(), binary(), non_neg_integer(), integer() | linked} | none.
+) -> {br | gz, binary(), binary(), non_neg_integer(), sibling_mtime()} | none.
 try_encoding(FilePath, Key, Token, AcceptEnc, Known) ->
     case accepts(AcceptEnc, Token) andalso sibling_info(FilePath, Key, Known) of
         false -> none;
@@ -905,7 +932,7 @@ accepts(AcceptEnc, Token) -> binary:match(AcceptEnc, Token) =/= nomatch.
 %% disk. The route's state (no-cache / symlink path) stats the sibling now; a
 %% cached `siblings()` map already carries them under the encoding key.
 -spec sibling_info(file:filename_all(), br | gz, known()) ->
-    {non_neg_integer(), integer() | linked} | none.
+    {non_neg_integer(), sibling_mtime()} | none.
 sibling_info(FilePath, Key, #static{} = State) ->
     stat_sibling(sibling_path(FilePath, suffix(Key)), State);
 sibling_info(_FilePath, Key, #cached{siblings = Siblings}) ->
@@ -922,7 +949,7 @@ stat_siblings(FilePath, State) ->
     add_sibling(Base, gz, stat_sibling(sibling_path(FilePath, ~".gz"), State)).
 
 %% Insert what is known of a sibling into the siblings map only when on disk.
--spec add_sibling(siblings(), br | gz, {non_neg_integer(), integer() | linked} | none) ->
+-spec add_sibling(siblings(), br | gz, {non_neg_integer(), sibling_mtime()} | none) ->
     siblings().
 add_sibling(Siblings, _Key, none) -> Siblings;
 add_sibling(Siblings, Key, Info) -> Siblings#{Key => Info}.
@@ -930,15 +957,15 @@ add_sibling(Siblings, Key, Info) -> Siblings#{Key => Info}.
 %% Stat a precompressed sibling path: its byte size and mtime when it is a
 %% regular file, `none` otherwise. The file it stands in for was located, so the
 %% directories they share are checked, and only a sibling that is itself a
-%% symlink has the policy to pass. Such a one is `linked`, so it is not held.
--spec stat_sibling(binary(), state()) -> {non_neg_integer(), integer() | linked} | none.
+%% symlink has the policy to pass. Such a one is marked, so it is not held.
+-spec stat_sibling(binary(), state()) -> {non_neg_integer(), sibling_mtime()} | none.
 stat_sibling(Path, State) ->
     case file:read_link_info(Path, [raw, {time, posix}]) of
         {ok, #file_info{type = regular, size = Size, mtime = Mtime}} ->
             {Size, Mtime};
         {ok, #file_info{type = symlink}} ->
             case locate(Path, State) of
-                {_Via, Size, _Mtime} -> {Size, linked};
+                {_Via, Size, Mtime} -> {Size, {linked, Mtime}};
                 none -> none
             end;
         _ ->
@@ -982,7 +1009,7 @@ precompressed_response(OrigPath, Encoding, Sibling, SiblingSize, ETag, LastMod, 
     file:filename_all(),
     roadrunner_static_cache:variant(),
     non_neg_integer(),
-    integer() | linked,
+    sibling_mtime(),
     known(),
     roadrunner_req:request()
 ) -> roadrunner_transport:source().
@@ -1015,8 +1042,8 @@ held(Path, Variant, #cached{key = Key, generation = Gen}) ->
 %% far as this process sees (`roadrunner_static_cache:store_content/5`
 %% decides), and its last change is long enough ago for another one to show.
 %% A symlink's never are: it may lead elsewhere while its bytes are held.
--spec may_hold(non_neg_integer(), integer() | linked, state()) -> boolean().
-may_hold(_Size, linked, #static{}) ->
+-spec may_hold(non_neg_integer(), sibling_mtime(), state()) -> boolean().
+may_hold(_Size, {linked, _Mtime}, #static{}) ->
     false;
 may_hold(Size, Mtime, #static{cache_max_bytes = Max, cache_max_file_size = MaxFile}) ->
     Size > 0 andalso Size =< MaxFile andalso
@@ -1101,12 +1128,16 @@ unchanged(
 unchanged(_Before, _Read, _After, _Size, _Mtime) ->
     changed.
 
-%% Cache hit when either:
-%% - `If-None-Match` matches the current ETag (strong validator), or
-%% - `If-Modified-Since` ≥ the file's mtime (weak validator).
+%% Whether the client holds what would go out, of tag `ETag`: `If-None-Match`
+%% names it, or, without that header, `If-Modified-Since` is not before the
+%% file's mtime. A tag that does not match is the answer: the date beside it must
+%% be ignored (RFC 9110 §13.1.3), as it is the same for each encoding.
 -spec is_cached(roadrunner_req:request(), binary(), integer()) -> boolean().
 is_cached(Req, ETag, Mtime) ->
-    if_none_match(Req) =:= ETag orelse if_modified_since_satisfied(Req, Mtime).
+    case roadrunner_req:header_normalized(~"if-none-match", Req) of
+        undefined -> if_modified_since_satisfied(Req, Mtime);
+        IfNoneMatch -> roadrunner_etag:if_none_match(IfNoneMatch, ETag)
+    end.
 
 -spec if_modified_since_satisfied(roadrunner_req:request(), integer()) -> boolean().
 if_modified_since_satisfied(Req, Mtime) ->
@@ -1130,10 +1161,11 @@ if_modified_since_satisfied(Req, Mtime) ->
     integer(),
     binary(),
     binary(),
+    binary() | undefined,
     roadrunner_req:request()
 ) -> roadrunner_handler:response().
-serve_with_range(FilePath, Known, Size, Mtime, ETag, LastMod, Req) ->
-    case parse_range(roadrunner_req:header_normalized(~"range", Req), Size) of
+serve_with_range(FilePath, Known, Size, Mtime, ETag, LastMod, Range, Req) ->
+    case parse_range(Range, Size) of
         {range, Start, End} ->
             Source = part_source(FilePath, Known),
             serve_range(FilePath, Source, Size, ETag, LastMod, Start, End, Known, Req);
@@ -1206,9 +1238,17 @@ content_type_for(FilePath, Types) ->
 etag(Size, Mtime) ->
     <<$", (integer_to_binary(Size))/binary, $-, (integer_to_binary(Mtime))/binary, $">>.
 
--spec if_none_match(roadrunner_req:request()) -> binary() | undefined.
-if_none_match(Req) ->
-    roadrunner_req:header_normalized(~"if-none-match", Req).
+%% A precompressed sibling's: a strong tag names one sequence of bytes (RFC 9110
+%% §8.8.3.3), so it is made from the sibling's own size and mtime, and the ending
+%% keeps it apart from the original's and the other sibling's.
+-spec sibling_etag(br | gz, non_neg_integer(), sibling_mtime()) -> binary().
+sibling_etag(Variant, Size, {linked, Mtime}) ->
+    sibling_etag(Variant, Size, Mtime);
+sibling_etag(Variant, Size, Mtime) ->
+    Bytes = integer_to_binary(Size),
+    Changed = integer_to_binary(Mtime),
+    Ending = atom_to_binary(Variant),
+    <<$", Bytes/binary, $-, Changed/binary, $-, Ending/binary, $">>.
 
 %% Parse a `Range: bytes=N-M`, `bytes=N-`, or `bytes=-S` header against
 %% the file `Size`. `none` means "ignore Range and serve the full body"

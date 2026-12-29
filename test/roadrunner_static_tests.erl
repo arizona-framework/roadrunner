@@ -468,9 +468,7 @@ static_test_() ->
                 ?assertEqual(~"body", Body)
             end},
             {"If-None-Match from a gzip-served response still 304s", fun() ->
-                %% ETag is the original file's, so cache validation
-                %% works regardless of which variant the client first
-                %% received.
+                %% With the ETag of the gzip variant.
                 Reply = http_get_with(
                     Port,
                     ~"/static/compressible.css",
@@ -565,7 +563,7 @@ static_test_() ->
                 ?assertEqual(~"h1", Body)
             end},
             {"If-None-Match from a br-served response still 304s", fun() ->
-                %% ETag is the original file's, reused across variants.
+                %% With the ETag of the br variant.
                 Reply = http_get_with(
                     Port, ~"/static/bronly.css", [{~"Accept-Encoding", ~"br"}]
                 ),
