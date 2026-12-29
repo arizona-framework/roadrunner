@@ -117,8 +117,28 @@
     roadrunner_conn:dispatch(),
     heap_floor()
 ) -> ok.
-run(Worker, Protocol, Conn, StreamId, Req, Dispatch, HeapFloor0) ->
-    HeapFloor = start_heap_floor(HeapFloor0),
+run(Worker, Protocol, Conn, StreamId, Req, Dispatch, HeapFloor) ->
+    %% Nobody catches after this: Erlang prints the error with which the worker
+    %% ends, whole. It does not print an exit.
+    try
+        route(Worker, Protocol, Conn, StreamId, Req, Dispatch, start_heap_floor(HeapFloor))
+    catch
+        Class:Reason:Stack when Class =/= exit ->
+            erlang:raise(
+                Class, roadrunner_shorten:term(Reason), roadrunner_shorten:stack(Stack)
+            )
+    end.
+
+-spec route(
+    module(),
+    h2 | h3,
+    pid(),
+    non_neg_integer(),
+    roadrunner_req:request(),
+    roadrunner_conn:dispatch(),
+    heap_floor()
+) -> ok.
+route(Worker, Protocol, Conn, StreamId, Req, Dispatch, HeapFloor) ->
     %% `dispatch` is set by listener init and always present. The matched
     %% route's `Pipeline` is a pre-composed `next()` fun (listener mws ++
     %% per-route mws, with `state` injected up front if attached, ending in
@@ -527,8 +547,8 @@ invoke(
                 msg => crash_message(Protocol),
                 handler => Handler,
                 class => Class,
-                reason => Reason,
-                stacktrace => roadrunner_event:without_args(Stack)
+                reason => roadrunner_shorten:term(Reason),
+                stacktrace => roadrunner_shorten:stack(roadrunner_event:without_args(Stack))
             }),
             ok = Worker:send_buffered(
                 Conn, StreamId, 500, [{~"content-type", ~"text/plain"}], ~"Internal Server Error"
@@ -607,8 +627,8 @@ run_send(Worker, Protocol, Conn, StreamId, Handler, Req, Headers, Fun, Span, Hea
                 msg => crash_message(Protocol),
                 handler => Handler,
                 class => Class,
-                reason => Reason,
-                stacktrace => roadrunner_event:without_args(Stack)
+                reason => roadrunner_shorten:term(Reason),
+                stacktrace => roadrunner_shorten:stack(roadrunner_event:without_args(Stack))
             }),
             crash_answer(Sent, Worker, Conn, StreamId)
     end.

@@ -108,8 +108,8 @@ disable_handler(Handler, Event, Class, Reason, Stack) ->
                 handler => Handler,
                 event => Event,
                 class => Class,
-                reason => Reason,
-                stacktrace => without_args(Stack)
+                reason => roadrunner_shorten:term(Reason),
+                stacktrace => roadrunner_shorten:stack(without_args(Stack))
             });
         _Replaced ->
             ok

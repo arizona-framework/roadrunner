@@ -2180,8 +2180,8 @@ report_crash(Handler, Span, Class, Reason, Stack) ->
         msg => "roadrunner handler crashed",
         handler => Handler,
         class => Class,
-        reason => Reason,
-        stacktrace => roadrunner_event:without_args(Stack)
+        reason => roadrunner_shorten:term(Reason),
+        stacktrace => roadrunner_shorten:stack(roadrunner_event:without_args(Stack))
     }).
 
 %% What every request map holds. A handler gives back the request it was

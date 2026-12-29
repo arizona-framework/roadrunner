@@ -1018,8 +1018,8 @@ log_crash(Class, Reason, Stack, Mod) ->
         msg => "roadrunner websocket session crashed",
         handler => Mod,
         class => Class,
-        reason => Reason,
-        stacktrace => roadrunner_event:without_args(Stack)
+        reason => roadrunner_shorten:term(Reason),
+        stacktrace => roadrunner_shorten:stack(roadrunner_event:without_args(Stack))
     }).
 
 -spec terminate(roadrunner_ws_handler:terminate_reason(), #data{}) -> ok.
