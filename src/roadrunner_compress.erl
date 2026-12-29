@@ -42,6 +42,12 @@ A `{stream, ...}` response is compressed chunk by chunk whenever an
 encoding is negotiated, it has no `Content-Encoding` yet and it is not part
 of a representation, whatever its size. Trailers pass through unchanged.
 
+Each write to such a stream goes out at once, so an event or a heartbeat
+arrives as it is written. Short writes compress worse for it: next to a body
+in one piece, writes of 100 bytes make it about a third to a half larger, of
+1 KB a tenth to a fifth, of 16 KB hardly at all. Write larger pieces where
+the client does not have to see each at once.
+
 Every response without its own `Content-Encoding` gets
 `Vary: Accept-Encoding`, compressed or not, so caches keep the variants
 apart (RFC 9110 §12.5.5). A `Vary` it already has gets `Accept-Encoding`
@@ -74,7 +80,7 @@ case roadrunner_compress:stream_headers(Req, Headers) of
     {Headers1, Encoding} ->
         Z = roadrunner_compress:stream_deflate(Encoding),
         {ok, Send} = roadrunner_send:stream(200, Headers1, Req),
-        ok = Send(zlib:deflate(Z, Chunk, none), nofin),
+        ok = Send(zlib:deflate(Z, Chunk, sync), nofin),
         ok = Send(zlib:deflate(Z, Last, finish), fin),
         zlib:close(Z)
 end.
@@ -285,9 +291,10 @@ weaken_etag(Headers) ->
 -doc """
 A zlib stream that compresses chunks into `Encoding`'s format (the gzip
 or zlib wrapper RFC 9110 §8.4.1 names): pass each chunk through
-`zlib:deflate(Z, Chunk, none)`, the last through
+`zlib:deflate(Z, Chunk, sync)`, the last through
 `zlib:deflate(Z, Last, finish)`, and close the stream with
-`zlib:close/1` when the body is done or abandoned.
+`zlib:close/1` when the body is done or abandoned. With `none` in place of
+`sync` zlib keeps short chunks back until it has more.
 """.
 -spec stream_deflate(gzip | deflate) -> zlib:zstream().
 stream_deflate(Encoding) ->
@@ -313,26 +320,27 @@ wrap_stream(Status, Headers, Fun, Encoding) ->
     WrappedFun = fun(Send) ->
         Z = stream_deflate(Encoding),
         try
-            Send2 = fun(Data, FinFlag) ->
-                %% `{fin, Trailers}` is the same deflate-side action as
-                %% `fin` — finish flushing — but the trailers themselves
-                %% are chunked-encoding metadata and pass through to the
-                %% conn's Send unchanged.
-                Mode =
-                    case FinFlag of
-                        nofin -> none;
-                        fin -> finish;
-                        {fin, _Trailers} -> finish
-                    end,
-                Compressed = zlib:deflate(Z, Data, Mode),
-                Send(Compressed, FinFlag)
-            end,
+            Send2 = fun(Data, FinFlag) -> Send(deflated(Z, Data, FinFlag), FinFlag) end,
             Fun(Send2)
         after
             zlib:close(Z)
         end
     end,
     {stream, Status, Headers, WrappedFun}.
+
+%% One write, compressed. Each is flushed: zlib would keep a short one back, so the
+%% client would wait for it, and `Send`, with nothing to write, would not notice
+%% that the client has left. An empty one sends nothing, as without compression.
+%% Trailers are no part of the body, so `{fin, _}` ends it as `fin` does.
+-spec deflated(zlib:zstream(), iodata(), nofin | fin | {fin, roadrunner_http:headers()}) ->
+    iodata().
+deflated(Z, Data, nofin) ->
+    case iolist_size(Data) of
+        0 -> [];
+        _ -> zlib:deflate(Z, Data, sync)
+    end;
+deflated(Z, Data, _Fin) ->
+    zlib:deflate(Z, Data, finish).
 
 -spec compress(roadrunner_http:headers(), iodata(), pos_integer(), gzip | deflate) ->
     {roadrunner_http:headers(), binary()}.
