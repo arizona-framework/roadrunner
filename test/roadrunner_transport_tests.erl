@@ -441,8 +441,13 @@ pair() ->
 
 %% The same over TLS, before the handshake.
 tls_pair() ->
+    tls_pair([]).
+
+tls_pair(TlsOpts) ->
     {ok, _} = application:ensure_all_started(ssl),
-    {ok, Listen} = roadrunner_transport:listen_tls(0, roadrunner_test_certs:server_opts()),
+    {ok, Listen} = roadrunner_transport:listen_tls(
+        0, TlsOpts ++ roadrunner_test_certs:server_opts()
+    ),
     {ok, Port} = roadrunner_transport:port(Listen),
     {ok, Client} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}], 1000),
     {ok, Socket} = roadrunner_transport:accept(Listen),
@@ -1098,3 +1103,232 @@ listen_drops_where_nobody_tells_test() ->
     ok = gen_tcp:close(LSocket),
     ?assertEqual(undefined, roadrunner_transport:listen_drops({gen_tcp, LSocket}, {unix, linux})),
     ?assertEqual(undefined, roadrunner_transport:listen_drops({fake, self()}, {unix, linux})).
+
+%% =============================================================================
+%% What comes back from `ssl`
+%% =============================================================================
+
+ssl_call_test_() ->
+    Opts = [
+        {cert, ~"a certificate"}, {key, {'PrivateKeyInfo', ~"a key"}}, {password, "a password"}
+    ],
+    Start = fun(Given) -> [{erlang, spawn_opt, [proc_lib, init_p, [Given]], []}] end,
+    Shown = [{cert, redacted}, {key, {'PrivateKeyInfo', redacted}}, {password, redacted}],
+    [
+        ?_assertEqual(
+            {ok, {ssl, a_socket}}, roadrunner_transport:ssl_call(fun() -> {ok, a_socket} end)
+        ),
+        [
+            ?_assertEqual({error, Expected}, roadrunner_transport:ssl_call(fun() -> Returned end))
+         || {Expected, Returned} <- [
+                {closed, {error, closed}},
+                {
+                    {tls_alert, {handshake_failure, "its text"}},
+                    {error, {tls_alert, {handshake_failure, "its text"}}}
+                },
+                {{options, {certs_keys, Shown}}, {error, {options, {certs_keys, Opts}}}},
+                %% An answer that its docs do not name.
+                {
+                    {{'EXIT', {system_limit, Start(Shown)}}, a_socket},
+                    {{'EXIT', {system_limit, Start(Opts)}}, a_socket}
+                }
+            ]
+        ],
+        ?_assertError(
+            {badmap, [Shown]}, roadrunner_transport:ssl_call(fun() -> error({badmap, [Opts]}) end)
+        ),
+        ?_assertExit(
+            {noproc, {gen_server, call, [a_supervisor, redacted, redacted]}},
+            roadrunner_transport:ssl_call(fun() ->
+                exit({noproc, {gen_server, call, [a_supervisor, {start_child, Opts}, infinity]}})
+            end)
+        )
+    ].
+
+%% `ssl` stops at the client's first message with this option, for more options.
+%% There are none, so the handshake ends there, and nothing of it is left.
+a_handshake_that_waits_for_options_ends_test_() ->
+    {timeout, 30, fun() ->
+        {Listen, Client, Accepted} = tls_pair([{handshake, hello}]),
+        {Receiver, Sender} = ssl_processes(Accepted),
+        Monitors = [monitor(process, Pid) || Pid <- [Receiver, Sender]],
+        ClientPid = spawn(fun() ->
+            receive
+                go -> ssl:connect(Client, [{verify, verify_none}], 5000)
+            end
+        end),
+        ok = gen_tcp:controlling_process(Client, ClientPid),
+        ClientPid ! go,
+        ?assertEqual(
+            {error, {handshake, {options, {handshake, hello}}}},
+            roadrunner_transport:handshake(Accepted, 5000)
+        ),
+        ok = roadrunner_transport:await_closed(Accepted, 5000),
+        [
+            receive
+                {'DOWN', Monitor, process, _, _} -> ok
+            after 5000 -> error(still_there)
+            end
+         || Monitor <- Monitors
+        ],
+        ok = roadrunner_transport:close(Listen)
+    end}.
+
+%% `ssl` runs a connection in two processes. When the one that is asked ends
+%% meanwhile, whoever asked goes on.
+an_ended_process_of_ssl_closes_the_connection_test_() ->
+    Asks = [
+        {recv, {error, closed}, fun(Socket) -> roadrunner_transport:recv(Socket, 0, infinity) end},
+        {send, {error, closed}, fun(Socket) -> roadrunner_transport:send(Socket, ~"x") end},
+        {send_whole, {error, closed}, fun(Socket) ->
+            roadrunner_transport:send(Socket, binary:copy(~"x", 1_000_000))
+        end},
+        {setopts, {error, closed}, fun(Socket) ->
+            roadrunner_transport:setopts(Socket, [{active, once}])
+        end},
+        {shutdown, {error, closed}, fun(Socket) -> roadrunner_transport:shutdown(Socket, write) end},
+        {controlling_process, {error, closed}, fun(Socket) ->
+            roadrunner_transport:controlling_process(Socket, self())
+        end},
+        {peercert, {error, closed}, fun roadrunner_transport:peercert/1},
+        {tls_info, {error, closed}, fun roadrunner_transport:tls_info/1},
+        {negotiated_alpn, undefined, fun roadrunner_transport:negotiated_alpn/1},
+        {emulator_send_timeout, infinity, fun roadrunner_transport:emulator_send_timeout/1},
+        {refuse, ok, fun roadrunner_transport:refuse/1},
+        {close_sent, ok, fun(Socket) -> roadrunner_transport:close_sent(Socket, no_wait) end},
+        {close, ok, fun roadrunner_transport:close/1}
+    ],
+    [
+        {
+            atom_to_list(Name),
+            {timeout, 30, fun() ->
+                {Socket, End} = tls_connection(),
+                {Receiver, Sender} = ssl_processes(Socket),
+                Asked =
+                    case lists:member(Name, [send, send_whole]) of
+                        true -> Sender;
+                        false -> Receiver
+                    end,
+                ok = end_when_asked(Asked),
+                ?assertEqual(Expected, Ask(Socket)),
+                %% Callers that ignore the answer wait for this message.
+                ?assertEqual(
+                    lists:member(Name, [send, send_whole, setopts]), told_that_it_closed(Socket)
+                ),
+                ok = End()
+            end}
+        }
+     || {Name, Expected, Ask} <- Asks
+    ].
+
+%% Once, and no more.
+told_that_it_closed({ssl, S}) ->
+    receive
+        {ssl_closed, S} ->
+            receive
+                {ssl_closed, S} -> twice
+            after 0 -> true
+            end
+    after 0 -> false
+    end.
+
+%% The same in a handshake, which has failed then. The client says nothing, so
+%% that it is still going on.
+an_ended_process_of_ssl_fails_the_handshake_test_() ->
+    Failed = fun(Result) ->
+        ?assertMatch({error, {handshake, _}}, Result),
+        ?assertEqual(nomatch, binary:match(term_to_binary(Result), ~"a key"))
+    end,
+    [
+        {"of a socket that ssl accepted",
+            {timeout, 30, fun() ->
+                {Listen, Client, Accepted} = tls_pair(),
+                {Receiver, _Sender} = ssl_processes(Accepted),
+                ok = end_when_asked(Receiver),
+                Failed(roadrunner_transport:handshake(Accepted, 5000)),
+                ok = gen_tcp:close(Client),
+                ok = roadrunner_transport:close(Listen)
+            end}},
+        {"of a TCP socket, as behind a balancer",
+            {timeout, 30, fun() ->
+                {ok, _} = application:ensure_all_started(ssl),
+                {Client, Sock} = pair(),
+                Self = self(),
+                %% This process may own other connections still.
+                Others = ssl_processes_for(Self),
+                _ = spawn_link(fun() ->
+                    sys:terminate(new_ssl_process_for(Self, Others), {for_a_reason, ~"a key"})
+                end),
+                Failed(
+                    roadrunner_transport:handshake(
+                        {gen_tcp, Sock}, roadrunner_test_certs:server_opts(), 5000
+                    )
+                ),
+                ok = gen_tcp:close(Client)
+            end}}
+    ].
+
+%% `ssl` monitors the process whose connection it runs.
+ssl_processes_for(User) ->
+    {monitored_by, Monitors} = process_info(User, monitored_by),
+    [Pid || Pid <- Monitors, is_pid(Pid), runs_a_connection(Pid)].
+
+new_ssl_process_for(User, Others) ->
+    case ssl_processes_for(User) -- Others of
+        [Pid] ->
+            Pid;
+        [] ->
+            timer:sleep(1),
+            new_ssl_process_for(User, Others)
+    end.
+
+runs_a_connection(Pid) ->
+    case proc_lib:initial_call(Pid) of
+        {ssl_gen_statem, _, _} -> true;
+        _ -> false
+    end.
+
+%% The server's end of a TLS connection, which this process owns, and a fun
+%% that ends the rest of it.
+tls_connection() ->
+    {Listen, Client, Accepted} = tls_pair(),
+    ClientPid = spawn(fun() ->
+        receive
+            go -> {ok, _} = ssl:connect(Client, [{verify, verify_none}], 5000)
+        end,
+        receive
+            stop -> ok
+        end
+    end),
+    ok = gen_tcp:controlling_process(Client, ClientPid),
+    ClientPid ! go,
+    {ok, Socket} = roadrunner_transport:handshake(Accepted, 5000),
+    {Socket, fun() ->
+        ClientPid ! stop,
+        roadrunner_transport:close(Listen)
+    end}.
+
+%% The one that receives and the one that sends, on OTP 27 in a list.
+ssl_processes({ssl, S}) ->
+    case element(3, S) of
+        [Receiver, Sender] -> {Receiver, Sender};
+        Receiver -> {Receiver, element(4, S)}
+    end.
+
+end_when_asked(Pid) ->
+    ok = sys:suspend(Pid),
+    _ = spawn_link(fun() ->
+        ok = until_asked(Pid),
+        sys:terminate(Pid, {for_a_reason, ~"a key"})
+    end),
+    ok.
+
+until_asked(Pid) ->
+    {messages, Messages} = process_info(Pid, messages),
+    case lists:keymember('$gen_call', 1, Messages) of
+        true ->
+            ok;
+        false ->
+            timer:sleep(1),
+            until_asked(Pid)
+    end.

@@ -86,6 +86,7 @@
 -export([
     listen/2,
     listen_tls/2,
+    connect_tls/3,
     accept/1,
     handshake/2,
     handshake/3,
@@ -123,7 +124,7 @@
     build_tls_opts/2,
     negotiated_alpn/1
 ]).
--export([sendfile_result/2, emulator_send_timeout/1]).
+-export([sendfile_result/2, emulator_send_timeout/1, ssl_call/1]).
 
 -export_type([socket/0, source/0]).
 
@@ -161,10 +162,30 @@ connection process via `handshake/2`.
 -spec listen_tls(inet:port_number(), [ssl:tls_server_option() | gen_tcp:listen_option()]) ->
     {ok, socket()} | {error, term()}.
 listen_tls(Port, Opts) ->
-    case ssl:listen(Port, Opts) of
-        {ok, S} -> {ok, {ssl, S}};
-        {error, _} = Err -> Err
+    ssl_call(fun() -> ssl:listen(Port, Opts) end).
+
+-doc """
+Connect to a TLS server, handshake included. `Opts` is the list passed to
+`ssl:connect/4`.
+""".
+-spec connect_tls(inet:hostname() | inet:ip_address(), inet:port_number(), [
+    ssl:tls_client_option() | gen_tcp:connect_option()
+]) -> {ok, socket()} | {error, term()}.
+connect_tls(Host, Port, Opts) ->
+    case ssl_call(fun() -> ssl:connect(Host, Port, Opts, infinity) end) of
+        {error, {badarg, _Text}} ->
+            %% The port, or an option that is none or has a wrong value. Which one
+            %% it is stands in a text with the values of all, so here is the call
+            %% with the names of the options.
+            Names = [option_name(Opt) || Opt <- Opts],
+            {error, {badarg, {ssl, connect, [Host, Port, Names]}}};
+        Result ->
+            Result
     end.
+
+-spec option_name(term()) -> term().
+option_name({Name, _Value}) -> roadrunner_redact:term(Name);
+option_name(Option) -> roadrunner_redact:term(Option).
 
 -doc """
 Accept the next pending connection. For TLS the socket comes back
@@ -187,9 +208,12 @@ accept({gen_tcp, LSock}) ->
         {error, _} = Err -> Err
     end;
 accept({ssl, LSock}) ->
-    try ssl:transport_accept(LSock) of
-        {ok, S} -> {ok, {ssl, S}};
-        {error, _} = Err -> Err
+    ssl_call(fun() -> accept_tls(LSock) end).
+
+-spec accept_tls(ssl:sslsocket()) -> {ok, ssl:sslsocket()} | {error, term()}.
+accept_tls(LSock) ->
+    try
+        ssl:transport_accept(LSock)
     catch
         %% `ssl` asks a process of its own for the listen socket's options
         %% once it has the connection (`get_emulated_opts` in older patch
@@ -220,11 +244,11 @@ the client keeps its side open: the socket is left to it, and
 """.
 -spec handshake(socket(), timeout()) -> {ok, socket()} | {error, {handshake, term()}}.
 handshake({ssl, Pre}, HandshakeTimeout) ->
-    case ssl:handshake(Pre, HandshakeTimeout) of
-        {ok, S} ->
-            {ok, {ssl, S}};
+    case ssl_handshake({ssl, Pre}, fun() -> ssl:handshake(Pre, HandshakeTimeout) end) of
+        {ok, _} = Ok ->
+            Ok;
         {error, timeout} ->
-            _ = ssl:close(Pre),
+            ok = close({ssl, Pre}),
             {error, {handshake, timeout}};
         {error, HsReason} ->
             {error, {handshake, HsReason}}
@@ -241,23 +265,35 @@ first, then upgrades with the listener's TLS options (`TlsOpts`, as
 `build_tls_opts/2` produces them).
 
 Failures come back as `{error, {handshake, Reason}}` like `handshake/2`.
-Unlike the pre-accepted form, `ssl` closes the TCP socket itself on
-every failure here, `timeout` included, so nothing is left to close.
+Unlike the pre-accepted form, the TCP socket is closed on every failure
+here, `timeout` included, so nothing is left to close.
 """.
 -spec handshake(socket(), [ssl:tls_server_option()], timeout()) ->
     {ok, socket()} | {error, {handshake, term()}}.
 handshake({gen_tcp, S}, TlsOpts, HandshakeTimeout) ->
-    case ssl:handshake(S, TlsOpts, HandshakeTimeout) of
-        {ok, Ssl} -> {ok, {ssl, Ssl}};
-        {error, HsReason} -> {error, {handshake, HsReason}}
+    Upgrade = fun() -> ssl:handshake(S, TlsOpts, HandshakeTimeout) end,
+    case ssl_handshake({gen_tcp, S}, Upgrade) of
+        {ok, _} = Ok ->
+            Ok;
+        {error, HsReason} ->
+            ok = close_unless_ssl_does(S, HsReason),
+            {error, {handshake, HsReason}}
     end.
+
+%% `ssl` closes the socket once it has begun with the handshake, after an alert
+%% only when that is out. An option that it refuses comes before: then the
+%% socket is still open and ours.
+-spec close_unless_ssl_does(gen_tcp:socket(), term()) -> ok.
+close_unless_ssl_does(_S, {tls_alert, _}) -> ok;
+close_unless_ssl_does(_S, timeout) -> ok;
+close_unless_ssl_does(S, _HsReason) -> close({gen_tcp, S}).
 
 -doc "Hand the controlling process for the underlying socket.".
 -spec controlling_process(socket(), pid()) -> ok | {error, term()}.
 controlling_process({gen_tcp, S}, Pid) ->
     gen_tcp:controlling_process(S, Pid);
 controlling_process({ssl, S}, Pid) ->
-    ssl:controlling_process(S, Pid);
+    ask_ssl(fun() -> ssl:controlling_process(S, Pid) end);
 controlling_process({fake, _Pid}, _NewPid) ->
     ok.
 
@@ -274,7 +310,7 @@ or `{error, Reason}` to drive the conn byte-by-byte.
 recv({gen_tcp, S}, Len, Timeout) ->
     gen_tcp:recv(S, Len, Timeout);
 recv({ssl, S}, Len, Timeout) ->
-    ssl:recv(S, Len, Timeout);
+    ask_ssl(fun() -> ssl:recv(S, Len, Timeout) end);
 recv({fake, Pid}, Len, Timeout) ->
     Pid ! {roadrunner_fake_recv, self(), Len, Timeout},
     %% Mirror real-transport behavior — honor the caller's timeout
@@ -324,7 +360,7 @@ slice, goes with 0.
 send({gen_tcp, S}, Data, Size) when Size =< ?SEND_SLICE ->
     tell_closed(gen_tcp:send(S, Data), tcp_closed, S);
 send({ssl, S}, Data, Size) when Size =< ?SEND_SLICE ->
-    tell_closed(ssl:send(S, Data), ssl_closed, S);
+    tell_closed(send_tls(S, Data), ssl_closed, S);
 send({fake, Pid}, Data, _Size) ->
     Pid ! {roadrunner_fake_send, self(), Data},
     ok;
@@ -357,25 +393,34 @@ slice_sends(ListenOpts) ->
 send_whole({gen_tcp, S}, Data) ->
     tell_closed(gen_tcp:send(S, Data), tcp_closed, S);
 send_whole({ssl, S}, Data) ->
-    tell_closed(ssl:send(S, Data), ssl_closed, S).
+    tell_closed(send_tls(S, Data), ssl_closed, S).
+
+-spec send_tls(ssl:sslsocket(), iodata()) -> ok | {error, term()}.
+send_tls(S, Data) ->
+    ask_ssl(S, fun() -> ssl:send(S, Data) end).
 
 %% A send that waited `send_timeout` for its client has closed the socket.
 %% Callers that ignore the result of a send wait for the message a closed
 %% socket in active mode sends, but only Erlang 29 sends it here, and not on
-%% the `socket` backend. So the process that sends gets it from here, unless
-%% it is there already: the connection itself, or another process a handler
-%% gave its send function to.
+%% the `socket` backend. So the process that sends gets it from here: the
+%% connection itself, or another process a handler gave its send function to.
 -spec tell_closed(ok | {error, term()}, tcp_closed | ssl_closed, term()) ->
     ok | {error, term()}.
 tell_closed({error, timeout} = Timeout, Tag, Socket) ->
+    ok = say_closed(Tag, Socket),
+    Timeout;
+tell_closed(Result, _Tag, _Socket) ->
+    Result.
+
+%% The message that this process waits for, unless it is there already.
+-spec say_closed(tcp_closed | ssl_closed, term()) -> ok.
+say_closed(Tag, Socket) ->
     receive
         {Tag, Socket} -> ok
     after 0 -> ok
     end,
     self() ! {Tag, Socket},
-    Timeout;
-tell_closed(Result, _Tag, _Socket) ->
-    Result.
+    ok.
 
 %% Send `Data` a slice at a time. The emulator queues a whole write and
 %% arms `send_timeout` when a later send finds that queue full, disarming
@@ -424,7 +469,7 @@ close({gen_tcp, S}) ->
     _ = gen_tcp:close(S),
     ok;
 close({ssl, S}) ->
-    _ = ssl:close(S),
+    _ = ask_ssl(fun() -> ssl:close(S) end),
     ok;
 close({fake, Pid}) ->
     Pid ! {roadrunner_fake_close, self()},
@@ -439,8 +484,8 @@ long as the listener. `ssl` does end one whose owner is gone, so it goes
 to a process that ends at once.
 """.
 -spec refuse(socket()) -> ok.
-refuse({ssl, S}) ->
-    _ = ssl:controlling_process(S, spawn(fun() -> ok end)),
+refuse({ssl, _} = Socket) ->
+    _ = controlling_process(Socket, spawn(fun() -> ok end)),
     ok;
 refuse(Socket) ->
     close(Socket).
@@ -480,8 +525,8 @@ close_sent(Socket, Answer) ->
 %% connection that is shut both ways, which `ssl:shutdown/2` does at once,
 %% after the alert.
 -spec close_answered(net_socket(), wait | no_wait) -> ok.
-close_answered({ssl, S} = Socket, no_wait) ->
-    _ = ssl:shutdown(S, read_write),
+close_answered({ssl, _} = Socket, no_wait) ->
+    _ = shutdown(Socket, read_write),
     close(Socket);
 close_answered(Socket, _Answer) ->
     close(Socket).
@@ -544,7 +589,7 @@ emulator_send_timeout(Socket) ->
 -spec getopts(net_socket(), [gen_tcp:option_name()]) ->
     {ok, [gen_tcp:option()]} | {error, term()}.
 getopts({gen_tcp, S}, Opts) -> inet:getopts(S, Opts);
-getopts({ssl, S}, Opts) -> ssl:getopts(S, Opts).
+getopts({ssl, S}, Opts) -> ask_ssl(fun() -> ssl:getopts(S, Opts) end).
 
 -doc """
 Wait until a socket whose handshake failed (`handshake/2`, `handshake/3`)
@@ -610,7 +655,7 @@ For `{fake, Pid}`: forwards `{roadrunner_fake_shutdown, ConnPid, How}` to
 shutdown({gen_tcp, S}, How) ->
     gen_tcp:shutdown(S, How);
 shutdown({ssl, S}, How) ->
-    ssl:shutdown(S, How);
+    ask_ssl(fun() -> ssl:shutdown(S, How) end);
 shutdown({fake, Pid}, How) ->
     Pid ! {roadrunner_fake_shutdown, self(), How},
     ok.
@@ -650,14 +695,25 @@ sent none, or `{error, not_tls}` on a plain TCP socket.
 peercert({gen_tcp, _S}) ->
     {error, not_tls};
 peercert({ssl, S}) ->
-    ssl:peercert(S).
+    ask_ssl(fun() -> ssl:peercert(S) end).
 
 -doc "Return the TLS session information, or `{error, not_tls}` on plain TCP.".
 -spec tls_info(socket()) -> {ok, ssl:connection_info()} | {error, term()}.
 tls_info({gen_tcp, _S}) ->
     {error, not_tls};
 tls_info({ssl, S}) ->
-    ssl:connection_information(S).
+    %% By name, so that it is what the docs of `roadrunner_req:tls_info/1` list.
+    Items = [
+        protocol,
+        selected_cipher_suite,
+        selected_group,
+        ecc,
+        sni_hostname,
+        session_id,
+        session_resumption,
+        srp_username
+    ],
+    ask_ssl(fun() -> ssl:connection_information(S, Items) end).
 
 -doc """
 Return the bytes received on the socket so far (the `recv_oct`
@@ -777,7 +833,7 @@ do_sendfile({gen_tcp, _S}, _File, _Offset, 0) ->
 do_sendfile({gen_tcp, S}, File, Offset, Length) ->
     sendfile_result(Length, file:sendfile(File, S, Offset, Length, []));
 do_sendfile({ssl, S}, File, Offset, Length) ->
-    sendfile_chunked(fun(Data) -> ssl:send(S, Data) end, File, Offset, Length);
+    sendfile_chunked(fun(Data) -> send_tls(S, Data) end, File, Offset, Length);
 do_sendfile({fake, Pid}, File, Offset, Length) ->
     {ok, Bytes} = file:pread(File, Offset, Length),
     Pid ! {roadrunner_fake_send, self(), Bytes},
@@ -962,7 +1018,7 @@ the next read (e.g. by delivering `{roadrunner_fake_data, _, Bytes}`).
 setopts({gen_tcp, S}, Opts) ->
     inet:setopts(S, Opts);
 setopts({ssl, S}, Opts) ->
-    ssl:setopts(S, Opts);
+    ask_ssl(S, fun() -> ssl:setopts(S, Opts) end);
 setopts({fake, Pid}, Opts) ->
     %% Simulate "kernel reports socket closed" via a dead sink so
     %% tests can drive the `{error, _}` branch of active-mode arming
@@ -1201,7 +1257,7 @@ based on what the client picked from the listener's
 """.
 -spec negotiated_alpn(socket()) -> {ok, binary()} | undefined.
 negotiated_alpn({ssl, S}) ->
-    case ssl:negotiated_protocol(S) of
+    case ask_ssl(fun() -> ssl:negotiated_protocol(S) end) of
         {ok, Proto} -> {ok, Proto};
         %% `{error, protocol_not_negotiated}` and any other error
         %% (closed socket, etc.) collapse to `undefined` so callers
@@ -1212,6 +1268,74 @@ negotiated_alpn(_) ->
     undefined.
 
 %% --- internal ---
+
+%% Every call to `ssl` that has the TLS options at hand goes through here, and
+%% what comes back is cleaned: it ends in the user's event handler, in a log or
+%% in what a start returns.
+-doc false.
+-spec ssl_call(fun(() -> term())) -> {ok, socket()} | {error, term()}.
+ssl_call(Call) ->
+    try Call() of
+        {ok, S} ->
+            {ok, {ssl, S}};
+        {ok, S, _Hello} ->
+            %% With this option `ssl` stops at the client's first message and
+            %% waits for more options, which there are none of.
+            _ = ask_ssl(fun() -> ssl:handshake_cancel(S) end),
+            {error, {options, {handshake, hello}}};
+        {error, Reason} ->
+            {error, tls_error(Reason)};
+        Undocumented ->
+            {error, tls_error(Undocumented)}
+    catch
+        Class:Reason:Stack ->
+            erlang:raise(Class, tls_error(Reason), roadrunner_event:without_args(Stack))
+    end.
+
+%% A handshake that ends in any other way than with an answer has failed all the
+%% same: an option that `ssl` looks at only then, or the end of the process that
+%% it runs the handshake in. After an answer `ssl` closes the socket, but here it
+%% may not have taken it over yet.
+-spec ssl_handshake(socket(), fun(() -> term())) -> {ok, socket()} | {error, term()}.
+ssl_handshake(Socket, Call) ->
+    try
+        ssl_call(Call)
+    catch
+        _:Reason ->
+            ok = close(Socket),
+            {error, Reason}
+    end.
+
+%% Every call about a connection after its handshake goes through here. It asks
+%% the process that `ssl` runs the connection in. If that one ends meanwhile, for
+%% whatever reason, the connection is closed, which is what `ssl` says itself of
+%% one that has ended before. So ours goes its usual way from there, and gives
+%% the client's place back.
+-spec ask_ssl(fun(() -> Answer)) -> Answer | {error, closed}.
+ask_ssl(Call) ->
+    try
+        Call()
+    catch
+        exit:_ -> {error, closed}
+    end.
+
+%% For the calls whose answer many callers ignore, as they wait for the message
+%% that a closed socket sends. `ssl` sends none when one of its processes ends
+%% this way.
+-spec ask_ssl(ssl:sslsocket(), fun(() -> Answer)) -> Answer | {error, closed}.
+ask_ssl(S, Call) ->
+    try
+        Call()
+    catch
+        exit:_ ->
+            ok = say_closed(ssl_closed, S),
+            {error, closed}
+    end.
+
+%% An alert is about the peer, and says what is wrong in words of its own.
+-spec tls_error(term()) -> term().
+tls_error({tls_alert, _} = Alert) -> Alert;
+tls_error(Reason) -> roadrunner_redact:term(roadrunner_redact:reason(Reason)).
 
 %% AEAD-only and (for TLS 1.2) ECDHE-only — modern + forward secrecy.
 %% `key_exchange => any` is the TLS 1.3 marker (no separate key exchange).

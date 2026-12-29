@@ -74,12 +74,12 @@
     sockname/1
 ]).
 
-%% v1 connection-id length and the offered signature schemes: rsa_pss_rsae_sha256
-%% for the RSA test certs, ecdsa_secp256r1_sha256 for an ECDSA P-256 cert (the
-%% bench's). The server picks the one matching its key.
+%% v1 connection-id length and the offered signature schemes: RSA and RSA-PSS
+%% keys with SHA-256, then the curves P-256, P-384, P-521, Ed25519 and Ed448.
+%% The server picks the one matching its key.
 -define(CID_LEN, 8).
 -define(SIG_SCHEME, 16#0804).
--define(SIG_SCHEMES, [16#0804, 16#0403]).
+-define(SIG_SCHEMES, [16#0804, 16#0809, 16#0403, 16#0503, 16#0603, 16#0807, 16#0808]).
 %% Max stream bytes per 1-RTT packet, leaving room for the short header,
 %% STREAM frame header, and AEAD tag within the MTU.
 -define(MAX_STREAM_CHUNK, 1000).

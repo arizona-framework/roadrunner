@@ -272,7 +272,7 @@ http1_failed_start_publishes_no_routes(Config) ->
                     protocols => [http1, http3],
                     tls => [{certfile, "/nonexistent/cert.pem"}, {keyfile, "/nonexistent/key.pem"}]
                 },
-                {badmatch, {error, enoent}}
+                {invalid_listener_opt, tls, {certfile, "/nonexistent/cert.pem", enoent}}
             },
             %% An HTTP/3-only pool on port 0 binds a probe first; an `ip`
             %% the host does not have fails that bind.

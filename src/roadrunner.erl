@@ -37,10 +37,13 @@ again with the same name starts it fresh.
 """.
 -spec start_listener(Name :: atom(), roadrunner_listener:opts()) ->
     {ok, pid()} | {error, term()}.
-start_listener(Name, Opts) when is_atom(Name), is_map(Opts) ->
+start_listener(Name, Opts) when is_atom(Name) ->
     ChildSpec = #{
         id => Name,
-        start => {roadrunner_listener, start_link, [Name, Opts]},
+        %% The supervisor reports the arguments of a child that crashes, and
+        %% returns them for one that does not start. The options can hold a
+        %% private key or a password, so they go as a fun.
+        start => {roadrunner_listener, start_link, [Name, roadrunner_secret:new(Opts)]},
         restart => transient,
         shutdown => 5000,
         type => worker,
@@ -56,7 +59,10 @@ start_listener(Name, Opts) when is_atom(Name), is_map(Opts) ->
             start_listener(Name, Opts);
         {error, _} = Err ->
             Err
-    end.
+    end;
+start_listener(_Name, _Opts) ->
+    %% A clause that nothing matched would show the options.
+    error(listener_name_is_no_atom).
 
 -doc """
 Stop a previously started listener and remove it from the supervision tree.

@@ -781,8 +781,8 @@ settings() ->
         public_key:der_decode(KeyType, Key),
         ~"h3",
         roadrunner_quic_transport_params:new([{max_idle_timeout, 30000}]),
-        crypto:strong_rand_bytes(32),
-        crypto:strong_rand_bytes(32),
+        roadrunner_secret:new(crypto:strong_rand_bytes(32)),
+        roadrunner_secret:new(crypto:strong_rand_bytes(32)),
         on_receipt,
         infinity,
         infinity

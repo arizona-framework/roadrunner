@@ -232,7 +232,8 @@ bad_max_age_crashes_test() ->
 bad_config_crashes_at_compile_test() ->
     %% Routes are compiled (running each middleware's `init/1`) when the
     %% listener starts or reloads, so an invalid policy crashes there with a
-    %% clear `{invalid_cors_opt, ...}` rather than surfacing on a request.
+    %% clear `{invalid_cors_opt, ...}`, and the middleware's name, rather than
+    %% surfacing on a request.
     Routes = [
         #{
             path => ~"/",
@@ -241,7 +242,7 @@ bad_config_crashes_at_compile_test() ->
         }
     ],
     ?assertError(
-        {invalid_cors_opt, origins, not_valid},
+        {init_middleware_failed, roadrunner_cors, {invalid_cors_opt, origins, not_valid}},
         roadrunner_router:compile(Routes, [])
     ).
 

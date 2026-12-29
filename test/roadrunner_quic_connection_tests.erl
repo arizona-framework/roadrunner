@@ -36,6 +36,7 @@ shell_test_() ->
         fun unsupported_call_replies/1,
         fun cast_ignored/1,
         fun stray_message_ignored/1,
+        fun crash_shows_none_of_its_state/1,
         fun stale_timer_fire_ignored/1,
         fun later_deadline_keeps_armed_timer/1,
         fun earlier_deadline_rearms_timer/1,
@@ -629,6 +630,50 @@ stray_message_ignored(#{shell := Shell}) ->
         ?assert(still_running(Shell))
     end.
 
+crash_shows_none_of_its_state(#{shell := Shell}) ->
+    fun() -> crash(Shell) end.
+
+%% It wakes in a function of its own, which has to know what not to show too.
+crash_after_hibernation_shows_none_of_its_state_test() ->
+    {ok, Socket} = roadrunner_quic_socket:open(0),
+    {Registry, Settings, _Ctx} = config(),
+    {ok, Shell} = ?CONN:start(
+        Socket,
+        Registry,
+        Settings,
+        {{127, 0, 0, 1}, 9},
+        ?DCID,
+        ?SCID,
+        ?SCID,
+        false,
+        roadrunner_quic_backlog:new(),
+        #{hibernate_after => 1}
+    ),
+    ok = until_hibernated(Shell, 200),
+    ok = crash(Shell),
+    ok = roadrunner_quic_socket:close(Socket).
+
+until_hibernated(Pid, Tries) when Tries > 0 ->
+    case process_info(Pid, current_function) of
+        {current_function, {_, hibernate, _}} ->
+            ok;
+        {current_function, _} ->
+            timer:sleep(10),
+            until_hibernated(Pid, Tries - 1)
+    end.
+
+%% By a call that nothing in the core takes: the state is an argument of what
+%% fails, and with it the keys of the connection.
+crash(Shell) ->
+    Mon = monitor(process, Shell),
+    Shell ! {quic_call, self(), make_ref(), no_such_call},
+    receive
+        {'DOWN', Mon, process, Shell, Reason} ->
+            {function_clause, [{roadrunner_quic_conn_state, _, _, _} | _] = Stack} = Reason,
+            ?assertEqual([], [Args || {_, _, Args, _} <- Stack, is_list(Args)])
+    after 5000 -> error(still_running)
+    end.
+
 %% =============================================================================
 %% Timers.
 %% =============================================================================
@@ -720,7 +765,7 @@ config() ->
     {ClientPub, ClientPriv} = ?TC:gen_keypair(),
     Settings = roadrunner_quic_conn_state:settings(
         [~"leaf-cert-der"],
-        PrivKey,
+        ?TC:signer(PrivKey),
         ~"h3",
         roadrunner_quic_transport_params:new([
             {initial_max_data, 1048576},
@@ -729,8 +774,8 @@ config() ->
             {initial_max_streams_bidi, 100},
             {initial_max_streams_uni, 100}
         ]),
-        crypto:strong_rand_bytes(32),
-        crypto:strong_rand_bytes(32),
+        roadrunner_secret:new(crypto:strong_rand_bytes(32)),
+        roadrunner_secret:new(crypto:strong_rand_bytes(32)),
         on_receipt,
         infinity,
         infinity

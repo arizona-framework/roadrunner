@@ -20,6 +20,7 @@ then crashed with `undef`.
     single_handler_middleware_stops_the_start/1,
     grpc_middlewares_stop_the_start/1,
     supervised_start_reports_it/1,
+    failing_init_names_the_middleware/1,
     reload_refuses_it/1
 ]).
 
@@ -33,6 +34,7 @@ all() ->
         single_handler_middleware_stops_the_start,
         grpc_middlewares_stop_the_start,
         supervised_start_reports_it,
+        failing_init_names_the_middleware,
         reload_refuses_it
     ].
 
@@ -112,6 +114,26 @@ supervised_start_reports_it(_Config) ->
         })
     ),
     ?assertEqual(undefined, whereis(?MODULE)).
+
+failing_init_names_the_middleware(_Config) ->
+    %% What the user's own `init/1` met is shown as it is.
+    Broken = [{roadrunner_test_init_middleware, #{broken => "line 3 of the config"}}],
+    Named =
+        {init_middleware_failed, roadrunner_test_init_middleware,
+            {badmatch, "line 3 of the config"}},
+    Routed = [#{path => ~"/a", handler => roadrunner_hello_handler, middlewares => Broken}],
+    [
+        ?assertMatch({error, {Named, _Stack}}, start(Opts))
+     || Opts <- [
+            #{routes => Routed},
+            #{routes => [{~"/a", roadrunner_hello_handler}], middlewares => Broken},
+            #{routes => roadrunner_hello_handler, middlewares => Broken}
+        ]
+    ],
+    {ok, _} = start(#{routes => [{~"/a", roadrunner_hello_handler}]}),
+    ?assertEqual(
+        {error, {init_failed, Named}}, roadrunner_listener:reload_routes(?MODULE, Routed)
+    ).
 
 reload_refuses_it(_Config) ->
     {ok, _} = start(#{routes => [{~"/a", roadrunner_hello_handler}]}),

@@ -15,7 +15,7 @@ listener_opts_maps_pool_opts_test() ->
     Handler = fun(_ConnPid) -> {ok, self()} end,
     PoolOpts = #{
         cert => <<"leaf">>,
-        key => fake_key,
+        signer => fake_signer,
         cert_chain => [<<"int1">>, <<"int2">>],
         alpn => [~"h3"],
         max_streams_bidi => 50,
@@ -27,7 +27,7 @@ listener_opts_maps_pool_opts_test() ->
     %% The leaf is prepended to the intermediate chain (the listener takes the
     %% full chain leaf-first; pool_opts keeps them split).
     ?assertEqual([<<"leaf">>, <<"int1">>, <<"int2">>], maps:get(cert_chain, Opts)),
-    ?assertEqual(fake_key, maps:get(priv_key, Opts)),
+    ?assertEqual(fake_signer, maps:get(signer, Opts)),
     %% The single negotiated ALPN is extracted from the list.
     ?assertEqual(~"h3", maps:get(alpn, Opts)),
     ?assertEqual(Handler, maps:get(connection_handler, Opts)),
@@ -86,7 +86,7 @@ opts_of(#{start := {roadrunner_quic_listener, start_link, [Opts]}}) ->
 pool_opts(PoolSize) ->
     #{
         cert => <<"leaf">>,
-        key => fake_key,
+        signer => fake_signer,
         cert_chain => [],
         alpn => [~"h3"],
         max_streams_bidi => 100,

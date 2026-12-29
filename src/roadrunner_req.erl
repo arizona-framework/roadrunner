@@ -901,12 +901,23 @@ peercert(#{conn_info := ConnInfo}) -> ConnInfo(peercert);
 peercert(_) -> {error, unavailable}.
 
 -doc """
-Return the TLS session information, in the shape of
-`ssl:connection_information/1`: at least `protocol` and
-`selected_cipher_suite`. `{error, not_tls}` on a plain connection.
-HTTP/3 reports TLS 1.3 and its negotiated cipher suite. Returns
-`{error, unavailable}` for a request map built outside the connection
-pipeline.
+Return what the TLS handshake settled, as a list in the shape of
+`ssl:connection_information/2`. It holds these items, each where `ssl` knows
+it:
+
+- `protocol`: the TLS version, always there
+- `selected_cipher_suite`, always there
+- `selected_group` or `ecc`: the group or the curve of the key exchange
+- `sni_hostname`: the server name the client asked for
+- `session_id`, and `session_resumption`: whether an earlier session goes on
+- `srp_username`: who the client is, with an SRP cipher suite
+
+The client's certificate comes from `peercert/1`, the HTTP version from
+`version/1`.
+
+HTTP/3 returns `protocol` and `selected_cipher_suite`. `{error, not_tls}` on
+a plain connection, `{error, unavailable}` for a request map built outside
+the connection pipeline.
 """.
 -spec tls_info(request()) -> {ok, ssl:connection_info()} | {error, term()}.
 tls_info(#{conn_info := ConnInfo}) -> ConnInfo(tls_info);

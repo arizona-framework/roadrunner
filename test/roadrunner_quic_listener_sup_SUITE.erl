@@ -157,7 +157,7 @@ pool_opts(PoolSize, Handler) ->
     {Cert, Chain, Key} = cert_key(),
     #{
         cert => Cert,
-        key => Key,
+        signer => roadrunner_quic_test_client:signer(Key),
         cert_chain => Chain,
         alpn => [~"h3"],
         max_streams_bidi => 100,

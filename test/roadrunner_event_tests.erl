@@ -336,6 +336,45 @@ a_stacktrace_is_reported_without_arguments_test() ->
     ?assertEqual(tl(Stack), roadrunner_event:without_args(tl(Stack))),
     ?assertEqual([], roadrunner_event:without_args([])).
 
+a_stacktrace_is_reported_without_what_made_no_binary_test() ->
+    %% The compiler does not see that it is a map. Which part of the binary it
+    %% was, and what kind of value, stays.
+    Req = binary_to_term(term_to_binary(#{headers => [{~"authorization", ~"secret"}]})),
+    try <<"x", Req/binary>> of
+        _ -> error(built)
+    catch
+        error:badarg:Stack ->
+            [{?MODULE, Test, 0, Location} | Rest] = Stack,
+            #{cause := {2, binary, type, Req}} = Info = proplists:get_value(error_info, Location),
+            Shown = Info#{cause := {2, binary, type, #{headers => [{redacted, redacted}]}}},
+            ?assertEqual(
+                [
+                    {?MODULE, Test, 0,
+                        lists:keyreplace(
+                            error_info, 1, Location, {error_info, Shown}
+                        )}
+                    | Rest
+                ],
+                roadrunner_event:without_args(Stack)
+            )
+    end.
+
+%% An error can explain itself, as Erlang's own docs have it. What formats a
+%% crash reads that.
+an_explanation_stays_as_it_is_test() ->
+    Info = #{module => ?MODULE, cause => #{1 => "should be an atom", general => "a reason"}},
+    try
+        erlang:error(badarg, [~"secret"], [{error_info, Info}])
+    catch
+        error:badarg:Stack ->
+            [{?MODULE, _, 1, Location} | _] = Shown = roadrunner_event:without_args(Stack),
+            ?assertEqual(
+                Info, maps:with([module, cause], proplists:get_value(error_info, Location))
+            ),
+            Text = iolist_to_binary(erl_error:format_exception(error, badarg, Shown)),
+            ?assertEqual(nomatch, binary:match(Text, ~"secret"))
+    end.
+
 request_exception_fires_on_handler_crash_test_() ->
     {setup, fun setup_crashing_listener/0, fun cleanup_listener/1, fun({_Name, Port}) ->
         {"crashing handler emits exception with kind + reason", fun() ->

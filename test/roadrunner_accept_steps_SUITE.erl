@@ -324,7 +324,7 @@ refused_bytes_count_toward_turns(Config) ->
 
 a_backlog_past_16_bits_keeps_a_queue(_Config) ->
     %% Asked of the kernel, which clamps it at `net.core.somaxconn`.
-    [{gen_tcp, LSock}] = element(2, sys:get_state(?MODULE)),
+    [{gen_tcp, LSock}] = roadrunner_secret:reveal(element(2, sys:get_state(?MODULE))),
     {ok, [{raw, ?IPPROTO_TCP, ?TCP_INFO, <<_:28/binary, Most:32/native>>}]} =
         inet:getopts(LSock, [{raw, ?IPPROTO_TCP, ?TCP_INFO, 32}]),
     {ok, Clamp} = file:read_file("/proc/sys/net/core/somaxconn"),

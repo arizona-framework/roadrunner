@@ -104,8 +104,9 @@ The same callable can appear more than once with different config, e.g.
 Entries are checked when the pipeline is compiled (listener start and
 every `reload_routes/2`), so a wrong one stops the listener from starting
 instead of failing every request. A bad entry raises
-`{invalid_middleware, Entry, Reason}`, where `Entry` is the entry as
-written and `Reason` is one of:
+`{invalid_middleware, Entry, Reason}`, where `Entry` is the entry (when the
+listener starts, with `redacted` for each text in it, as it can be a secret)
+and `Reason` is one of:
 
 - `{not_loaded, Why}`: the module cannot be loaded; `Why` is the
   `code:ensure_loaded/1` error, such as `nofile`
@@ -135,9 +136,10 @@ call(Req, Next, State) -> Result. %% per request, the same State reused
 Do config validation and any precompute (compile patterns, pre-join
 binaries, build lookup tables) in `init/1`: a bad config then fails
 loudly at listener start rather than on a request, and the work is paid
-once instead of per request. A bare `module()` entry is initialised with
-`#{}`, so an `init/1` that reads an all-defaults config should accept the
-empty map.
+once instead of per request. An `init/1` that raises stops the listener with
+`{init_middleware_failed, Module, Reason}`. A bare `module()` entry is
+initialised with `#{}`, so an `init/1` that reads an all-defaults config
+should accept the empty map.
 
 When a module **omits** `init/1`, its config is threaded straight through
 as the `call/3` state (`#{}` for a bare entry), exactly like a fun. So
@@ -331,12 +333,23 @@ resolve_module(Mod, Config, Entry) ->
         {module, Mod} ?= code:ensure_loaded(Mod),
         true ?= erlang:function_exported(Mod, call, 3),
         case erlang:function_exported(Mod, init, 1) of
-            true -> {Mod, Mod:init(Config)};
+            true -> {Mod, init_state(Mod, Config)};
             false -> {Mod, Config}
         end
     else
         {error, Why} -> error({invalid_middleware, Entry, {not_loaded, Why}});
         false -> error({invalid_middleware, Entry, no_call_3})
+    end.
+
+%% A raise is re-raised in its own class with the middleware named, as that of
+%% a handler's `init_route/1` is with its route.
+-spec init_state(module(), config()) -> state().
+init_state(Mod, Config) ->
+    try
+        Mod:init(Config)
+    catch
+        Class:Reason:Stack ->
+            erlang:raise(Class, {init_middleware_failed, Mod, Reason}, Stack)
     end.
 
 -doc """

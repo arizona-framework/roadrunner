@@ -84,7 +84,19 @@ tls_http1_without_client_cert(Config) ->
     ?assertEqual({ok, {{127, 0, 0, 1}, port(Config)}}, maps:get(sockname, Info)),
     ?assertEqual({error, no_peercert}, maps:get(peercert, Info)),
     {ok, Tls} = maps:get(tls_info, Info),
-    ?assertMatch(#{protocol := _, selected_cipher_suite := #{cipher := _}}, Tls).
+    ?assertMatch(#{protocol := _, selected_cipher_suite := #{cipher := _}}, Tls),
+    %% These and no more.
+    Documented = [
+        protocol,
+        selected_cipher_suite,
+        selected_group,
+        ecc,
+        sni_hostname,
+        session_id,
+        session_resumption,
+        srp_username
+    ],
+    ?assertEqual([], maps:keys(Tls) -- Documented).
 
 tls_http1_with_client_cert(Config) ->
     %% The listener asks for a certificate (`verify_peer`); the one the

@@ -109,10 +109,11 @@ secret_keys_the_quic_pool() ->
     ),
     [QuicListener | _] = roadrunner_quic_listener_sup:get_listeners(element(7, State)),
     Registry = element(5, sys:get_state(QuicListener)),
-    ?assertEqual(
-        roadrunner_quic_cid_registry:reset_key(roadrunner_quic_cid_registry:new(Secret)),
-        roadrunner_quic_cid_registry:reset_key(Registry)
-    ),
+    [Derived, Held] = [
+        roadrunner_secret:reveal(roadrunner_quic_cid_registry:reset_key(R))
+     || R <- [roadrunner_quic_cid_registry:new(Secret), Registry]
+    ],
+    ?assertEqual(Derived, Held),
     ok = roadrunner_listener:stop(Name).
 
 info_counts_dropped_datagrams() ->

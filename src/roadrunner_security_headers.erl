@@ -25,7 +25,9 @@ roadrunner_listener:start_link(my_app, #{
 
 Each key takes a binary to override the value, or `false` to drop the header.
 A key that is not in `t:config/0`, such as a misspelled one, stops the
-listener from starting with `{unknown_security_header_opt, Key}`.
+listener from starting: the `Reason` in its
+`{init_middleware_failed, Module, Reason}` is
+`{unknown_security_header_opt, Key}`.
 
 ## Opt-in headers
 

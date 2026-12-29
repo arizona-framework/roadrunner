@@ -154,6 +154,24 @@ acceptor_retries_on_transient_accept_error_test() ->
     ok = telemetry:detach(HandlerId),
     ok = gen_tcp:close(LSock).
 
+%% A TLS listen socket holds the listener's options. It is an argument of what
+%% fails here.
+acceptor_crash_does_not_show_its_socket_test() ->
+    _ = process_flag(trap_exit, true),
+    {ok, Pid} = roadrunner_acceptor:start_link(
+        {no_transport, ~"a key"},
+        roadrunner_test_proto_opts:new(#{
+            listener_name => acceptor_test_crash, tls_handshake_timeout => 5000
+        }),
+        1
+    ),
+    receive
+        {'EXIT', Pid, Reason} ->
+            ?assertMatch({function_clause, [{roadrunner_transport, accept, 1, _} | _]}, Reason)
+    after 2000 ->
+        error(acceptor_did_not_crash)
+    end.
+
 acceptor_ends_when_its_socket_closed_between_two_accepts_test() ->
     %% Erlang's `socket` backend answers an accept made after the close with
     %% `einval`, not `closed`. The acceptor has to end then too, or it would

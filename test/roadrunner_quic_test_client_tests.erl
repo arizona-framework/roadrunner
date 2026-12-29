@@ -68,7 +68,7 @@ certificate_round_trip_test() ->
 certificate_verify_round_trip_test() ->
     {Scheme, PrivKey} = ?C:key_material(),
     Hash = crypto:strong_rand_bytes(32),
-    Framed = roadrunner_quic_tls_auth:build_certificate_verify(Scheme, PrivKey, Hash),
+    Framed = roadrunner_quic_tls_auth:build_certificate_verify(?C:signer(PrivKey), Hash),
     [{15, Body}] = ?C:deframe_all(Framed),
     {ParsedScheme, Signature} = ?C:parse_certificate_verify(Body),
     ?assertEqual(Scheme, ParsedScheme),
@@ -90,7 +90,7 @@ certificate_verify_signature_verifies_test() ->
         publicExponent = Priv#'RSAPrivateKey'.publicExponent
     },
     Hash = crypto:strong_rand_bytes(32),
-    Framed = roadrunner_quic_tls_auth:build_certificate_verify(Scheme, Priv, Hash),
+    Framed = roadrunner_quic_tls_auth:build_certificate_verify(?C:signer(Priv), Hash),
     [{15, Body}] = ?C:deframe_all(Framed),
     {Scheme, Signature} = ?C:parse_certificate_verify(Body),
     ?assert(?C:verify_server_certificate_verify(Scheme, Signature, Pub, Hash)),

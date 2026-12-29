@@ -144,7 +144,8 @@
     %% upgrades each socket with these once the header is in. `undefined` on
     %% every other listener; a TLS listener without the PROXY protocol
     %% handshakes the socket `ssl:listen` accepted.
-    tls_upgrade = undefined :: [ssl:tls_server_option()] | undefined,
+    tls_upgrade = undefined ::
+        roadrunner_secret:t([ssl:tls_server_option()]) | undefined,
     %% Enabled protocols as a flat atom list in user-supplied (ALPN
     %% preference) order. On plain TCP with `[http2]`,
     %% `roadrunner_conn_loop:serve/6` routes straight to the h2 conn loop;

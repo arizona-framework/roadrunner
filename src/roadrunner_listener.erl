@@ -25,7 +25,10 @@ All duration and interval values in `opts()` are in milliseconds —
 
 An option set to a value its type in `t:opts/0` does not take stops the
 listener from starting, with `{invalid_listener_opt, Key, Value}` as the
-reason (a bad route or middleware entry has an error of its own).
+reason (a bad route or middleware entry has an error of its own). In this
+and other errors, `redacted` stands where a value was left out, as it can be
+a secret. Options given as a function that fails end the start with
+`{listener_opts_failed, Reason}`.
 """.
 
 -behaviour(gen_server).
@@ -94,9 +97,6 @@ How a listener reads request bodies (`body_buffering` in `t:opts/0`):
 to the handler.
 """.
 -type body_buffering() :: auto | manual.
-
-%% The HTTP/3 certificate (DER), its chain and its private key.
--type quic_cert() :: {binary(), [binary()], public_key:private_key()}.
 
 -doc """
 A timeout in milliseconds, up to `16#FFFFFFFF` (about 49 days), the
@@ -879,13 +879,15 @@ Optional middleware and timing knobs (durations in milliseconds):
   HTTP/2 on the one port.
 - `tls`: `[ssl:tls_server_option()]` for HTTPS. Absent for plain
   HTTP. The listener starts the `ssl` application when it is set, so
-  a release that serves TLS must include `ssl`. Prefer an ECDSA P-256
-  certificate: every new TLS or QUIC connection signs with the
-  certificate's key, and an ECDSA P-256 signature costs about 25 times
-  less CPU than an RSA-2048 one (around 30 µs against 800 µs). In a
-  connection-churn test that let the server accept 1.7 times more new
-  HTTP/2 connections per second, with 44% less CPU per connection. All current
-  browsers support it. To make a self-signed one for testing:
+  a release that serves TLS must include `ssl`. Roadrunner's errors about
+  these options say `redacted` where a key or a password could stand.
+  Prefer an ECDSA P-256 certificate: every new TLS or QUIC connection
+  signs with the certificate's key, and an ECDSA P-256 signature costs
+  about 25 times less CPU than an RSA-2048 one (around 30 µs against 800
+  µs). In a connection-churn test that let the server accept 1.7 times
+  more new HTTP/2 connections per second, with 44% less CPU per
+  connection. All current browsers support it. To make a self-signed one
+  for testing:
   `openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 -keyout key.pem -out cert.pem -subj /CN=localhost`.
   `versions` defaults to TLS 1.3 and 1.2; `{versions, ['tlsv1.3']}`
   allows TLS 1.3 alone. HTTP/3 needs TLS 1.3 among them.
@@ -1159,10 +1161,14 @@ with `versions` in `tls` that leave TLS 1.3 out, is rejected at
 same port. The QUIC handshake advertises the `h3` ALPN itself, so
 `http3` does not appear in the TCP `alpn_preferred_protocols`.
 
-HTTP/3 takes only the certificate and key from `tls`, and asks no client
-for a certificate. So `http3` is refused on a listener that requires one,
-which `{verify, verify_peer}` does in `tls` or in one of its `sni_hosts`:
-serve HTTP/3 on a listener of its own there. With
+HTTP/3 takes only the certificate and key from `tls`, with the key's
+`password`. The key can be RSA, RSA-PSS, P-256, P-384, P-521, Ed25519 or
+Ed448. With another kind, such as secp256k1, a listener with `http3` does not
+start. Of several `certs_keys` HTTP/3 serves the first with one of these.
+
+HTTP/3 asks no client for a certificate. So `http3` is refused on a
+listener that requires one, which `{verify, verify_peer}` does in `tls` or
+in one of its `sni_hosts`: serve HTTP/3 on a listener of its own there. With
 `{fail_if_no_peer_cert, false}` as well, a client may send no
 certificate, and HTTP/3 requests get `{error, no_peercert}` from
 `roadrunner_req:peercert/1`, as those of any client that sent none. What
@@ -1650,8 +1656,9 @@ the listener's sessions share, for its own session
 
 -record(state, {
     %% `none` when the listener serves HTTP/3 only (no TCP socket);
-    %% `closed` after `drain/2` shuts the TCP sockets on its way out.
-    listen_sockets :: [roadrunner_transport:socket(), ...] | closed | none,
+    %% `closed` after `drain/2` shuts the TCP sockets on its way out. A TLS
+    %% listen socket holds the options that it was opened with.
+    listen_sockets :: roadrunner_secret:t([roadrunner_transport:socket(), ...] | closed | none),
     port :: inet:port_number(),
     proto_opts :: roadrunner_conn:proto_opts(),
     phase = accepting :: accepting | draining | stopped,
@@ -1712,10 +1719,23 @@ Start a named listener that binds the given TCP port.
 
 `port => 0` lets the kernel choose an ephemeral port — query it back
 with `port/1`.
+
+`Opts` can be a function that returns the options. Use one when you put a
+listener with `tls` under a supervisor of your own: a supervisor shows the
+arguments of its children in its reports, and the options can hold a private
+key or a password. Name an exported function,
+`start_link(Name, fun ?MODULE:web_opts/0)`: an anonymous one can no longer be
+called once its module was loaded again twice, and then a restart fails.
+`roadrunner:start_listener/2` takes care of this itself.
 """.
--spec start_link(Name :: atom(), opts()) -> {ok, pid()} | {error, term()}.
-start_link(Name, Opts) when is_atom(Name), is_map(Opts) ->
-    gen_server:start_link({local, Name}, ?MODULE, Opts, []).
+-spec start_link(Name :: atom(), opts() | fun(() -> opts())) -> {ok, pid()} | {error, term()}.
+start_link(Name, Opts) when is_atom(Name), is_function(Opts, 0) ->
+    gen_server:start_link({local, Name}, ?MODULE, Opts, []);
+start_link(Name, Opts) when is_atom(Name) ->
+    start_link(Name, roadrunner_secret:new(Opts));
+start_link(_Name, _Opts) ->
+    %% A clause that nothing matched would show the options.
+    error(listener_name_is_no_atom).
 
 -doc """
 Stop a listener and release its port, without waiting for its connections.
@@ -2008,7 +2028,7 @@ info(Name) ->
     %% Read here and not in the listener: with TLS, and on Erlang's `socket`
     %% backend, a listen socket is asked through another process, which on a
     %% busy node would hold up the listener once for each socket.
-    {Waiting, MaxWaiting, Dropped} = waiting(LSockets, os:type()),
+    {Waiting, MaxWaiting, Dropped} = waiting(roadrunner_secret:reveal(LSockets), os:type()),
     Info#{
         waiting_clients => Waiting,
         max_waiting_clients => MaxWaiting,
@@ -2068,16 +2088,39 @@ into a single `reload_routes/2` rather than calling it per route.
 -spec reload_routes(Name :: atom(), roadrunner_router:routes()) ->
     ok
     | {error, no_routes}
+    | {error, routes_are_no_list}
     | {error, roadrunner_router:validation_error()}
     | {error, {route_queues_reach_max_concurrent_requests, pos_integer(), pos_integer()}}
     | {error, {init_failed, term()}}.
-reload_routes(Name, Routes) ->
-    gen_server:call(Name, {reload_routes, Routes}).
+reload_routes(Name, Routes) when length(Routes) >= 0 ->
+    gen_server:call(Name, {reload_routes, Routes});
+reload_routes(Name, _NoList) ->
+    %% Without what was given, as the error of a call that fails shows it.
+    gen_server:call(Name, {reload_routes, no_list}).
 
 %% --- gen_server callbacks ---
 -doc false.
--spec init(opts()) -> {ok, #state{}} | {stop, term()}.
-init(#{port := Port} = Opts) ->
+-spec init(fun(() -> term())) -> {ok, #state{}} | {stop, {listen_failed, term()}}.
+init(Opts) ->
+    try
+        init_opts(reveal_opts(Opts))
+    catch
+        %% What it raises is returned and logged, and `Opts` can hold keys.
+        Class:Reason:Stack -> roadrunner_redact:raise(Class, Reason, Stack)
+    end.
+
+%% The options can come from a function of the user's own, which can fail, as on
+%% a variable that is not set.
+-spec reveal_opts(fun(() -> term())) -> term().
+reveal_opts(Opts) ->
+    try
+        roadrunner_secret:reveal(Opts)
+    catch
+        Class:Reason:Stack -> erlang:raise(Class, {listener_opts_failed, Reason}, Stack)
+    end.
+
+-spec init_opts(term()) -> {ok, #state{}} | {stop, {listen_failed, term()}}.
+init_opts(#{port := Port} = Opts) ->
     %% Trap exits so a supervisor shutdown runs `terminate/2`, which erases
     %% what `publish_routes/3` puts in `persistent_term`. A linked process
     %% (acceptor, overload queue, QUIC pool) exiting abnormally still takes
@@ -2110,7 +2153,7 @@ init(#{port := Port} = Opts) ->
                 {ok, QuicListener} ->
                     ok = setup_rate_limit_sweep(ProtoOpts),
                     {ok, #state{
-                        listen_sockets = LSockets,
+                        listen_sockets = roadrunner_secret:new(LSockets),
                         acceptors = Acceptors,
                         unix_socket_file = UnixFile,
                         quic_listener = QuicListener,
@@ -2134,7 +2177,11 @@ init(#{port := Port} = Opts) ->
             %% A failed start never reaches `terminate/2`.
             ok = erase_routes(ProtoOpts),
             {stop, {listen_failed, Reason}}
-    end.
+    end;
+init_opts(#{}) ->
+    error({invalid_listener_opt, port, missing});
+init_opts(_) ->
+    error(listener_opts_are_no_map).
 
 %% `ssl` is not one of roadrunner's start-up applications: a plain-HTTP node
 %% would load its modules for nothing, and code loading is most of the time
@@ -2397,14 +2444,14 @@ notice_one_socket(Transport) ->
     }).
 
 %% The HTTP/3 certificate, chain and key, when the listener serves HTTP/3.
--spec quic_cert([protocol(), ...], opts()) -> quic_cert() | undefined.
+-spec quic_cert([protocol(), ...], opts()) -> roadrunner_quic_cert:cert() | undefined.
 quic_cert(Protocols, Opts) ->
     case lists:member(http3, Protocols) of
         false ->
             undefined;
         true ->
             #{tls := UserTlsOpts} = Opts,
-            quic_cert_key(UserTlsOpts)
+            roadrunner_quic_cert:load(UserTlsOpts)
     end.
 
 %% Start the native QUIC listener pool roadrunner owns when `http3` is
@@ -2417,7 +2464,7 @@ quic_cert(Protocols, Opts) ->
 %% validated to require `tls`, the `tls` opt is always present here.
 -spec start_quic(
     inet:port_number(),
-    quic_cert() | undefined,
+    roadrunner_quic_cert:cert() | undefined,
     opts(),
     roadrunner_conn:proto_opts(),
     roadrunner_quic_listener:accept_gate(),
@@ -2425,7 +2472,7 @@ quic_cert(Protocols, Opts) ->
 ) -> {ok, pid() | undefined} | {error, term()}.
 start_quic(_Port, undefined, _Opts, _ProtoOpts, _AcceptGate, _DroppedDatagrams) ->
     {ok, undefined};
-start_quic(Port, {Cert, CertChain, Key}, Opts, ProtoOpts, AcceptGate, DroppedDatagrams) ->
+start_quic(Port, {Cert, CertChain, Signer}, Opts, ProtoOpts, AcceptGate, DroppedDatagrams) ->
     Handler = fun(ConnPid) -> roadrunner_conn_loop_http3:start(ConnPid, ProtoOpts) end,
     %% Start a POOL of reuseport listeners (the native pool sup enables
     %% SO_REUSEPORT when there is more than one listener and shares one
@@ -2450,7 +2497,7 @@ start_quic(Port, {Cert, CertChain, Key}, Opts, ProtoOpts, AcceptGate, DroppedDat
         {ok, QuicPort, Listeners, Claim} ?= claim_quic_port(Port, Wanted, Opts),
         PoolOpts = #{
             cert => Cert,
-            key => Key,
+            signer => Signer,
             cert_chain => CertChain,
             alpn => [~"h3"],
             max_streams_bidi => MaxStreamsBidi,
@@ -2507,7 +2554,7 @@ busy_quic_heap(#proto_opts{heap_floor = HeapFloor, handler_spawn_opts = SpawnOpt
 -spec with_quic_secret(opts(), map()) -> map().
 with_quic_secret(#{protocols := Protocols}, PoolOpts) ->
     case lists:keyfind(http3, 1, Protocols) of
-        {http3, #{secret := Secret}} -> PoolOpts#{secret => Secret};
+        {http3, #{secret := Secret}} -> PoolOpts#{secret => roadrunner_secret:new(Secret)};
         _ -> PoolOpts
     end.
 
@@ -2656,7 +2703,7 @@ await_acceptors_until([Ref | Refs], Deadline) ->
 waiting([_ | _] = LSockets, OsType) ->
     {Waiting, Most, Dropped} = lists:unzip3([queue(LSocket, OsType) || LSocket <- LSockets]),
     {all_told(Waiting), all_told(Most), all_told(Dropped)};
-waiting(_ClosedOrNone, _OsType) ->
+waiting(NoSockets, _OsType) when NoSockets =:= closed; NoSockets =:= none ->
     {0, 0, 0}.
 
 -spec queue(roadrunner_transport:socket(), {atom(), atom()}) ->
@@ -2711,68 +2758,6 @@ remove_unix_socket({Path, Inode, Device}) ->
     end;
 remove_unix_socket(undefined) ->
     ok.
-
-%% Extract the leaf cert, its intermediate chain, and the decoded
-%% private key from the user's `tls` opts for the QUIC listener, which
-%% takes `cert => LeafDER`, `cert_chain => [IntermediateDER]`, and
-%% `key => DecodedKey` rather than OTP `ssl`'s opt forms. Supports the
-%% inline DER forms `ssl` and the test PKI produce (`{cert, DER}` /
-%% `{key, {Algo, DER}}`), `certfile` / `keyfile` PEM paths (a `certfile`
-%% may bundle the chain, e.g. a Let's Encrypt `fullchain.pem`), and
-%% OTP's modern `{certs_keys, [...]}` form — so a TLS config that works
-%% on the TCP listener also works on h3.
--spec quic_cert_key([ssl:tls_server_option()]) -> quic_cert().
-quic_cert_key(TlsOpts) ->
-    Source = certs_keys_source(TlsOpts),
-    [Leaf | Chain] = cert_chain(Source),
-    {Leaf, Chain, quic_key(Source)}.
-
-%% A `certs_keys` entry (OTP's multi-config form) bundles cert + key in
-%% one map; unwrap the first entry to a proplist so the same extraction
-%% handles it. Plain `tls` opts are already in that shape.
--spec certs_keys_source([ssl:tls_server_option()]) -> [tuple()].
-certs_keys_source(TlsOpts) ->
-    case lists:keyfind(certs_keys, 1, TlsOpts) of
-        {certs_keys, [Conf | _]} -> maps:to_list(Conf);
-        false -> TlsOpts
-    end.
-
-%% The server certificate as `[Leaf | Intermediates]` (DER). Inline
-%% `cert` is the single leaf; a `certfile` PEM may carry the leaf
-%% followed by its intermediate chain.
--spec cert_chain([tuple()]) -> [binary()].
-cert_chain(Source) ->
-    case lists:keyfind(cert, 1, Source) of
-        {cert, Der} when is_binary(Der) ->
-            [Der];
-        false ->
-            {certfile, File} = lists:keyfind(certfile, 1, Source),
-            cert_entries(File)
-    end.
-
-%% Every `Certificate` DER in a PEM file, in file order (leaf first).
--spec cert_entries(file:name_all()) -> [binary()].
-cert_entries(File) ->
-    {ok, Pem} = file:read_file(File),
-    [Der || {'Certificate', Der, not_encrypted} <- public_key:pem_decode(Pem)].
-
--spec quic_key([tuple()]) -> public_key:private_key().
-quic_key(Source) ->
-    case lists:keyfind(key, 1, Source) of
-        {key, {Algo, Der}} when is_atom(Algo), is_binary(Der) ->
-            public_key:der_decode(Algo, Der);
-        false ->
-            {keyfile, File} = lists:keyfind(keyfile, 1, Source),
-            {Algo, Der} = first_pem_entry(File),
-            public_key:der_decode(Algo, Der)
-    end.
-
-%% First PEM entry of a key file as `{Asn1Type, DER}`.
--spec first_pem_entry(file:name_all()) -> {atom(), binary()}.
-first_pem_entry(File) ->
-    {ok, Pem} = file:read_file(File),
-    [{Type, Der, not_encrypted} | _] = public_key:pem_decode(Pem),
-    {Type, Der}.
 
 %% `graceful_drain => false` leaves no registry to find a killed conn in. So
 %% the reaper is off on such a listener, and asking for it explicitly there
@@ -3485,7 +3470,9 @@ start_slot_keeper(Max, Counter, MaxQueued, Priority) ->
 maybe_tls_upgrade(#proto_opts{proxy_protocol = true} = ProtoOpts, #{tls := UserTlsOpts}, Protocols) ->
     TcpProtocols = [P || P <- Protocols, P =/= http3],
     ProtoOpts#proto_opts{
-        tls_upgrade = roadrunner_transport:build_tls_opts(TcpProtocols, UserTlsOpts)
+        tls_upgrade = roadrunner_secret:new(
+            roadrunner_transport:build_tls_opts(TcpProtocols, UserTlsOpts)
+        )
     };
 maybe_tls_upgrade(ProtoOpts, _Opts, _Protocols) ->
     ProtoOpts.
@@ -3561,7 +3548,7 @@ validate_socket_opts(Opts) ->
         maybe
             ok ?= valid_socket_opt(port, Opts, fun is_port_number/1),
             ok ?= valid_socket_opt(ip, Opts, fun is_socket_address/1),
-            ok ?= valid_socket_opt(tls, Opts, fun is_list/1),
+            ok ?= valid_socket_opt(tls, Opts, fun is_proper_list/1),
             ok ?= valid_socket_opt(num_acceptors, Opts, fun is_pos_integer/1),
             ok ?= valid_socket_opt(num_listen_sockets, Opts, fun is_auto_or_pos_integer/1),
             ok ?= valid_socket_opt(reuseport, Opts, fun is_boolean/1),
@@ -3614,6 +3601,10 @@ valid_socket_opt(Key, Opts, Valid) ->
 
 -spec is_pos_integer(term()) -> boolean().
 is_pos_integer(N) -> is_integer(N) andalso N >= 1.
+
+-spec is_proper_list(term()) -> boolean().
+is_proper_list(List) when length(List) >= 0 -> true;
+is_proper_list(_) -> false.
 
 -spec is_auto_or_pos_integer(term()) -> boolean().
 is_auto_or_pos_integer(auto) -> true;
@@ -4742,7 +4733,7 @@ bake_dispatch(Handler, Opts, HandlerMws, StateArg0) ->
     | info
     | status
     | {drain, non_neg_integer()}
-    | {reload_routes, roadrunner_router:routes()},
+    | {reload_routes, term()},
     gen_server:from(),
     #state{}
 ) -> {reply, term(), #state{}} | {noreply, #state{}}.
@@ -4831,10 +4822,11 @@ route_info(#state{route_ceilings = Keys, route_keepers = Keepers}) ->
         #route_keeper{table = Table, counts = Counts} <- [maps:get(Key, Keepers)]
     ].
 
--spec do_reload_routes(#state{}, roadrunner_router:routes()) ->
+-spec do_reload_routes(#state{}, term()) ->
     {
         ok
         | {error, no_routes}
+        | {error, routes_are_no_list}
         | {error, roadrunner_router:validation_error()}
         | {error, {route_queues_reach_max_concurrent_requests, pos_integer(), pos_integer()}}
         | {error, {init_failed, term()}},
@@ -4847,7 +4839,7 @@ do_reload_routes(
         route_buckets = RouteBuckets
     } = State,
     Routes
-) ->
+) when length(Routes) >= 0 ->
     %% Check the replacement before touching anything. `compile/2` raises on a
     %% table that cannot work, and raising from here would take down a listener
     %% (and the caller) that has a perfectly good table already published, so
@@ -4860,7 +4852,9 @@ do_reload_routes(
         {error, _Reason} = Error -> {Error, State}
     end;
 do_reload_routes(#state{proto_opts = #proto_opts{dispatch = {handler, _, _, _}}} = State, _Routes) ->
-    {{error, no_routes}, State}.
+    {{error, no_routes}, State};
+do_reload_routes(State, _Routes) ->
+    {{error, routes_are_no_list}, State}.
 
 %% Compile a validated replacement table and publish it. Once `validate/1`
 %% has passed, compiling can only fail in a hook that runs for the new table,
@@ -4928,10 +4922,10 @@ start_drain(
     %% accept gate so a new client's Initial is dropped. Existing TCP conns
     %% keep their own sockets, and existing h3 conns keep routing, so both
     %% drain below.
-    ok = close_tcp(LSockets, UnixFile),
+    ok = close_tcp(roadrunner_secret:reveal(LSockets), UnixFile),
     ok = close_quic_accept_gate(QuicAcceptGate),
     Draining = State#state{
-        listen_sockets = closed,
+        listen_sockets = roadrunner_secret:new(closed),
         phase = draining,
         drain = #{
             deadline => erlang:monotonic_time(millisecond) + Timeout,
@@ -5215,7 +5209,7 @@ terminate(_Reason, #state{
     %% process. `drain/2` already closed the TCP sockets on its way out
     %% (`closed`), and an HTTP/3-only listener never had one (`none`).
     %% The acceptors finish first, unless a drain has waited for them already.
-    ok = close_tcp(LSockets, UnixFile),
+    ok = close_tcp(roadrunner_secret:reveal(LSockets), UnixFile),
     ok = await_acceptors([Pid || not told(Drain), Pid <- Acceptors], ?ACCEPTORS_END_MS),
     ok = tell_conns_of_stop(Phase, Table),
     ok = erase_routes(ProtoOpts),

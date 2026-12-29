@@ -21,8 +21,9 @@ prop_certificate_verify_roundtrips() ->
         {integer(1, length(Keys)), binary(32)},
         begin
             {Scheme, Private, Public, {SigAlg, HashAlg, Options}} = lists:nth(Index, Keys),
+            {ok, Signer} = roadrunner_quic_tls_auth:signer(Private),
             CV = iolist_to_binary(
-                roadrunner_quic_tls_auth:build_certificate_verify(Scheme, Private, TranscriptHash)
+                roadrunner_quic_tls_auth:build_certificate_verify(Signer, TranscriptHash)
             ),
             {ok, {15, Body}, <<>>} = roadrunner_quic_tls_handshake:decode(CV),
             <<Scheme:16, SigLen:16, Signature:SigLen/binary>> = Body,

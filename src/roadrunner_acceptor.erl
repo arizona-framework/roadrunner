@@ -165,7 +165,12 @@ start_link(LSocket, #proto_opts{listener_name = ListenerName} = ProtoOpts, Index
     Pid = proc_lib:spawn_link(fun() ->
         proc_lib:set_label({roadrunner_acceptor, ListenerName, Index}),
         Pace = #pace{next_turn = erlang:monotonic_time(microsecond)},
-        loop(LSocket, ProtoOpts, initial_priority(ProtoOpts), Pace)
+        try
+            loop(LSocket, ProtoOpts, initial_priority(ProtoOpts), Pace)
+        catch
+            %% A TLS listen socket holds the options, which a crash must not print.
+            Class:Reason:Stack -> roadrunner_redact:raise(Class, Reason, Stack)
+        end
     end),
     {ok, Pid}.
 

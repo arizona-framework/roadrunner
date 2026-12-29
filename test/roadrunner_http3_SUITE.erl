@@ -89,6 +89,7 @@ process with its own listener, mirroring `roadrunner_http2_*_SUITE`.
     field_section_too_large_431/1,
     protocols_tuple_form/1,
     certfile_keyfile/1,
+    encrypted_keyfile/1,
     certs_keys_form/1,
     cert_chain/1,
     quic_start_failure_releases_tcp/1,
@@ -231,6 +232,7 @@ all() ->
         field_section_too_large_431,
         protocols_tuple_form,
         certfile_keyfile,
+        encrypted_keyfile,
         certs_keys_form,
         cert_chain,
         quic_start_failure_releases_tcp,
@@ -322,6 +324,7 @@ init_per_testcase(Case, Config) when
     Case =:= unfinished_request_refused_once_rate_limit_table_is_gone;
     Case =:= protocols_tuple_form;
     Case =:= certfile_keyfile;
+    Case =:= encrypted_keyfile;
     Case =:= certs_keys_form;
     Case =:= cert_chain;
     Case =:= quic_start_failure_releases_tcp;
@@ -1693,6 +1696,45 @@ certfile_keyfile(Config) ->
         ?assertEqual({200, ~"ok"}, status_body(get(Conn, ~"/")))
     after
         close(Conn),
+        roadrunner_listener:stop(Name)
+    end.
+
+encrypted_keyfile(Config) ->
+    %% One set of options, with a password for the key, serves TCP and QUIC.
+    Server = roadrunner_test_certs:server_opts(),
+    {cert, CertDer} = lists:keyfind(cert, 1, Server),
+    {key, {KeyType, KeyDer}} = lists:keyfind(key, 1, Server),
+    Dir = ?config(priv_dir, Config),
+    CertFile = filename:join(Dir, "h3_encrypted_cert.pem"),
+    KeyFile = filename:join(Dir, "h3_encrypted_key.pem"),
+    ok = file:write_file(
+        CertFile, public_key:pem_encode([{'Certificate', CertDer, not_encrypted}])
+    ),
+    ok = file:write_file(
+        KeyFile,
+        public_key:pem_encode([
+            public_key:pem_entry_encode(
+                KeyType,
+                public_key:der_decode(KeyType, KeyDer),
+                {{"AES-256-CBC", crypto:strong_rand_bytes(16)}, "a password"}
+            )
+        ])
+    ),
+    Name = listener_name(encrypted_keyfile),
+    Port = free_tcp_and_udp_port(),
+    {ok, _} = roadrunner_listener:start_link(Name, #{
+        port => Port,
+        protocols => [http1, http3],
+        tls => [{certfile, CertFile}, {keyfile, KeyFile}, {password, "a password"}],
+        routes => roadrunner_h3_test_handler
+    }),
+    try
+        {ok, Sock} = ssl:connect({127, 0, 0, 1}, Port, [{verify, verify_none}], 5000),
+        ok = ssl:close(Sock),
+        Conn = connect(Port),
+        ?assertEqual({200, ~"ok"}, status_body(get(Conn, ~"/"))),
+        close(Conn)
+    after
         roadrunner_listener:stop(Name)
     end.
 

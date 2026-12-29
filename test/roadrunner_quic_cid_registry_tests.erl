@@ -67,14 +67,14 @@ reset_token_test() ->
     %% (every listener of a pool derives it alike), different for another id
     %% or another key.
     Key = ?M:reset_key(?M:new()),
-    ?assertEqual(32, byte_size(Key)),
+    ?assertEqual(32, byte_size(roadrunner_secret:reveal(Key))),
     Token = ?M:reset_token(Key, ~"cid-one"),
     ?assertEqual(16, byte_size(Token)),
     ?assertEqual(Token, ?M:reset_token(Key, ~"cid-one")),
     ?assertNotEqual(Token, ?M:reset_token(Key, ~"cid-two")),
     ?assertNotEqual(Token, ?M:reset_token(?M:reset_key(?M:new()), ~"cid-one")),
     ?assertEqual(
-        crypto:macN(hmac, sha256, Key, ~"cid-one", 16), Token
+        crypto:macN(hmac, sha256, roadrunner_secret:reveal(Key), ~"cid-one", 16), Token
     ).
 
 remove_all_drops_a_closing_connections_ids_test() ->
@@ -100,12 +100,12 @@ secret_derives_the_reset_key_test() ->
     %% the same tokens), never the secret itself, and another secret gives
     %% another key. A random namespace gets a key of its own.
     Secret = <<42:256>>,
-    Key = ?M:reset_key(?M:new(Secret)),
-    ?assertEqual(Key, ?M:reset_key(?M:new(Secret))),
+    Key = reset_key(?M:new(Secret)),
+    ?assertEqual(Key, reset_key(?M:new(Secret))),
     ?assertEqual(32, byte_size(Key)),
     ?assertNotEqual(Secret, Key),
-    ?assertNotEqual(Key, ?M:reset_key(?M:new(<<43:256>>))),
-    ?assertNotEqual(Key, ?M:reset_key(?M:new())),
+    ?assertNotEqual(Key, reset_key(?M:new(<<43:256>>))),
+    ?assertNotEqual(Key, reset_key(?M:new())),
     %% A secret shorter than 32 bytes is refused.
     ?assertError(function_clause, ?M:new(<<1:248>>)).
 
@@ -132,10 +132,15 @@ client_reset_tokens_route_to_their_connection_test() ->
 secret_derives_the_token_key_test() ->
     %% The token key derives from the secret apart from the reset key.
     Secret = <<42:256>>,
-    Key = ?M:token_key(?M:new(Secret)),
-    ?assertEqual(Key, ?M:token_key(?M:new(Secret))),
-    ?assertNotEqual(?M:reset_key(?M:new(Secret)), Key),
+    Key = token_key(?M:new(Secret)),
+    ?assertEqual(Key, token_key(?M:new(Secret))),
+    ?assertNotEqual(reset_key(?M:new(Secret)), Key),
     ?assertNotEqual(Secret, Key).
+
+%% The keys themselves, as the registry holds them as secrets.
+reset_key(Registry) -> roadrunner_secret:reveal(?M:reset_key(Registry)).
+
+token_key(Registry) -> roadrunner_secret:reveal(?M:token_key(Registry)).
 
 spend_token_once_test() ->
     %% RFC 9000 §8.1.4: a token is accepted once. Spent tokens older than
