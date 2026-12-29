@@ -11,8 +11,12 @@
     native_client_completes_aes_256_gcm_handshake/1,
     native_client_completes_p256_handshake/1,
     lost_initial_is_resent/1,
-    duplicate_initial_is_one_connection/1
+    duplicate_initial_is_one_connection/1,
+    shortened_packet_numbers_are_restored/1
 ]).
+
+%% A unidirectional stream of the server's that HTTP/3 does not use here.
+-define(SERVER_STREAM, 403).
 
 suite() ->
     [{timetrap, {seconds, 30}}].
@@ -24,7 +28,8 @@ all() ->
         native_client_completes_aes_256_gcm_handshake,
         native_client_completes_p256_handshake,
         lost_initial_is_resent,
-        duplicate_initial_is_one_connection
+        duplicate_initial_is_one_connection,
+        shortened_packet_numbers_are_restored
     ].
 
 init_per_suite(Config) ->
@@ -70,6 +75,45 @@ lost_initial_is_resent(_Config) ->
 %% started, which still serves the request, and no second connection starts.
 duplicate_initial_is_one_connection(_Config) ->
     assert_one_connection(#{initial_sends => 2}).
+
+%% Roadrunner sends whole packet numbers, others only what the client needs (RFC
+%% 9000 §17.1): one byte, while few packets are unacknowledged. Here the test
+%% sends as such a server, past 255, where one byte is not the whole number any
+%% more. `acks => false`, as the real server never sent these packets.
+shortened_packet_numbers_are_restored(_Config) ->
+    {ok, _} = roadrunner_listener:start_link(?MODULE, #{
+        port => 0,
+        protocols => [http3],
+        tls => roadrunner_test_certs:server_opts(),
+        routes => roadrunner_hello_handler
+    }),
+    try
+        {ok, Conn} = roadrunner_quic_test_conn:connect(
+            {127, 0, 0, 1}, roadrunner_listener:port(?MODULE), #{acks => false}
+        ),
+        {ok, {_Ip, Port}} = roadrunner_quic_test_conn:sockname(Conn),
+        {Keys, ClientSCID} = roadrunner_quic_test_conn:server_keys(Conn),
+        {ok, Socket} = gen_udp:open(0, [binary]),
+        First = 100,
+        lists:foreach(
+            fun(PN) ->
+                Frame = {stream, ?SERVER_STREAM, PN - First, ~"x", false},
+                Datagram = roadrunner_quic_test_client:seal_shortened(
+                    PN, Keys, [Frame], ClientSCID
+                ),
+                ok = gen_udp:send(Socket, {127, 0, 0, 1}, Port, Datagram),
+                receive
+                    {quic_test_stream, Conn, ?SERVER_STREAM, ~"x", false} -> ok
+                after 2000 -> error({packet_not_read, PN})
+                end
+            end,
+            lists:seq(First, 600)
+        ),
+        ok = gen_udp:close(Socket),
+        ok = roadrunner_quic_test_conn:close(Conn)
+    after
+        ok = roadrunner_listener:stop(?MODULE)
+    end.
 
 assert_one_connection(Opts) ->
     {ok, _} = roadrunner_listener:start_link(?MODULE, #{

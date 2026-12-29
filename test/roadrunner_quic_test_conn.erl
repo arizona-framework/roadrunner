@@ -71,7 +71,8 @@
     retire_connection_id/2,
     new_connection_id/1,
     rebind/1,
-    sockname/1
+    sockname/1,
+    server_keys/1
 ]).
 
 %% v1 connection-id length and the offered signature schemes: RSA and RSA-PSS
@@ -422,6 +423,14 @@ rebind(Pid) ->
 -spec sockname(pid()) -> {ok, {inet:ip_address(), inet:port_number()}}.
 sockname(Pid) ->
     call(Pid, sockname).
+
+-doc """
+What the server's 1-RTT packets are sealed with and addressed to, so that a
+test can send some as another server would.
+""".
+-spec server_keys(pid()) -> {roadrunner_quic_recv:keys(), binary()}.
+server_keys(Pid) ->
+    call(Pid, server_keys).
 
 cast_frame(Pid, Frame) ->
     Ref = make_ref(),
@@ -891,6 +900,9 @@ connected_loop(#conn{socket = Socket, unacked = Unacked} = Conn) ->
         {sockname, From, Ref} ->
             From ! {Ref, roadrunner_quic_socket:sockname(Socket)},
             connected_loop(Conn);
+        {server_keys, From, Ref} ->
+            From ! {Ref, {Conn#conn.app_server_keys, Conn#conn.scid}},
+            connected_loop(Conn);
         {{drop_fin, StreamId}, From, Ref} ->
             From ! {Ref, ok},
             connected_loop(Conn#conn{drop_fin = StreamId});
@@ -1140,21 +1152,29 @@ send_packet(
 %% reassembly, delivering deliverable bytes to the owner; the credit its
 %% MAX_DATA and MAX_STREAM_DATA grant goes to the sends waiting for it.
 -spec handle_app_datagram(#conn{}, binary()) -> #conn{}.
-handle_app_datagram(#conn{app_server_keys = Keys, scid = Scid} = Conn, Datagram) ->
-    Outcomes = roadrunner_quic_recv:datagram(
-        Datagram, byte_size(Scid), #{application => Keys}, #{}
-    ),
+handle_app_datagram(Conn, Datagram) ->
+    Outcomes = open_app_datagram(Conn, Datagram),
     ok = maybe_stateless_reset(Outcomes, Datagram, Conn),
     send_queued(maybe_send_ack(lists:foldl(fun handle_app_packet/2, Conn, Outcomes))).
+
+%% A server may send as few bytes of a packet number as its unacknowledged
+%% packets need (RFC 9000 §17.1), so the largest number received so far goes
+%% along to restore the rest (§A.3). Roadrunner sends the whole number.
+-spec open_app_datagram(#conn{}, binary()) -> [roadrunner_quic_recv:outcome()].
+open_app_datagram(#conn{app_server_keys = Keys, scid = Scid, ack = Ack}, Datagram) ->
+    Largest =
+        case roadrunner_quic_ack:largest(Ack) of
+            undefined -> #{};
+            PN -> #{application => PN}
+        end,
+    roadrunner_quic_recv:datagram(Datagram, byte_size(Scid), #{application => Keys}, Largest).
 
 %% Whether `Datagram` carries the FIN of the stream `drop_fin/2` named.
 -spec carries_dropped_fin(#conn{}, binary()) -> boolean().
 carries_dropped_fin(#conn{drop_fin = undefined}, _Datagram) ->
     false;
-carries_dropped_fin(#conn{drop_fin = StreamId, app_server_keys = Keys, scid = Scid}, Datagram) ->
-    Outcomes = roadrunner_quic_recv:datagram(
-        Datagram, byte_size(Scid), #{application => Keys}, #{}
-    ),
+carries_dropped_fin(#conn{drop_fin = StreamId} = Conn, Datagram) ->
+    Outcomes = open_app_datagram(Conn, Datagram),
     lists:any(
         fun
             ({ok, #quic_decoded{frames = Frames}}) ->
