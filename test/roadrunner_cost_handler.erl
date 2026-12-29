@@ -2,10 +2,13 @@
 -moduledoc false.
 %% What `scripts/cost.escript` runs on the server's node: a handler with small
 %% fixed answers, so what is measured is the server's own work on the request,
-%% and a sampler of the node's memory.
+%% a sampler of the node's memory, and an event handler for the count of words.
+
+-behaviour(roadrunner_event_handler).
 
 -export([handle/1, handle_frame/2, unary/2, stream/2]).
 -export([start_sampler/0, stop_sampler/1]).
+-export([handle_event/2]).
 %% Called by its full name, so that the compiler does not see the term go to waste.
 -export([garbage/2]).
 
@@ -53,6 +56,14 @@ stream(Message, Stream) ->
 
 answer(Body) ->
     {200, [{~"content-type", ~"text/plain"}], Body}.
+
+%% Words are counted as a collection takes them. The process that served a request may
+%% end without one, so it collects as the request ends.
+handle_event(Event, _Args) when Event =:= request_stop; Event =:= request_exception ->
+    true = erlang:garbage_collect(),
+    ok;
+handle_event(_Event, _Args) ->
+    ok.
 
 %% Sample the memory of binaries and of the whole node until `stop_sampler/1`,
 %% which returns the highest of each, in bytes.
