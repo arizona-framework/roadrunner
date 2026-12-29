@@ -1188,9 +1188,7 @@ ops-tuning rationale.
     %%
     %% Empty list, unknown protocol atoms, duplicate entries, bad
     %% tuple shape, unknown sub-option keys, or out-of-range sub-
-    %% option values are rejected at `init/1`. See
-    %% `docs/roadmap.md` "h2 receive-window defaults" for the
-    %% trade-off behind keeping the conservative RFC defaults.
+    %% option values are rejected at `init/1`.
     protocols => [protocol_entry(), ...],
     tls => [ssl:tls_server_option()]
 }.

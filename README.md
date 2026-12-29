@@ -43,6 +43,30 @@ A small, fast HTTP core you can trust on the hot path.
 - **Production lifecycle in the box**: Graceful drain with a deadline, request
   and connection events, per-request `request_id` log correlation, and configurable DoS bounds.
 
+## What it leaves to you
+
+Roadrunner stops at the HTTP layer. These belong to your application, a
+framework such as [Arizona](https://github.com/arizona-framework/arizona), or
+a library on top:
+
+- **Who a caller is and what they may do**: logins, sessions, single sign-on,
+  and quotas per user. A middleware is the place for them. Roadrunner's own
+  `rate_limit` counts by client address
+- **API schemas and input validation**: OpenAPI and the like, and turning a
+  body into checked, typed values
+- **Protocols on top of HTTP**: GraphQL or MCP, for example, run in ordinary
+  handlers. gRPC is [built in](#grpc)
+- **Outgoing HTTP requests**: use an HTTP client
+- **Metrics and tracing backends**: Roadrunner hands its events to
+  [one handler](#observability), and
+  [roadrunner_telemetry](https://hex.pm/packages/roadrunner_telemetry) turns
+  them into `telemetry` events
+- **Health and readiness endpoints**: only your application knows when it is
+  ready, and a route is enough. gRPC's health service is included
+
+Two parts of HTTP/2 are left out on purpose: server push, which is hardly used
+any more, and stream priorities, which Roadrunner ignores.
+
 ## Requirements
 
 Requires **OTP 27+**.
@@ -117,7 +141,7 @@ options.
 | [Middleware](https://hexdocs.pm/roadrunner/roadrunner_middleware.html) | Writing and ordering middleware |
 | [gRPC](https://github.com/arizona-framework/roadrunner/blob/main/docs/grpc.md) | Writing gRPC services: streams, metadata, deadlines, health, reflection, and Protocol Buffers |
 | [Resource limits](https://github.com/arizona-framework/roadrunner/blob/main/docs/resource_limits.md) | Per-connection and per-peer limits, defaults, and over-limit behavior |
-| [Roadmap](https://github.com/arizona-framework/roadrunner/blob/main/docs/roadmap.md) | Planned work |
+| [Roadmap](https://github.com/arizona-framework/roadrunner/blob/main/docs/roadmap.md) | Open work |
 | [Changelog](https://github.com/arizona-framework/roadrunner/blob/main/CHANGELOG.md) | Release notes |
 
 ## Features

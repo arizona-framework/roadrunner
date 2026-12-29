@@ -237,8 +237,7 @@ valid_value(<<_, _/binary>>, Orig) ->
 
 %% RFC 6265 §5.1.3 — domain-value is a `<subdomain>` per RFC 1034
 %% §3.5. For header-injection defence we reject CTLs, SP, and `;`;
-%% strict hostname-grammar enforcement is deferred (see
-%% `docs/roadmap.md`).
+%% the hostname grammar itself is not checked.
 -spec valid_attr_domain(binary(), binary()) -> ok.
 valid_attr_domain(<<>>, _Orig) ->
     ok;
