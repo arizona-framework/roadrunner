@@ -230,6 +230,8 @@ holds one message at a time, which `max_message_size` bounds, and flow
 control keeps the client to the pace the method reads at. Set
 `max_content_length` on the routes to cap what a call may send in all.
 
+<a id="http2-framing-limits"></a>
+
 ## HTTP/2 framing limits
 
 The framing layer enforces these. The ones with a `SETTINGS` counterpart
@@ -423,6 +425,8 @@ none. The connection's own short answers (`413`, `431`, `429`, `503`,
 the interim `100`) are not checked: their few fields are far below any
 real limit. HTTP/3 does the same with `SETTINGS_MAX_FIELD_SECTION_SIZE`
 (below).
+
+<a id="http3-framing-limits"></a>
 
 ## HTTP/3 framing limits
 

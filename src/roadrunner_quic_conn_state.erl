@@ -98,11 +98,11 @@
 %% such a token (`address_validated`) begins with the anti-amplification
 %% limit lifted.
 %%
-%% Congestion control and probe transmission are deferred: the connection
-%% sends within the anti-amplification and flow limits (the MUSTs) and a
-%% probe timeout only re-checks for losses and backs off. Wiring NewReno and
-%% sending an explicit probe both need the loss layer to surface acked bytes
-%% / sent times / the oldest unacknowledged frames, a separate follow-up.
+%% The connection sends within the anti-amplification and flow limits and
+%% NewReno's congestion window (`roadrunner_quic_cc_newreno`). A probe timeout
+%% re-checks for losses, backs off, and sends a probe if packets are still in
+%% flight (`on_pto/3`), which the congestion window does not hold back
+%% (`drain_built/4`).
 
 -export([
     settings/9,
