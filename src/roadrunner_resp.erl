@@ -138,8 +138,12 @@ html(Status, Headers, Body) ->
     body(Status, ~"text/html; charset=utf-8", Headers, Body).
 
 -doc """
-JSON response — the term is encoded via the stdlib `json` module
-(OTP 27+) and `Content-Type` is set to `application/json`.
+JSON response — the term is encoded as `json:encode/1` of the standard
+library does it, with the same errors, and `Content-Type` is set to
+`application/json`.
+
+A list of maps with the same keys, such as the rows of a query, takes less time
+than with `json:encode/1`, as the keys are encoded once for the whole list.
 """.
 -spec json(StatusCode :: roadrunner_http:status(), Term :: term()) -> buffered_response().
 json(Status, Term) ->
@@ -155,7 +159,7 @@ content-type and content-length (which stay authoritative).
     Term :: term()
 ) -> buffered_response().
 json(Status, Headers, Term) ->
-    body(Status, ~"application/json", Headers, join(json:encode(Term))).
+    body(Status, ~"application/json", Headers, join(roadrunner_json:encode(Term))).
 
 -doc """
 NDJSON response — each item in `Items` is framed as one compact JSON
