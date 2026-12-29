@@ -494,7 +494,7 @@ listen_sockets(Pid) ->
 acceptors(Pid) ->
     State = sys:get_state(Pid),
     {links, Links} = process_info(Pid, links),
-    [A || A <- element(tuple_size(State), State), lists:member(A, Links)].
+    [A || A := _ <- element(tuple_size(State), State), lists:member(A, Links)].
 
 free_port() ->
     {ok, Probe} = gen_tcp:listen(0, []),

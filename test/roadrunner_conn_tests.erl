@@ -3523,3 +3523,34 @@ keep_alive_http10_close_wins_over_keep_alive_test_() ->
             {~"close, keep-alive", close}
         ]
     ].
+
+%% ======================================================================
+%% start_process/3 — a process for a connection, when there is one to spare
+%% ======================================================================
+
+start_process_test() ->
+    Me = self(),
+    Go = fun(Pid) -> {went_on, Pid} end,
+    ?assertEqual({went_on, Me}, roadrunner_conn:start_process(fun() -> {ok, Me} end, Go, other)),
+    ?assertEqual(
+        other, roadrunner_conn:start_process(fun() -> error(system_limit) end, Go, other)
+    ),
+    %% The log hears of it once, not for each connection.
+    {_, Warned} = lists:keyfind({roadrunner_conn, warned_no_process}, 1, get()),
+    ok = timer:sleep(2),
+    ?assertEqual(
+        other, roadrunner_conn:start_process(fun() -> error(system_limit) end, Go, other)
+    ),
+    ?assertEqual(Warned, get({roadrunner_conn, warned_no_process})),
+    %% And again after a while.
+    _ = put({roadrunner_conn, warned_no_process}, Warned - 60000),
+    ok = roadrunner_conn:warn_no_process(system_limit),
+    ?assert(get({roadrunner_conn, warned_no_process}) > Warned),
+    %% Any other error is a fault, and so is one of what comes after.
+    ?assertError(badarg, roadrunner_conn:start_process(fun() -> error(badarg) end, Go, other)),
+    ?assertError(
+        system_limit,
+        roadrunner_conn:start_process(
+            fun() -> {ok, Me} end, fun(_) -> error(system_limit) end, other
+        )
+    ).

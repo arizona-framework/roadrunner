@@ -914,3 +914,28 @@ told_until_down(Mon) ->
         {'DOWN', Mon, process, _Loop, _Reason} ->
             []
     end.
+
+%% Without a process for the loop the connection is closed and its place comes back.
+loop_that_cannot_start_gives_its_place_back_test() ->
+    Counter = counters:new(1, [write_concurrency]),
+    ok = counters:add(Counter, 1, 2),
+    ProtoOpts = roadrunner_test_proto_opts:new(#{client_counter => Counter}),
+    Me = self(),
+    %% Stands in for the connection, whose close is a call.
+    Conn = spawn_link(fun() ->
+        receive
+            {quic_call, From, Ref, Asked} ->
+                Me ! {asked, Asked},
+                From ! {quic_reply, Ref, ok}
+        end
+    end),
+    ?assertEqual({ok, Me}, roadrunner_conn_loop_http3:started(Me, Conn, ProtoOpts)),
+    ?assertEqual(2, counters:get(Counter, 1)),
+    ?assertEqual(
+        {error, no_process}, roadrunner_conn_loop_http3:started(no_process, Conn, ProtoOpts)
+    ),
+    ?assertEqual(1, counters:get(Counter, 1)),
+    receive
+        {asked, {close, _Code}} -> ok
+    after 1000 -> error(not_closed)
+    end.

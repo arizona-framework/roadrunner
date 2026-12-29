@@ -54,7 +54,7 @@ a secret. Options given as a function that fails end the start with
 %% Exported for a direct test of the listen socket count on each system.
 -export([port_sharing/2, checked_sharing/3, listen_sockets/4, auto_listen_sockets/2]).
 %% Exported for a direct test of an acceptor that does not end in time.
--export([await_acceptors/2]).
+-export([await_acceptors/2, try_acceptor/4]).
 %% Exported for a direct test of the backlog on each socket backend, and of
 %% the backend.
 -export([backlog/2, inet_backend/0]).
@@ -201,6 +201,22 @@ least one must have needed to raise it (`min`).
 %% a millisecond, or one trip through the run queue on a server with more
 %% work than it can do.
 -define(ACCEPTORS_END_MS, 1000).
+%% How long after an acceptor ended the listener looks whether to start a new one,
+%% how many processes the node should have to spare then, and after how many looks
+%% it makes do with `?FEW_PROCESSES`. With fewer than those it starts none: a TLS
+%% connection takes several, and one that `ssl` starts in part can leave some of
+%% them behind for good.
+-define(ACCEPTOR_AGAIN_MS, 100).
+%% The first look after an acceptor that found no process to spare. Longer, as on a
+%% node that goes on running full each new one may end the same way.
+-define(ACCEPTOR_PAUSE_MS, 1000).
+-define(SPARE_PROCESSES, 64).
+-define(FEW_PROCESSES, 16).
+-define(ACCEPTOR_WAITS, 50).
+%% The acceptors replaced after a fault within so many milliseconds. One more
+%% stops the listener.
+-define(MAX_ACCEPTOR_FAULTS, 5).
+-define(ACCEPTOR_FAULTS_MS, 10000).
 -define(DEFAULT_MIN_BYTES_PER_SECOND, 100).
 %% TCP listen backlog (kernel SYN/accept queue depth). OTP defaults to 5,
 %% which a burst of concurrent connects overflows; 1024 matches cowboy. A
@@ -513,7 +529,7 @@ Optional middleware and timing knobs (durations in milliseconds):
   neither they nor their product bounds the handlers running at once; at
   the defaults that product alone
   (`16384 × 100` ≈ 1.6M) exceeds the BEAM process limit (`+P`, default
-  262144), so under heavy multiplexing it can exhaust the VM-global
+  1,048,576), so under heavy multiplexing it can exhaust the VM-global
   process table (failing spawns everywhere, not just this listener) on
   top of unbounded handler memory. This caps the handlers directly; set it
   to a finite value when enabling HTTP/2 or HTTP/3 under a high
@@ -1723,9 +1739,12 @@ the listener's sessions share, for its own session
     %% The file a listener on a Unix domain socket made when it bound
     %% (`unix_socket_file/1`), removed when it closes its socket.
     unix_socket_file = undefined :: unix_socket_file(),
-    %% The acceptors on `listen_sockets` that have not ended yet: they do once
-    %% those close.
-    acceptors = [] :: [pid()]
+    %% When acceptors were replaced that ended by a fault, in monotonic
+    %% milliseconds: too many too fast stop the listener.
+    acceptor_faults = [] :: [integer()],
+    %% The acceptors on `listen_sockets` that have not ended yet, each with its
+    %% number in the pool: they do once those close.
+    acceptors = #{} :: #{pid() => pos_integer()}
 }).
 
 -doc """
@@ -2241,11 +2260,13 @@ ssl_runs() ->
 %% the TCP socket entirely and returns `none`.
 -spec start_tcp(
     inet:port_number(), opts(), [protocol(), ...], roadrunner_conn:proto_opts()
-) -> {ok, [roadrunner_transport:socket(), ...] | none, [pid()]} | {error, term()}.
+) ->
+    {ok, [roadrunner_transport:socket(), ...] | none, #{pid() => pos_integer()}}
+    | {error, term()}.
 start_tcp(Port, Opts, Protocols, ProtoOpts) ->
     case [P || P <- Protocols, P =/= http3] of
         [] ->
-            {ok, none, []};
+            {ok, none, #{}};
         TcpProtocols ->
             Acceptors =
                 case Opts of
@@ -3386,24 +3407,24 @@ default_num_acceptors() ->
 %% to one of them.
 -spec spawn_acceptors(
     [roadrunner_transport:socket(), ...], roadrunner_conn:proto_opts(), pos_integer()
-) -> [pid(), ...].
+) -> #{pid() => pos_integer()}.
 spawn_acceptors(LSockets, ProtoOpts, N) ->
-    spawn_acceptors_loop(LSockets, LSockets, ProtoOpts, 1, N).
+    maps:from_list([
+        begin
+            {ok, Pid} = start_acceptor(LSockets, ProtoOpts, Number),
+            {Pid, Number}
+        end
+     || Number <- lists:seq(1, N)
+    ]).
 
--spec spawn_acceptors_loop(
-    [roadrunner_transport:socket()],
-    [roadrunner_transport:socket(), ...],
-    roadrunner_conn:proto_opts(),
-    pos_integer(),
-    pos_integer()
-) -> [pid()].
-spawn_acceptors_loop(_Next, _LSockets, _ProtoOpts, I, N) when I > N ->
-    [];
-spawn_acceptors_loop([], LSockets, ProtoOpts, I, N) ->
-    spawn_acceptors_loop(LSockets, LSockets, ProtoOpts, I, N);
-spawn_acceptors_loop([LSocket | Next], LSockets, ProtoOpts, I, N) ->
-    {ok, Pid} = roadrunner_acceptor:start_link(LSocket, ProtoOpts, I),
-    [Pid | spawn_acceptors_loop(Next, LSockets, ProtoOpts, I + 1, N)].
+%% The acceptor with this number in the pool. The sockets take turns, so each has
+%% as many as the others, or one more.
+-spec start_acceptor(
+    [roadrunner_transport:socket(), ...], roadrunner_conn:proto_opts(), pos_integer()
+) -> {ok, pid()}.
+start_acceptor(LSockets, ProtoOpts, Number) ->
+    LSocket = lists:nth((Number - 1) rem length(LSockets) + 1, LSockets),
+    roadrunner_acceptor:start_link(LSocket, ProtoOpts, Number).
 
 %% Queue and shed modes only mean something when there is a ceiling to
 %% queue behind or shed at, so asking for either without
@@ -5002,10 +5023,10 @@ start_drain(
             told => false
         }
     },
-    case Acceptors of
-        [] ->
+    case map_size(Acceptors) of
+        0 ->
             tell_draining(Draining);
-        [_ | _] ->
+        _ ->
             %% Also with a shorter `Timeout`: a connection still in hand then
             %% would be left behind, untold, when the listener ends.
             _ = erlang:send_after(?ACCEPTORS_END_MS, self(), acceptors_late),
@@ -5039,25 +5060,84 @@ told(undefined) -> false.
 %% overload queue or the QUIC pool.
 -spec linked_exit(pid(), term(), #state{}) -> {noreply, #state{}} | {stop, term(), #state{}}.
 linked_exit(Pid, Reason, #state{phase = Phase, acceptors = Acceptors} = State) ->
-    case lists:member(Pid, Acceptors) of
-        true when Phase =:= draining ->
+    case maps:take(Pid, Acceptors) of
+        {_Number, Left} when Phase =:= draining ->
             %% Its listen socket is closed, so it was to end, however it did.
-            case lists:delete(Pid, Acceptors) of
-                [] -> {noreply, tell_draining(State#state{acceptors = []})};
-                Left -> {noreply, State#state{acceptors = Left}}
+            case map_size(Left) of
+                0 -> {noreply, tell_draining(State#state{acceptors = Left})};
+                _ -> {noreply, State#state{acceptors = Left}}
             end;
-        true when Reason =:= normal ->
+        {_Number, _Left} when Reason =:= normal ->
             %% It found its listen socket closed, though nothing here closed
             %% it: no client would be taken any more, with no sign of it.
             {stop, listen_socket_closed, State};
-        _ when Reason =:= normal ->
+        {Number, Left} ->
+            replace_acceptor(Number, Reason, State#state{acceptors = Left});
+        error when Reason =:= normal ->
             {noreply, State};
-        _ ->
+        error ->
             %% The listener goes down with it, as it would without trapping
             %% exits, but through `terminate/2`, and its supervisor restarts
             %% it.
             {stop, Reason, State}
     end.
+
+%% Start a new acceptor for one that ended while the listener serves, after a
+%% moment: right away it would meet what ended the old one. An acceptor that found
+%% no process to spare (`roadrunner_acceptor:give_up/2`) is replaced for as long as
+%% it takes. Any other end is a fault, and after `?MAX_ACCEPTOR_FAULTS` within
+%% `?ACCEPTOR_FAULTS_MS` the listener goes down with the next, as something is
+%% wrong that a new acceptor does not mend: its supervisor restarts it.
+-spec replace_acceptor(pos_integer(), term(), #state{}) ->
+    {noreply, #state{}} | {stop, term(), #state{}}.
+replace_acceptor(Number, {shutdown, {no_process, Reason}}, State) ->
+    ok = roadrunner_conn:warn_no_process(Reason),
+    ok = start_acceptor_later(Number, ?ACCEPTOR_WAITS, ?ACCEPTOR_PAUSE_MS),
+    {noreply, State};
+replace_acceptor(Number, Reason, #state{acceptor_faults = Faults} = State) ->
+    Now = erlang:monotonic_time(millisecond),
+    case [At || At <- Faults, Now - At < ?ACCEPTOR_FAULTS_MS] of
+        Recent when length(Recent) >= ?MAX_ACCEPTOR_FAULTS ->
+            {stop, Reason, State};
+        Recent ->
+            ok = start_acceptor_later(Number, ?ACCEPTOR_WAITS, ?ACCEPTOR_AGAIN_MS),
+            {noreply, State#state{acceptor_faults = [Now | Recent]}}
+    end.
+
+-spec start_acceptor_later(pos_integer(), non_neg_integer(), pos_integer()) -> ok.
+start_acceptor_later(Number, Waits, Ms) ->
+    _ = erlang:send_after(Ms, self(), {start_acceptor, Number, Waits}),
+    ok.
+
+%% Start the acceptor when the node has processes to spare, else look again in a
+%% moment: one that starts without them ends with its first connection. After
+%% `Waits` looks a few are enough, for a node that always runs near its limit.
+%% Returns it, or nothing yet. Exported for a direct test.
+-doc false.
+-spec try_acceptor(fun(() -> {ok, pid()}), pos_integer(), integer(), non_neg_integer()) ->
+    #{pid() => pos_integer()}.
+try_acceptor(_Start, Number, Spare, Waits) when
+    Spare < ?FEW_PROCESSES; Spare < ?SPARE_PROCESSES, Waits > 0
+->
+    %% Said here too: once every acceptor waits, none is left to end and say it.
+    ok = roadrunner_conn:warn_no_process(system_limit),
+    ok = start_acceptor_later(Number, max(0, Waits - 1), ?ACCEPTOR_AGAIN_MS),
+    #{};
+try_acceptor(Start, Number, _Spare, _Waits) ->
+    try
+        {ok, Pid} = Start(),
+        #{Pid => Number}
+    catch
+        error:system_limit ->
+            ok = roadrunner_conn:warn_no_process(system_limit),
+            ok = start_acceptor_later(Number, ?ACCEPTOR_WAITS, ?ACCEPTOR_AGAIN_MS),
+            #{}
+    end.
+
+%% How many more processes the node can have.
+-spec spare_processes() -> integer().
+spare_processes() ->
+    erlang:system_info(process_limit) - erlang:system_info(process_count).
 
 %% Check the draining connections: all gone, or past the deadline (the
 %% rest are killed), ends the drain; otherwise check again shortly.
@@ -5212,7 +5292,21 @@ handle_info({'EXIT', Pid, Reason}, #state{route_keepers = Keepers} = State) ->
         error ->
             linked_exit(Pid, Reason, State)
     end;
+handle_info(
+    {start_acceptor, Number, Waits},
+    #state{
+        phase = accepting,
+        listen_sockets = LSockets,
+        proto_opts = ProtoOpts,
+        acceptors = Acceptors
+    } = State
+) ->
+    Start = fun() -> start_acceptor(roadrunner_secret:reveal(LSockets), ProtoOpts, Number) end,
+    Started = try_acceptor(Start, Number, spare_processes(), Waits),
+    {noreply, State#state{acceptors = maps:merge(Acceptors, Started)}};
 handle_info(_Msg, State) ->
+    %% A `start_acceptor` once the listener drains among them: its sockets are
+    %% closed.
     {noreply, State}.
 
 %% Remove the rows of the processes that died registered, and count the
@@ -5279,7 +5373,7 @@ terminate(_Reason, #state{
     %% (`closed`), and an HTTP/3-only listener never had one (`none`).
     %% The acceptors finish first, unless a drain has waited for them already.
     ok = close_tcp(roadrunner_secret:reveal(LSockets), UnixFile),
-    ok = await_acceptors([Pid || not told(Drain), Pid <- Acceptors], ?ACCEPTORS_END_MS),
+    ok = await_acceptors([Pid || not told(Drain), Pid := _Number <- Acceptors], ?ACCEPTORS_END_MS),
     ok = tell_conns_of_stop(Phase, Table),
     ok = erase_routes(ProtoOpts),
     Loops = watch_http3_loops(QuicListener, ProtoOpts),
