@@ -1109,7 +1109,7 @@ reads_from({_Conn, _Mode}) -> nowhere.
 %% `roadrunner_listener:drain/2` — turning a graceful drain into a
 %% forced one and reporting `{timeout, N}` rather than `{ok, drained}`.
 %% This is the same cap the header path takes in
-%% `roadrunner_conn_loop:recv_passive/2`, for the same reason. Normal
+%% `roadrunner_conn_loop:recv_passive/3`, for the same reason. Normal
 %% traffic never pays for it: the next chunk of a body already in flight
 %% arrives in microseconds, so the cap only fires for a client that
 %% stopped sending.
@@ -1349,7 +1349,7 @@ drain_pending() ->
     end.
 
 %% Cap on a single passive recv, shared with
-%% `roadrunner_conn_loop:recv_passive/2`. Exposed as a function because
+%% `roadrunner_conn_loop:recv_passive/3`. Exposed as a function because
 %% the two paths live in different modules and the value must not drift.
 -doc false.
 -spec drain_check_interval_ms() -> pos_integer().
