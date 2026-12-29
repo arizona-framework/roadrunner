@@ -217,7 +217,7 @@ lookup_reset(#registry{table = Table, peer_reset_key = Key}, Tail) ->
 %% §10.3.1), never the token itself.
 -spec reset_row(roadrunner_secret:t(binary()), <<_:128>>) -> {reset, binary()}.
 reset_row(Key, Token) ->
-    {reset, crypto:macN(hmac, sha256, roadrunner_secret:reveal(Key), Token, ?TOKEN_LEN)}.
+    {reset, hmac(Key, Token)}.
 
 -doc "The key the namespace's address validation tokens are sealed under.".
 -spec token_key(t()) -> roadrunner_secret:t(<<_:256>>).
@@ -260,4 +260,10 @@ HMAC-SHA256 of the id under the namespace's reset key, truncated to 16 bytes.
 """.
 -spec reset_token(roadrunner_secret:t(binary()), binary()) -> <<_:128>>.
 reset_token(Key, CID) ->
-    crypto:macN(hmac, sha256, roadrunner_secret:reveal(Key), CID, ?TOKEN_LEN).
+    hmac(Key, CID).
+
+-spec hmac(roadrunner_secret:t(binary()), binary()) -> <<_:128>>.
+hmac(Secret, Data) ->
+    roadrunner_redact:with_secret(Secret, fun(Key) ->
+        crypto:macN(hmac, sha256, Key, Data, ?TOKEN_LEN)
+    end).

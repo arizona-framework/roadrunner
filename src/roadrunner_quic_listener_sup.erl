@@ -154,7 +154,7 @@ init({Port, #{pool_size := PoolSize} = PoolOpts}) ->
     Registry =
         case PoolOpts of
             #{secret := Secret} ->
-                roadrunner_quic_cid_registry:new(roadrunner_secret:reveal(Secret));
+                roadrunner_redact:with_secret(Secret, fun roadrunner_quic_cid_registry:new/1);
             #{} ->
                 roadrunner_quic_cid_registry:new()
         end,

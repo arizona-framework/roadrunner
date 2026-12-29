@@ -392,7 +392,9 @@ shot(Socket0, ProtoOpts, ListenerName, FirstRead) ->
 tls_handshake(Socket, #proto_opts{tls_upgrade = undefined, tls_handshake_timeout = HsTimeout}) ->
     roadrunner_transport:handshake(Socket, HsTimeout);
 tls_handshake(Socket, #proto_opts{tls_upgrade = TlsOpts, tls_handshake_timeout = HsTimeout}) ->
-    roadrunner_transport:handshake(Socket, roadrunner_secret:reveal(TlsOpts), HsTimeout).
+    roadrunner_redact:with_secret(TlsOpts, fun(Opened) ->
+        roadrunner_transport:handshake(Socket, Opened, HsTimeout)
+    end).
 
 -spec handshake_failed(
     roadrunner_transport:socket(), roadrunner_conn:proto_opts(), atom(), {handshake, term()}

@@ -295,6 +295,8 @@ normal_ends_are_not_cleaned(Config) ->
 
 cleanings() ->
     receive
+        %% It opens a secret for a call, and cleans only an error.
+        {trace, _Pid, call, {roadrunner_redact, with_secret, _Args}} -> cleanings();
         {trace, _Pid, call, {roadrunner_redact, Function, _Args}} -> [Function | cleanings()]
     after 0 -> []
     end.

@@ -903,11 +903,14 @@ unbase64(Name, Part) ->
     ok.
 init(Owner, Host, Port, Secret) ->
     proc_lib:set_label({?MODULE, Host, Port}),
-    Opts = roadrunner_secret:reveal(Secret),
     Conn = self(),
     Guard = spawn(fun() -> guard_connect(Owner, Conn) end),
+    %% Only `tls` can hold a secret, and only the connect needs it.
+    {Opened, Opts} = roadrunner_redact:with_secret(Secret, fun(All) ->
+        {open_socket(socket_host(Host), Port, All), maps:remove(tls, All)}
+    end),
     MaxList = opt(max_header_list_size, Opts, ?MAX_HEADER_LIST),
-    case open_socket(socket_host(Host), Port, Opts) of
+    case Opened of
         {ok, Socket} ->
             Settings = [{2, 0}, {4, ?STREAM_WINDOW}, {6, MaxList}],
             ok = roadrunner_transport:send(Socket, [
@@ -915,7 +918,7 @@ init(Owner, Host, Port, Secret) ->
                 roadrunner_http2_frame:encode({settings, 0, Settings}),
                 roadrunner_http2_frame:encode({window_update, 0, ?CONN_WINDOW - ?DEFAULT_WINDOW})
             ]),
-            handshake(Socket, Owner, Guard, maps:remove(tls, Opts), MaxList, <<>>);
+            handshake(Socket, Owner, Guard, Opts, MaxList, <<>>);
         {error, _} = Error ->
             proc_lib:init_ack(Error)
     end.

@@ -32,6 +32,7 @@ secrets.
     introspection/1,
     tls_info/1,
     grpc_client/1,
+    opened_in_few_places/1,
     no_process_left/1
 ]).
 -export([log/2, event/4, handle/1, handle_info/3, found_at_the_limit/1]).
@@ -61,6 +62,7 @@ all() ->
         introspection,
         tls_info,
         grpc_client,
+        opened_in_few_places,
         no_process_left
     ].
 
@@ -799,6 +801,26 @@ grpc_client(Config) ->
         ]
     ],
     ok = gen_tcp:close(Listen).
+
+%% `roadrunner_redact:with_secret/2` keeps a secret out of an error of the call that
+%% needs it. So nothing else opens one, but for two places that see to it themselves:
+%% `roadrunner_listener:init/1` guards all it does, and a signer names only its scheme.
+opened_in_few_places(_Config) ->
+    {ok, Xref} = xref:start([]),
+    ok = xref:set_default(Xref, [{verbose, false}, {warnings, false}]),
+    Beam = code:where_is_file("roadrunner_secret.beam"),
+    {ok, _} = xref:add_directory(Xref, filename:dirname(Beam)),
+    {ok, Callers} = xref:q(Xref, "domain(E || roadrunner_secret:reveal/1)"),
+    stopped = xref:stop(Xref),
+    ?assertEqual(
+        [
+            {roadrunner_listener, reveal_opts, 1},
+            {roadrunner_quic_tls_auth, is_key_in, 2},
+            {roadrunner_quic_tls_auth, sign, 2},
+            {roadrunner_redact, with_secret, 2}
+        ],
+        lists:sort(Callers)
+    ).
 
 %% With no process left, the start of one fails and shows its arguments to
 %% whoever asked for it. On a node of its own, as the limit is the node's.
