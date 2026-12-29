@@ -505,6 +505,63 @@ stream_response_wrapped_with_deflate_test() ->
     Compressed = collect_chunks(),
     ?assertEqual(~"hello world", zlib:uncompress(Compressed)).
 
+%% What has gone out after a write is all of the text so far: zlib keeps no short write back.
+stream_response_sends_each_write_at_once_test_() ->
+    [
+        {Name, fun() ->
+            Fun = fun(Send) ->
+                ok = Send(~"one ", nofin),
+                ?assertEqual(~"one ", inflated(Bits, sent())),
+                Before = sent(),
+                ok = Send([<<>>, []], nofin),
+                ?assertEqual(Before, sent()),
+                ok = Send(~"two ", nofin),
+                ?assertEqual(~"one two ", inflated(Bits, sent())),
+                ok = Send(~"three", fin)
+            end,
+            ok = sent_through(Name, Fun, fun(Data) -> put(sent, [get(sent), Data]) end),
+            ?assertEqual(~"one two three", inflated(Bits, sent()))
+        end}
+     || {Name, Bits} <- [{"gzip", 15 + 16}, {"deflate", 15}]
+    ].
+
+%% With nothing to write, a `Send` cannot tell that the client has left. The first write
+%% always has something: the header of the compressed body.
+stream_response_tells_a_short_write_that_the_client_left_test() ->
+    Fun = fun(Send) ->
+        ok = Send(~"tick", nofin),
+        put(left, true),
+        ?assertEqual({error, closed}, Send(~"tick", nofin))
+    end,
+    Write = fun(Data) -> get(left) =:= true andalso iolist_size(Data) > 0 andalso throw(closed) end,
+    ok = sent_through("gzip", Fun, Write),
+    erase(left).
+
+%% Runs the fun of a stream response as the middleware wraps it.
+sent_through(Encoding, Fun, Write) ->
+    put(sent, []),
+    Req = req([{~"accept-encoding", list_to_binary(Encoding)}]),
+    Next = fun(R) -> {{stream, 200, [], Fun}, R} end,
+    {{stream, 200, _, Wrapped}, _} = roadrunner_compress:call(Req, Next, undefined),
+    Wrapped(fun(Data, _Fin) ->
+        try Write(Data) of
+            _ -> ok
+        catch
+            throw:closed -> {error, closed}
+        end
+    end),
+    ok.
+
+sent() ->
+    iolist_to_binary(get(sent)).
+
+inflated(WindowBits, Bytes) ->
+    Z = zlib:open(),
+    ok = zlib:inflateInit(Z, WindowBits),
+    Text = iolist_to_binary(zlib:inflate(Z, Bytes)),
+    ok = zlib:close(Z),
+    Text.
+
 stream_response_wrapped_with_gzip_passes_trailers_test() ->
     %% `{fin, Trailers}` finishes the deflate (just like `fin`) and
     %% forwards the trailers to the conn's real Send unchanged.
@@ -625,7 +682,7 @@ stream_headers_and_stream_deflate_compress_chunks_test() ->
     ?assertEqual({~"vary", ~"Accept-Encoding"}, lists:keyfind(~"vary", 1, Headers)),
     ?assertEqual({~"x-a", ~"1"}, lists:keyfind(~"x-a", 1, Headers)),
     Z = roadrunner_compress:stream_deflate(deflate),
-    Wire = iolist_to_binary([zlib:deflate(Z, ~"chunk one, ", none), zlib:deflate(Z, ~"two", finish)]),
+    Wire = iolist_to_binary([zlib:deflate(Z, ~"chunk one, ", sync), zlib:deflate(Z, ~"two", finish)]),
     ok = zlib:close(Z),
     ?assertEqual(~"chunk one, two", zlib:uncompress(Wire)),
     G = roadrunner_compress:stream_deflate(gzip),

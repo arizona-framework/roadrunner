@@ -171,8 +171,7 @@ place in `max_clients`. `ok = Send(...)` stops it too, but over HTTP/1.1
 and HTTP/3 with a crash in the log each time a client leaves. One that
 waits long for something to send notices nothing, over any protocol: use
 `{loop, ...}` for that, which is told, or write a heartbeat now and
-then. Behind `roadrunner_compress` short writes are held back, so a
-heartbeat does not help there.
+then.
 """.
 
 -export_type([send_fun/0, stream_fun/0, push_fun/0, sendfile_spec/0, response/0, result/0]).
