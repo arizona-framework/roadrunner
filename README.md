@@ -526,6 +526,40 @@ keeps no registry of its connections, so it tells none of them, and closes
 none of its HTTP/1.1 and HTTP/2 ones; HTTP/3 ones close with its QUIC
 sockets either way.
 
+A stop of the node, as in a deploy, does not drain by itself: requests
+under way end without an answer. To let them finish, drain in your
+application's `prep_stop/1`, which runs before any of its processes stop:
+
+```erlang
+prep_stop(State) ->
+    _ = roadrunner_listener:drain(my_listener, 5_000),
+    State.
+```
+
+The call returns as soon as the last request is done. Take a time shorter
+than the one your platform gives a node to stop: Docker waits 10 seconds
+by default, Kubernetes 30. With several listeners drain each of them;
+their times add up. A WebSocket session without `handle_drain/2` stays
+open until the time is over.
+
+A listener of `roadrunner:start_listener/2` stays down after the drain. A
+supervisor of your own starts it again, unless its child specification
+says `restart => transient`. With
+[roadrunner_plug](https://hex.pm/packages/roadrunner_plug):
+
+```elixir
+def start(_type, _args) do
+  web = {Roadrunner.Plug, plug: MyApp.Router, port: 4000, name: :web}
+  children = [Supervisor.child_spec(web, restart: :transient)]
+  Supervisor.start_link(children, strategy: :one_for_one)
+end
+
+def prep_stop(state) do
+  _ = :roadrunner_listener.drain(:web, 5_000)
+  state
+end
+```
+
 ## Configuration
 
 Every option of a listener, with its default, is in the
