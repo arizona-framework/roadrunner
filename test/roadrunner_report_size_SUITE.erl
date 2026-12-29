@@ -166,9 +166,10 @@ the_size_that_was_set(_Config) ->
         begin
             {Name, _} = Listener = start(Protocol, sized, #{log => #{max_crash_size => Size}}),
             _ = ask(Protocol, Listener, <<"/own_error/numbers">>, []),
-            Report = report(),
+            Report = handler_report(),
             ?assertEqual({Protocol, Size, true}, {Protocol, Size, IsRight(Report)}),
-            ok = roadrunner:stop_listener(Name)
+            ok = roadrunner:stop_listener(Name),
+            ?assertEqual({Protocol, Size, []}, {Protocol, Size, more_handler_reports()})
         end
      || Protocol <- [h1, h2c, h3],
         {Size, IsRight} <- [
@@ -306,8 +307,21 @@ ask(Protocol, {_, Port}, Path, Headers) ->
 
 report() ->
     receive
-        {logged, Report} -> Report
+        {logged, Report, _Message} -> Report
     after 60_000 -> ct:fail(nothing_logged)
+    end.
+
+%% That of a crash of this suite's handler, whatever others log meanwhile.
+handler_report() ->
+    receive
+        {logged, Report, {report, #{handler := ?MODULE}}} -> Report
+    after 60_000 -> ct:fail(nothing_logged)
+    end.
+
+more_handler_reports() ->
+    receive
+        {logged, Report, {report, #{handler := ?MODULE}}} -> [Report | more_handler_reports()]
+    after 0 -> []
     end.
 
 %% The report says what kind of error it was, and is no longer than it may be.
@@ -316,7 +330,7 @@ small(What, Report) ->
     ?assertEqual({What, true}, {What, byte_size(Report) < ?MAX_REPORT}).
 
 %% Logger handler, in the process that logs, with the format of the default one.
-log(Event, #{config := Test}) ->
+log(#{msg := Message} = Event, #{config := Test}) ->
     Text = logger_formatter:format(Event, #{legacy_header => true, single_line => false}),
-    _ = Test ! {logged, unicode:characters_to_binary(Text)},
+    _ = Test ! {logged, unicode:characters_to_binary(Text), Message},
     ok.
