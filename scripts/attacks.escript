@@ -45,13 +45,19 @@ main(Args) ->
         weak => false,
         verbose => false
     }),
-    ok = setup(),
     Attacks = [
         Attack
      || #{name := Name} = Attack <- attacks(), Names =:= [] orelse lists:member(Name, Names)
     ],
     [] = Names -- [Name || #{name := Name} <- Attacks],
-    case [Name || {Name, false} <- run(Attacks, Jobs, [], Opts)] of
+    ok = setup(),
+    Results =
+        try
+            run(Attacks, Jobs, [], Opts)
+        after
+            ok = file:del_dir_r(folder())
+        end,
+    case [Name || {Name, false} <- Results] of
         [] ->
             io:format("~nall ~b attacks survived~n", [length(Attacks)]);
         Failed ->
@@ -1862,6 +1868,9 @@ setup() ->
     {ok, _} = application:ensure_all_started(ssl),
     ok = logger:set_primary_config(level, none),
     [{certfile, Cert}, {keyfile, Key}] = tls(),
+    %% Only for this user, and not one that is there already.
+    ok = file:make_dir(folder()),
+    ok = file:change_mode(folder(), 8#700),
     ok = filelib:ensure_path(filename:join(www(), "sub")),
     ok = file:write_file(filename:join(www(), "in.txt"), ~"INSIDE"),
     Outside = filename:dirname(www()),
@@ -1885,21 +1894,23 @@ setup() ->
             {filename:join(Outside, "secret.txt"), "link.txt.gz"}
         ]
     ],
-    _ = [
-        os:cmd(
-            "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 "
-            "-subj /CN=localhost -keyout '" ++ Key ++ "' -out '" ++ Cert ++ "'"
-        )
-     || not filelib:is_regular(Cert)
-    ],
+    _ = os:cmd(
+        "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 "
+        "-subj /CN=localhost -keyout '" ++ Key ++ "' -out '" ++ Cert ++ "'"
+    ),
     true = filelib:is_regular(Cert),
     ok.
 
-www() -> filename:join([project_dir(), "_build", "attacks", "www"]).
+%% Where the files to serve and the certificate are during a run. Not in the
+%% checkout: one of the links leads back to its own folder, which `rebar3 hank`
+%% would follow without end after a run that was stopped.
+folder() ->
+    filename:join(os:getenv("TMPDIR", "/tmp"), "roadrunner-attacks-" ++ os:getpid()).
+
+www() -> filename:join(folder(), "www").
 
 tls() ->
-    Dir = filename:join([project_dir(), "_build", "attacks"]),
-    [{certfile, filename:join(Dir, "cert.pem")}, {keyfile, filename:join(Dir, "key.pem")}].
+    [{certfile, filename:join(folder(), "cert.pem")}, {keyfile, filename:join(folder(), "key.pem")}].
 
 ebins(Dir) ->
     filelib:wildcard(filename:join([Dir, "_build", "test", "lib", "*", "ebin"])).
