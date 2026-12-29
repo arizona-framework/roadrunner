@@ -14,26 +14,41 @@
 %% mailbox as `{h2_stream_reset, StreamId, Why}` for the code the exit
 %% unwinds to learn why (`roadrunner_grpc` reports a call the server cut).
 %%
-%% `monitor_conn/1` is called once per worker by the stream / loop
-%% emitters, before their first sync (a buffered response never waits on
-%% the conn, so it skips the monitor), so a `sync/2` blocked on an ack also
-%% wakes if the conn process dies. The
-%% ack never arrives once the conn is gone, so without the monitor the
-%% worker would block until the conn's TCP teardown reaped it; the
-%% monitor turns that into a prompt `conn_down` exit. The worker is
-%% monitored (not linked) by the conn, so on a conn crash it is
-%% otherwise orphaned with no signal of its own.
+%% The ack never arrives once the conn is gone, and no one links a writer
+%% to it, so a `sync/2` also ends when the conn does, with `conn_down`.
+%% The worker watches the conn once for all its writes: the stream / loop
+%% emitters call `monitor_conn/1` before their first sync (a buffered
+%% response never waits on the conn, so it skips that). Another process that
+%% the handler lets write watches it for each write.
 
 -export([monitor_conn/1, sync/2, send_headers/5, send_data/5]).
+
+%% The conn that the calling process watches, in its process dictionary.
+-define(WATCHED, {?MODULE, watched}).
 
 -doc false.
 -spec monitor_conn(pid()) -> reference().
 monitor_conn(ConnPid) ->
+    _ = put(?WATCHED, ConnPid),
     monitor(process, ConnPid).
 
 -doc false.
 -spec sync(pid(), fun((reference()) -> ok)) -> ok.
 sync(ConnPid, SendFun) ->
+    case get(?WATCHED) of
+        ConnPid ->
+            await(ConnPid, SendFun);
+        _ ->
+            Mon = monitor(process, ConnPid),
+            try
+                await(ConnPid, SendFun)
+            after
+                demonitor(Mon, [flush])
+            end
+    end.
+
+-spec await(pid(), fun((reference()) -> ok)) -> ok.
+await(ConnPid, SendFun) ->
     Ref = make_ref(),
     ok = SendFun(Ref),
     receive
@@ -46,6 +61,9 @@ sync(ConnPid, SendFun) ->
             _ = (self() ! Reset),
             exit(stream_reset);
         {'DOWN', _MonRef, process, ConnPid, _Reason} ->
+            %% Told only once: a handler that catches this and writes again
+            %% has to watch again.
+            _ = erase(?WATCHED),
             exit(conn_down)
     end.
 
