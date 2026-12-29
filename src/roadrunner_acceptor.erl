@@ -10,17 +10,23 @@
 %% closes the listen socket, the acceptor's `accept/1` says so
 %% (`listen_socket_closed/2`), and the acceptor exits cleanly. Every
 %% other accept error is reported via telemetry and retried, so the
-%% pool never silently drains (the listener doesn't supervise
-%% acceptors: one that ends while it serves takes it down, for its
-%% supervisor to start afresh). How the retry paces depends on the
+%% pool never silently drains. The listener starts a new acceptor for one
+%% that ends while it serves (`roadrunner_listener:replace_acceptor/3`). How
+%% the retry paces depends on the
 %% error class (`accept_error_class/1`): per-connection failures — an
 %% aborted connection — retry immediately, since they arrive at
 %% connection rate and sleeping per event would throttle the whole
 %% pool; resource errors (`emfile`/`enfile`/`system_limit` descriptor
 %% exhaustion when `max_clients` sits above the OS `ulimit -n`, and
-%% anything unrecognized) back off briefly first. Unrelated acceptor
-%% crashes propagate back via the link, taking the listener down for
-%% supervisor restart. Connection workers are spawned **without** a
+%% anything unrecognized) back off briefly first.
+%%
+%% Every connection needs a process, on TLS several. When the node has none to
+%% spare, the acceptor cannot start the connection, or not even refuse it, and
+%% `ssl` may have left it a socket it does not know of. So it gives the
+%% connection's place back, reports the error and ends (`give_up/2`): whatever
+%% it held closes with it. The listener starts a new one once there is room.
+%% Unrelated acceptor crashes propagate back via the link; when they repeat
+%% they take the listener down for supervisor restart. Connection workers are spawned **without** a
 %% link so that a crash in one connection does not bring down the
 %% acceptor.
 %%
@@ -148,7 +154,10 @@
     next_turn/2,
     give_turn/0,
     count_held/2,
-    turns/1
+    turns/1,
+    with_process/3,
+    may_leave_socket/2,
+    tls_accepted/1
 ]).
 
 -doc """
@@ -184,7 +193,7 @@ initial_priority(#proto_opts{accept_priority = normal}) ->
 -spec loop(roadrunner_transport:socket(), roadrunner_conn:proto_opts(), priority(), #pace{}) ->
     ok.
 loop(LSocket, ProtoOpts, Priority, Pace) ->
-    case roadrunner_transport:accept(LSocket) of
+    case accept(LSocket) of
         {ok, Socket} ->
             {Next, Pace1} = handle_accepted(Socket, ProtoOpts, Priority, Pace),
             loop(LSocket, ProtoOpts, Next, look(Next, LSocket, Pace1));
@@ -199,12 +208,77 @@ loop(LSocket, ProtoOpts, Priority, Pace) ->
                     %% exiting here would silently drain the pool and leave the
                     %% listener permanently deaf with no diagnostic. Pacing is
                     %% per error class; see `accept_error_class/1`.
-                    ok = roadrunner_event:listener_accept_error(
-                        ProtoOpts#proto_opts.listener_name, Reason
-                    ),
-                    ok = pace_after_error(accept_error_class(Reason)),
-                    loop(LSocket, ProtoOpts, Priority, Pace)
+                    case may_leave_socket(Reason, LSocket) of
+                        true ->
+                            give_up(ProtoOpts, Reason);
+                        false ->
+                            ok = report(ProtoOpts, Reason),
+                            ok = pace_after_error(accept_error_class(Reason)),
+                            loop(LSocket, ProtoOpts, Priority, Pace)
+                    end
             end
+    end.
+
+%% `ssl` starts the connection's processes as part of the accept. When it cannot,
+%% it answers with an error or raises one, in words of its own that depend on the OTP
+%% release: `cannot_start_tls` stands for all of them.
+-spec accept(roadrunner_transport:socket()) ->
+    {ok, roadrunner_transport:socket()} | {error, term()}.
+accept({ssl, _} = LSocket) ->
+    try
+        tls_accepted(roadrunner_transport:accept(LSocket))
+    catch
+        error:_ -> {error, cannot_start_tls}
+    end;
+accept(LSocket) ->
+    roadrunner_transport:accept(LSocket).
+
+%% Exported for a direct test; not part of any public API.
+-doc false.
+-spec tls_accepted({ok, roadrunner_transport:socket()} | {error, term()}) ->
+    {ok, roadrunner_transport:socket()} | {error, atom()}.
+tls_accepted({error, Reason}) when not is_atom(Reason) -> {error, cannot_start_tls};
+tls_accepted(Accepted) -> Accepted.
+
+%% Whether an accept that failed may have left this process a socket: on TLS, unless
+%% the error is one of the TCP accept, which then accepted none. Exported for a
+%% direct test; not part of any public API.
+-doc false.
+-spec may_leave_socket(term(), roadrunner_transport:socket()) -> boolean().
+may_leave_socket(Reason, {ssl, _}) ->
+    not lists:member(Reason, [econnaborted, emfile, enfile]);
+may_leave_socket(_Reason, _LSocket) ->
+    false.
+
+-spec report(roadrunner_conn:proto_opts(), term()) -> ok.
+report(#proto_opts{listener_name = ListenerName}, Reason) ->
+    roadrunner_event:listener_accept_error(ListenerName, Reason).
+
+%% End after an error that may have left this process something to close: the
+%% socket of a connection that was accepted and not started, which `ssl` keeps
+%% to itself. It closes with its owner. The listener takes this reason for no
+%% fault of the acceptor.
+-spec give_up(roadrunner_conn:proto_opts(), term()) -> no_return().
+give_up(ProtoOpts, Reason) ->
+    ok = report(ProtoOpts, Reason),
+    exit({shutdown, {no_process, Reason}}).
+
+%% Run what starts a process for a connection just accepted. With none to spare,
+%% give the connection's `max_clients` place back, if it has one, and give up: it
+%% was taken before the start, and no process is registered that the listener could
+%% find it by. Exported for a direct test; not part of any public API.
+-doc false.
+-spec with_process(fun(() -> Result), has_place | no_place, roadrunner_conn:proto_opts()) ->
+    Result.
+with_process(Start, Place, ProtoOpts) ->
+    try
+        Start()
+    catch
+        error:system_limit ->
+            _ =
+                Place =:= has_place andalso
+                    roadrunner_conn:release_slot(roadrunner_conn:close_opts(ProtoOpts)),
+            give_up(ProtoOpts, system_limit)
     end.
 
 %% Whether an accept error means that the listener closed its listen
@@ -288,7 +362,9 @@ handle_accepted(Socket, ProtoOpts, Priority, Pace) ->
         true ->
             Next = set_priority(Priority, priority_after(admitted, Priority)),
             {Over, Pace1} = check(Next, Socket, ProtoOpts, Pace),
-            {ok, ConnPid} = roadrunner_conn:start(Socket, ProtoOpts),
+            {ok, ConnPid} = with_process(
+                fun() -> roadrunner_conn:start(Socket, ProtoOpts) end, has_place, ProtoOpts
+            ),
             ok = hand_over(Socket, ConnPid, shoot(Over)),
             {Next, pace(Next, ProtoOpts, Pace1)};
         false ->
@@ -302,7 +378,10 @@ handle_accepted(Socket, ProtoOpts, Priority, Pace) ->
                 ProtoOpts,
             ok = atomics:add(RejectedCounter, 1, 1),
             ok = roadrunner_event:listener_conn_rejected(ListenerName, max_clients),
-            ok = roadrunner_transport:refuse(Socket),
+            %% On TLS that takes a process too.
+            ok = with_process(
+                fun() -> roadrunner_transport:refuse(Socket) end, no_place, ProtoOpts
+            ),
             {Next, Pace}
     end.
 

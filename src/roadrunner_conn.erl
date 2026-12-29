@@ -32,6 +32,8 @@
 
 -export([
     start/2,
+    start_process/3,
+    warn_no_process/1,
     parse_loop/2,
     read_body/5,
     peer/1,
@@ -173,6 +175,11 @@
 
 -define(CONN_COMMA_CP_KEY, {?MODULE, conn_comma_cp}).
 
+%% When a process last logged that the node has no process to spare, and how long it
+%% then keeps quiet about it (`warn_no_process/1`).
+-define(WARNED_PDKEY, {?MODULE, warned_no_process}).
+-define(WARN_NO_PROCESS_MS, 60000).
+
 %% A conn's own count of the in-flight slots it holds (`with_slot_cell/1`),
 %% or `undefined` when the listener has no ceiling.
 -type slot_cell() :: atomics:atomics_ref() | undefined.
@@ -279,6 +286,42 @@ send the process the atom `shoot` to release it.
 -spec start(roadrunner_transport:socket(), proto_opts()) -> {ok, pid()}.
 start(Socket, #proto_opts{} = ProtoOpts) ->
     {ok, _Pid} = roadrunner_conn_loop:start(Socket, ProtoOpts).
+
+%% Run what starts a process and `Go` on with it, in a process that serves many
+%% connections and must not end because the node has none to spare: `Else` then,
+%% with a warning (`warn_no_process/1`).
+-doc false.
+-spec start_process(fun(() -> {ok, pid()}), fun((pid()) -> Result), Result) -> Result.
+start_process(Start, Go, Else) ->
+    try Start() of
+        {ok, Pid} -> Go(Pid)
+    catch
+        error:system_limit ->
+            ok = warn_no_process(system_limit),
+            Else
+    end.
+
+%% Log that new connections cannot be started, `Reason` being what the first try
+%% ended with, mostly that the node has no process to spare: once for the state, not for each
+%% connection it costs, as a node that is full has no time for thousands of lines.
+%% The calling process, one that lives as long as its listener, keeps when it said
+%% so, and says it again after `?WARN_NO_PROCESS_MS` at the earliest.
+-doc false.
+-spec warn_no_process(term()) -> ok.
+warn_no_process(Reason) ->
+    Now = erlang:monotonic_time(millisecond),
+    case get(?WARNED_PDKEY) of
+        Before when is_integer(Before), Now - Before < ?WARN_NO_PROCESS_MS ->
+            ok;
+        _ ->
+            _ = put(?WARNED_PDKEY, Now),
+            logger:warning(#{
+                what => cannot_start_connections,
+                reason => Reason,
+                process_count => erlang:system_info(process_count),
+                process_limit => erlang:system_info(process_limit)
+            })
+    end.
 
 -doc """
 Register connection process `Pid` in its listener's drain
