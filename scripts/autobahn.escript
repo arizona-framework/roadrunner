@@ -54,6 +54,7 @@ main(Args) ->
     Opts = parse_args(Args),
     ProjectDir = project_dir(),
     ok = setup_code_paths(ProjectDir),
+    ok = pull_image(ProjectDir),
     Port = maps:get(port, Opts),
     {ok, _} = application:ensure_all_started(roadrunner),
     {ok, _} = roadrunner:start_listener(?LISTENER, #{
@@ -169,6 +170,18 @@ run_batches([{Name, Cases, Exclude} | Rest], Base, Reports) ->
     case run_container(Reports, SpecFile) of
         ok -> run_batches(Rest, Base, Reports);
         {error, _} = Error -> Error
+    end.
+
+%% With a few tries, before the first batch.
+pull_image(ProjectDir) ->
+    Script = filename:join([ProjectDir, "scripts", "pull_image.sh"]),
+    Output = os:cmd(Script ++ " " ++ ?DOCKER_IMAGE ++ " 2>&1 && echo pulled"),
+    case lists:suffix("pulled\n", Output) of
+        true ->
+            ok;
+        false ->
+            io:format(standard_error, "~ts", [Output]),
+            halt(2)
     end.
 
 run_container(Reports, SpecFile) ->

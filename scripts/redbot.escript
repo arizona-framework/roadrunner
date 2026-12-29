@@ -38,6 +38,7 @@ main(Args) ->
     Opts = parse_args(Args),
     ProjectDir = project_dir(),
     ok = setup_code_paths(ProjectDir),
+    ok = pull_image(ProjectDir),
     Port = maps:get(port, Opts),
     {ok, _} = application:ensure_all_started(roadrunner),
     {ok, _} = roadrunner:start_listener(?LISTENER, #{
@@ -92,6 +93,18 @@ setup_code_paths(ProjectDir) ->
     Tests = filelib:wildcard(filename:join([Lib, "*", "test"])),
     [code:add_pathz(P) || P <- Ebins ++ Tests],
     ok.
+
+%% With a few tries, before the first page.
+pull_image(ProjectDir) ->
+    Script = filename:join([ProjectDir, "scripts", "pull_image.sh"]),
+    Output = os:cmd(Script ++ " " ++ ?DOCKER_IMAGE ++ " 2>&1 && echo pulled"),
+    case lists:suffix("pulled\n", Output) of
+        true ->
+            ok;
+        false ->
+            io:format(standard_error, "~ts", [Output]),
+            halt(2)
+    end.
 
 run_probe(Port, Path, Reports) ->
     Url = io_lib:format("http://127.0.0.1:~B~s", [Port, Path]),

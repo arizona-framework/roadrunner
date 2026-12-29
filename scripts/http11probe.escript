@@ -113,12 +113,10 @@ build(Dir) ->
     end.
 
 pull() ->
-    case try_run("docker", ["image", "inspect", ?DOTNET]) of
-        {ok, _} ->
-            ok;
-        {error, _} ->
-            _ = download("the .NET SDK's image", "docker", ["pull", "--quiet", ?DOTNET]),
-            ok
+    Script = filename:absname("pull_image.sh", filename:dirname(filename:absname(escript:script_name()))),
+    case try_run(Script, [?DOTNET]) of
+        {ok, _} -> ok;
+        {error, Output} -> stop("could not get the .NET SDK's image:~n~ts", [Output])
     end.
 
 new_folder(Path) ->

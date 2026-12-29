@@ -120,6 +120,8 @@ if [ ! -d "_build/test/lib/roadrunner/ebin" ]; then
     exit 2
 fi
 
+./scripts/pull_image.sh "$QUICHE_IMAGE" "$NGTCP2_IMAGE" "$CHROME_IMAGE"
+
 # The files the clients download, random bytes so a misplaced or repeated
 # chunk cannot match.
 WWW="$WORK_DIR/www"
