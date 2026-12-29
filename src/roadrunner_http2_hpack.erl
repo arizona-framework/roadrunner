@@ -235,7 +235,7 @@ decode_loop(<<B, H:1, Len:7, Body:Len/binary, Rest/binary>>, Ctx, _UpdatesAllowe
         {ok, Value} ?= string_value(H, Body),
         ok ?= validate_value(Value),
         Header = {Name, Value},
-        {ok, Tail, Ctx2} ?= decode_loop(Rest, insert(Header, Ctx), false),
+        {ok, Tail, Ctx2} ?= decode_loop(Rest, insert(decoded, Header, Ctx), false),
         {ok, [Header | Tail], Ctx2}
     end;
 decode_loop(
@@ -247,14 +247,14 @@ decode_loop(
     %% their prefix.
     maybe
         {ok, Header} ?= new_name_literal(NH, NBody, VH, VBody),
-        {ok, Tail, Ctx2} ?= decode_loop(Rest, insert(Header, Ctx), false),
+        {ok, Tail, Ctx2} ?= decode_loop(Rest, insert(decoded, Header, Ctx), false),
         {ok, [Header | Tail], Ctx2}
     end;
 decode_loop(<<B, Rest/binary>>, Ctx, _UpdatesAllowed) when B >= 16#40 ->
     %% 01xxxxxx — Literal w/ Incremental Indexing. 6-bit name index.
     maybe
         {ok, Header, Rest1} ?= decode_literal(B band 16#3F, 16#3F, Rest, Ctx),
-        Ctx2 = insert(Header, Ctx),
+        Ctx2 = insert(decoded, Header, Ctx),
         {ok, Tail, Ctx3} ?= decode_loop(Rest1, Ctx2, false),
         {ok, [Header | Tail], Ctx3}
     end;
@@ -405,7 +405,7 @@ encode_each([{Name, Value} = H | Rest], Ctx, Acc) ->
                         none -> encode_literal_new_name(Name, Value);
                         NameIdx -> encode_literal_indexed_name(NameIdx, Value)
                     end,
-                {Bs, insert(H, Ctx)};
+                {Bs, insert(encoded, H, Ctx)};
             Idx ->
                 {encode_indexed(Idx), Ctx}
         end,
@@ -614,10 +614,27 @@ lookup(Idx, #hpack_ctx{table = Table, count = Count}) ->
 lookup_indexed(0, _Ctx) -> {error, invalid_index};
 lookup_indexed(Idx, Ctx) -> lookup(Idx, Ctx).
 
-%% The decoder's entries are copies: they outlive the block they came in,
-%% and a slice would keep everything read with it alive.
--spec insert(header(), context()) -> context().
-insert({Name, Value} = H, #hpack_ctx{max_size = Max} = Ctx) ->
+%% An entry outlives the block it came in, and a view would keep everything it is a part
+%% of alive. So the decoder's entries are copies.
+%%
+%% The encoder's are mostly what an application has as constants, and stay what they are:
+%% the same term again is found equal at once. One that is a part of something larger is
+%% copied, such as a value taken from a request's body. A small binary can be one as
+%% well, when others were appended to it. For small ones OTP 27 tells eight times their
+%% size, so up to that much counts as their own. (One that is appended to afterwards, in
+%% this same process, would keep that too. What a handler gives comes in a message.)
+-spec entry(decoded | encoded, header()) -> header().
+entry(decoded, {Name, Value}) ->
+    {binary:copy(Name), binary:copy(Value)};
+entry(encoded, {Name, Value} = Header) ->
+    Kept = binary:referenced_byte_size(Name) + binary:referenced_byte_size(Value),
+    case Kept > 8 * (byte_size(Name) + byte_size(Value)) of
+        true -> entry(decoded, Header);
+        false -> Header
+    end.
+
+-spec insert(decoded | encoded, header(), context()) -> context().
+insert(From, {Name, Value} = Header, #hpack_ctx{max_size = Max} = Ctx) ->
     EntrySize = byte_size(Name) + byte_size(Value) + 32,
     case EntrySize > Max of
         true ->
@@ -629,11 +646,7 @@ insert({Name, Value} = H, #hpack_ctx{max_size = Max} = Ctx) ->
             };
         false ->
             Evicted = evict_to(Max - EntrySize, Ctx),
-            Entry =
-                case Evicted of
-                    #hpack_ctx{index = none} -> {binary:copy(Name), binary:copy(Value)};
-                    #hpack_ctx{} -> H
-                end,
+            Entry = entry(From, Header),
             Added = Evicted#hpack_ctx{
                 table = erlang:insert_element(1, Evicted#hpack_ctx.table, Entry),
                 size = Evicted#hpack_ctx.size + EntrySize,
@@ -643,7 +656,7 @@ insert({Name, Value} = H, #hpack_ctx{max_size = Max} = Ctx) ->
                 #hpack_ctx{index = none} ->
                     Added;
                 #hpack_ctx{inserted = Last, index = Index} ->
-                    Added#hpack_ctx{inserted = Last + 1, index = index_put(H, Last + 1, Index)}
+                    Added#hpack_ctx{inserted = Last + 1, index = index_put(Entry, Last + 1, Index)}
             end
     end.
 
