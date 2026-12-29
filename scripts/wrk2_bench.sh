@@ -202,6 +202,8 @@ command -v docker >/dev/null 2>&1 || {
     exit 2
 }
 
+./scripts/pull_image.sh "$WRK2_IMAGE"
+
 # Optional filters. `--scenarios` accepts a comma-separated list so a
 # small subset can be targeted, e.g. `--scenarios hello,echo`.
 if [ -n "$SCENARIO" ]; then

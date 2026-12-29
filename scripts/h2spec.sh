@@ -20,11 +20,15 @@
 # Exit codes:
 #   0  — h2spec passed
 #   1+ — h2spec found failures (count == failed test count)
+#   2  — also when h2spec's image could not be downloaded, which is said then
 
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT_DIR"
+
+H2SPEC_IMAGE="summerwind/h2spec@sha256:5f4a65c30cae8569558ced048b4bfe0dcf01a221e36767ae504ccd8348a7aeb0"
+./scripts/pull_image.sh "$H2SPEC_IMAGE"
 
 PORT="${H2SPEC_PORT:-0}"   # 0 = let the kernel pick
 CERT_DIR="$(mktemp -d)"
@@ -118,7 +122,7 @@ for attempt in $(seq 1 "$RETRIES"); do
     # h2spec's real return code (== failed-test count) for the retry decision.
     RC=0
     docker run --rm --network=host \
-        summerwind/h2spec@sha256:5f4a65c30cae8569558ced048b4bfe0dcf01a221e36767ae504ccd8348a7aeb0 \
+        "$H2SPEC_IMAGE" \
         -h 127.0.0.1 -p "$ACTUAL_PORT" -t -k "$@" || RC=$?
     [ "$RC" -eq 0 ] && break
     if [ "$attempt" -lt "$RETRIES" ]; then
