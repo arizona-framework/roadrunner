@@ -24,6 +24,11 @@ near the peak.
 
 ## `bench.escript` — closed-loop, in-tree
 
+roadrunner, cowboy and elli need `rebar3 as test compile` only. The
+`erlang_quic` and `livery` servers need `rebar3 as test,bench compile`,
+which needs CMake (3.18 or later) and a C compiler: `instrument`, a
+dependency of livery, builds native code.
+
 ### Connection model
 
 Each scenario starts the chosen server in a peer BEAM (one peer per
