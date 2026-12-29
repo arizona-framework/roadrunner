@@ -1950,11 +1950,22 @@ stuck_server(Transport, Sock) ->
             From ! {self(), closed}
     end.
 
+%% Until a read says that the socket is closed, or the socket has no peer any more.
 read_to_close(Transport, Sock) ->
-    case Transport:recv(Sock, 0) of
-        {ok, _} -> read_to_close(Transport, Sock);
-        {error, _} -> ok
+    case Transport:recv(Sock, 0, 1000) of
+        {ok, _} ->
+            read_to_close(Transport, Sock);
+        {error, timeout} ->
+            case peername(Transport, Sock) of
+                {ok, _} -> read_to_close(Transport, Sock);
+                {error, _} -> ok
+            end;
+        {error, _} ->
+            ok
     end.
+
+peername(gen_tcp, Sock) -> inet:peername(Sock);
+peername(ssl, Sock) -> ssl:peername(Sock).
 
 %% Close a stuck connection: `close/1` returns, the connection process ends
 %% and its socket closes, all before the server reads again.
