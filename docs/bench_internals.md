@@ -251,7 +251,7 @@ you how close to that peak you can actually run in production.
 ## HttpArena-shape workloads
 
 For profile-driven optimization against the
-[HttpArena](https://github.com/MDA2AV/HttpArena) leaderboard, the
+[HttpArena](https://github.com/http-arena/HttpArena) leaderboard, the
 bench includes scenarios that mirror HttpArena profiles directly,
 so improvements can be measured reproducibly inside this repo
 rather than only via the external harness:

@@ -1,0 +1,31 @@
+%% The cases of Http11Probe that do not pass, each with its verdict and the
+%% reason. `scripts/http11probe.escript` fails when a case has another verdict
+%% than here, or than `pass` if it is not here.
+
+%% Valid URI syntax, which the entry's catch-all route answers.
+%% `roadrunner_static` gives a 404 to such names.
+{~"MAL-URL-OVERLONG-UTF8", warn, ~"the entry's catch-all route answers every path"}.
+{~"MAL-URL-PERCENT-CRLF", warn, ~"the entry's catch-all route answers every path"}.
+{~"MAL-URL-PERCENT-NULL", warn, ~"the entry's catch-all route answers every path"}.
+
+%% What the entry does not have. A server may ignore Upgrade and Range
+%% (RFC 9110 §7.8, §14.2).
+{~"WS-UPGRADE-INVALID-VER", warn, ~"the entry has no WebSocket route"}.
+{~"CAP-IF-RANGE-MISMATCH", warn, ~"the entry serves no ranges"}.
+{~"MAL-RANGE-OVERLAPPING", warn, ~"the entry serves no ranges"}.
+{~"CAP-LAST-MODIFIED-304", warn, ~"the entry sends no Last-Modified"}.
+{~"CAP-IMS-FUTURE", warn, ~"the entry sends no Last-Modified"}.
+{~"COMP-NO-CL-IN-204", warn, ~"the entry has no answer with a 204"}.
+{~"CAP-INM-POST", warn, ~"roadrunner_etag looks at GET and HEAD only"}.
+
+%% A body without a meaning is read and dropped (RFC 9110 §9.3.1, §9.3.2).
+{~"COMP-GET-WITH-CL-BODY", warn, ~"a GET may have a body"}.
+{~"SMUG-HEAD-CL-BODY", warn, ~"a HEAD may have a body"}.
+
+%% Trailers never become headers, so what they say has no effect
+%% (RFC 9110 §6.5.1).
+{~"SMUG-TRAILER-AUTH", warn, ~"trailers are not merged into the headers"}.
+{~"SMUG-TRAILER-CL", warn, ~"trailers are not merged into the headers"}.
+{~"SMUG-TRAILER-CONTENT-TYPE", warn, ~"trailers are not merged into the headers"}.
+{~"SMUG-TRAILER-HOST", warn, ~"trailers are not merged into the headers"}.
+{~"SMUG-TRAILER-TE", warn, ~"trailers are not merged into the headers"}.

@@ -31,7 +31,7 @@ One command covers day-to-day development:
 
 - `make compile` / `make doc` / `make fmt`
 - `make eunit` / `make ct` / `make dialyzer` / `make xref` / `make hank` (individual stages)
-- `make bench-quick` / `make wrk2-quick` / `make h2spec` / `make h3spec` / `make h3interop` / `make autobahn`
+- `make bench-quick` / `make wrk2-quick` / `make h2spec` / `make h3spec` / `make h3interop` / `make http11probe` / `make autobahn`
 - `make clean` / `make distclean`
 
 You can also invoke `rebar3 <task>` directly (the Makefile is just a
@@ -39,7 +39,7 @@ thin wrapper over the same targets). See `rebar.config` for the full
 alias list.
 
 Diagnostic / conformance scripts under `scripts/` (`bench.escript`,
-`h2spec.sh`, `h3spec.sh`, `h3interop.sh`, `autobahn.escript`, `redbot.escript`, `wrk2_bench.sh`)
+`h2spec.sh`, `h3spec.sh`, `h3interop.sh`, `http11probe.escript`, `autobahn.escript`, `redbot.escript`, `wrk2_bench.sh`)
 are run directly; each script's header documents its requirements.
 
 ### Test surface
@@ -65,6 +65,14 @@ canonical request-smuggling vectors documented by
   100 % across the full
   [Autobahn|Testsuite](https://github.com/crossbario/autobahn-testsuite)
   fuzzingclient matrix, no exclusions.
+- `scripts/http11probe.escript` — HTTP/1.1 (RFC 9110 + RFC 9112), malformed and
+  ambiguous requests of [Http11Probe](https://www.http-probe.com). The cases that
+  do not pass are listed with their reasons in `test/http11probe/known.eterm`.
+  When one passes after your change, delete its line there. When a case gets
+  worse, fix the cause; a line with the reason goes in only if the RFC allows
+  the answer. When Renovate raises the commit of Http11Probe, the script may ask
+  for a new `HANDLER_SHA256`: read the file it names first, as it runs outside a
+  container.
 - `scripts/redbot.escript` — HTTP/1.1 response hygiene via
   [REDbot](https://redbot.org).
 

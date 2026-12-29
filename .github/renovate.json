@@ -21,6 +21,22 @@
         "ws"
       ],
       "enabled": false
+    },
+    {
+      "description": "Http11Probe has no releases, so its latest commit, once a week.",
+      "matchPackageNames": ["https://github.com/http-arena/Http11Probe"],
+      "schedule": ["* 0-6 * * 1"]
+    }
+  ],
+  "customManagers": [
+    {
+      "description": "The commit of Http11Probe in its script",
+      "customType": "regex",
+      "managerFilePatterns": ["/^scripts/http11probe\\.escript$/"],
+      "matchStrings": ["-define\\(COMMIT, \"(?<currentDigest>[0-9a-f]{40})\"\\)"],
+      "currentValueTemplate": "main",
+      "datasourceTemplate": "git-refs",
+      "depNameTemplate": "https://github.com/http-arena/Http11Probe"
     }
   ]
 }
