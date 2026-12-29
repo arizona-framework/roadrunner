@@ -516,14 +516,37 @@ uploads_in_small_pieces(Config) ->
      || _ <- lists:seq(1, 4)
     ],
     [
-        ok = roadrunner_quic_test_h3:send_data(Conn, StreamId, Piece, N =:= 2000)
+        case roadrunner_quic_test_h3:send_data(Conn, StreamId, Piece, N =:= 2000) of
+            ok -> ok;
+            NotSent -> ct:fail({NotSent, StreamId, N, waits_for(Conn, Config)})
+        end
      || N <- lists:seq(1, 2000), StreamId <- Streams
     ],
+    Upload = binary:copy(Piece, 2000),
     [
-        ?assertMatch({200, _, Body} when Body =:= Upload, collect(Conn, StreamId))
-     || Upload <- [binary:copy(Piece, 2000)], StreamId <- Streams
+        case collect(Conn, StreamId) of
+            {200, _, Body} -> ?assert(Body =:= Upload);
+            NoAnswer -> ct:fail({NoAnswer, StreamId, waits_for(Conn, Config)})
+        end
+     || StreamId <- Streams
     ],
     close(Conn).
+
+%% What an upload that goes on no more waits for: what the client has sent, may send and
+%% misses, and what the listener and the kernel have dropped, the latter on the whole
+%% machine (`RcvbufErrors`, only on Linux).
+waits_for(Conn, Config) ->
+    #{dropped_datagrams := Dropped} = roadrunner_listener:info(?config(listener, Config)),
+    Kernel =
+        case file:read_file("/proc/net/snmp") of
+            {ok, Snmp} -> [L || <<"Udp:", _/binary>> = L <- binary:split(Snmp, ~"\n", [global])];
+            {error, _} -> unknown
+        end,
+    #{
+        client => roadrunner_quic_test_conn:status(Conn),
+        dropped_by_listener => Dropped,
+        kernel => Kernel
+    }.
 
 not_found(_Config) ->
     Name = listener_name(not_found),
