@@ -260,6 +260,9 @@ pre-join binaries, build lookup tables): a bad config fails loudly at
 listener start, and the work is paid once rather than per request. A
 module that omits `init/1` has its config threaded straight through as the
 `call/3` state, the same as a fun.
+
+Start no application here. Before OTP 29 a stop of Roadrunner that comes at
+that moment would wait for ever.
 """.
 -callback init(Config :: config()) -> state().
 

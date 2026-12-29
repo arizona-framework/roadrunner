@@ -3,7 +3,8 @@
 Stopping roadrunner at the moment its supervisor restarts a listener: the
 stop waits for the restart, so the restart must not wait for whoever does
 the stop. Before OTP 29 that is the application controller, so only there
-do `tls_listener` and `http3_listener` fail when a restart asks it. The
+do `tls_listener` and `http3_listener` fail when a restart asks it, and
+`tls_listener_without_ssl`, which has to ask, when it asks for ever. The
 case with the stop of a node never hung: the controller answers during
 that one.
 
@@ -20,6 +21,8 @@ holds the restart until the supervisor was told to shut down.
     plain_listener/1,
     tls_listener/1,
     http3_listener/1,
+    tls_listener_without_ssl/1,
+    an_answer_is_not_waited_for_ever/1,
     tls_listener_as_the_node_stops/1
 ]).
 %% Called on the node that is stopped.
@@ -31,7 +34,14 @@ suite() ->
     [{timetrap, {seconds, 90}}].
 
 all() ->
-    [plain_listener, tls_listener, http3_listener, tls_listener_as_the_node_stops].
+    [
+        plain_listener,
+        tls_listener,
+        http3_listener,
+        tls_listener_without_ssl,
+        an_answer_is_not_waited_for_ever,
+        tls_listener_as_the_node_stops
+    ].
 
 init_per_testcase(_Case, Config) ->
     {ok, _} = application:ensure_all_started(roadrunner),
@@ -49,6 +59,19 @@ tls_listener(_Config) ->
 
 http3_listener(_Config) ->
     ?assertEqual(stopped, stop_during_restart((tls())#{protocols => [http3]})).
+
+tls_listener_without_ssl(_Config) ->
+    ?assertEqual(stopped, stop_during_restart(tls(), fun() -> ok = application:stop(ssl) end)).
+
+an_answer_is_not_waited_for_ever(_Config) ->
+    Ask = fun roadrunner_listener:ask_within/2,
+    ?assertEqual({ok, []}, Ask(fun() -> {ok, []} end, 20000)),
+    ?assertEqual({error, no}, Ask(fun() -> {error, no} end, 20000)),
+    ?assertEqual({error, gone}, Ask(fun() -> exit(gone) end, 20000)),
+    ?assertEqual({error, timeout}, Ask(fun() -> receive
+        after infinity -> ok
+        end end, 0)),
+    ?assertEqual({messages, []}, process_info(self(), messages)).
 
 tls_listener_as_the_node_stops(_Config) ->
     PaArgs = lists:append([["-pa", Dir] || Dir <- code:get_path()]),
@@ -71,7 +94,12 @@ stop_node_during_restart(Opts) ->
 
 %% `application:stop/1` in the middle of a restart, and whether it returned.
 stop_during_restart(Opts) ->
+    stop_during_restart(Opts, fun() -> ok end).
+
+%% `Before` runs while the restart stands still.
+stop_during_restart(Opts, Before) ->
     Restarting = held_restart(Opts),
+    ok = Before(),
     {Stopper, Monitor} = spawn_monitor(fun() -> ok = application:stop(roadrunner) end),
     ok = release_once_told(Restarting),
     receive

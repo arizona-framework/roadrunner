@@ -357,6 +357,9 @@ the listener keeps serving its current routes. The reason is wrapped as
 `roadrunner_router:validate/1` does not run it, and `compile/2` runs it
 only once the whole table has passed validation.
 
+Start no application here. Before OTP 29 a stop of Roadrunner that comes at
+that moment would wait for ever.
+
 A handler without `init_route/1` keeps its state exactly as the route wrote
 it.
 """.
