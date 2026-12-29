@@ -1582,3 +1582,50 @@ one_spelling_test() ->
             {~"", ~""}
         ]
     ].
+
+%% =============================================================================
+%% implements/2 — a 405 or a 501 for a method the path does not take.
+%% =============================================================================
+
+standard_methods_are_implemented_test() ->
+    Compiled = roadrunner_router:compile([#{path => ~"/", handler => h, methods => [~"GET"]}], []),
+    [
+        ?assert(roadrunner_router:implements(Method, Compiled), Method)
+     || Method <- [
+            ~"GET",
+            ~"HEAD",
+            ~"POST",
+            ~"PUT",
+            ~"PATCH",
+            ~"DELETE",
+            ~"OPTIONS",
+            ~"TRACE",
+            ~"CONNECT"
+        ]
+    ],
+    %% Methods are case-sensitive (RFC 9110 §9.1).
+    [
+        ?assertNot(roadrunner_router:implements(Method, Compiled), Method)
+     || Method <- [~"FOOBAR", ~"get", ~"PROPFIND"]
+    ].
+
+a_method_of_any_route_is_implemented_test() ->
+    Get = #{path => ~"/", handler => h, methods => [~"GET"]},
+    Dav = #{path => ~"/dav/*path", handler => h, methods => [~"PROPFIND", ~"GET"]},
+    Implements = fun(Method, Routes) ->
+        roadrunner_router:implements(Method, roadrunner_router:compile(Routes, []))
+    end,
+    ?assert(Implements(~"PROPFIND", [Dav, Get])),
+    ?assert(Implements(~"PROPFIND", [Get, Dav])),
+    ?assertNot(Implements(~"FOOBAR", [Get, Dav])),
+    %% A route without `methods` answers them all.
+    ?assert(Implements(~"FOOBAR", [Get, {~"/any", h}])),
+    ?assertNot(Implements(~"FOOBAR", [])).
+
+%% `match/3` says what it said: a caller learns the `Allow` list by asking with a
+%% method that no route has.
+match_reports_the_allowed_methods_for_any_method_test() ->
+    Compiled = roadrunner_router:compile([#{path => ~"/", handler => h, methods => [~"GET"]}], []),
+    ?assertEqual(
+        {method_not_allowed, [~"GET"]}, roadrunner_router:match(~"FOOBAR", ~"/", Compiled)
+    ).

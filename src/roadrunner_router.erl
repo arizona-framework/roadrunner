@@ -38,6 +38,12 @@ scanning, and if no route on that path accepts the method it returns
 declared by the path-matching routes (for a `405` `Allow` header). A
 route with no `methods` answers every method.
 
+A listener answers such a request with `405` when it knows the method: a
+standard one (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`,
+`TRACE`, `CONNECT`), or one that any of its routes answers. Any other method
+gets `501`, as no resource of the server supports it (RFC 9110 §9.1, §15.6.2).
+A path that no route matches is a `404` with every method.
+
 `Path` is a binary like `/users/:id/posts/:post_id`. Segments
 starting with `:` capture a single segment into bindings keyed by
 the **binary** name that follows the colon — we deliberately avoid
@@ -86,7 +92,7 @@ of trying every route in turn.
 
 -export([compile/2, compile/3, validate/1, match/3, resolve/3, init_handler_state/3]).
 -export([compile/4, ceilings/1, ceiling_key/1, compiled_ceilings/1]).
--export([path_segments/1, one_spelling/1]).
+-export([path_segments/1, one_spelling/1, implements/2]).
 
 %% An internal type that `-doc false` exported functions take: hidden from
 %% the docs like those functions.
@@ -1107,6 +1113,31 @@ resolve(~"OPTIONS", ~"*", _Compiled) ->
 resolve(Method, Path, Compiled) when is_binary(Method), is_binary(Path) ->
     %% A path given to `match/3` without its leading `/`.
     resolve(Method, <<$/, Path/binary>>, Compiled).
+
+%% Whether the server knows `Method`, for a request whose path matched and whose
+%% method did not: a `405` if so, else a `501` (RFC 9110 §9.1). It knows the
+%% methods of RFC 9110 and `PATCH` (RFC 5789), and those its routes answer. A
+%% route without `methods` answers every one, so beside it none is unknown.
+%% Only such a request comes here, and only an unusual method walks the routes.
+-doc false.
+-spec implements(Method :: binary(), compiled()) -> boolean().
+implements(~"GET", _Compiled) -> true;
+implements(~"HEAD", _Compiled) -> true;
+implements(~"POST", _Compiled) -> true;
+implements(~"PUT", _Compiled) -> true;
+implements(~"PATCH", _Compiled) -> true;
+implements(~"DELETE", _Compiled) -> true;
+implements(~"OPTIONS", _Compiled) -> true;
+implements(~"TRACE", _Compiled) -> true;
+implements(~"CONNECT", _Compiled) -> true;
+implements(Method, {_Tree, Entries}) -> answered(Method, Entries, tuple_size(Entries)).
+
+-spec answered(binary(), tuple(), non_neg_integer()) -> boolean().
+answered(_Method, _Entries, 0) ->
+    false;
+answered(Method, Entries, Index) ->
+    {_Handler, _Pipeline, _State, Methods, _Limits} = element(Index, Entries),
+    method_allowed(Method, Methods) orelse answered(Method, Entries, Index - 1).
 
 %% The answer to `OPTIONS *`: the server is up and speaks HTTP. It names
 %% no methods (no `Allow`), as which methods a server answers depends on

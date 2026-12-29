@@ -500,7 +500,8 @@ roadrunner answers some calls for you:
 Some requests are refused at the HTTP level, before any call starts:
 
 - over HTTP/1.1: `505`
-- a method other than `POST`: the router's `405`, with `allow: POST`
+- a method other than `POST`: the router's `405`, with `allow: POST`, or its
+  `501` for a method that no route of the listener knows
 - a `content-type` none of the codecs speak: `415`
 - an unknown service: the router's `404`, which gRPC clients read as
   `UNIMPLEMENTED`

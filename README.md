@@ -149,7 +149,8 @@ open. No route or middleware sees it. A listener with a single handler passes it
 to that handler, with `*` as the path.
 
 The map form adds per-route options: allowed `methods` (others get `405` with an
-`Allow` header), a body cap, a request rate, and route middleware:
+`Allow` header, or `501` when no route knows the method), a body cap, a request
+rate, and route middleware:
 
 ```erlang
 routes => [

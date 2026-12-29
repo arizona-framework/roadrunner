@@ -184,6 +184,13 @@ run(Worker, Protocol, Conn, StreamId, Req, Dispatch, HeapFloor0) ->
                 ~"Method Not Allowed"
             ),
             ok = roadrunner_event:request_stop(Span, 405, buffered);
+        not_implemented ->
+            %% As above, for a method that no route of the listener answers.
+            Span = roadrunner_event:request_start(Req),
+            ok = Worker:send_buffered(
+                Conn, StreamId, 501, [{~"content-type", ~"text/plain"}], ~"Not Implemented"
+            ),
+            ok = roadrunner_event:request_stop(Span, 501, buffered);
         not_found ->
             Span = roadrunner_event:request_start(Req),
             ok = Worker:send_buffered(

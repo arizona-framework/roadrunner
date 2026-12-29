@@ -854,6 +854,17 @@ resolve_handler_router_method_not_allowed_test() ->
         ?assertEqual(
             {method_not_allowed, [~"POST"]},
             roadrunner_conn:resolve_handler({router, Name}, Req)
+        ),
+        %% A method nobody knows is a 501, and only where the path is known.
+        ?assertEqual(
+            not_implemented,
+            roadrunner_conn:resolve_handler({router, Name}, Req#{method => ~"FOOBAR"})
+        ),
+        ?assertEqual(
+            not_found,
+            roadrunner_conn:resolve_handler(
+                {router, Name}, #{method => ~"FOOBAR", target => ~"/unknown"}
+            )
         )
     after
         persistent_term:erase({roadrunner_routes, Name})
