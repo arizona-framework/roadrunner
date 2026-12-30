@@ -16,7 +16,7 @@ no_tuple_headers_leaves_the_call_headers_test() ->
     end,
     ?assertMatch(
         {done, {buffered, 200, [{~"x-call", ~"1"}]}, #{}},
-        roadrunner_send_writer:run(?MODULE, Fun, [], #{method => ~"GET"}, Emit)
+        roadrunner_send_writer:run(?MODULE, Fun, [], request(), Emit)
     ),
     ?assertEqual(
         {reply, 200, [{~"x-call", ~"1"}], ~"b"},
@@ -33,7 +33,7 @@ vary_from_both_is_combined_test() ->
         Req
     end,
     {done, {buffered, 200, Headers}, _} = roadrunner_send_writer:run(
-        ?MODULE, Fun, [{~"vary", ~"Origin"}, {~"x-mw", ~"1"}], #{method => ~"GET"}, Emit
+        ?MODULE, Fun, [{~"vary", ~"Origin"}, {~"x-mw", ~"1"}], request(), Emit
     ),
     ?assertEqual(~"accept-encoding, Origin", proplists:get_value(~"vary", Headers)),
     ?assertEqual(~"1", proplists:get_value(~"x-mw", Headers)),
@@ -63,7 +63,7 @@ crash_in_the_protocol_writer_cuts_the_response_test() ->
     end,
     ?assertMatch(
         {crashed, error, wire_failed, _, open},
-        roadrunner_send_writer:run(?MODULE, Fun, [], #{method => ~"GET"}, Emit)
+        roadrunner_send_writer:run(?MODULE, Fun, [], request(), Emit)
     ).
 
 shutdown_inside_the_protocol_writer_is_a_crash_test() ->
@@ -76,7 +76,7 @@ shutdown_inside_the_protocol_writer_is_a_crash_test() ->
     end,
     ?assertMatch(
         {crashed, exit, {shutdown, wire_gone}, _, open},
-        roadrunner_send_writer:run(?MODULE, Fun, [], #{method => ~"GET"}, Emit)
+        roadrunner_send_writer:run(?MODULE, Fun, [], request(), Emit)
     ).
 
 websocket_writer_crash_is_before_the_response_test() ->
@@ -93,7 +93,7 @@ websocket_writer_crash_is_before_the_response_test() ->
     end,
     ?assertMatch(
         {crashed, error, invalid_opts, _, none},
-        roadrunner_send_writer:run(?MODULE, Upgrade, [], #{method => ~"GET"}, Emit)
+        roadrunner_send_writer:run(?MODULE, Upgrade, [], request(), Emit)
     ),
     Recover = fun(Req) ->
         ?assertError(invalid_opts, roadrunner_send:websocket(?MODULE, undefined, #{}, Req)),
@@ -103,7 +103,7 @@ websocket_writer_crash_is_before_the_response_test() ->
     end,
     ?assertMatch(
         {done, {buffered, 400, []}, _},
-        roadrunner_send_writer:run(?MODULE, Recover, [], #{method => ~"GET"}, Emit)
+        roadrunner_send_writer:run(?MODULE, Recover, [], request(), Emit)
     ).
 
 caught_writer_crash_is_a_handler_bug_test() ->
@@ -120,7 +120,7 @@ caught_writer_crash_is_a_handler_bug_test() ->
     end,
     ?assertError(
         unfinished_response,
-        roadrunner_send_writer:run(?MODULE, Fun, [], #{method => ~"GET"}, Emit)
+        roadrunner_send_writer:run(?MODULE, Fun, [], request(), Emit)
     ).
 
 %% A request no `{send, ...}` fun holds, such as the one a middleware
@@ -132,3 +132,6 @@ calls_outside_a_send_fun_raise_test() ->
     ?assertError(not_in_send_fun, roadrunner_send:reply(200, [], ~"", Req)),
     ?assertError(not_in_send_fun, roadrunner_send:stream(200, [], Req)),
     ?assertError(not_in_send_fun, roadrunner_send_writer:monitor_connection(Req)).
+
+request() ->
+    #{method => ~"GET", version => {1, 1}, headers => []}.

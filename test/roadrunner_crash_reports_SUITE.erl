@@ -142,7 +142,9 @@ crashes_after_the_head_end_the_stream(Config) ->
 
 crashes_of_send_funs(Config) ->
     crashes(Config, 500, [~"/send", ~"/send_return"]),
-    crashes(Config, cut, [~"/send_stream", ~"/send_stream_return", ~"/send_caught"]).
+    crashes(Config, cut, [~"/send_stream", ~"/send_caught"]),
+    %% The fun came to its end, so its body is whole. Only what it returned is wrong.
+    crashes(Config, 200, [~"/send_stream_return"]).
 
 crashes(Config, Answer, Paths) ->
     [
@@ -719,8 +721,13 @@ ask({h1, {_, Port}}, Path, []) ->
             500;
         _ ->
             %% A chunked body that ended has its last chunk.
-            ?assertEqual(nomatch, binary:match(Answer, ~"\r\n0\r\n")),
-            cut
+            case binary:match(Answer, ~"\r\n0\r\n") of
+                nomatch ->
+                    cut;
+                _ ->
+                    <<"HTTP/1.1 ", Status:3/binary, _/binary>> = Answer,
+                    binary_to_integer(Status)
+            end
     end;
 ask({Protocol, {_, Port}}, Path, Headers) ->
     {ok, Conn} = roadrunner_bench_client:open({127, 0, 0, 1}, Port, Protocol),

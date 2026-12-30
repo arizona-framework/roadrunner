@@ -26,6 +26,9 @@ fun does.
     head_sendfile_has_no_body/1,
     head_has_no_body_whatever_the_handler_sees/1,
     no_response_is_500/1,
+    no_request_is_500/1,
+    no_request_after_the_response_keeps_it/1,
+    no_request_ends_an_open_stream/1,
     shutdown_after_the_reply_is_quiet/1,
     shutdown_before_a_response_is_500/1,
     shutdown_in_a_stream_ends_it/1,
@@ -94,6 +97,9 @@ common() ->
         head_sendfile_has_no_body,
         head_has_no_body_whatever_the_handler_sees,
         no_response_is_500,
+        no_request_is_500,
+        no_request_after_the_response_keeps_it,
+        no_request_ends_an_open_stream,
         shutdown_after_the_reply_is_quiet,
         shutdown_before_a_response_is_500,
         shutdown_in_a_stream_ends_it,
@@ -215,6 +221,10 @@ routes(TestPid, File) ->
         {~"/shutdown-after-reply", ?H, shutdown_after_reply},
         {~"/shutdown-before", ?H, shutdown_before},
         {~"/shutdown-stream", ?H, shutdown_open_stream},
+        {~"/no-request", ?H, {returns, wat}},
+        {~"/empty-map", ?H, {returns, #{}}},
+        {~"/part-of-a-request", ?H, replies_and_returns_a_part},
+        {~"/no-request-open", ?H, leaves_a_stream_open_and_returns_no_request},
         {~"/crash-before", ?H, crash_before},
         {~"/crash-after", ?H, crash_after},
         {~"/crash-open", ?H, crash_open},
@@ -315,6 +325,26 @@ shutdown_in_a_stream_ends_it(Config) ->
     ?assertMatch({[200], _, ~"part", complete}, get(Config, ~"/shutdown-stream")),
     ?assertEqual({200, stream}, stopped()),
     ok = no_exception().
+
+%% What the fun returns is the request. Another map is a wrong return as any
+%% other term is.
+no_request_is_500(Config) ->
+    [
+        begin
+            ?assertMatch({[500], _, _, complete}, get(Config, Path)),
+            ?assertEqual({bad_return, Returned}, crashed())
+        end
+     || {Path, Returned} <- [{~"/no-request", wat}, {~"/empty-map", #{}}]
+    ].
+
+no_request_after_the_response_keeps_it(Config) ->
+    ?assertMatch({[200], _, ~"sent", complete}, get(Config, ~"/part-of-a-request")),
+    ?assertMatch({bad_return, #{method := ~"GET"}}, crashed()).
+
+%% The fun came to its end, so its body is whole.
+no_request_ends_an_open_stream(Config) ->
+    ?assertMatch({[200], _, ~"all of it", complete}, get(Config, ~"/no-request-open")),
+    ?assertEqual({bad_return, #{}}, crashed()).
 
 crash_before_the_response_is_500(Config) ->
     ?assertMatch({[500], _, _, complete}, get(Config, ~"/crash-before")),
