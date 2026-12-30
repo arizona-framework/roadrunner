@@ -54,6 +54,8 @@ module is this one) and a client-side codec (`proto` subtype) whose
     tls_without_h2/1,
     options_are_checked/1,
     connect_failures/1,
+    server_gone_at_once/1,
+    refused_client_certificate/1,
     hosts/1,
     caller_death_ends_connect/1,
     ping/1,
@@ -151,7 +153,12 @@ groups() ->
             writer_ends_with_the_connection
         ]},
         {misc, [], [
-            options_are_checked, connect_failures, hosts, caller_death_ends_connect
+            options_are_checked,
+            connect_failures,
+            server_gone_at_once,
+            refused_client_certificate,
+            hosts,
+            caller_death_ends_connect
         ]}
     ].
 
@@ -956,6 +963,66 @@ connect_failures(_Config) ->
     receive
         {goaway, protocol_error} -> ok
     end.
+
+%% A server that resets the connection as soon as it stands, before, while or
+%% after the client's preface goes out: `connect/3` says so each time, with
+%% the socket's reason when the reset was there before the socket stood.
+server_gone_at_once(_Config) ->
+    {ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {backlog, 128}]),
+    {ok, Port} = inet:port(Listen),
+    Runs = 200,
+    _ = spawn_link(fun() ->
+        [
+            begin
+                {ok, Sock} = gen_tcp:accept(Listen),
+                ok = inet:setopts(Sock, [{linger, {true, 0}}]),
+                ok = gen_tcp:close(Sock)
+            end
+         || _ <- lists:seq(1, Runs)
+        ]
+    end),
+    Answers = [
+        roadrunner_grpc_client:connect({127, 0, 0, 1}, Port, #{})
+     || _ <- lists:seq(1, Runs)
+    ],
+    ?assertEqual([], lists:usort(Answers) -- [{error, closed}, {error, econnreset}]).
+
+%% Under TLS 1.3 a server refuses a client's certificate after the client's
+%% own handshake is done. That fails the connect, and never crashes it.
+refused_client_certificate(_Config) ->
+    {ok, Listen} = ssl:listen(0, [
+        binary,
+        {active, false},
+        {versions, ['tlsv1.3']},
+        {alpn_preferred_protocols, [~"h2"]},
+        {verify, verify_peer},
+        {fail_if_no_peer_cert, true}
+        | roadrunner_test_certs:server_opts()
+    ]),
+    {ok, {_, Port}} = ssl:sockname(Listen),
+    Runs = 20,
+    _ = spawn_link(fun() ->
+        [
+            begin
+                {ok, Tcp} = ssl:transport_accept(Listen),
+                {error, _} = ssl:handshake(Tcp)
+            end
+         || _ <- lists:seq(1, Runs)
+        ]
+    end),
+    Answers = [
+        roadrunner_grpc_client:connect({127, 0, 0, 1}, Port, #{tls => [{verify, verify_none}]})
+     || _ <- lists:seq(1, Runs)
+    ],
+    %% The alert, unless `ssl` had ended the connection before it was read.
+    [
+        case Answer of
+            {error, {tls_alert, {certificate_required, _}}} -> ok;
+            {error, closed} -> ok;
+            _ -> ct:fail(Answer)
+        end
+     || Answer <- Answers
+    ].
 
 %% The `:authority` names the host as given, an IPv6 address in brackets,
 %% unless the `authority` option names another.
