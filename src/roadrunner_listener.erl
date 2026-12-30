@@ -336,14 +336,14 @@ from starting, with `{init_route_failed, Path, Handler, Reason}`. So does
 an entry in a `middlewares` list that is not a middleware, with
 `{invalid_middleware, Entry, Reason}` (see `roadrunner_middleware`).
 
-An option that the listener does not know is ignored, so a limit under a wrong
-name, or in the wrong place, does not apply. The log has one warning for it when
-the listener starts, with the names and where they belong, or the name that was
-likely meant. It covers the options here and those in the map of a route,
-`handler_spawn`, `slot_reconciliation`, `overload_mode`, and the config of
-`roadrunner_cors`, `roadrunner_compress` and `roadrunner_etag`. The others, such
-as `protocols` and `ws`, refuse an unknown option. While developing, keep the
-level of `logger` at `warning` or below to see it.
+A listener does not start with an option that it does not know, as a limit
+under a wrong name, or in the wrong place, would not apply. The error,
+`{unknown_listener_opts, Count, [{Where, Name, Hint}]}`, has the names, at most
+20 of them, and where they belong, or the name that was likely meant. It covers the options here and those
+in the map of a route, `handler_spawn`, `slot_reconciliation`, `overload_mode`,
+and the config of `roadrunner_cors`, `roadrunner_compress` and
+`roadrunner_etag`. The others, such as `protocols` and `ws`, have errors of
+their own. Data of your own belongs into the `state` of a route.
 
 Optional middleware and timing knobs (durations in milliseconds):
 - `middlewares`: listener-wide pipeline applied to every request, a
@@ -2167,8 +2167,8 @@ ceiling until the old requests end. A table whose queued routes reach the
 listener's own `max_concurrent_requests` is refused with
 `{error, {route_queues_reach_max_concurrent_requests, Sum, Max}}`.
 
-Options that a route of the new table does not know are ignored, with a
-warning in the log, as at the start.
+A table with an option that a route does not know is refused with
+`{error, {unknown_listener_opts, Count, [{Where, Name, Hint}]}}`.
 
 Each call performs one global `persistent_term` swap, which scans every
 process heap to reclaim the old table. That cost is acceptable for a
@@ -2181,6 +2181,10 @@ into a single `reload_routes/2` rather than calling it per route.
     | {error, routes_are_no_list}
     | {error, roadrunner_router:validation_error()}
     | {error, {route_queues_reach_max_concurrent_requests, pos_integer(), pos_integer()}}
+    | {error,
+        {unknown_listener_opts, pos_integer(), [
+            {Where :: term(), Name :: atom(), Hint :: string()}
+        ]}}
     | {error, {init_failed, term()}}.
 reload_routes(Name, Routes) when length(Routes) >= 0 ->
     gen_server:call(Name, {reload_routes, Routes});
@@ -2229,6 +2233,7 @@ init_opts(#{port := Port} = Opts) ->
     %% be loaded raises here, leaving no routes behind.
     QuicCert = quic_cert(Protocols, Opts),
     #{redact := Redact, max_crash_size := CrashSize} = log_opts(Opts),
+    ok = refuse_unknown(roadrunner_unknown_opts:find(Opts)),
     {RouteBuckets, RouteKeepers, RouteCeilings} = publish_routes(ListenerName, Opts, ProtoOpts),
     ok = roadrunner_crash_log:set(ListenerName, Redact, CrashSize),
     proc_lib:set_label({roadrunner_listener, ListenerName, Port}),
@@ -2244,7 +2249,6 @@ init_opts(#{port := Port} = Opts) ->
             case start_quic(Port, QuicCert, Opts, ProtoOpts, QuicAcceptGate, DroppedDatagrams) of
                 {ok, QuicListener} ->
                     ok = setup_rate_limit_sweep(ProtoOpts),
-                    ok = warn_unknown(ListenerName, roadrunner_unknown_opts:find(Opts)),
                     {ok, #state{
                         listen_sockets = roadrunner_secret:new(LSockets),
                         acceptors = Acceptors,
@@ -3724,17 +3728,21 @@ valid_log_opt(max_crash_size, Size) ->
 valid_log_opt(_Key, _Value) ->
     false.
 
-%% One entry for all, which can be many when each route has one.
--spec warn_unknown(atom(), roadrunner_unknown_opts:told()) -> ok.
-warn_unknown(_ListenerName, {0, []}) ->
+%% An option that the listener does not know would not apply, and nobody would
+%% notice.
+-spec refuse_unknown(roadrunner_unknown_opts:told()) -> ok.
+refuse_unknown({0, []}) ->
     ok;
-warn_unknown(ListenerName, {Count, Unknown}) ->
-    logger:warning(#{
-        msg => "roadrunner listener has options that it does not know, and ignores them",
-        listener => ListenerName,
-        count => Count,
-        unknown => Unknown
-    }).
+refuse_unknown({Count, Unknown}) ->
+    error({unknown_listener_opts, Count, Unknown}).
+
+-spec known_in_routes(roadrunner_router:routes()) ->
+    ok | {error, {unknown_listener_opts, pos_integer(), [roadrunner_unknown_opts:found()]}}.
+known_in_routes(Routes) ->
+    case roadrunner_unknown_opts:in_routes(Routes) of
+        {0, []} -> ok;
+        {Count, Unknown} -> {error, {unknown_listener_opts, Count, Unknown}}
+    end.
 
 %% The options the listen sockets and the acceptors are made from, checked
 %% before the listener publishes anything, since they are read only once
@@ -5031,6 +5039,7 @@ route_info(#state{route_ceilings = Keys, route_keepers = Keepers}) ->
         | {error, routes_are_no_list}
         | {error, roadrunner_router:validation_error()}
         | {error, {route_queues_reach_max_concurrent_requests, pos_integer(), pos_integer()}}
+        | {error, {unknown_listener_opts, pos_integer(), [roadrunner_unknown_opts:found()]}}
         | {error, {init_failed, term()}},
         #state{}
     }.
@@ -5049,6 +5058,7 @@ do_reload_routes(
     maybe
         ok ?= roadrunner_router:validate(Routes),
         ok ?= check_route_queues(Routes, ProtoOpts),
+        ok ?= known_in_routes(Routes),
         reload_compiled(State, Routes, Name, ProtoOpts, RouteBuckets, ListenerMws)
     else
         {error, _Reason} = Error -> {Error, State}
@@ -5092,7 +5102,6 @@ reload_compiled(State, Routes, Name, ProtoOpts, RouteBuckets, ListenerMws) ->
                 end,
             Settled = settle_route_keepers(Specs, Keepers, Started),
             persistent_term:put({roadrunner_routes, Name}, Compiled),
-            ok = warn_unknown(Name, roadrunner_unknown_opts:in_routes(Routes)),
             {ok, State#state{
                 route_buckets = RouteBuckets1,
                 route_keepers = Settled,

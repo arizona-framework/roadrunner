@@ -135,11 +135,7 @@ listener_opts(floor_off_under_a_max_heap_size) ->
         }
     };
 listener_opts(relearning_holds_a_large_request_to_the_cap) ->
-    #{
-        handler_spawn => #{heap_floor => #{max => 1000}},
-        max_header_count => 1000,
-        max_header_list_size => 1000000
-    };
+    #{handler_spawn => #{heap_floor => #{max => 1000}}};
 listener_opts(floor_off) ->
     #{handler_spawn => #{heap_floor => false}};
 listener_opts(floor_rises_over_minor_collections) ->
