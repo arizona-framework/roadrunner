@@ -181,6 +181,9 @@ least one must have needed to raise it (`min`).
 %% Only full ones go, which a client cannot tell from none, so this bounds
 %% how long idle buckets hold memory, not how the limits behave.
 -define(ROUTE_RATE_LIMIT_SWEEP_INTERVAL, 10000).
+%% How often HTTP/3 looks whether its certificate's files changed, as often as `ssl`
+%% does by default (`ssl_pem_cache_clean`).
+-define(LOOK_AT_CERTIFICATE, 120_000).
 %% The most acceptors spawned by default; fewer when there are fewer
 %% online schedulers (`default_num_acceptors/0`).
 -define(MAX_DEFAULT_NUM_ACCEPTORS, 10).
@@ -1239,6 +1242,16 @@ HTTP/3 takes only the certificate and key from `tls`, with the key's
 Ed448. With another kind, such as secp256k1, a listener with `http3` does not
 start. Of several `certs_keys` HTTP/3 serves the first with one of these.
 
+A certificate that is renewed on disk needs no restart: new connections get it two
+minutes after its files changed at the latest, and those that are open go on with the one
+they began with. For HTTP/1.1 and HTTP/2 `ssl` sees to that. If HTTP/3 can't use the new
+files, it keeps the old certificate and says so in the log.
+
+That goes for the files named in `tls` itself, also in `certs_keys`. HTTP/3 doesn't look
+into `sni_hosts` and never calls a `sni_fun`, so it doesn't see what is renewed only there.
+And one given as bytes, with `cert` and `key`, stays until the listener is started again,
+over every protocol.
+
 HTTP/3 asks no client for a certificate. So `http3` is refused on a
 listener that requires one, which `{verify, verify_peer}` does in `tls` or
 in one of its `sni_hosts`: serve HTTP/3 on a listener of its own there. With
@@ -1789,10 +1802,22 @@ the listener's sessions share, for its own session
     %% When acceptors were replaced that ended by a fault, in monotonic
     %% milliseconds: too many too fast stop the listener.
     acceptor_faults = [] :: [integer()],
+    %% How the certificate's files looked when HTTP/3 read them, `none` without
+    %% `http3` or files.
+    quic_cert_files = none :: quic_cert_files(),
     %% The acceptors on `listen_sockets` that have not ended yet, each with its
     %% number in the pool: they do once those close.
     acceptors = #{} :: #{pid() => pos_integer()}
 }).
+
+%% Where the certificate of HTTP/3 is, the options that name its files, and how those looked.
+-type quic_cert_files() ::
+    none
+    | {
+        roadrunner_quic_cert:store(),
+        roadrunner_secret:t([ssl:tls_server_option()]),
+        roadrunner_quic_cert:seen()
+    }.
 
 -doc """
 Start a named listener that binds the given TCP port.
@@ -2226,7 +2251,7 @@ init_opts(#{port := Port} = Opts) ->
     #proto_opts{protocols = Protocols} = ProtoOpts,
     %% Read before anything is published too: a certificate that cannot
     %% be loaded raises here, leaving no routes behind.
-    QuicCert = quic_cert(Protocols, Opts),
+    {QuicCert, QuicCertFiles} = quic_cert(Protocols, Opts),
     #{redact := Redact, max_crash_size := CrashSize} = log_opts(Opts),
     {RouteBuckets, RouteKeepers, RouteCeilings} = publish_routes(ListenerName, Opts, ProtoOpts),
     ok = roadrunner_crash_log:set(ListenerName, Redact, CrashSize),
@@ -2243,6 +2268,7 @@ init_opts(#{port := Port} = Opts) ->
             case start_quic(Port, QuicCert, Opts, ProtoOpts, QuicAcceptGate, DroppedDatagrams) of
                 {ok, QuicListener} ->
                     ok = setup_rate_limit_sweep(ProtoOpts),
+                    ok = look_at_certificate_later(QuicCertFiles),
                     ok = warn_unknown(ListenerName, roadrunner_unknown_opts:find(Opts)),
                     BoundPort = bound_port(Opts, LSockets, QuicListener),
                     %% Last, as nothing can fail any more: until then clients wait in the
@@ -2260,7 +2286,8 @@ init_opts(#{port := Port} = Opts) ->
                         route_keepers = RouteKeepers,
                         route_ceilings = RouteCeilings,
                         quic_accept_gate = QuicAcceptGate,
-                        dropped_datagrams = DroppedDatagrams
+                        dropped_datagrams = DroppedDatagrams,
+                        quic_cert_files = QuicCertFiles
                     }};
                 {error, Reason} ->
                     %% TCP bound but QUIC failed — release the TCP port
@@ -2587,16 +2614,34 @@ notice_one_socket(Transport) ->
         transport => Transport
     }).
 
-%% The HTTP/3 certificate, chain and key, when the listener serves HTTP/3.
--spec quic_cert([protocol(), ...], opts()) -> roadrunner_quic_cert:cert() | undefined.
+%% The HTTP/3 certificate, chain and key, when the listener serves HTTP/3, and the files
+%% they came from.
+-spec quic_cert([protocol(), ...], opts()) ->
+    {{roadrunner_quic_cert:cert(), roadrunner_quic_cert:store()} | undefined, quic_cert_files()}.
 quic_cert(Protocols, Opts) ->
     case lists:member(http3, Protocols) of
         false ->
-            undefined;
+            {undefined, none};
         true ->
             #{tls := UserTlsOpts} = Opts,
-            roadrunner_quic_cert:load(UserTlsOpts)
+            Look = roadrunner_quic_cert:look(UserTlsOpts),
+            Cert = roadrunner_quic_cert:load(UserTlsOpts),
+            Store = roadrunner_quic_cert:new_store(Cert),
+            Files =
+                case Look of
+                    none -> none;
+                    Seen -> {Store, roadrunner_secret:new(UserTlsOpts), Seen}
+                end,
+            {{Cert, Store}, Files}
     end.
+
+%% `ssl` looks as often whether a file of its own changed.
+-spec look_at_certificate_later(quic_cert_files()) -> ok.
+look_at_certificate_later(none) ->
+    ok;
+look_at_certificate_later({_Store, _TlsOpts, _Seen}) ->
+    _ = erlang:send_after(?LOOK_AT_CERTIFICATE, self(), look_at_certificate),
+    ok.
 
 %% Start the native QUIC listener pool roadrunner owns when `http3` is
 %% requested. `roadrunner_quic_listener_sup` is a self-contained supervisor
@@ -2608,7 +2653,7 @@ quic_cert(Protocols, Opts) ->
 %% validated to require `tls`, the `tls` opt is always present here.
 -spec start_quic(
     inet:port_number(),
-    roadrunner_quic_cert:cert() | undefined,
+    {roadrunner_quic_cert:cert(), roadrunner_quic_cert:store()} | undefined,
     opts(),
     roadrunner_conn:proto_opts(),
     roadrunner_quic_listener:accept_gate(),
@@ -2616,7 +2661,8 @@ quic_cert(Protocols, Opts) ->
 ) -> {ok, pid() | undefined} | {error, term()}.
 start_quic(_Port, undefined, _Opts, _ProtoOpts, _AcceptGate, _DroppedDatagrams) ->
     {ok, undefined};
-start_quic(Port, {Cert, CertChain, Signer}, Opts, ProtoOpts, AcceptGate, DroppedDatagrams) ->
+start_quic(Port, {QuicCert, Store}, Opts, ProtoOpts, AcceptGate, DroppedDatagrams) ->
+    {Cert, CertChain, Signer} = QuicCert,
     Handler = fun(ConnPid) -> roadrunner_conn_loop_http3:start(ConnPid, ProtoOpts) end,
     %% Start a POOL of reuseport listeners (the native pool sup enables
     %% SO_REUSEPORT when there is more than one listener and shares one
@@ -2643,6 +2689,7 @@ start_quic(Port, {Cert, CertChain, Signer}, Opts, ProtoOpts, AcceptGate, Dropped
             cert => Cert,
             signer => Signer,
             cert_chain => CertChain,
+            cert_store => Store,
             alpn => [~"h3"],
             max_streams_bidi => MaxStreamsBidi,
             %% As on HTTP/2, at least 1 s: 0 means "no keep-alive wait" on
@@ -5388,6 +5435,13 @@ handle_info(
     _ = roadrunner_conn:rate_limit_evict_full(Table, NowMs, Rate, Cap),
     _ = erlang:send_after(Interval, self(), rate_limit_sweep),
     {noreply, State};
+handle_info(look_at_certificate, #state{quic_cert_files = {Store, TlsOpts, Before}} = State) ->
+    Seen = roadrunner_redact:with_secret(TlsOpts, fun(Opts) ->
+        roadrunner_quic_cert:renew(Store, Opts, Before)
+    end),
+    Files = {Store, TlsOpts, Seen},
+    ok = look_at_certificate_later(Files),
+    {noreply, State#state{quic_cert_files = Files}};
 handle_info(route_rate_limit_sweep, #state{route_buckets = Table} = State) ->
     %% Drop the route buckets that are full again, then reschedule. Keeps the
     %% store bounded by the clients still inside their routes' windows.

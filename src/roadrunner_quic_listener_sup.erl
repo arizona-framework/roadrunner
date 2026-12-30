@@ -52,6 +52,8 @@
     cert := binary(),
     signer := roadrunner_quic_tls_auth:signer(),
     cert_chain := [binary()],
+    %% See `t:roadrunner_quic_listener:opts/0`.
+    cert_store => roadrunner_quic_cert:store(),
     alpn := [binary(), ...],
     max_streams_bidi := non_neg_integer(),
     connection_handler := fun((pid()) -> {ok, pid()} | {error, term()}),
@@ -220,6 +222,7 @@ listener_opts(Port, PoolOpts, Registry, ReusePort) ->
     %% Carry these through only when the pool was started with them, so a
     %% default pool is unchanged.
     Optional = [
+        cert_store,
         ip,
         ipv6_v6only,
         stream_credit,
