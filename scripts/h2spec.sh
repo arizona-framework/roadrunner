@@ -12,15 +12,16 @@
 #   - openssl (for the throwaway test cert)
 #
 # Usage:
-#   ./scripts/h2spec.sh                    # full suite
-#   ./scripts/h2spec.sh -k                 # skip strict (allow extensions)
-#   ./scripts/h2spec.sh 6.5                # run section 6.5 only
+#   ./scripts/h2spec.sh                    # full suite, strict cases included
+#   ./scripts/h2spec.sh http2/6.5          # run section 6.5 only
 #   H2SPEC_PORT=8443 ./scripts/h2spec.sh   # explicit port
 #
 # Exit codes:
 #   0  — h2spec passed
 #   1+ — h2spec found failures (count == failed test count)
 #   2  — also when h2spec's image could not be downloaded, which is said then
+#   3  — also when too few cases passed: in a full run fewer than strict mode has,
+#        with arguments none at all, which is said then
 
 set -euo pipefail
 
@@ -103,7 +104,8 @@ fi
 ACTUAL_PORT=$(cat "$PORT_FILE")
 echo "roadrunner h2 listener on https://127.0.0.1:$ACTUAL_PORT (pid $SHELL_PID)" >&2
 
-# Forward to h2spec. `-t` enables TLS, `-k` skips cert verification.
+# Forward to h2spec. `-t` enables TLS, `-k` skips cert verification, and
+# `-S` adds the strict cases, which h2spec leaves out by default.
 #
 # A couple of h2spec cases (e.g. §5.1 "DATA frame on a non-open stream")
 # are inherently timing-sensitive: h2spec sends a request then immediately
@@ -116,6 +118,9 @@ echo "roadrunner h2 listener on https://127.0.0.1:$ACTUAL_PORT (pid $SHELL_PID)"
 # masking a real regression. The listener is shared across attempts (it is
 # started once above), so a retry is just another h2spec pass.
 RETRIES="${H2SPEC_RETRIES:-3}"
+# What the pinned image runs in strict mode; it is 146 without `-S`.
+STRICT_CASES=147
+H2SPEC_LOG="$CERT_DIR/h2spec.log"
 RC=1
 for attempt in $(seq 1 "$RETRIES"); do
     # `|| RC=$?` keeps the non-zero exit from tripping `set -e` and captures
@@ -123,7 +128,7 @@ for attempt in $(seq 1 "$RETRIES"); do
     RC=0
     docker run --rm --network=host \
         "$H2SPEC_IMAGE" \
-        -h 127.0.0.1 -p "$ACTUAL_PORT" -t -k "$@" || RC=$?
+        -h 127.0.0.1 -p "$ACTUAL_PORT" -t -k -S "$@" | tee "$H2SPEC_LOG" || RC=$?
     [ "$RC" -eq 0 ] && break
     if [ "$attempt" -lt "$RETRIES" ]; then
         echo "h2spec attempt $attempt/$RETRIES failed (rc=$RC); retrying..." >&2
@@ -132,4 +137,18 @@ for attempt in $(seq 1 "$RETRIES"); do
 done
 
 kill $SHELL_PID 2>/dev/null || true
+
+# A green run proves nothing about cases that were skipped or never ran. Only a
+# full run has them all; one with arguments (a section, say) needs at least one.
+if [ "$RC" -eq 0 ]; then
+    NEEDED=$STRICT_CASES
+    [ "$#" -eq 0 ] || NEEDED=1
+    PASSED=$(sed -n 's/^[0-9]* tests, \([0-9][0-9]*\) passed, .*/\1/p' "$H2SPEC_LOG")
+    # No summary line, or more than one, is no number, and red as well.
+    [ "$PASSED" -ge "$NEEDED" ] 2>/dev/null || {
+        echo "h2spec's summary says '${PASSED:-nothing}' passed, this run needs $NEEDED" >&2
+        exit 3
+    }
+fi
+
 exit $RC

@@ -22,7 +22,7 @@ A small, fast HTTP core you can trust on the hot path.
 - **Fast where it counts**: Tuned for low p50 and p99 under sustained load. See
   [Performance](#performance).
 - **Correct and hostile-input-safe**: Strict RFC 9110 / 9112 / 9113 parsing,
-  100% h2spec, 100% h3spec and 100% Autobahn (no exclusions), tested against
+  100% h2spec, 100% h3spec and 100% Autobahn with no exclusions, tested against
   request-smuggling cases, and listed on Http11Probe. See
   [Conformance](#conformance).
 - **Every HTTP version, one server**: HTTP/1.1, HTTP/2, HTTP/3,
@@ -603,7 +603,8 @@ and the options of gRPC in the
 ## Conformance
 
 Strict 100% h2spec (HTTP/2), 100% h3spec (QUIC and HTTP/3 error handling)
-and Autobahn fuzzingclient across the full WebSocket matrix (no exclusions). The HTTP/1.1 parser is tested against
+and Autobahn fuzzingclient across the full WebSocket matrix (no exclusions). h3spec
+skips one of its cases by itself, as it needs 0-RTT, which Roadrunner doesn't support. The HTTP/1.1 parser is tested against
 malformed-request cases taken from the [llhttp](https://github.com/nodejs/llhttp)
 test corpus and [PortSwigger](https://portswigger.net/web-security/request-smuggling)
 request-smuggling patterns.
