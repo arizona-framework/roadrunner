@@ -165,7 +165,8 @@ auth(Req, Next, _State) ->
         _ -> {roadrunner_resp:unauthorized(), Req}
     end.
 
-%% Around: time the whole request including the response write.
+%% Around: time the handler and the middlewares after this one. The response is
+%% written once the whole pipeline has returned it.
 timing(Req, Next, _State) ->
     Start = erlang:monotonic_time(millisecond),
     Result = Next(Req),
