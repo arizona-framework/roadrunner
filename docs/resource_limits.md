@@ -506,16 +506,20 @@ its first packet is a valid QUIC Initial: one that does not decrypt is
 dropped. The handshake it starts has `tls_handshake_timeout` to complete.
 
 UDP lets a sender name any source address, so a client's address is only
-known to be its own once it answers. A listener that starts many
-connections a second for clients not known yet asks further ones to prove
-their address first, with a QUIC Retry (RFC 9000 §8.1.2): it costs such a
-client one round trip, and the server neither a process nor a slot. The
-rate, shared by the QUIC listeners, is set so that handshakes from unproven
-addresses hold a quarter of `max_clients` at most (one slot below 4): with
-the defaults, about 680 connections a second. Below it no client is sent a
-Retry, nor is
-one that returns with a token from an earlier connection. A higher
-`max_clients` or a shorter `tls_handshake_timeout` raises it.
+known to be its own once it answers. At each of the QUIC listeners (there are
+8 of them by default, `{http3, #{listeners => N}}`) 16 clients not known yet
+may be in their handshake at once; further ones it asks to prove their address
+first, with a QUIC Retry (RFC 9000 §8.1.2). That costs such a client one round
+trip, and the server neither a process, a slot nor a signature. A client that
+finishes its handshake, within a round trip as a rule, makes room at once. One
+that does not, whatever becomes of its connection, makes room after 5 seconds,
+or `tls_handshake_timeout` if that is longer. So clients that answer meet this
+when many arrive at once, or when others give up. One that returns with a token
+from an earlier connection never does. The proof is good only for the address
+and port that it was asked of: a client whose port changes in between, as behind
+some proxies, does not get in then. All the listeners together have no more
+such handshakes than a quarter of `max_clients` (one below 4), so with fewer
+than 32 clients some of the 8 listeners ask every new one.
 
 Response headers are held to the client's own limit: a client that sends
 `SETTINGS_MAX_FIELD_SECTION_SIZE` (Chrome, quiche and ngtcp2 all do) gets

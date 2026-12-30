@@ -286,6 +286,14 @@ least one must have needed to raise it (`min`).
 %% process. (The pool sup takes `pool_size`, the count BEYOND its base
 %% listener, so the wiring passes `listeners - 1`.)
 -define(DEFAULT_H3_LISTENERS, 8).
+%% How many handshakes each of them may start for clients whose address is not
+%% validated, those that are finished not counted, in this many milliseconds, or in
+%% `tls_handshake_timeout` where that is longer. A client at a real address
+%% finishes within a round trip, so this is hundreds of new clients a second
+%% before one is sent a Retry, while those that never do cost about three
+%% handshakes a second.
+-define(UNVALIDATED_PER_LISTENER, 16).
+-define(UNVALIDATED_PERIOD, 5000).
 -define(MAX_H3_LISTENERS, 1024).
 %% The shortest HTTP/3 `secret` accepted: 32 bytes, the key size of the
 %% HMAC-SHA256 and AES-256 keys derived from it.
@@ -1563,9 +1571,10 @@ HTTP/3 listener tunables (under `{http3, ThisMap}` in `protocols`).
   listener derive from: the key of the stateless reset tokens (RFC 9000
   §10.3), so a client still talking to a connection the server has lost
   (after a restart, say) is told at once to stop rather than waiting out
-  its idle timeout, and the key of the address validation tokens sent
-  with NEW_TOKEN (§8.1.3), so a client coming back within the hour skips
-  the limit on what the server sends before its address is validated.
+  its idle timeout, and the key of the address validation tokens: those
+  of a Retry (§8.1.2), and those sent with NEW_TOKEN (§8.1.3), so a client
+  coming back within the hour skips the limit on what the server sends
+  before its address is validated.
   Every listener of the pool shares it. Keep it as secret as the TLS key.
   Give another server the same secret only if every packet of a
   connection reaches the server holding it: a server sent a packet for a
@@ -2662,16 +2671,16 @@ start_quic(Port, {Cert, CertChain, Signer}, Opts, ProtoOpts, AcceptGate, Dropped
             send_timeout => send_timeout(Opts),
             accept_gate => AcceptGate,
             dropped_datagrams => DroppedDatagrams,
-            %% A client whose address is not validated may hold its slot for
-            %% the whole handshake timeout without being at the address it
-            %% names, so the pool starts no more of them in that time than a
-            %% quarter of `max_clients`, and asks further ones to validate
-            %% their address first (a Retry, RFC 9000 §8.1.2). At least one,
-            %% so a small listener serves a lone client without the extra
-            %% round trip.
-            unvalidated_budget => roadrunner_quic_listener:new_unvalidated_budget(
-                max(1, MaxClients div 4), HandshakeTimeout
-            ),
+            %% A client whose address is not validated costs a handshake's
+            %% computation, and may hold its slot for the whole handshake
+            %% timeout, without being at the address it names. So only so many
+            %% of them may start without finishing, and never more than a quarter
+            %% of `max_clients` in that timeout: further ones are asked to
+            %% validate their address first (a Retry, RFC 9000 §8.1.2).
+            max_unvalidated => {
+                min(Listeners * ?UNVALIDATED_PER_LISTENER, max(1, MaxClients div 4)),
+                max(?UNVALIDATED_PERIOD, HandshakeTimeout)
+            },
             conn_opts => #{
                 busy_heap => busy_quic_heap(ProtoOpts),
                 hibernate_after => roadrunner_conn:hibernate_wait(ProtoOpts)
