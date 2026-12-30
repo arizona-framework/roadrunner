@@ -1550,7 +1550,8 @@ toward what is live, so a worker instead tells whether it collected at all: one
 that did raises the floor by half, and the workers after it raise it again
 until they run without collecting. A collection can leave a worker's heap at
 the size it had, which most workers then miss, so one in eight checks
-exactly. Every 16th stream starts at half the
+exactly, but only until one of them found the floor to be enough: that check
+takes a tenth of the work of a small request. Every 16th stream starts at half the
 floor and, if it runs without collecting, lowers the floor to that, so a
 connection whose requests got smaller stops sizing workers for the larger
 ones. A streamed or file response teaches the floor only what happened
@@ -1558,8 +1559,9 @@ before its body started, since a long stream collects however large the
 floor, and every worker drops its `min_heap_size` back to the base once
 it has started, so a stream that lives on holds only what it keeps live.
 With a `max_heap_size` set, in `handler_spawn`'s `opts` or as the
-emulator's default (read as a connection starts, and again at each
-spawn while it has none), the floor is off: a
+emulator's default (read as a connection starts; one that is set later turns
+the floor off for the rest of a connection within its next 32 requests),
+the floor is off: a
 raised `min_heap_size` makes every collection hold larger heaps, so it
 could take a worker over the limit when the worker's own data would
 not.

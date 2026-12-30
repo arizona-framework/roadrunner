@@ -104,11 +104,11 @@ start(
 ) ->
     %% Started from the h3 loop that holds the stream, which the worker
     %% asks to cancel it (`loop/0`).
-    spawn_opt(
+    roadrunner_stream_worker:start(
         ?MODULE,
-        init,
         [self(), Conn, StreamId, Req, Dispatch, MaxFieldSection, HeapFloor],
-        roadrunner_stream_worker:spawn_opts(ProtoOpts, HeapFloor)
+        ProtoOpts,
+        HeapFloor
     ).
 
 -doc false.

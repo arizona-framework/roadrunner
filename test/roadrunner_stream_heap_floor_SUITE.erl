@@ -3,20 +3,22 @@
 The heap floor of HTTP/2 stream workers (`handler_spawn.heap_floor`): a
 worker that collected raises its connection's floor, up to the cap, and the
 workers after it start at that size; every 16th stream starts at half the
-floor and lowers it to that when it runs without collecting, and the 8th
-after it checks exactly whether the floor was enough. Over h2c, and
+floor and lowers it to that when it runs without collecting, and until one
+found the floor to be enough the 8th after it looks closely. Over h2c, and
 over HTTP/3 with the native test client (`roadrunner_quic_test_h3`), with
-`roadrunner_heap_floor_handler`. A worker sets the floor as it ends, after
+`roadrunner_heap_floor_handler`. A worker says what it needed as it ends, after
 its response, so each case waits for a worker to end before the next
 request.
 """.
 
 -behaviour(ct_suite).
+-behaviour(roadrunner_handler).
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
 
 -export([suite/0, all/0, init_per_testcase/2, end_per_testcase/2]).
+-export([handle/1]).
 -export([
     floor_rises_after_a_large_request/1,
     floor_rises_after_a_large_send_fun/1,
@@ -26,6 +28,9 @@ request.
     floor_off_under_a_max_heap_size/1,
     floor_off_follows_the_max_heap_size/1,
     spawn_follows_a_changed_default_max_heap_size/1,
+    connection_survives_a_changed_default_max_heap_size/1,
+    h3_connection_survives_a_changed_default_max_heap_size/1,
+    floor_that_is_off_stays_off/1,
     spawn_opts_put_the_floor_in_place_of_the_listener_min_heap_size/1,
     worker_at_the_cap_drops_its_min_heap_size/1,
     long_streams_leave_the_floor/1,
@@ -36,18 +41,23 @@ request.
     floor_off_when_the_cap_is_under_the_spawn_min_heap_size/1,
     floor_relearns_every_16_streams/1,
     floor_rises_until_no_worker_collects/1,
+    floor_holds_requests_of_every_size/1,
     floor_rises_over_minor_collections/1,
     floor_rises_before_a_long_stream/1,
     relearning_stream_lowers_the_floor_at_its_end/1,
     floor_rises_for_event_handlers/1,
     smaller_need_leaves_a_higher_floor/1,
     checking_worker_leaves_a_higher_floor/1,
-    streams_that_tell_the_floor_exactly/1,
+    checking_worker_settles_no_higher_floor/1,
+    streams_that_look_closely/1,
+    few_look_closely_once_the_floor_is_enough/1,
     h3_floor_rises_after_a_large_request/1,
     h3_floor_relearns_every_16_streams/1
 ]).
 
 -define(H, roadrunner_heap_floor_handler).
+%% The client of `floor_holds_requests_of_every_size/1`, by name for its handler.
+-define(CLIENT, roadrunner_stream_heap_floor_client).
 
 suite() ->
     [{timetrap, {seconds, 30}}].
@@ -62,6 +72,9 @@ all() ->
         floor_off_under_a_max_heap_size,
         floor_off_follows_the_max_heap_size,
         spawn_follows_a_changed_default_max_heap_size,
+        connection_survives_a_changed_default_max_heap_size,
+        h3_connection_survives_a_changed_default_max_heap_size,
+        floor_that_is_off_stays_off,
         spawn_opts_put_the_floor_in_place_of_the_listener_min_heap_size,
         worker_at_the_cap_drops_its_min_heap_size,
         long_streams_leave_the_floor,
@@ -72,13 +85,16 @@ all() ->
         floor_off_when_the_cap_is_under_the_spawn_min_heap_size,
         floor_relearns_every_16_streams,
         floor_rises_until_no_worker_collects,
+        floor_holds_requests_of_every_size,
         floor_rises_over_minor_collections,
         floor_rises_before_a_long_stream,
         relearning_stream_lowers_the_floor_at_its_end,
         floor_rises_for_event_handlers,
         smaller_need_leaves_a_higher_floor,
         checking_worker_leaves_a_higher_floor,
-        streams_that_tell_the_floor_exactly,
+        checking_worker_settles_no_higher_floor,
+        streams_that_look_closely,
+        few_look_closely_once_the_floor_is_enough,
         h3_floor_rises_after_a_large_request,
         h3_floor_relearns_every_16_streams
     ].
@@ -115,7 +131,9 @@ end_per_testcase(_Case, _Config) ->
     ok = roadrunner_listener:stop(?MODULE).
 
 protocol_opts(Case) when
-    Case =:= h3_floor_rises_after_a_large_request; Case =:= h3_floor_relearns_every_16_streams
+    Case =:= h3_floor_rises_after_a_large_request;
+    Case =:= h3_floor_relearns_every_16_streams;
+    Case =:= h3_connection_survives_a_changed_default_max_heap_size
 ->
     {ok, _} = application:ensure_all_started(ssl),
     #{protocols => [http3], tls => roadrunner_test_certs:server_opts()};
@@ -145,6 +163,8 @@ listener_opts(floor_off) ->
 listener_opts(floor_rises_over_minor_collections) ->
     #{handler_spawn => #{opts => [{fullsweep_after, 65535}]}};
 listener_opts(checking_worker_leaves_a_higher_floor) ->
+    #{handler_spawn => #{opts => [{min_heap_size, 2000}]}};
+listener_opts(checking_worker_settles_no_higher_floor) ->
     #{handler_spawn => #{opts => [{min_heap_size, 2000}]}};
 listener_opts(floor_starts_at_the_spawn_min_heap_size) ->
     #{handler_spawn => #{opts => [{min_heap_size, 2000}]}};
@@ -227,44 +247,109 @@ floor_off_follows_the_max_heap_size(_Config) ->
     end,
     ?assertEqual(undefined, Floor([{max_heap_size, 20000}])),
     ?assertEqual(undefined, Floor([{max_heap_size, #{size => 20000}}])),
-    ?assertMatch({_, _, 46422}, Floor([{max_heap_size, #{size => 0}}])),
+    ?assertMatch({_, _, 46422, _}, Floor([{max_heap_size, #{size => 0}}])),
     %% The spawn applies the last of repeated options, and so does the check.
     ?assertEqual(undefined, Floor([{max_heap_size, 0}, {max_heap_size, 50000}])),
-    ?assertMatch({_, _, 46422}, Floor([{max_heap_size, 50000}, {max_heap_size, 0}])),
-    ?assertMatch({_, _, 46422}, Floor([])),
+    ?assertMatch({_, _, 46422, _}, Floor([{max_heap_size, 50000}, {max_heap_size, 0}])),
+    ?assertMatch({_, _, 46422, _}, Floor([])),
     Default = erlang:system_flag(max_heap_size, 30000),
     try
         ?assertEqual(undefined, Floor([])),
-        ?assertMatch({_, _, 46422}, Floor([{max_heap_size, 0}]))
+        ?assertMatch({_, _, 46422, _}, Floor([{max_heap_size, 0}]))
     after
         erlang:system_flag(max_heap_size, Default)
     end.
 
-%% The emulator's default `max_heap_size` set while a connection lives
-%% applies at the next spawn: a worker spawned while it is set gets no
-%% floor, and one spawned after it is cleared gets the floor again.
+%% The emulator's default `max_heap_size` can be set while a connection lives.
+%% The next worker that looks closely gets no floor then, and nor does any
+%% after it, whatever those say that began before. Where the listener's options
+%% decide it stays as it was.
 spawn_follows_a_changed_default_max_heap_size(_Config) ->
-    HeapFloor = {atomics:new(1, []), 40000, base(), 46422, size},
-    ProtoOpts = proto_opts([]),
-    SpawnOpts = fun() -> roadrunner_stream_worker:spawn_opts(ProtoOpts, HeapFloor) end,
-    ?assertEqual([monitor, {min_heap_size, 40000}], SpawnOpts()),
-    Default = erlang:system_flag(max_heap_size, 30000),
-    try
-        ?assertEqual([monitor], SpawnOpts()),
-        {Pid, Ref} = spawn_opt(fun() -> ok end, SpawnOpts()),
-        receive
-            {'DOWN', Ref, process, Pid, normal} -> ok
+    [
+        begin
+            Cell = atomics:new(1, [{signed, true}]),
+            ConnFloor = {Cell, base(), 46422, Decides},
+            Floors = fun() ->
+                lists:usort([
+                    roadrunner_stream_worker:heap_floor(ConnFloor, StreamId, h2)
+                 || StreamId <- lists:seq(65, 127, 2)
+                ])
+            end,
+            ok = atomics:put(Cell, 1, -400),
+            ?assertEqual([{400, base(), exact}, {400, base(), size}], Floors()),
+            with_default_max_heap_size(fun() ->
+                Expected =
+                    case Decides of
+                        default_max_heap_size -> [undefined];
+                        own_max_heap_size -> [{400, base(), exact}, {400, base(), size}]
+                    end,
+                ?assertEqual(Expected, Floors()),
+                ok = roadrunner_stream_worker:learn(ConnFloor, 200, 100),
+                ok = roadrunner_stream_worker:learn(ConnFloor, 400, exact),
+                ?assertEqual(Expected, Floors())
+            end)
         end
+     || Decides <- [default_max_heap_size, own_max_heap_size]
+    ].
+
+%% The emulator starts no process with a `min_heap_size` over that. All requests
+%% are answered all the same, and in the end none starts at the floor.
+connection_survives_a_changed_default_max_heap_size(Config) ->
+    C = alloc(open(Config), 1),
+    {46422, C1} = report(C, 3),
+    with_default_max_heap_size(fun() ->
+        {Heaps, _} = lists:mapfoldl(
+            fun(Id, Acc) -> report(Acc, Id) end, C1, lists:seq(5, 131, 2)
+        ),
+        ?assert(without_a_floor(Heaps))
+    end).
+
+h3_connection_survives_a_changed_default_max_heap_size(Config) ->
+    Conn = h3_connect(Config),
+    ok = h3_alloc(Conn),
+    46422 = h3_report(Conn),
+    with_default_max_heap_size(fun() ->
+        Heaps = [h3_report(Conn) || _ <- lists:seq(1, 64)],
+        ?assert(without_a_floor(Heaps))
+    end),
+    ok = roadrunner_quic_test_h3:close(Conn).
+
+%% Nor when a stream that relearned from before ends later. Stream 33 does, and
+%% stream 65 is the next one to.
+floor_that_is_off_stays_off(Config) ->
+    C = send_get(alloc(open(Config), 1), 33, ~"/gated"),
+    Relearning = gated(),
+    Report = fun(Id, Acc) -> report(Acc, Id) end,
+    with_default_max_heap_size(fun() ->
+        {_, C1} = lists:mapfoldl(Report, C, lists:seq(35, 65, 2)),
+        Relearning ! go,
+        {_, C2} = response(C1, 33),
+        ok = await_down(Relearning),
+        {Heaps, _} = lists:mapfoldl(Report, C2, lists:seq(67, 97, 2)),
+        ?assert(without_a_floor(Heaps))
+    end).
+
+%% A handler reads the size of its heap some time after its worker started. At the base that
+%% may have collected by then and grown by a step or two. The floor was 46422, and half of
+%% that is the least that a stream relearns from.
+without_a_floor(Heaps) ->
+    lists:max(Heaps) < 46422 div 4.
+
+%% Nobody is killed for it.
+with_default_max_heap_size(Fun) ->
+    Before = erlang:system_flag(max_heap_size, #{
+        size => 30000, kill => false, error_logger => false
+    }),
+    try
+        Fun()
     after
-        erlang:system_flag(max_heap_size, Default)
-    end,
-    ?assertEqual([monitor, {min_heap_size, 40000}], SpawnOpts()).
+        erlang:system_flag(max_heap_size, Before)
+    end.
 
 %% The floor takes the place of the listener's own `min_heap_size`, and a
 %% listener `max_heap_size` of 0 (no limit) keeps the floor whatever the
 %% emulator's default.
 spawn_opts_put_the_floor_in_place_of_the_listener_min_heap_size(_Config) ->
-    HeapFloor = {atomics:new(1, []), 40000, base(), 46422, size},
     Listener = [{min_heap_size, 1000}, {fullsweep_after, 0}, {max_heap_size, 0}],
     ProtoOpts = proto_opts(Listener),
     ?assertEqual(
@@ -273,24 +358,21 @@ spawn_opts_put_the_floor_in_place_of_the_listener_min_heap_size(_Config) ->
     ),
     Default = erlang:system_flag(max_heap_size, 30000),
     try
-        ?assertEqual(
-            [monitor, {min_heap_size, 40000}, {fullsweep_after, 0}, {max_heap_size, 0}],
-            roadrunner_stream_worker:spawn_opts(ProtoOpts, HeapFloor)
-        )
+        [
+            ?assertEqual(
+                [monitor, {min_heap_size, 40000}, {fullsweep_after, 0}, {max_heap_size, 0}],
+                roadrunner_stream_worker:spawn_opts(ProtoOpts, Floor)
+            )
+         || Floor <- [{40000, base(), Look} || Look <- [exact, relearn, size, enough]]
+        ]
     after
         erlang:system_flag(max_heap_size, Default)
     end,
     %% At the base, or with no floor, the listener's options go as they are.
-    ?assertEqual(
-        [monitor | Listener],
-        roadrunner_stream_worker:spawn_opts(
-            ProtoOpts, {atomics:new(1, []), base(), base(), 46422, size}
-        )
-    ),
-    ?assertEqual(
-        [monitor | Listener],
-        roadrunner_stream_worker:spawn_opts(ProtoOpts, undefined)
-    ).
+    [
+        ?assertEqual([monitor | Listener], roadrunner_stream_worker:spawn_opts(ProtoOpts, Floor))
+     || Floor <- [exact, size, undefined]
+    ].
 
 %% Connection options with `SpawnOpts` as the listener's `handler_spawn`
 %% options, made ready for a floor as the listener does.
@@ -392,6 +474,56 @@ floor_relearns_every_16_streams(Config) ->
 floor_rises_until_no_worker_collects(Config) ->
     ?assertEqual([], still_collecting(Config, "/work/", fun binary_to_integer/1)).
 
+%% A worker has its request in its heap as it starts. Where that just fits into the
+%% smallest one it collects before its handler runs. Those that look closely have to
+%% start with as large a heap as the others, or they miss that and find the smallest
+%% one enough. So the requests here go up word by word, by eight bytes of a field,
+%% until they do not fit into it any more. Their handler does next to nothing: one that
+%% does more has each worker collect at the end as well, and nobody misses that.
+floor_holds_requests_of_every_size(_Config) ->
+    true = register(?CLIENT, self()),
+    {ok, _} = roadrunner_listener:start_link(every_size, #{
+        port => 0, routes => ?MODULE, protocols => [http2]
+    }),
+    Config = [{port, roadrunner_listener:port(every_size)}],
+    try
+        ?assertEqual([], [Words || Words <- lists:seq(0, 160), collects_with(Words, Config)])
+    after
+        ok = roadrunner_listener:stop(every_size),
+        true = unregister(?CLIENT)
+    end.
+
+handle(Req) ->
+    ?CLIENT ! {conn, self()},
+    {{200, [], ~"ok"}, Req}.
+
+%% Whether the workers of streams 99 to 127 still collect, of which none relearns.
+collects_with(Words, Config) ->
+    Fields = [
+        {<<"x-", (integer_to_binary(N))/binary>>, binary:copy(~"v", 8 * min(8, Words - N))}
+     || N <- lists:seq(0, Words - 1, 8)
+    ],
+    Ask = fun(Id, C) ->
+        {_, C1} = response(send_get(C, Id, ~"/", Fields), Id),
+        ok = await_worker(),
+        C1
+    end,
+    C = lists:foldl(Ask, open(Config), lists:seq(1, 97, 2)),
+    _ = erlang:trace(new_processes, true, [garbage_collection]),
+    #{sock := Sock} = lists:foldl(Ask, C, lists:seq(99, 127, 2)),
+    _ = erlang:trace(new_processes, false, [garbage_collection]),
+    ok = gen_tcp:close(Sock),
+    collections() > 0.
+
+collections() ->
+    receive
+        {trace, _, Start, _} when Start =:= gc_minor_start; Start =:= gc_major_start ->
+            1 + collections();
+        {trace, _, _End, _} ->
+            collections()
+    after 0 -> 0
+    end.
+
 %% Where collections are minor ones, the last of them can have moved all that
 %% was live to the old heap.
 floor_rises_over_minor_collections(Config) ->
@@ -487,11 +619,7 @@ checking_worker_leaves_a_higher_floor(Config) ->
 leaves_a_higher_floor(Config, Path) ->
     C = open(Config),
     C1 = send_get(C, 1, Path),
-    Gated =
-        receive
-            {gated, Pid} -> Pid
-        after 5000 -> ct:fail(not_gated)
-        end,
+    Gated = gated(),
     C2 = alloc(C1, 3),
     {Floor, C3} = report(C2, 5),
     Gated ! go,
@@ -500,27 +628,117 @@ leaves_a_higher_floor(Config, Path) ->
     {After, _} = report(C4, 7),
     ?assertEqual(Floor, After).
 
-%% One in eight, counted from the connection's first. Every other of those
-%% starts at half the floor to relearn it, unless that is less than the base.
-streams_that_tell_the_floor_exactly(_Config) ->
-    Cell = atomics:new(1, []),
-    Sample = fun(Floor, StreamId, Protocol) ->
-        ok = atomics:put(Cell, 1, Floor),
-        {Cell, Start, 400, 5000, How} =
-            roadrunner_stream_worker:heap_floor({Cell, 400, 5000}, StreamId, Protocol),
-        {Start, How}
+%% Nor does it settle that floor: the next eighth stream looks closely again.
+checking_worker_settles_no_higher_floor(Config) ->
+    C = send_get(open(Config), 1, ~"/gated"),
+    Checking = gated(),
+    {Floor, C2} = raised(C, [
+        {3, ~"/work/6000/20000"}, {7, ~"/work/5000/10000"}, {11, ~"/work/9000/40000"}
+    ]),
+    ?assert(Floor < 46422),
+    Checking ! go,
+    {_, C3} = response(C2, 1),
+    ok = await_down(Checking),
+    ?assertEqual(1, close_looks(fun() -> report(C3, 17) end)).
+
+%% The floor once one of these requests has raised it. None of their workers looks closely,
+%% and whether such a one ends with another heap than it had is a matter of a few words.
+raised(C, [{Id, Path} | Requests]) ->
+    Base = rounded(2000),
+    {_, C1} = response(send_get(C, Id, Path), Id),
+    ok = await_worker(),
+    case report(C1, Id + 2) of
+        {Base, C2} -> raised(C2, Requests);
+        Raised -> Raised
+    end.
+
+%% One in eight, counted from the connection's first, until one of them found
+%% the floor to be enough. Then one in 16 while it is above the base, and one in
+%% 32 at the base. One in 16 starts at half the floor to relearn it, unless that is
+%% less than the base. At the cap nothing is left to tell, but one in 32 looks all the
+%% same, as the emulator's default `max_heap_size` may have changed.
+streams_that_look_closely(_Config) ->
+    Cell = atomics:new(1, [{signed, true}]),
+    Closely = fun(Held, Protocol, Nth) ->
+        ok = atomics:put(Cell, 1, Held),
+        [
+            case
+                roadrunner_stream_worker:heap_floor(
+                    {Cell, 400, 5000, default_max_heap_size}, Nth(N), Protocol
+                )
+            of
+                {Start, 400, How} when How =:= exact; How =:= relearn -> {N, Start, How};
+                {Start, 400, How} -> {Start, How};
+                exact -> {N, 400, exact};
+                How -> How
+            end
+         || N <- lists:seq(32, 63)
+        ]
     end,
     [
         begin
-            ?assertEqual({1000, size}, Sample(1000, Nth(1), Protocol)),
-            ?assertEqual({1000, size}, Sample(1000, Nth(15), Protocol)),
-            ?assertEqual({500, relearn}, Sample(1000, Nth(16), Protocol)),
-            ?assertEqual({1000, exact}, Sample(1000, Nth(24), Protocol)),
-            ?assertEqual({799, exact}, Sample(799, Nth(16), Protocol)),
-            ?assertEqual({400, exact}, Sample(400, Nth(0), Protocol))
+            Looks = fun(Held) -> [L || {_, _, _} = L <- Closely(Held, Protocol, Nth)] end,
+            Others = fun(Held) ->
+                lists:usort([
+                    O
+                 || O <- Closely(Held, Protocol, Nth), not is_tuple(O) orelse tuple_size(O) =:= 2
+                ])
+            end,
+            Relearn = fun(Floor) -> [{N, Floor div 2, relearn} || N <- [32, 48]] end,
+            Exact = fun(Floor, Ns) -> [{N, Floor, exact} || N <- Ns] end,
+            ?assertEqual(lists:sort(Relearn(1000) ++ Exact(1000, [40, 56])), Looks(1000)),
+            ?assertEqual(Relearn(1000), Looks(-1000)),
+            ?assertEqual(Exact(799, [32, 40, 48, 56]), Looks(799)),
+            ?assertEqual(Exact(799, [32, 48]), Looks(-799)),
+            ?assertEqual(Exact(400, [32, 40, 48, 56]), Looks(400)),
+            ?assertEqual(Exact(400, [32]), Looks(-400)),
+            ?assertEqual(Relearn(5000), Looks(5000)),
+            ?assertEqual(
+                [[{1000, size}], [{1000, size}], [size], [size], [{5000, enough}]],
+                [Others(Held) || Held <- [1000, -1000, 400, -400, 5000]]
+            ),
+            ok = atomics:put(Cell, 1, 5000),
+            ?assertEqual(
+                [{5000, 3000, exact}, {5000, 3000, enough}],
+                [
+                    roadrunner_stream_worker:heap_floor(
+                        {Cell, 3000, 5000, default_max_heap_size}, Nth(N), Protocol
+                    )
+                 || N <- [32, 48]
+                ]
+            )
         end
      || {Protocol, Nth} <- [{h2, fun(N) -> 2 * N + 1 end}, {h3, fun(N) -> 4 * N end}]
     ].
+
+%% One worker in eight looks closely until the floor has proven to be enough, and
+%% then one in 16 at most. So of 256 workers that all need the same it's 16, and
+%% some more before the floor holds that. It would be 32 if none ever were enough.
+few_look_closely_once_the_floor_is_enough(Config) ->
+    Requests = fun() ->
+        lists:mapfoldl(fun(Id, C) -> report(C, Id) end, open(Config), lists:seq(1, 511, 2))
+    end,
+    ?assert(close_looks(Requests) =< 24).
+
+%% How many workers look closely meanwhile.
+close_looks(Requests) ->
+    1 = erlang:trace_pattern(
+        {erlang, process_info, 2}, [{['_', garbage_collection_info], [], []}], [global]
+    ),
+    _ = erlang:trace(new_processes, true, [call]),
+    try
+        _ = Requests(),
+        looks()
+    after
+        _ = erlang:trace(new_processes, false, [call]),
+        _ = erlang:trace_pattern({erlang, process_info, 2}, false, [global])
+    end.
+
+looks() ->
+    receive
+        {trace, _, call, {erlang, process_info, [_, garbage_collection_info]}} -> 1 + looks()
+    after 0 -> 0
+    end.
 
 %% HTTP/3 request streams count up by 4 (0, 4, 8, ...); the first one
 %% relearns, from half the base floor: the base.
@@ -592,6 +810,13 @@ min_heap(C, StreamId) ->
     {Body, C1} = response(send_get(C, StreamId, ~"/min_heap"), StreamId),
     ok = await_worker(),
     {binary_to_integer(Body), C1}.
+
+%% The worker that waits to be told `go`.
+gated() ->
+    receive
+        {gated, Pid} -> Pid
+    after 5000 -> ct:fail(not_gated)
+    end.
 
 %% Waits for the worker that just answered to end, having set the floor.
 await_worker() ->

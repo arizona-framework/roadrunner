@@ -13,7 +13,7 @@
 
 -export([log_over_limit/2]).
 -export([run/7]).
--export([conn_heap_floor/1, heap_floor/3, floor_spawn_opts/1, spawn_opts/2]).
+-export([conn_heap_floor/1, heap_floor/3, learn/3, floor_spawn_opts/1, start/4, spawn_opts/2]).
 -export([max_heap_size_set/1]).
 -export_type([conn_heap_floor/0, floor_spawn_opts/0, heap_floor/0, peer_limit/0, reset_why/0]).
 
@@ -61,23 +61,35 @@
     {default_max_heap_size | own_max_heap_size, [proc_lib:start_spawn_option()]}.
 
 %% The heap floor of a connection: the min_heap_size it starts its stream
-%% workers at, in an atomics cell its workers raise (see conn_heap_floor/1).
-%% Base is the size workers start at without it, Cap the most it rises to.
+%% workers at, in a cell that only the process that starts them uses (see
+%% conn_heap_floor/1), negative once a worker that looked closely found it to
+%% be enough, and 0 once the floor is off (see closely/3). Base is the size
+%% workers start at without it, Cap the most it rises to.
 -type conn_heap_floor() ::
-    {atomics:atomics_ref(), Base :: pos_integer(), Cap :: pos_integer()} | undefined.
-%% What a worker gets of it: the floor it starts at, beside the cell, base
-%% and cap, and how it tells whether the floor was enough: by the size of
-%% its heap, or by whether it collected (exact), lowering the floor to its
-%% own if it did not (relearn) (see heap_floor/3).
--type heap_floor() ::
     {
         atomics:atomics_ref(),
-        Floor :: pos_integer(),
         Base :: pos_integer(),
         Cap :: pos_integer(),
-        Sample :: size | exact | relearn
+        default_max_heap_size | own_max_heap_size
     }
     | undefined.
+
+%% What a worker gets of it (see heap_floor/3): the floor that it starts at and
+%% the base, or neither at the base, and how it looks whether that was enough.
+%% Some look closely, by whether they collected: at the floor (`exact`), or at
+%% half of it, which then becomes the floor (`relearn`). The others tell by the
+%% size of their heap (`size`), or not at all at the cap (`enough`). What a
+%% worker gets is in its heap, so all get as many words. With a few more those
+%% that look closely could start with a larger heap than the others, and take
+%% a size for enough that is not.
+-type heap_floor() ::
+    {Floor :: pos_integer(), Base :: pos_integer(), look() | enough} | look() | undefined.
+-type look() :: size | exact | relearn.
+
+%% And what it keeps of that once it runs: the size its heap has at the start,
+%% and how it looks if it does so closely.
+-type started_heap() ::
+    {Heap :: pos_integer(), exact | relearn} | (Heap :: pos_integer()) | undefined.
 
 %% Send a complete response (headers and body) on the stream.
 -callback send_buffered(
@@ -147,9 +159,9 @@ run(Worker, Protocol, Conn, StreamId, Req, Dispatch, HeapFloor) ->
     non_neg_integer(),
     roadrunner_req:request(),
     roadrunner_conn:dispatch(),
-    heap_floor()
+    started_heap()
 ) -> ok.
-route(Worker, Protocol, Conn, StreamId, Req, Dispatch, HeapFloor) ->
+route(Worker, Protocol, Conn, StreamId, Req, Dispatch, Started) ->
     %% `dispatch` is set by listener init and always present. The matched
     %% route's `Pipeline` is a pre-composed `next()` fun (listener mws ++
     %% per-route mws, with `state` injected up front if attached, ending in
@@ -172,7 +184,7 @@ route(Worker, Protocol, Conn, StreamId, Req, Dispatch, HeapFloor) ->
                                 Pipeline,
                                 Req1#{bindings => Bindings},
                                 Span,
-                                HeapFloor
+                                Started
                             );
                         {refused, RetryAfter} ->
                             RetryHeader = {~"retry-after", integer_to_binary(RetryAfter)},
@@ -214,22 +226,24 @@ route(Worker, Protocol, Conn, StreamId, Req, Dispatch, HeapFloor) ->
 %% collections to what its request needs, as an HTTP/1.1 connection did
 %% before its heap floor (`roadrunner_conn_loop:raise_heap_floor/1`). A
 %% worker lives for one request, so the connection keeps the floor instead:
-%% each worker that collected raises the connection's cell, up to the cap,
-%% and the workers started after it get the larger size. Every 16th stream
-%% relearns: it starts at half the floor, and if it runs without collecting
-%% it lowers the cell to that. A connection whose requests got smaller so
-%% stops sizing workers for the larger ones, halving the floor every 16
-%% streams, while one whose requests still need the floor raises it
-%% straight back. A floor under twice the base is kept, since half of it
-%% is less than the base. The stream halfway between two of those, and one
-%% of them that keeps the floor, start at the floor and read exactly whether
-%% they collected, which the others can miss (see raise_heap_floor/1): so a
-%% floor that is just too small does not stay, with a collection in every
-%% worker. The
-%% other streams keep the floor as they find it: an HTTP/2 client sends
-%% many requests at once, so a reset to the base when a relearning stream
-%% starts would leave every worker started before the next raise at the
-%% base.
+%% each worker that collected has the connection's cell raised, up to the
+%% cap, and the workers started after it get the larger size. Every 16th
+%% stream relearns: it starts at half the floor, and if it runs without
+%% collecting it lowers the cell to that. A connection whose requests got
+%% smaller so stops sizing workers for the larger ones, halving the floor
+%% every 16 streams, while one whose requests still need the floor raises
+%% it straight back. A floor under twice the base is kept, since half of it
+%% is less than the base. The other streams keep the floor as they find it:
+%% an HTTP/2 client sends many requests at once, so a reset to the base when
+%% a relearning stream starts would leave every worker started before the
+%% next raise at the base.
+%%
+%% Most workers can miss that they collected (see raise_heap_floor/3). So
+%% some look closely, or a floor that is just too small would stay, with a
+%% collection in every worker. A close look takes a tenth of the work of a small
+%% request. So every 8th stream does it only until one of them found the floor
+%% to be enough, and from then on those that relearn or could, or every 32nd
+%% at the base, or at the cap where half of it is under the base.
 
 %% The connection's cell, or `undefined` when the listener's
 %% `handler_spawn.heap_floor` is `false`, its `max` no higher than the
@@ -238,7 +252,9 @@ route(Worker, Protocol, Conn, StreamId, Req, Dispatch, HeapFloor) ->
 -spec conn_heap_floor(roadrunner_conn:proto_opts()) -> conn_heap_floor().
 conn_heap_floor(#proto_opts{heap_floor = undefined}) ->
     undefined;
-conn_heap_floor(#proto_opts{heap_floor = Cap, handler_spawn_opts = SpawnOpts}) ->
+conn_heap_floor(#proto_opts{
+    heap_floor = Cap, handler_spawn_opts = SpawnOpts, floor_spawn_opts = {Decides, _}
+}) ->
     Base =
         case last_spawn_opt(min_heap_size, SpawnOpts) of
             {min_heap_size, Words} -> Words;
@@ -248,7 +264,7 @@ conn_heap_floor(#proto_opts{heap_floor = Cap, handler_spawn_opts = SpawnOpts}) -
         true ->
             Cell = atomics:new(1, []),
             ok = atomics:put(Cell, 1, Base),
-            {Cell, Base, Cap};
+            {Cell, Base, Cap, Decides};
         false ->
             undefined
     end.
@@ -275,48 +291,78 @@ max_heap_size_set(SpawnOpts) ->
 last_spawn_opt(Key, SpawnOpts) ->
     lists:keyfind(Key, 1, lists:reverse(SpawnOpts)).
 
-%% The floor the next worker starts at: the cell's, or half of it for a
-%% relearning stream (every 16th, see above).
+%% The floor the next worker starts at, the cell's, or half of it for a
+%% relearning stream, and how that worker looks whether it was enough (see
+%% above).
 -doc false.
 -spec heap_floor(conn_heap_floor(), non_neg_integer(), h2 | h3) -> heap_floor().
 heap_floor(undefined, _StreamId, _Protocol) ->
     undefined;
-heap_floor({Cell, Base, Cap}, StreamId, Protocol) ->
-    Floor = atomics:get(Cell, 1),
-    case nth_of_16(StreamId, Protocol) of
-        0 when Floor div 2 > Base -> {Cell, Floor div 2, Base, Cap, relearn};
-        N when N rem 8 =:= 0 -> {Cell, Floor, Base, Cap, exact};
-        _ -> {Cell, Floor, Base, Cap, size}
+heap_floor({Cell, Base, Cap, _Decides} = ConnFloor, StreamId, Protocol) ->
+    Held = atomics:get(Cell, 1),
+    Floor = abs(Held),
+    case nth_of_32(StreamId, Protocol) of
+        _ when Held =:= 0 -> undefined;
+        N when N rem 16 =:= 0, Floor div 2 > Base -> closely(Floor div 2, relearn, ConnFloor);
+        0 -> closely(Floor, exact, ConnFloor);
+        _ when Floor >= Cap -> {Floor, Base, enough};
+        N when N rem 8 =:= 0, Held > 0 -> closely(Floor, exact, ConnFloor);
+        16 when Floor > Base -> closely(Floor, exact, ConnFloor);
+        _ when Floor > Base -> {Floor, Base, size};
+        _ -> size
+    end.
+
+%% The emulator's default `max_heap_size` can change while the connection
+%% lives (`erlang:system_flag/2`) and applies at each spawn. So where the
+%% listener's options set none, the connection asks for it as it starts a
+%% worker that looks closely, and if one is set by then the floor is off for
+%% as long as the connection lives (see max_heap_size_set/1). Asking takes too
+%% long to do it for each worker.
+-spec closely(pos_integer(), exact | relearn, conn_heap_floor()) -> heap_floor().
+closely(Base, Look, {_Cell, Base, _Cap, _Decides}) ->
+    Look;
+closely(Floor, Look, {Cell, Base, _Cap, Decides}) ->
+    case Decides =:= default_max_heap_size andalso max_heap_size_set([]) of
+        false ->
+            {Floor, Base, Look};
+        true ->
+            ok = atomics:put(Cell, 1, 0),
+            undefined
     end.
 
 %% Client-initiated request streams count up by 2 on HTTP/2 (1, 3, 5, ...)
 %% and by 4 on HTTP/3 (0, 4, 8, ...).
--spec nth_of_16(non_neg_integer(), h2 | h3) -> 0..15.
-nth_of_16(StreamId, h2) -> (StreamId bsr 1) rem 16;
-nth_of_16(StreamId, h3) -> (StreamId bsr 2) rem 16.
+-spec nth_of_32(non_neg_integer(), h2 | h3) -> 0..31.
+nth_of_32(StreamId, h2) -> (StreamId bsr 1) rem 32;
+nth_of_32(StreamId, h3) -> (StreamId bsr 2) rem 32.
 
-%% Once spawned at its floor, the worker notes the heap it started with
-%% (`Floor` becomes that size, as the emulator rounded it up) and lowers
-%% its `min_heap_size` back to the base. That changes nothing until the
+%% Once spawned at its floor, the worker notes the heap it started with, as
+%% the emulator rounds the floor up and a large request can take more, and
+%% lowers its `min_heap_size` back to the base. That changes nothing until the
 %% worker collects, and a collection then sizes the heap for what is live,
 %% so a heap no longer the size it started at shows that the worker
-%% collected (see raise_heap_floor/1). It also keeps a worker that lives
+%% collected (see raise_heap_floor/3). It also keeps a worker that lives
 %% on, such as one streaming a long response, from holding the floor's
 %% heap past its first collection. A worker started at the cap only
 %% lowers it, as it has nothing to raise.
--spec start_heap_floor(heap_floor()) -> heap_floor().
-start_heap_floor({_Cell, Cap, Base, Cap, _Sample} = HeapFloor) ->
-    _ = erlang:process_flag(min_heap_size, Base),
-    HeapFloor;
-start_heap_floor({Cell, Floor, Base, Cap, Sample}) when Floor > Base ->
-    {heap_size, Heap} = erlang:process_info(self(), heap_size),
-    _ = erlang:process_flag(min_heap_size, Base),
-    {Cell, Heap, Base, Cap, Sample};
-start_heap_floor({Cell, _Floor, Base, Cap, Sample}) ->
-    {heap_size, Heap} = erlang:process_info(self(), heap_size),
-    {Cell, Heap, Base, Cap, Sample};
+-spec start_heap_floor(heap_floor()) -> started_heap().
 start_heap_floor(undefined) ->
-    undefined.
+    undefined;
+start_heap_floor({_Floor, Base, Look}) ->
+    _ = erlang:process_flag(min_heap_size, Base),
+    started_heap(Look);
+start_heap_floor(Look) ->
+    started_heap(Look).
+
+-spec started_heap(look() | enough) -> started_heap().
+started_heap(enough) -> undefined;
+started_heap(size) -> heap_size();
+started_heap(Closely) -> {heap_size(), Closely}.
+
+-spec heap_size() -> pos_integer().
+heap_size() ->
+    {heap_size, Words} = erlang:process_info(self(), heap_size),
+    Words.
 
 %% The listener's `handler_spawn` options made ready once, when it starts,
 %% for the workers started at a heap floor (spawn_opts/2): without
@@ -338,36 +384,31 @@ without_min_heap_size([{min_heap_size, _} | Rest]) -> without_min_heap_size(Rest
 without_min_heap_size([Opt | Rest]) -> [Opt | without_min_heap_size(Rest)];
 without_min_heap_size([]) -> [].
 
+%% Start a worker, which the calling process monitors. The emulator starts none
+%% with a `min_heap_size` over its default `max_heap_size`. If that was set since
+%% the connection began, the worker starts without its floor.
+-doc false.
+-spec start(module(), [term()], roadrunner_conn:proto_opts(), heap_floor()) ->
+    {pid(), reference()}.
+start(Worker, Args, #proto_opts{handler_spawn_opts = SpawnOpts} = ProtoOpts, HeapFloor) ->
+    try
+        spawn_opt(Worker, init, Args, spawn_opts(ProtoOpts, HeapFloor))
+    catch
+        error:badarg -> spawn_opt(Worker, init, Args, [monitor | SpawnOpts])
+    end.
+
 %% The worker's spawn options: the listener's `handler_spawn` ones, and a
 %% floor above the base as its `min_heap_size`, in place of the
 %% listener's. Spawned at that size, the worker has the heap from the
 %% start; setting it after the spawn (`process_flag/2`) would only take
-%% effect at the worker's first collection. The emulator's default
-%% `max_heap_size` can change while the connection lives
-%% (`erlang:system_flag/2`) and applies at each spawn, so where the
-%% listener's options set none a worker spawned while one is set gets no
-%% floor (see max_heap_size_set/1).
+%% effect at the worker's first collection.
 -doc false.
 -spec spawn_opts(roadrunner_conn:proto_opts(), heap_floor()) ->
     [proc_lib:start_spawn_option() | monitor].
-spawn_opts(
-    #proto_opts{floor_spawn_opts = FloorSpawnOpts} = ProtoOpts, {_Cell, Floor, Base, _Cap, _Sample}
-) when
-    Floor > Base
-->
-    floor_spawn_opts(FloorSpawnOpts, ProtoOpts, Floor);
+spawn_opts(#proto_opts{floor_spawn_opts = {_, FloorOpts}}, {Floor, _Base, _Look}) ->
+    [monitor, {min_heap_size, Floor} | FloorOpts];
 spawn_opts(#proto_opts{handler_spawn_opts = SpawnOpts}, _HeapFloor) ->
     [monitor | SpawnOpts].
-
--spec floor_spawn_opts(floor_spawn_opts(), roadrunner_conn:proto_opts(), pos_integer()) ->
-    [proc_lib:start_spawn_option() | monitor].
-floor_spawn_opts({own_max_heap_size, FloorOpts}, _ProtoOpts, Floor) ->
-    [monitor, {min_heap_size, Floor} | FloorOpts];
-floor_spawn_opts({default_max_heap_size, FloorOpts}, ProtoOpts, Floor) ->
-    case erlang:system_info(max_heap_size) of
-        #{size := 0} -> [monitor, {min_heap_size, Floor} | FloorOpts];
-        #{} -> [monitor | ProtoOpts#proto_opts.handler_spawn_opts]
-    end.
 
 %% Sampled once a request with a complete response has ended, given by the
 %% handler or by a `{send, ...}` fun, and its event is handled, which the
@@ -381,40 +422,39 @@ floor_spawn_opts({default_max_heap_size, FloorOpts}, ProtoOpts, Floor) ->
 %% a lot of short-lived garbage
 %% ends with a small heap however often it collected. What tells is
 %% whether the worker collected at all. A worker that did outgrew its
-%% floor, so it raises the cell to half as much again as the larger of its
-%% floor and its heap, and the workers after it raise it again until they
+%% floor, so the cell is raised to half as much again as the larger of its
+%% floor and its heap, and once more for the workers after it until they
 %% run without collecting. Most workers read that from their heap's size
 %% (start_heap_floor/1), which a collection leaves as it is while a quarter
-%% to three quarters of it are in use. An `exact` or relearning worker reads
-%% it from what its last collection kept (collected/1), and a relearning one
-%% that did not collect lowers the cell to the floor it started at. That read
-%% costs more, so only every 8th stream makes it. Workers
-%% ending at once can leave the cell a step off either way; the next
-%% relearning or collecting worker moves it again.
--spec raise_heap_floor(heap_floor()) -> ok.
-raise_heap_floor(undefined) ->
+%% to three quarters of it are in use. One that looks closely reads it from
+%% what its last collection kept (collected/1), also one before the worker
+%% got here. If it did not collect, the floor is enough, or half of it if the
+%% worker started at that. That read costs more than ten times as much. They
+%% tell the process that starts the workers, which has the cell (learn/3).
+%% Workers that run at the same time can leave the cell a step off either
+%% way; the next one that looks closely or collected moves it again.
+-spec raise_heap_floor(started_heap(), h2 | h3, pid()) -> ok.
+raise_heap_floor(undefined, _Protocol, _Conn) ->
     ok;
-raise_heap_floor({_Cell, Floor, _Base, Cap, Sample}) when Floor >= Cap, Sample =/= relearn ->
-    %% Started at the cap: nothing to raise, so skip reading the heap.
-    ok;
-raise_heap_floor({Cell, Floor, _Base, Cap, size}) ->
-    case erlang:process_info(self(), heap_size) of
-        {heap_size, Floor} -> ok;
-        {heap_size, Heap} -> raise_heap_floor(Cell, Floor, Heap, Cap)
-    end;
-raise_heap_floor({Cell, Floor, _Base, Cap, Sample}) ->
+raise_heap_floor({Started, Closely}, Protocol, Conn) ->
     {garbage_collection_info, Info} = erlang:process_info(self(), garbage_collection_info),
     case collected(Info) of
         true ->
             {heap_block_size, Heap} = lists:keyfind(heap_block_size, 1, Info),
-            raise_heap_floor(Cell, Floor, Heap, Cap);
-        false when Sample =:= relearn ->
-            %% Spawned with a large request, the worker can start above
-            %% the cap.
-            atomics:put(Cell, 1, min(Floor, Cap));
+            tell_heap(Started, Heap, Protocol, Conn);
         false ->
-            ok
+            tell_heap(Started, Closely, Protocol, Conn)
+    end;
+raise_heap_floor(Started, Protocol, Conn) ->
+    case heap_size() of
+        Started -> ok;
+        Heap -> tell_heap(Started, Heap, Protocol, Conn)
     end.
+
+-spec tell_heap(pos_integer(), pos_integer() | exact | relearn, h2 | h3, pid()) -> ok.
+tell_heap(Started, Heap, Protocol, Conn) ->
+    _ = (slot_owner(Protocol, Conn) ! {roadrunner_worker_heap, Started, Heap}),
+    ok.
 
 %% Whether a process has collected: it then has data that its last collection
 %% kept (`recent_size`), or an old heap, where a minor collection, not made
@@ -424,12 +464,45 @@ collected(Info) ->
     lists:member({recent_size, 0}, Info) =:= false orelse
         lists:member({old_heap_block_size, 0}, Info) =:= false.
 
--spec raise_heap_floor(atomics:atomics_ref(), pos_integer(), pos_integer(), pos_integer()) -> ok.
-raise_heap_floor(Cell, Floor, Heap, Cap) ->
-    Needed = min(max(Heap, Floor) * 3 div 2, Cap),
+%% `{roadrunner_worker_heap, Started, Heap}` came: a worker that started with so
+%% large a heap collected and has one of another size now, or it did not collect,
+%% looked closely, and so the floor is enough (`exact`), or half of it (`relearn`).
+-doc false.
+-spec learn(conn_heap_floor(), pos_integer(), pos_integer() | exact | relearn) -> ok.
+learn({Cell, _Base, _Cap, _Decides}, Started, exact) ->
+    enough(Cell, Started);
+learn({Cell, _Base, Cap, _Decides}, Started, relearn) ->
+    %% Spawned with a large request, the worker can start above the cap.
+    lower(Cell, min(Started, Cap));
+learn({Cell, _Base, Cap, _Decides}, Started, Heap) ->
+    raise(Cell, Started, Heap, Cap).
+
+-spec raise(atomics:atomics_ref(), pos_integer(), pos_integer(), pos_integer()) -> ok.
+raise(Cell, Started, Heap, Cap) ->
+    Needed = min(max(Heap, Started) * 3 div 2, Cap),
     case atomics:get(Cell, 1) of
-        Current when Needed > Current -> atomics:put(Cell, 1, Needed);
+        0 -> ok;
+        Held when Needed > abs(Held) -> atomics:put(Cell, 1, Needed);
         _ -> ok
+    end.
+
+-spec lower(atomics:atomics_ref(), pos_integer()) -> ok.
+lower(Cell, Enough) ->
+    case atomics:get(Cell, 1) of
+        0 -> ok;
+        _ -> atomics:put(Cell, 1, -Enough)
+    end.
+
+%% A worker ran without a collection. That says nothing of a floor that was
+%% raised over its heap meanwhile.
+-spec enough(atomics:atomics_ref(), pos_integer()) -> ok.
+enough(Cell, Started) ->
+    case atomics:get(Cell, 1) of
+        Floor when Floor > 0, Floor =< Started ->
+            _ = atomics:compare_exchange(Cell, 1, Floor, -Floor),
+            ok;
+        _ ->
+            ok
     end.
 
 %% The request held to its route's own `max_content_length`, or `too_large`.
@@ -511,7 +584,7 @@ route_body(Max, #{body_reader := #stream_body_reader{} = Reader} = Req) ->
     roadrunner_middleware:next(),
     roadrunner_req:request(),
     roadrunner_event_handler:span(),
-    heap_floor()
+    started_heap()
 ) -> ok.
 invoke(
     Worker,
@@ -522,17 +595,17 @@ invoke(
     Pipeline,
     #{method := Method} = Req,
     Span,
-    HeapFloor
+    Started
 ) ->
     try checked_result(Protocol, Handler, Method, roadrunner_conn:returned(Pipeline(Req))) of
         {{send, Headers, Fun}, Req2} ->
-            Emit = send_emit(Worker, Protocol, Conn, StreamId, Handler, Method, HeapFloor),
+            Emit = send_emit(Worker, Protocol, Conn, StreamId, Handler, Method, Started),
             run_send(
-                Worker, Protocol, Conn, StreamId, Handler, Req2, Headers, Fun, Emit, Span, HeapFloor
+                Worker, Protocol, Conn, StreamId, Handler, Req2, Headers, Fun, Emit, Span, Started
             );
         {Kind, Final, Req2} ->
             run_response(
-                Worker, Protocol, Conn, StreamId, Handler, Req2, Kind, Final, Span, HeapFloor
+                Worker, Protocol, Conn, StreamId, Handler, Req2, Kind, Final, Span, Started
             )
     catch
         Class:Reason:Stack ->
@@ -592,15 +665,15 @@ checked_result(Protocol, Handler, Method, {Response0, Req}) ->
     roadrunner_event_handler:response_kind(),
     roadrunner_handler:response(),
     roadrunner_event_handler:span(),
-    heap_floor()
+    started_heap()
 ) -> ok.
-run_response(Worker, Protocol, Conn, StreamId, Handler, Req, Kind, Final, Span, HeapFloor) ->
+run_response(Worker, Protocol, Conn, StreamId, Handler, Req, Kind, Final, Span, Started) ->
     try
         ok = continue_before(Final, Req),
-        ok = body_ahead(Kind, HeapFloor),
+        ok = body_ahead(Kind, Started, Protocol, Conn),
         Worker:emit_handler_response(Conn, StreamId, Handler, Final)
     of
-        Status -> request_stop(Span, Status, Kind, HeapFloor)
+        Status -> request_stop(Span, Status, Kind, Started, Protocol, Conn)
     catch
         exit:Reason:Stack when
             Reason =:= header_list_too_large; Reason =:= field_section_too_large
@@ -655,11 +728,13 @@ report_crash(Protocol, Req, Handler, Span, Class, Reason, Stack) ->
     }).
 
 %% Sample the heap before a streamed or file response goes out (see
-%% raise_heap_floor/1).
--spec body_ahead(roadrunner_event_handler:response_kind(), heap_floor()) -> ok.
-body_ahead(Kind, HeapFloor) when Kind =:= stream; Kind =:= loop; Kind =:= sendfile ->
-    raise_heap_floor(HeapFloor);
-body_ahead(_Kind, _HeapFloor) ->
+%% raise_heap_floor/3).
+-spec body_ahead(roadrunner_event_handler:response_kind(), started_heap(), h2 | h3, pid()) -> ok.
+body_ahead(Kind, Started, Protocol, Conn) when
+    Kind =:= stream; Kind =:= loop; Kind =:= sendfile
+->
+    raise_heap_floor(Started, Protocol, Conn);
+body_ahead(_Kind, _Started, _Protocol, _Conn) ->
     ok.
 
 %% The request has ended: report it, and sample the heap after that, so the
@@ -669,14 +744,16 @@ body_ahead(_Kind, _HeapFloor) ->
     roadrunner_event_handler:span(),
     roadrunner_http:status(),
     roadrunner_event_handler:response_kind(),
-    heap_floor()
+    started_heap(),
+    h2 | h3,
+    pid()
 ) -> ok.
-request_stop(Span, Status, Kind, HeapFloor) ->
+request_stop(Span, Status, Kind, Started, Protocol, Conn) ->
     %% Asked before the event, which takes reductions of its own.
-    Learns = learns_from(Kind, HeapFloor),
+    Learns = learns_from(Kind, Started),
     ok = roadrunner_event:request_stop(Span, Status, Kind),
     case Learns of
-        true -> raise_heap_floor(HeapFloor);
+        true -> raise_heap_floor(Started, Protocol, Conn);
         false -> ok
     end.
 
@@ -698,16 +775,16 @@ request_stop(Span, Status, Kind, HeapFloor) ->
     roadrunner_send:sender(),
     roadrunner_send_writer:emit(),
     roadrunner_event_handler:span(),
-    heap_floor()
+    started_heap()
 ) -> ok.
-run_send(Worker, Protocol, Conn, StreamId, Handler, Req, Headers, Fun, Emit, Span, HeapFloor) ->
+run_send(Worker, Protocol, Conn, StreamId, Handler, Req, Headers, Fun, Emit, Span, Started) ->
     case run_sender(Handler, Fun, Headers, Req, Emit) of
         {closed, {Kind, Status, _SentHeaders}} ->
             %% The fun stopped on purpose (`{shutdown, _}`): only its stream
             %% ends.
-            request_stop(Span, Status, Kind, HeapFloor);
+            request_stop(Span, Status, Kind, Started, Protocol, Conn);
         {done, {Kind, Status, _SentHeaders}, _Req2} ->
-            request_stop(Span, Status, Kind, HeapFloor);
+            request_stop(Span, Status, Kind, Started, Protocol, Conn);
         {crashed, exit, Reason, _Stack, _Sent} when
             Reason =:= stream_reset; Reason =:= conn_down; element(1, Reason) =:= quic_conn_down
         ->
@@ -759,29 +836,31 @@ run_sender(Handler, Fun, Headers, Req, Emit) ->
 %% it took less than about one scheduler time slice of work: a gRPC unary
 %% call, which streams its one message and its trailers, still learns from
 %% encoding and sending them, while a long stream that keeps sending does not.
--spec learns_from(roadrunner_event_handler:response_kind(), heap_floor()) -> boolean().
+-spec learns_from(roadrunner_event_handler:response_kind(), started_heap()) -> boolean().
 learns_from(_Kind, undefined) ->
     false;
-learns_from(stream, _HeapFloor) ->
-    {reductions, Reductions} = erlang:process_info(self(), reductions),
+learns_from(stream, _Started) ->
     case get(?BODY_START_KEY) of
-        undefined -> false;
-        Start -> Reductions - Start < ?SHORT_BODY_REDUCTIONS
+        undefined ->
+            false;
+        Start ->
+            {reductions, Reductions} = erlang:process_info(self(), reductions),
+            Reductions - Start < ?SHORT_BODY_REDUCTIONS
     end;
-learns_from(Kind, _HeapFloor) ->
+learns_from(Kind, _Started) ->
     Kind =/= loop andalso Kind =/= sendfile.
 
 %% Sample the heap as a fun's streamed body starts, and note the worker's
 %% reductions then for learns_from/2. A relearning worker does not
 %% lower the floor yet: a short body is sampled again at its end, where
 %% the worker can still collect.
--spec body_started(heap_floor()) -> ok.
-body_started(undefined) ->
+-spec body_started(started_heap(), h2 | h3, pid()) -> ok.
+body_started(undefined, _Protocol, _Conn) ->
     ok;
-body_started({Cell, Floor, Base, Cap, relearn}) ->
-    body_started({Cell, Floor, Base, Cap, exact});
-body_started(HeapFloor) ->
-    ok = raise_heap_floor(HeapFloor),
+body_started({Heap, relearn}, Protocol, Conn) ->
+    body_started({Heap, exact}, Protocol, Conn);
+body_started(Started, Protocol, Conn) ->
+    ok = raise_heap_floor(Started, Protocol, Conn),
     {reductions, Reductions} = erlang:process_info(self(), reductions),
     _ = put(?BODY_START_KEY, Reductions),
     ok.
@@ -807,10 +886,10 @@ crash_answer(open, _Worker, _Conn, _StreamId) ->
 %% sent after it (`roadrunner_conn:skip_continue/1`); a stream sends it
 %% first. `Method` is the one that the client sent, whatever a middleware gave the handler.
 -spec send_emit(
-    module(), h2 | h3, pid(), non_neg_integer(), module(), Method :: binary(), heap_floor()
+    module(), h2 | h3, pid(), non_neg_integer(), module(), Method :: binary(), started_heap()
 ) ->
     roadrunner_send_writer:emit().
-send_emit(Worker, Protocol, Conn, StreamId, Handler, Method, HeapFloor) ->
+send_emit(Worker, Protocol, Conn, StreamId, Handler, Method, Started) ->
     fun
         ({inform, Status, Headers}, _Req) ->
             Worker:send_interim(Conn, StreamId, Status, Headers);
@@ -829,14 +908,14 @@ send_emit(Worker, Protocol, Conn, StreamId, Handler, Method, HeapFloor) ->
             {sent(Protocol, Status, Sent), Sent, Headers};
         ({sendfile, Status, Headers, Spec}, Req) ->
             ok = roadrunner_conn:skip_continue(Req),
-            ok = raise_heap_floor(HeapFloor),
+            ok = raise_heap_floor(Started, Protocol, Conn),
             _ = put(?SENDING_KEY, {sendfile, Status}),
             Response = roadrunner_conn:head_response({sendfile, Status, Headers, Spec}, Method),
             Sent = Worker:emit_handler_response(Conn, StreamId, Handler, Response),
             {sent(Protocol, Status, Sent), Sent, Headers};
         ({stream, Status, Headers}, Req) ->
             ok = roadrunner_conn:continue_before_stream(Req),
-            ok = body_started(HeapFloor),
+            ok = body_started(Started, Protocol, Conn),
             _ = put(?SENDING_KEY, {stream, Status}),
             {Result, Sent} = Worker:start_stream(Conn, StreamId, Handler, Status, Headers),
             {Result, Sent, Headers};

@@ -1070,6 +1070,10 @@ recv_more(
             recv_more(
                 run_queued(maybe_exit_when_drained(cancel_stream(State, StreamId, deadline)))
             );
+        {roadrunner_worker_heap, Started, Heap} ->
+            #loop{cfg = #h2_cfg{heap_floor = HeapFloor}} = State,
+            ok = roadrunner_stream_worker:learn(HeapFloor, Started, Heap),
+            recv_more(State);
         {'DOWN', QueueMon, process, _Queue, _Reason} ->
             recv_more(run_queued(maybe_exit_when_drained(queue_gone(State))));
         {'DOWN', MonRef, process, Pid, Reason} ->

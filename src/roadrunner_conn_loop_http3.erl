@@ -591,6 +591,10 @@ wait(#h3{cfg = #h3_cfg{conn = Conn, busy = Busy, hibernate_after = HibernateAfte
             %% (`roadrunner_route_keeper`).
             ok = roadrunner_route_keeper:noted(Note),
             loop(State);
+        {roadrunner_worker_heap, Started, Heap} ->
+            #h3{cfg = #h3_cfg{heap_floor = HeapFloor}} = State,
+            ok = roadrunner_stream_worker:learn(HeapFloor, Started, Heap),
+            loop(State);
         {roadrunner_body_demand, Worker, StreamId} ->
             loop(handle_body_demand(State, Worker, StreamId));
         {roadrunner_body_withdraw, Worker, StreamId} ->

@@ -129,11 +129,11 @@ start(
     PeerLimit,
     HeapFloor
 ) ->
-    spawn_opt(
+    roadrunner_stream_worker:start(
         ?MODULE,
-        init,
         [ConnPid, StreamId, Req, Dispatch, peer_limit(PeerLimit, AltSvc), HeapFloor],
-        roadrunner_stream_worker:spawn_opts(ProtoOpts, HeapFloor)
+        ProtoOpts,
+        HeapFloor
     ).
 
 %% The client's limit, paired with the `alt-svc` value the conn adds to
