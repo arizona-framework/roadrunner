@@ -25,6 +25,9 @@ these hold:
 - It is not part of a representation: its status is not `206` and it has no
   `Content-Range` header, as ranges count the bytes of the representation
   they name (RFC 9110 §14.4).
+- It has no `Content-Digest` or `Repr-Digest` header (RFC 9530) and none of
+  the older `Digest` and `Content-MD5`, as each is a checksum of the bytes
+  the client gets.
 - The body is at least 860 bytes. Below that, the compression overhead
   outweighs the saving.
 
@@ -36,12 +39,14 @@ weak one back in `If-None-Match`, which is compared without the `W/`
 (RFC 9110 §13.1.2), as `roadrunner_etag` does, and a `304` to it carries the
 weak one too. `If-Match` and `If-Range` compare strongly, so a weak tag never
 satisfies them: a resource clients update with `If-Match` needs its `ETag`
-sent uncompressed.
+sent uncompressed. A `304` keeps no `Content-Length` when its `200` may be a
+compressed one, as only the length of that one is allowed (RFC 9110 §8.6).
 
 A `{stream, ...}` response is compressed chunk by chunk whenever an
-encoding is negotiated, it has no `Content-Encoding` yet and it is not part
-of a representation, whatever its size. A `Content-Length` it has is left out
-then, as it counts the uncompressed body. Trailers pass through unchanged.
+encoding is negotiated, it has no `Content-Encoding` or checksum yet and it is
+not part of a representation, whatever its size. A `Content-Length` it has is left out
+then, as it counts the uncompressed body. Trailers pass through unchanged,
+so a checksum among them has to be that of the compressed body.
 
 Each write to such a stream goes out at once, so an event or a heartbeat
 arrives as it is written. Short writes compress worse for it: next to a body
@@ -125,7 +130,7 @@ call(Req, Next, _State) ->
 transform(_Req, {206, Headers, Body}) ->
     {206, vary_unencoded(Headers), Body};
 transform(Req, {304, Headers, Body}) ->
-    {304, vary_unencoded(sent_etag(Req, Headers)), Body};
+    {304, vary_unencoded(sent_length(Req, sent_etag(Req, Headers))), Body};
 transform(_Req, {stream, 206, Headers, Fun}) when is_function(Fun, 1) ->
     {stream, 206, vary_unencoded(Headers), Fun};
 transform(Req, {Status, Headers, Body}) when is_integer(Status), Status >= 100, Status =< 599 ->
@@ -151,6 +156,19 @@ sent_etag(Req, Headers) ->
         true ?= binary:match(Sent, <<"W/", Strong/binary>>) =/= nomatch,
         true ?= negotiate_whole(Req, Headers) =/= none,
         weaken_etag(Headers)
+    else
+        _ -> Headers
+    end.
+
+%% A 304 may name only the length its 200 had (RFC 9110 §8.6). That of a
+%% compressed one is not known here, and the header is optional.
+-spec sent_length(roadrunner_req:request(), roadrunner_http:headers()) -> roadrunner_http:headers().
+sent_length(Req, Headers) ->
+    maybe
+        true ?= has_header(~"content-length", Headers),
+        false ?= has_header(~"content-encoding", Headers),
+        true ?= negotiate_whole(Req, Headers) =/= none,
+        lists:keydelete(~"content-length", 1, Headers)
     else
         _ -> Headers
     end.
@@ -186,8 +204,8 @@ transform_buffered(Req, Status, Headers, Body) ->
 Apply the middleware's rules to a whole response body the caller sends
 itself: returns the headers and body to send. The body is compressed
 when the request accepts `gzip` or `deflate`, the headers carry no
-`Content-Encoding` and no `Content-Range`, and the body is at least 860
-bytes; then `Content-Encoding` is added, any `Content-Length` set to the
+`Content-Encoding`, no `Content-Range` and no checksum such as
+`Content-Digest`, and the body is at least 860 bytes; then `Content-Encoding` is added, any `Content-Length` set to the
 compressed size and a strong `ETag` made weak. Headers without a
 `Content-Encoding` get `Vary: Accept-Encoding` either way. The status is
 not known here: do not pass the body of a `multipart/byteranges` `206`.
@@ -245,8 +263,8 @@ The headers for a response body the caller sends in chunks, and the
 encoding to compress the chunks with (`stream_deflate/1`), or `none`.
 Headers that already carry a `Content-Encoding` come back as they are,
 with `none`. Otherwise they get `Vary: Accept-Encoding`, and, when the
-request accepts `gzip` or `deflate` and they carry no `Content-Range`,
-`Content-Encoding`, with a strong `ETag` made weak and without the
+request accepts `gzip` or `deflate` and they carry no `Content-Range` and no
+checksum such as `Content-Digest`, `Content-Encoding`, with a strong `ETag` made weak and without the
 `Content-Length`, which counts the uncompressed body. A chunked body
 is compressed whatever its size, as the middleware does.
 """.
@@ -268,19 +286,31 @@ stream_headers(Req, Headers) ->
             end
     end.
 
-%% The encoding to compress a whole representation with; `none` for part
-%% of one (`Content-Range`).
+%% The encoding to compress a whole representation with; `none` for one whose
+%% headers say something of its bytes that compressing would make wrong.
 -spec negotiate_whole(roadrunner_req:request(), roadrunner_http:headers()) -> encoding().
 negotiate_whole(Req, Headers) ->
     case negotiate_encoding(Req) of
         none ->
             none;
         Encoding ->
-            case has_header(~"content-range", Headers) of
+            case describes_bytes(Headers) of
                 true -> none;
                 false -> Encoding
             end
     end.
+
+%% Which bytes these are, or a checksum of them. Both count after a
+%% `Content-Encoding` (RFC 9110 §14.4, RFC 9530 §2 and §3). `digest` and
+%% `content-md5` are the older checksums (RFC 3230, RFC 1864).
+-spec describes_bytes(roadrunner_http:headers()) -> boolean().
+describes_bytes([{~"content-range", _} | _]) -> true;
+describes_bytes([{~"content-digest", _} | _]) -> true;
+describes_bytes([{~"repr-digest", _} | _]) -> true;
+describes_bytes([{~"digest", _} | _]) -> true;
+describes_bytes([{~"content-md5", _} | _]) -> true;
+describes_bytes([_ | Rest]) -> describes_bytes(Rest);
+describes_bytes([]) -> false.
 
 %% The headers of a response compressed with `Encoding`.
 -spec encoded(gzip | deflate, roadrunner_http:headers()) -> roadrunner_http:headers().

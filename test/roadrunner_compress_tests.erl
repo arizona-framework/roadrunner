@@ -428,6 +428,43 @@ a_304_without_an_etag_or_a_condition_is_left_alone_test() ->
     ?assertEqual({304, [Vary, {~"etag", ~"\"v1\""}], ~""}, Call([{~"etag", ~"\"v1\""}])),
     ?assertEqual({304, [{~"content-encoding", ~"br"}], ~""}, Call([{~"content-encoding", ~"br"}])).
 
+a_304_keeps_no_length_its_200_may_not_have_test_() ->
+    %% RFC 9110 §8.6: only the length of the 200 is allowed, and that one may have
+    %% been compressed.
+    Length = fun(Accepts, Headers) ->
+        {304, Sent, ~""} = middleware(req(Accepts), {
+            304, [{~"content-length", ~"1280"} | Headers], ~""
+        }),
+        header(~"content-length", Sent)
+    end,
+    Gzip = [{~"accept-encoding", ~"gzip"}],
+    [
+        ?_assertEqual(undefined, Length(Gzip, [])),
+        ?_assertEqual(~"1280", Length([], [])),
+        ?_assertEqual(~"1280", Length(Gzip, [{~"content-encoding", ~"br"}])),
+        ?_assertEqual(~"1280", Length(Gzip, [{~"repr-digest", ~"sha-256=:AAAA:"}]))
+    ].
+
+leaves_a_response_with_a_checksum_uncompressed_test_() ->
+    %% It is that of the bytes the client gets (RFC 9530, RFC 3230 and RFC 1864).
+    Req = req([{~"accept-encoding", ~"gzip"}]),
+    Vary = {~"vary", ~"Accept-Encoding"},
+    [
+        {Name, fun() ->
+            Checksum = {Name, ~"sha-256=:AAAA:"},
+            Headers = [{~"etag", ~"\"v1\""}, Checksum],
+            Fun = fun(Send) -> Send(big_body(), fin) end,
+            Body = big_body(),
+            ?assertEqual(
+                {200, [Vary | Headers], Body}, middleware(Req, {200, Headers, Body})
+            ),
+            ?assertEqual(
+                {stream, 200, [Vary | Headers], Fun}, middleware(Req, {stream, 200, Headers, Fun})
+            )
+        end}
+     || Name <- [~"content-digest", ~"repr-digest", ~"digest", ~"content-md5"]
+    ].
+
 weakens_a_strong_etag_when_it_compresses_test_() ->
     %% RFC 9110 §8.8.1: a strong validator names one exact sequence of bytes.
     Etag = fun(Request, Tag) ->
