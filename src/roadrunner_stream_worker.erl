@@ -526,8 +526,9 @@ invoke(
 ) ->
     try checked_result(Protocol, Handler, Method, roadrunner_conn:returned(Pipeline(Req))) of
         {{send, Headers, Fun}, Req2} ->
+            Emit = send_emit(Worker, Protocol, Conn, StreamId, Handler, Method, HeapFloor),
             run_send(
-                Worker, Protocol, Conn, StreamId, Handler, Req2, Headers, Fun, Span, HeapFloor
+                Worker, Protocol, Conn, StreamId, Handler, Req2, Headers, Fun, Emit, Span, HeapFloor
             );
         {Kind, Final, Req2} ->
             run_response(
@@ -680,7 +681,7 @@ request_stop(Span, Status, Kind, HeapFloor) ->
     end.
 
 %% A `{send, Headers, Fun}` response: the fun writes the stream itself,
-%% as it runs, through `send_emit/4`. It runs under its own `try`
+%% as it runs, through `send_emit/7`. It runs under its own `try`
 %% (`roadrunner_send_writer:run/5`): a crash before a final response is
 %% answered 500, as a handler crash is; one after it leaves the stream to the
 %% connection, reset when its body was still open. A transport exit (the
@@ -695,11 +696,11 @@ request_stop(Span, Status, Kind, HeapFloor) ->
     roadrunner_req:request(),
     roadrunner_http:headers(),
     roadrunner_send:sender(),
+    roadrunner_send_writer:emit(),
     roadrunner_event_handler:span(),
     heap_floor()
 ) -> ok.
-run_send(Worker, Protocol, Conn, StreamId, Handler, Req, Headers, Fun, Span, HeapFloor) ->
-    Emit = send_emit(Worker, Protocol, Conn, StreamId, Handler, HeapFloor),
+run_send(Worker, Protocol, Conn, StreamId, Handler, Req, Headers, Fun, Emit, Span, HeapFloor) ->
     case run_sender(Handler, Fun, Headers, Req, Emit) of
         {closed, {Kind, Status, _SentHeaders}} ->
             %% The fun stopped on purpose (`{shutdown, _}`): only its stream
@@ -754,7 +755,7 @@ run_sender(Handler, Fun, Headers, Req, Emit) ->
 
 %% Whether the floor learns from a request as it ends. From a complete
 %% response it does; a streamed or file one was sampled as it started
-%% (body_ahead/2, `send_emit/6`). A fun's streamed body is sampled again when
+%% (body_ahead/2, `send_emit/7`). A fun's streamed body is sampled again when
 %% it took less than about one scheduler time slice of work: a gRPC unary
 %% call, which streams its one message and its trailers, still learns from
 %% encoding and sending them, while a long stream that keeps sending does not.
@@ -804,14 +805,16 @@ crash_answer(open, _Worker, _Conn, _StreamId) ->
 %% asked for is the 500 that answered headers over the client's limit. A
 %% complete one answers the client, so a 100 Continue still owed is not
 %% sent after it (`roadrunner_conn:skip_continue/1`); a stream sends it
-%% first.
--spec send_emit(module(), h2 | h3, pid(), non_neg_integer(), module(), heap_floor()) ->
+%% first. `Method` is the one that the client sent, whatever a middleware gave the handler.
+-spec send_emit(
+    module(), h2 | h3, pid(), non_neg_integer(), module(), Method :: binary(), heap_floor()
+) ->
     roadrunner_send_writer:emit().
-send_emit(Worker, Protocol, Conn, StreamId, Handler, HeapFloor) ->
+send_emit(Worker, Protocol, Conn, StreamId, Handler, Method, HeapFloor) ->
     fun
         ({inform, Status, Headers}, _Req) ->
             Worker:send_interim(Conn, StreamId, Status, Headers);
-        ({reply, Status, Headers, Body}, #{method := Method} = Req) ->
+        ({reply, Status, Headers, Body}, Req) ->
             ok = roadrunner_conn:skip_continue(Req),
             _ = put(?SENDING_KEY, {buffered, Status}),
             Response = roadrunner_conn:head_response({Status, Headers, Body}, Method),
@@ -824,7 +827,7 @@ send_emit(Worker, Protocol, Conn, StreamId, Handler, HeapFloor) ->
                 Conn, StreamId, Handler, Status, Headers, Body, Trailers
             ),
             {sent(Protocol, Status, Sent), Sent, Headers};
-        ({sendfile, Status, Headers, Spec}, #{method := Method} = Req) ->
+        ({sendfile, Status, Headers, Spec}, Req) ->
             ok = roadrunner_conn:skip_continue(Req),
             ok = raise_heap_floor(HeapFloor),
             _ = put(?SENDING_KEY, {sendfile, Status}),
