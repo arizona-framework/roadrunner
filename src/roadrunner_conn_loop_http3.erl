@@ -975,12 +975,12 @@ request_frames(
         too_large when Stream0#h3_stream.manual ->
             body_over_cap(State, StreamId, Stream0, Fin);
         too_large ->
-            refuse_request(State, StreamId, Fin, 413, ~"Payload Too Large");
+            refuse_request(State, StreamId, Fin, 413, []);
         headers_too_large when Stream0#h3_stream.manual ->
             %% Trailers over the cap, the handler at work on its answer.
             malformed_trailers(State, StreamId, Stream0, Fin);
         headers_too_large ->
-            refuse_request(State, StreamId, Fin, 431, ~"Request Header Fields Too Large");
+            refuse_request(State, StreamId, Fin, 431, []);
         {conn_error, Code, Reason} ->
             {close, State, Code, Reason}
     end.
@@ -1086,7 +1086,7 @@ blocked_bytes(
             case Stream#h3_stream.manual of
                 %% Trailers of a request no route answers, its worker at work.
                 true -> body_over_cap(State1, StreamId, Stream, Fin);
-                false -> refuse_request(State1, StreamId, Fin, 413, ~"Payload Too Large")
+                false -> refuse_request(State1, StreamId, Fin, 413, [])
             end
     end.
 
@@ -1220,7 +1220,7 @@ refuse_late(StreamId, #h3{streams = Streams} = State) ->
             #{StreamId := #h3_stream{blocked = {_Ric, BlockedFin, _Held}}} -> BlockedFin;
             #{StreamId := #h3_stream{}} -> false
         end,
-    refuse_request(not_blocked(State, StreamId), StreamId, Fin, 408, ~"Request Timeout").
+    refuse_request(not_blocked(State, StreamId), StreamId, Fin, 408, []).
 
 %% Take the in-flight slot of a request whose body the loop is about to
 %% buffer, as its headers come in, so `max_concurrent_requests` bounds the
@@ -1350,7 +1350,7 @@ expected(
 ) ->
     case roadrunner_conn:expect_answer(ProtoOpts, Headers, MaxLen) of
         too_large ->
-            {refused, refuse_request(State, StreamId, false, 413, ~"Payload Too Large")};
+            {refused, refuse_request(State, StreamId, false, 413, [])};
         malformed ->
             {refused, reset_and_drop(State, StreamId, ?H3_MESSAGE_ERROR)};
         Answer ->
@@ -1374,7 +1374,7 @@ request_arriving(
     Declared = roadrunner_http:request_content_length(Headers),
     case roadrunner_http:header_list_size(Headers) > MaxSize of
         true ->
-            refuse_request(State, StreamId, false, 431, ~"Request Header Fields Too Large");
+            refuse_request(State, StreamId, false, 431, []);
         false when Declared =:= error ->
             reset_and_drop(State, StreamId, ?H3_MESSAGE_ERROR);
         false ->
@@ -1394,7 +1394,7 @@ request_arriving(
                     Reason =:= not_implemented; Reason =:= unsupported_expectation
                 ->
                     Status = roadrunner_conn:parse_error_status(Reason),
-                    refuse_request(State1, StreamId, false, Status, [], ~"");
+                    refuse_request(State1, StreamId, false, Status, []);
                 {{error, _}, State1} ->
                     reset_and_drop(State1, StreamId, ?H3_MESSAGE_ERROR)
             end
@@ -1429,7 +1429,7 @@ charge_arriving(
 -spec refuse_arriving(#h3{}, non_neg_integer(), 429 | 503, pos_integer()) -> #h3{}.
 refuse_arriving(State, StreamId, Status, RetryAfter) ->
     Headers = [{~"retry-after", integer_to_binary(RetryAfter)}],
-    refuse_request(State, StreamId, false, Status, Headers, ~"").
+    refuse_request(State, StreamId, false, Status, Headers).
 
 %% The interim `100 (Continue)`: a HEADERS frame with `:status` alone and
 %% no FIN, the final response following on the same stream, behind it when the
@@ -1451,23 +1451,11 @@ send_continue(State, StreamId) ->
 %% frees the marker. When the FIN came with this chunk, nothing more arrives
 %% on the stream, so it is dropped now: a marker would never be freed.
 -spec refuse_request(
-    #h3{}, non_neg_integer(), boolean(), roadrunner_http:status(), binary()
+    #h3{}, non_neg_integer(), boolean(), roadrunner_http:status(), roadrunner_http:headers()
 ) -> #h3{}.
-refuse_request(State, StreamId, Fin, Status, Body) ->
-    Headers = [{~"content-type", ~"text/plain"}],
-    refuse_request(State, StreamId, Fin, Status, Headers, Body).
-
--spec refuse_request(
-    #h3{},
-    non_neg_integer(),
-    boolean(),
-    roadrunner_http:status(),
-    roadrunner_http:headers(),
-    binary()
-) -> #h3{}.
-refuse_request(State0, StreamId, Fin, Status, Headers, Body) ->
+refuse_request(State0, StreamId, Fin, Status, Headers) ->
     #h3{cfg = #h3_cfg{conn = Conn}, streams = Streams} = State = settled(State0, StreamId),
-    ok = roadrunner_http3_stream_worker:send_buffered(Conn, StreamId, Status, Headers, Body),
+    ok = roadrunner_http3_stream_worker:send_own_answer(Conn, StreamId, Status, Headers),
     %% Its field section may never be decoded (a 431's, a 413's on a
     %% single-handler listener), and trailers may still come.
     ok = stream_cancellation(State, StreamId),
@@ -2715,13 +2703,7 @@ request_body(#h3_stream{body = Body}) -> Body.
 %% needed — just answer and drop the stream.
 -spec respond_field_section_too_large(#h3{}, non_neg_integer()) -> #h3{}.
 respond_field_section_too_large(#h3{cfg = #h3_cfg{conn = Conn}} = State, StreamId) ->
-    ok = roadrunner_http3_stream_worker:send_buffered(
-        Conn,
-        StreamId,
-        431,
-        [{~"content-type", ~"text/plain"}],
-        ~"Request Header Fields Too Large"
-    ),
+    ok = roadrunner_http3_stream_worker:send_own_answer(Conn, StreamId, 431, []),
     drop_stream(State, StreamId).
 
 -spec dispatch_decoded(
@@ -2735,12 +2717,11 @@ dispatch_decoded(State, StreamId, Headers, Body, HeadersAt) ->
             %% A well-formed request roadrunner can't serve, answered as on
             %% HTTP/1.1, then the stream dropped: 501 for a CONNECT (no
             %% tunnels), 417 for an expectation other than `100-continue`.
-            ok = roadrunner_http3_stream_worker:send_buffered(
+            ok = roadrunner_http3_stream_worker:send_own_answer(
                 State1#h3.cfg#h3_cfg.conn,
                 StreamId,
                 roadrunner_conn:parse_error_status(Reason),
-                [],
-                ~""
+                []
             ),
             drop_stream(State1, StreamId);
         {error, _} ->
@@ -3018,8 +2999,8 @@ refuse_gone(State, StreamId) ->
 %% stream dropped.
 -spec retry_later(#h3{}, non_neg_integer(), 429 | 503, pos_integer()) -> #h3{}.
 retry_later(#h3{cfg = #h3_cfg{conn = Conn}} = State, StreamId, Status, RetryAfter) ->
-    ok = roadrunner_http3_stream_worker:send_buffered(
-        Conn, StreamId, Status, [{~"retry-after", integer_to_binary(RetryAfter)}], ~""
+    ok = roadrunner_http3_stream_worker:send_own_answer(
+        Conn, StreamId, Status, [{~"retry-after", integer_to_binary(RetryAfter)}]
     ),
     drop_stream(State, StreamId).
 

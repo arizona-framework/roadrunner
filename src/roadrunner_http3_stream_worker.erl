@@ -50,7 +50,7 @@
 -export([init/7, loop/0]).
 %% Exported for `roadrunner_conn_loop_http3` to emit a buffered
 %% response (e.g. 413) directly, without spawning a worker.
--export([send_buffered/5]).
+-export([send_own_answer/4]).
 %% `roadrunner_stream_worker` callback.
 -export([emit_handler_response/4, send_with_trailers/7, send_interim/4, start_stream/5]).
 
@@ -172,7 +172,7 @@ emit_handler_response(Conn, StreamId, Handler, Response) ->
 %% (`roadrunner_stream_worker:log_over_limit/2`).
 -spec over_peer_limit(pid(), non_neg_integer(), module(), roadrunner_http:headers()) -> 500.
 over_peer_limit(Conn, StreamId, Handler, Fields) ->
-    Answer = field_section(500, [{~"content-type", ~"text/plain"}]),
+    Answer = field_section(500, []),
     ok = check_own_answer(Answer),
     ok = roadrunner_stream_worker:log_over_limit(
         #{
@@ -182,7 +182,7 @@ over_peer_limit(Conn, StreamId, Handler, Fields) ->
         },
         get(?PEER_LIMIT_KEY)
     ),
-    ok = send_fields(Conn, StreamId, Answer, ~"Internal Server Error"),
+    ok = send_fields(Conn, StreamId, Answer, ~""),
     500.
 
 %% An interim 1xx for `roadrunner_send:inform/3`: a HEADERS frame ahead of
@@ -315,14 +315,21 @@ check_trailers(Trailers) ->
 %% buffered / stream / sendfile / loop / send shapes are supported.
 -spec emit_501(pid(), non_neg_integer()) -> 501.
 emit_501(Conn, StreamId) ->
-    send_buffered(
-        Conn,
-        StreamId,
-        501,
-        [{~"content-type", ~"text/plain"}],
-        ~"HTTP/3 does not yet support this response shape"
-    ),
+    ok = send_own_answer(Conn, StreamId, 501, []),
     501.
+
+%% The server's own answers, whose head is all of them. Only a worker holds the
+%% client's header limit, so it is checked here for the worker's (404, 413, 500,
+%% ...) and not for the conn loop's (413, 431, 429, ...), whose few fixed fields
+%% come to under 200 bytes. A handler's response is checked before it gets to
+%% `send_fields/4`.
+-spec send_own_answer(
+    pid(), non_neg_integer(), roadrunner_http:status(), roadrunner_http:headers()
+) -> ok.
+send_own_answer(Conn, StreamId, Status, Headers) ->
+    Fields = field_section(Status, Headers),
+    ok = check_own_answer(Fields),
+    send_fields(Conn, StreamId, Fields, ~"").
 
 %% Encode the response as a HEADERS frame (QPACK-encoded `:status` +
 %% the handler's headers) followed by a single DATA frame, and write
@@ -336,21 +343,6 @@ emit_501(Conn, StreamId) ->
 %% per request. The frames are encoded here, so a handler's non-iodata body
 %% crashes in this worker and ends just its stream, never the
 %% connection.
-%%
-%% Only a worker holds the client's header limit, so it is checked here
-%% for the worker's own answers (404, 413, 500, ...) and not for the conn
-%% loop's (413, 431, 429, ...), whose few fixed fields come to under 200
-%% bytes. A handler's response is checked before it gets this far and goes
-%% straight to `send_fields/4`.
--spec send_buffered(
-    pid(), non_neg_integer(), roadrunner_http:status(), roadrunner_http:headers(), iodata()
-) ->
-    ok.
-send_buffered(Conn, StreamId, Status, Headers, Body) ->
-    Fields = field_section(Status, Headers),
-    ok = check_own_answer(Fields),
-    send_fields(Conn, StreamId, Fields, Body).
-
 -spec send_fields(pid(), non_neg_integer(), roadrunner_http:headers(), iodata()) -> ok.
 send_fields(Conn, StreamId, Fields, Body) ->
     HeadersFrame = header_frame(Fields),

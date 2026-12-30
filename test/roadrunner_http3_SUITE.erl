@@ -2434,7 +2434,7 @@ badheaders_answered(Config) ->
     Conn = connect(?config(port, Config)),
     %% The handler returns a malformed response: a 500, and the conn stays up
     %% for later requests.
-    ?assertEqual({500, ~"Internal Server Error"}, status_body(get(Conn, ~"/badheaders"))),
+    ?assertEqual({500, ~""}, status_body(get(Conn, ~"/badheaders"))),
     ?assertEqual({200, ~"ok"}, status_body(get(Conn, ~"/"))),
     close(Conn).
 

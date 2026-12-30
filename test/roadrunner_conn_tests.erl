@@ -3565,7 +3565,7 @@ websocket_header_list_is_a_500_test() ->
     %% The 0.11 `{websocket, Mod, State, Headers}`: the options are a map
     %% now, so the list form is answered 500, named in the log.
     ?assertEqual(
-        {500, [{~"content-type", ~"text/plain"}], ~"Internal Server Error"},
+        {500, [], ~""},
         roadrunner_conn:final_response(h1, my_handler, {websocket, my_ws, state, []})
     ),
     ?assertEqual(

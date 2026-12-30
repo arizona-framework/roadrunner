@@ -83,7 +83,7 @@ handover_test_() ->
     ].
 
 handed_over(Body) ->
-    ok = roadrunner_http2_stream_worker:send_buffered(self(), 1, 200, [], Body),
+    200 = roadrunner_http2_stream_worker:emit_handler_response(self(), 1, handler, {200, [], Body}),
     receive
         {h2_send_response, 1, 200, [], Data, Size, []} -> {Data, Size}
     after 1000 -> error(no_h2_send_response)

@@ -69,7 +69,7 @@ block_over_cap_gets_431_and_the_conn_serves_on(Config) ->
     ?assert(byte_size(Big) > ?MAX_HEADER_BLOCK),
     ?assert(byte_size(Big) < ?MAX_HEADER_LIST_SIZE),
     C3 = send_encoded(C2, 3, 16#01, Big),
-    {431, ~"Request Header Fields Too Large", C4} = response(C3, 3),
+    {431, <<>>, C4} = response(C3, 3),
     {Frames, C5} = until(C4, fun
         ({rst_stream, 3, _}) -> true;
         (_) -> false

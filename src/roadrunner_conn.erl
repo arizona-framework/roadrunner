@@ -2692,7 +2692,7 @@ final_response(_Protocol, Handler, {websocket, _, _, Headers}) when is_list(Head
         msg => "roadrunner websocket upgrade options must be a map, as #{headers => Headers}",
         handler => Handler
     }),
-    {500, [{~"content-type", ~"text/plain"}], ~"Internal Server Error"};
+    {500, [], ~""};
 final_response(_Protocol, _Handler, {websocket, _, _, _} = Response) ->
     Response;
 final_response(Protocol, Handler, Response) ->
@@ -2703,7 +2703,7 @@ final_response(Protocol, Handler, Response) ->
                 handler => Handler,
                 status => Status
             }),
-            {500, [{~"content-type", ~"text/plain"}], ~"Internal Server Error"};
+            {500, [], ~""};
         _ ->
             Response
     end.

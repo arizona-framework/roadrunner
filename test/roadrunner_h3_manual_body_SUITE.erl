@@ -321,7 +321,7 @@ expect_continue_over_the_cap_gets_413(Config) ->
     Conn = ?config(conn, Config),
     Expect = [{~"expect", ~"100-continue"}, {~"content-length", ~"65"}],
     StreamId = open(Conn, ~"/read", Expect),
-    ?assertEqual({[413], ~"Payload Too Large"}, statuses_and_body(Conn, StreamId)).
+    ?assertEqual({[413], ~""}, statuses_and_body(Conn, StreamId)).
 
 other_expectations_get_no_100(Config) ->
     %% RFC 9110 §10.1.1: an expectation the server does not know is refused

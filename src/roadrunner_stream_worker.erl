@@ -35,7 +35,6 @@
 %% None is sent with it, as there is nobody to answer. nginx logs the same.
 -define(CLIENT_CLOSED, 499).
 
--define(PLAIN, [{~"content-type", ~"text/plain"}]).
 -define(SHORT_BODY_REDUCTIONS, 4000).
 
 %% The client's cap in bytes on a response's header section (HTTP/2
@@ -79,9 +78,9 @@
     }
     | undefined.
 
-%% Send a complete response (headers and body) on the stream.
--callback send_buffered(
-    pid(), non_neg_integer(), roadrunner_http:status(), roadrunner_http:headers(), iodata()
+%% Send an answer of the server's own, whose head is all of it.
+-callback send_own_answer(
+    pid(), non_neg_integer(), roadrunner_http:status(), roadrunner_http:headers()
 ) -> ok.
 
 %% Send the handler's response, returning the status actually sent (which
@@ -176,7 +175,7 @@ route(Worker, Protocol, Conn, StreamId, Req, Dispatch, HeapFloor) ->
                             );
                         {refused, RetryAfter} ->
                             RetryHeader = {~"retry-after", integer_to_binary(RetryAfter)},
-                            own_answer(Worker, Conn, StreamId, Span, 503, [RetryHeader], ~"");
+                            own_answer(Worker, Conn, StreamId, Span, 503, [RetryHeader]);
                         reset ->
                             %% The client reset the stream, or its
                             %% connection went, while it waited: nothing is
@@ -184,22 +183,22 @@ route(Worker, Protocol, Conn, StreamId, Req, Dispatch, HeapFloor) ->
                             roadrunner_event:request_stop(Span, ?CLIENT_CLOSED, buffered)
                     end;
                 too_large ->
-                    own_answer(Worker, Conn, StreamId, Span, 413, ?PLAIN, ~"Payload Too Large")
+                    own_answer(Worker, Conn, StreamId, Span, 413, [])
             end;
         {method_not_allowed, Allowed} ->
             %% Path matched but no route on it answers this method: 405 plus
             %% the `Allow` union, decided before any pipeline runs because the
             %% method gate is a routing decision rather than handler work.
             Span = roadrunner_event:request_start(Req),
-            Headers = ?PLAIN ++ [{~"allow", roadrunner_conn:allow_header_value(Allowed)}],
-            own_answer(Worker, Conn, StreamId, Span, 405, Headers, ~"Method Not Allowed");
+            Headers = [{~"allow", roadrunner_conn:allow_header_value(Allowed)}],
+            own_answer(Worker, Conn, StreamId, Span, 405, Headers);
         not_implemented ->
             %% As above, for a method that no route of the listener answers.
             Span = roadrunner_event:request_start(Req),
-            own_answer(Worker, Conn, StreamId, Span, 501, ?PLAIN, ~"Not Implemented");
+            own_answer(Worker, Conn, StreamId, Span, 501, []);
         not_found ->
             Span = roadrunner_event:request_start(Req),
-            own_answer(Worker, Conn, StreamId, Span, 404, ?PLAIN, ~"Not Found");
+            own_answer(Worker, Conn, StreamId, Span, 404, []);
         listener_gone ->
             %% The connection outlived its listener, whose routes went with
             %% it. Nothing ran, so the connection refuses the stream
@@ -475,20 +474,20 @@ slot_owner(h3, _Conn) -> roadrunner_http3_stream_worker:loop().
 stream_reset(h2, StreamId) -> {h2_stream_reset, StreamId};
 stream_reset(h3, StreamId) -> {roadrunner_stream_reset, StreamId}.
 
-%% A short answer of our own, without a handler. The request ends first: a
-%% client whose header limit is under even these headers ends the worker here.
+%% An answer of our own, without a handler, which has no content, as over
+%% HTTP/1.1. The request ends first: a client whose header limit is under even
+%% these headers ends the worker here.
 -spec own_answer(
     module(),
     pid(),
     non_neg_integer(),
     roadrunner_event_handler:span(),
     roadrunner_http:status(),
-    roadrunner_http:headers(),
-    iodata()
+    roadrunner_http:headers()
 ) -> ok.
-own_answer(Worker, Conn, StreamId, Span, Status, Headers, Body) ->
+own_answer(Worker, Conn, StreamId, Span, Status, Headers) ->
     ok = roadrunner_event:request_stop(Span, Status, buffered),
-    Worker:send_buffered(Conn, StreamId, Status, Headers, Body).
+    Worker:send_own_answer(Conn, StreamId, Status, Headers).
 
 -spec route_body(roadrunner_router:limits(), roadrunner_req:request()) ->
     roadrunner_req:request() | too_large.
@@ -805,9 +804,7 @@ body_started(HeapFloor) ->
 %% the worker's abnormal exit.
 -spec crash_answer(none | complete | open, module(), pid(), non_neg_integer()) -> ok.
 crash_answer(none, Worker, Conn, StreamId) ->
-    Worker:send_buffered(
-        Conn, StreamId, 500, [{~"content-type", ~"text/plain"}], ~"Internal Server Error"
-    );
+    Worker:send_own_answer(Conn, StreamId, 500, []);
 crash_answer(complete, _Worker, _Conn, _StreamId) ->
     ok;
 crash_answer(open, _Worker, _Conn, _StreamId) ->
@@ -919,7 +916,7 @@ safe_response(Protocol, Handler, Response) ->
                 handler => Handler,
                 kind => Kind
             }),
-            {500, [{~"content-type", ~"text/plain"}], ~"Internal Server Error"}
+            {500, [], ~""}
     end.
 
 -spec response_headers(roadrunner_handler:response()) -> roadrunner_http:headers().

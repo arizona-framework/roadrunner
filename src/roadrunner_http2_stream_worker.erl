@@ -73,7 +73,7 @@
 -export([init/6]).
 %% `roadrunner_stream_worker` callbacks.
 -export([
-    send_buffered/5, emit_handler_response/4, send_with_trailers/7, send_interim/4, start_stream/5
+    send_own_answer/4, emit_handler_response/4, send_with_trailers/7, send_interim/4, start_stream/5
 ]).
 %% For the conn, which builds the section it sends with it.
 -export([field_section/3]).
@@ -214,8 +214,7 @@ emit_handler_response(ConnPid, StreamId, Handler, Response) ->
 -spec over_peer_limit(pid(), pos_integer(), module(), non_neg_integer(), non_neg_integer()) ->
     500.
 over_peer_limit(ConnPid, StreamId, Handler, Size, Limit) ->
-    Headers = [{~"content-type", ~"text/plain"}],
-    ok = check_own_answer(500, Headers),
+    ok = check_own_answer(500, []),
     ok = roadrunner_stream_worker:log_over_limit(
         #{
             msg => "roadrunner h2 response headers exceed the client's limit",
@@ -224,7 +223,7 @@ over_peer_limit(ConnPid, StreamId, Handler, Size, Limit) ->
         },
         Limit
     ),
-    ok = send_response(ConnPid, StreamId, 500, Headers, ~"Internal Server Error", []),
+    ok = send_response(ConnPid, StreamId, 500, [], ~"", []),
     500.
 
 %% A complete response with trailers, for a `{send, ...}` fun that has all of
@@ -403,41 +402,20 @@ sendfile_loop(IoDev, Remaining, Send) ->
     end.
 
 emit_501(ConnPid, StreamId) ->
-    send_buffered(
-        ConnPid,
-        StreamId,
-        501,
-        [{~"content-type", ~"text/plain"}],
-        ~"HTTP/2 does not yet support this response shape"
-    ).
+    send_own_answer(ConnPid, StreamId, 501, []).
 
-%% Buffered response: a single conn-side message that emits
-%% HEADERS + (optional) DATA in one `ssl:send/2` for the common
-%% case where the body fits in a single DATA frame AND the
-%% stream's flow-control window. Conn-side handler falls back to
-%% the two-step (HEADERS, then queued DATA) path for large bodies
-%% or constrained windows.
-%%
-%% Every caller sends this as the stream's final response and then
-%% exits, so there is nothing left to back-pressure: the message goes
-%% one way and the worker does not wait for the frames to be written.
-%% That saves the ack and the worker wake-up per request; the conn owns
-%% the response from here, including any body still queued behind flow
-%% control after the worker is gone.
-%%
-%% This is the path of the worker's own answers (404, 405, 413, 500,
-%% 501), checked against the client's header limit here; a handler's
-%% response is checked before it gets this far and goes straight to
-%% `send_response/6`. The conn's own answers (413, 431, 429, 503, the
-%% interim 100) are not checked: only a worker holds the limit, and their
-%% few fixed fields come to under 200 bytes.
+%% The worker's own answers (404, 405, 413, 500, 501), whose head is all of
+%% them. They are checked against the client's header limit here; a handler's
+%% response is checked before it gets to `send_response/6`. The conn's own
+%% answers (413, 431, 429, 503, the interim 100) are not checked: only a
+%% worker holds the limit, and their few fixed fields come to under 200 bytes.
 -doc false.
--spec send_buffered(
-    pid(), non_neg_integer(), roadrunner_http:status(), roadrunner_http:headers(), iodata()
+-spec send_own_answer(
+    pid(), non_neg_integer(), roadrunner_http:status(), roadrunner_http:headers()
 ) -> ok.
-send_buffered(ConnPid, StreamId, Status, Headers, Body) ->
+send_own_answer(ConnPid, StreamId, Status, Headers) ->
     ok = check_own_answer(Status, Headers),
-    send_response(ConnPid, StreamId, Status, Headers, Body, []).
+    send_response(ConnPid, StreamId, Status, Headers, ~"", []).
 
 %% A client whose header limit is under even the server's own short answers
 %% can be told nothing: exit, so the conn resets the stream. The client
@@ -450,6 +428,19 @@ check_own_answer(Status, Headers) ->
         {_Size, _Limit} -> exit(header_list_too_large)
     end.
 
+%% A whole response: a single conn-side message that emits
+%% HEADERS + (optional) DATA in one `ssl:send/2` for the common
+%% case where the body fits in a single DATA frame AND the
+%% stream's flow-control window. Conn-side handler falls back to
+%% the two-step (HEADERS, then queued DATA) path for large bodies
+%% or constrained windows.
+%%
+%% Every caller sends this as the stream's final response and then
+%% exits, so there is nothing left to back-pressure: the message goes
+%% one way and the worker does not wait for the frames to be written.
+%% That saves the ack and the worker wake-up per request; the conn owns
+%% the response from here, including any body still queued behind flow
+%% control after the worker is gone.
 -spec send_response(
     pid(),
     non_neg_integer(),

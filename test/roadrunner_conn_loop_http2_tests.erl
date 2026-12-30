@@ -1589,7 +1589,7 @@ non_iodata_body_ends_only_its_stream() ->
     %% that stream (RST_STREAM, frame type 3).
     {Pid1, Ref1} = run_stream_request(~"/bad-body"),
     ?assertMatch(
-        [{headers, 1, false}, {data, 1, true, ~"Internal Server Error"}],
+        [{headers, 1, true}],
         collect_response_frames()
     ),
     ?assert(is_process_alive(Pid1)),
@@ -1614,8 +1614,8 @@ unfinished_response_on_normal_exit_resets_stream() ->
 peer_header_limit_buffered_over_returns_500() ->
     %% RFC 9113 §6.5.2: a client that sent SETTINGS_MAX_HEADER_LIST_SIZE
     %% 200 gets no header section over it. The handler's 200 carries 237
-    %% bytes of `x-big` alone, so the worker answers 500 instead (161
-    %% bytes: `:status`, `content-type`, `date`), before anything is sent,
+    %% bytes of `x-big` alone, so the worker answers 500 instead, which has
+    %% no content, before anything is sent,
     %% and reports the 500 it sent. The oversized fields never reached the
     %% HPACK encoder: a second request decodes with the same decoder that
     %% read the 500.
@@ -1623,13 +1623,12 @@ peer_header_limit_buffered_over_returns_500() ->
     try
         {Pid, Ref} = run_stream_request(~"/big-headers", peer_limit_settings(200)),
         ?assertEqual({500, buffered}, reported_stop()),
-        [{headers, 1, _, _, Block}, {data, 1, 16#01, Body, _}] = wire_frames(),
+        [{headers, 1, 16#05, _, Block}] = wire_frames(),
         {ok, Headers, Dec} = roadrunner_http2_hpack:decode(
             Block, roadrunner_http2_hpack:new_decoder(4096)
         ),
         ?assertEqual(~"500", proplists:get_value(~":status", Headers)),
         ?assertEqual(undefined, proplists:get_value(~"x-big", Headers)),
-        ?assertEqual(~"Internal Server Error", Body),
         serve_recv(Pid, complete_get_headers(3, ~"/")),
         ?assertEqual({200, buffered}, reported_stop()),
         [{headers, 3, _, _, Block3}, {data, 3, 16#01, ~"ok", _}] = wire_frames(),
@@ -1676,7 +1675,7 @@ peer_header_limit_counts_the_section_sent() ->
     [
         begin
             {Pid, Ref} = run_stream_request(~"/big-headers", peer_limit_settings(Limit), AltSvc),
-            [{headers, 1, _, _, LimitBlock}, {data, 1, 16#01, _, _}] = wire_frames(),
+            [{headers, 1, _, _, LimitBlock} | _] = wire_frames(),
             ?assertEqual(Status, response_status(LimitBlock)),
             cleanup(Pid, Ref)
         end
@@ -1685,7 +1684,7 @@ peer_header_limit_counts_the_section_sent() ->
 
 peer_header_limit_streamed_over_returns_500() ->
     %% A streamed response's headers over the limit (stream, sendfile and
-    %% loop shapes): the worker answers 500 (HEADERS + DATA with
+    %% loop shapes): the worker answers 500 (HEADERS with
     %% END_STREAM) before the stream fun, file read or loop runs, so
     %% nothing of the 200 reaches the wire, and reports the 500.
     HandlerId = attach_telemetry([[roadrunner, request, stop]]),
@@ -1694,9 +1693,8 @@ peer_header_limit_streamed_over_returns_500() ->
             begin
                 {Pid, Ref} = run_stream_request(Path, peer_limit_settings(200)),
                 ?assertEqual({500, Kind}, reported_stop()),
-                [{headers, 1, 16#04, _, Block}, {data, 1, 16#01, Body, _}] = wire_frames(),
+                [{headers, 1, 16#05, _, Block}] = wire_frames(),
                 ?assertEqual(~"500", response_status(Block)),
-                ?assertEqual(~"Internal Server Error", Body),
                 cleanup(Pid, Ref)
             end
          || {Path, Kind} <- [
@@ -4332,14 +4330,14 @@ expect_continue_over_the_cap_gets_413() ->
     %% would have the client send a body we refuse.
     {Pid, Ref, ConnPid} = post_handshake_conn(#{max_content_length => 2}),
     serve_recv(ConnPid, post_headers(1, ~"3", ~"100-Continue")),
-    {ok, {headers, 1, _, _, Block}, Rest} = roadrunner_http2_frame:parse(expect_send(), 16384),
+    {ok, {headers, 1, 16#05, _, Block}, Rest} = roadrunner_http2_frame:parse(expect_send(), 16384),
     {ok, [{~":status", ~"413"} | _], _} = roadrunner_http2_hpack:decode(
         Block, roadrunner_http2_hpack:new_decoder(4096)
     ),
     Rst =
-        case roadrunner_http2_frame:parse(Rest, 16384) of
-            {ok, {data, 1, _, _, _}, <<>>} -> expect_send();
-            {ok, {data, 1, _, _, _}, More} -> More
+        case Rest of
+            <<>> -> expect_send();
+            _ -> Rest
         end,
     ?assertMatch({ok, {rst_stream, 1, no_error}, _}, roadrunner_http2_frame:parse(Rst, 16384)),
     cleanup(Pid, Ref).
@@ -6209,7 +6207,8 @@ oversized_body_413_then_rst() ->
     serve_recv(ConnPid, DataF),
     %% The rejected frame's 10 bytes go back to the connection window
     %% (RFC 9113 §6.9) before the 413, so repeated rejections cannot starve
-    %% the connection. Then HEADERS+DATA (the 413) and RST_STREAM(no_error).
+    %% the connection. Then HEADERS with END_STREAM (the 413) and
+    %% RST_STREAM(no_error).
     ?assertMatch(
         {ok, {window_update, 0, 10}, <<>>}, roadrunner_http2_frame:parse(expect_send(), 16384)
     ),
@@ -6221,16 +6220,13 @@ oversized_body_413_then_rst() ->
             _ -> <<Resp1/binary, Resp2/binary>>
         end,
     Dec0 = roadrunner_http2_hpack:new_decoder(4096),
-    {ok, {headers, 1, _, _, RespHpack}, AfterHeaders} =
+    {ok, {headers, 1, 16#05, _, RespHpack}, AfterHeaders} =
         roadrunner_http2_frame:parse(AllResponse, 16384),
     {ok, RespHeaders, _} = roadrunner_http2_hpack:decode(RespHpack, Dec0),
     ?assertEqual(~"413", proplists:get_value(~":status", RespHeaders)),
-    {ok, {data, 1, DataFlags, _Body, _}, AfterData} =
-        roadrunner_http2_frame:parse(AfterHeaders, 16384),
-    ?assertNotEqual(0, DataFlags band 16#01),
     ?assertMatch(
         {ok, {rst_stream, 1, no_error}, _},
-        roadrunner_http2_frame:parse(AfterData, 16384)
+        roadrunner_http2_frame:parse(AfterHeaders, 16384)
     ),
     ?assert(is_process_alive(Pid)),
     cleanup(Pid, Ref).
