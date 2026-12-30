@@ -3,7 +3,7 @@
 The HTTP/2 connection keepalive policy, driven by a hand-written client
 over plain TCP: how often a client may ping (`ping_policy`), what an
 idle connection does when the client sends frames without a request, and
-how a connection ends at its `connection_age`.
+how a connection ends at its `connection_age` and on a drain.
 """.
 
 -behaviour(ct_suite).
@@ -36,8 +36,15 @@ how a connection ends at its `connection_age`.
     age_grace_resets_open_requests/1,
     age_with_no_grace_names_the_last_stream/1,
     age_grace_after_the_final_goaway_only_resets/1,
-    age_during_a_drain_keeps_its_grace/1
+    age_during_a_drain_keeps_its_grace/1,
+    a_drain_goes_on_without_a_client_that_is_gone/1,
+    a_drain_goes_on_where_the_age_closes_already/1,
+    a_drain_lets_the_requests_of_a_slow_client_finish/1,
+    a_drain_lets_a_download_go_on/1,
+    a_request_between_the_two_goaways_is_answered/1
 ]).
+%% roadrunner_handler
+-export([handle/1]).
 
 -define(COLLECTOR, roadrunner_h2_slot_collector).
 
@@ -51,6 +58,8 @@ how a connection ends at its `connection_age`.
 %% The `connection_age` the age cases run with: each conn's is within a
 %% tenth of it.
 -define(AGE, 200).
+%% Many times the credit that a client gives with its first frames, 65535 bytes.
+-define(LARGE, 1_000_000).
 
 suite() ->
     [{timetrap, {seconds, 30}}].
@@ -79,7 +88,12 @@ all() ->
         age_grace_resets_open_requests,
         age_with_no_grace_names_the_last_stream,
         age_grace_after_the_final_goaway_only_resets,
-        age_during_a_drain_keeps_its_grace
+        age_during_a_drain_keeps_its_grace,
+        a_drain_goes_on_without_a_client_that_is_gone,
+        a_drain_goes_on_where_the_age_closes_already,
+        a_drain_lets_the_requests_of_a_slow_client_finish,
+        a_drain_lets_a_download_go_on,
+        a_request_between_the_two_goaways_is_answered
     ].
 
 init_per_suite(Config) ->
@@ -104,17 +118,32 @@ init_per_testcase(Case, Config) ->
             routes => [
                 {~"/", roadrunner_h2_test_handler},
                 {~"/stream/bad-trailers", roadrunner_h2_test_handler},
-                {~"/hold", roadrunner_h2_slot_handler}
+                {~"/hold", roadrunner_h2_slot_handler},
+                {~"/large", ?MODULE}
             ]
         })
     ),
     [{port, roadrunner_listener:port(?MODULE)} | Config].
 
-end_per_testcase(_Case, _Config) ->
-    ok = roadrunner_listener:stop(?MODULE),
+end_per_testcase(Case, _Config) ->
+    ok =
+        case is_drained(Case) of
+            true -> ok;
+            false -> roadrunner_listener:stop(?MODULE)
+        end,
     true = unregister(?COLLECTOR),
     _ = persistent_term:erase({roadrunner_conn_loop_http2, idle_timeout}),
     ok.
+
+%% The case has drained the listener, which is gone since.
+is_drained(Case) ->
+    lists:member(Case, [
+        a_drain_goes_on_without_a_client_that_is_gone,
+        a_drain_goes_on_where_the_age_closes_already,
+        a_drain_lets_the_requests_of_a_slow_client_finish,
+        a_drain_lets_a_download_go_on,
+        a_request_between_the_two_goaways_is_answered
+    ]).
 
 listener_opts(a_conn_left_idle_by_a_reset_hibernates, Opts) ->
     Opts#{hibernate_after => 50};
@@ -160,6 +189,8 @@ http2_opts(age_grace_after_the_final_goaway_only_resets) ->
     #{connection_age => #{max => ?AGE, grace => 1000}};
 http2_opts(age_during_a_drain_keeps_its_grace) ->
     #{connection_age => #{max => ?AGE, grace => 100}};
+http2_opts(a_drain_goes_on_where_the_age_closes_already) ->
+    #{connection_age => #{max => ?AGE, grace => infinity}};
 http2_opts(_Case) ->
     %% The idle cases ping, and send frames that serve nothing, as fast as
     %% the server answers.
@@ -483,9 +514,104 @@ age_during_a_drain_keeps_its_grace(Config) ->
     ?assertEqual(connection_age_grace, conn_closed(Ref)),
     Handler ! release.
 
+a_drain_goes_on_without_a_client_that_is_gone(Config) ->
+    %% A client that has vanished never answers the PING. The drain does not
+    %% wait for it until its deadline, or for as long as the listener
+    %% keeps an idle connection.
+    {_, C} = until(open(Config), fun is_settings_ack/1),
+    Drained = drain(),
+    ?assertEqual(
+        [
+            {goaway, 16#7FFFFFFF, no_error, <<>>},
+            {ping, 0, ~"rr-drain"},
+            {goaway, 0, no_error, <<>>}
+        ],
+        frames_until_closed(C, false)
+    ),
+    ?assertEqual({ok, drained}, Drained()).
+
+a_drain_goes_on_where_the_age_closes_already(Config) ->
+    %% The same for a client that has vanished before its conn's age: the
+    %% close under way waits for the same answer.
+    {_, C} = until(open(Config), fun is_ping/1),
+    Drained = drain(),
+    ?assertEqual([{goaway, 0, no_error, <<>>}], frames_until_closed(C, false)),
+    ?assertEqual({ok, drained}, Drained()).
+
+a_drain_lets_the_requests_of_a_slow_client_finish(Config) ->
+    %% A client that is there, but has not answered the PING by the second
+    %% GOAWAY: its open request is served to its end.
+    C0 = send_headers(open(Config), 1, ~"/hold"),
+    Handler = handler_started(),
+    Drained = drain(),
+    {Frames, C1} = until(C0, fun is_final_goaway/1),
+    ?assertEqual(
+        [
+            {goaway, 16#7FFFFFFF, no_error, <<>>},
+            {ping, 0, ~"rr-drain"},
+            {goaway, 1, no_error, <<>>}
+        ],
+        [F || F <- Frames, element(1, F) =/= window_update]
+    ),
+    Handler ! release,
+    {200, ~"ok", C2} = response(C1, 1),
+    closed(C2),
+    ?assertEqual({ok, drained}, Drained()).
+
+a_drain_lets_a_download_go_on(Config) ->
+    %% The same for a response under way: the client has read what its credit
+    %% allows, and gives more only after the second GOAWAY.
+    {_, C0} = until(send_headers(open(Config), 1, ~"/large"), fun is_headers/1),
+    Drained = drain(),
+    {Before, #{sock := Sock} = C1} = until(C0, fun is_final_goaway/1),
+    ?assertEqual({goaway, 1, no_error, <<>>}, lists:last(Before)),
+    ?assert(data_bytes(Before) < ?LARGE),
+    ok = gen_tcp:send(Sock, [
+        roadrunner_http2_frame:encode({window_update, Id, ?LARGE})
+     || Id <- [0, 1]
+    ]),
+    After = frames_until_closed(C1, false),
+    ?assertEqual(?LARGE, data_bytes(Before) + data_bytes(After)),
+    ?assertMatch([{data, 1, 1, _, _} | _], lists:reverse(After)),
+    ?assertEqual({ok, drained}, Drained()).
+
+a_request_between_the_two_goaways_is_answered(Config) ->
+    %% Sent before the client has seen the first GOAWAY, say. The second one
+    %% names it; on a machine too slow for that within a second it is
+    %% refused, which the client then knows from the same GOAWAY.
+    {_, C} = until(open(Config), fun is_settings_ack/1),
+    Drained = drain(),
+    {_, C1} = until(C, fun is_ping/1),
+    Frames = frames_until_closed(send_headers(C1, 1), false),
+    [LastStreamId] = [Id || {goaway, Id, no_error, _} <- Frames],
+    case LastStreamId of
+        1 -> ?assertMatch([_ | _], [F || {headers, 1, _, _} = F <- Frames]);
+        0 -> ?assertEqual([refused_stream], [Why || {rst_stream, 1, Why} <- Frames])
+    end,
+    ?assertEqual({ok, drained}, Drained()).
+
 %% =============================================================================
 %% Helpers
 %% =============================================================================
+
+handle(Req) ->
+    {{200, [], binary:copy(~"x", ?LARGE)}, Req}.
+
+%% Drain the listener meanwhile. What comes back waits for the result, long before which
+%% the connections of a client that is gone would hold it.
+drain() ->
+    Case = self(),
+    Drain = spawn_link(fun() ->
+        Case ! {self(), roadrunner_listener:drain(?MODULE, 20_000)}
+    end),
+    fun() ->
+        receive
+            {Drain, Result} -> Result
+        end
+    end.
+
+data_bytes(Frames) ->
+    lists:sum([byte_size(Data) || {data, _StreamId, _Flags, Data, _} <- Frames]).
 
 %% Poll until this listener's conn hibernates, or fail at `Deadline`.
 await_hibernating_conn(Deadline) ->
@@ -730,6 +856,13 @@ idle_frame(#{sock := Sock, buf := Buf} = C) ->
         _Frame ->
             next_frame(C)
     end.
+
+is_settings_ack({settings, 1, _}) -> true;
+is_settings_ack(_Frame) -> false.
+
+%% The one that names the last stream served.
+is_final_goaway({goaway, StreamId, _, _}) -> StreamId =/= 16#7FFFFFFF;
+is_final_goaway(_Frame) -> false.
 
 is_ping({ping, 0, _}) -> true;
 is_ping(_Frame) -> false.

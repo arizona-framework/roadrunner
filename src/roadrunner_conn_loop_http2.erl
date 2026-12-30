@@ -128,6 +128,9 @@
 %% Opaque data of the PING that follows a graceful close's first GOAWAY
 %% (`announce_goaway/2`): its ACK says the client has seen that GOAWAY.
 -define(GOAWAY_PING, ~"rr-drain").
+%% The longest a drain waits for that ACK, which takes a round trip. A client that has
+%% vanished never sends it, and the drain waits for every connection.
+-define(DRAIN_PING_MS, 1_000).
 %% The largest stream id (RFC 9113 §5.1.1), which the first GOAWAY of a
 %% graceful close names so that no stream the client opened is refused.
 -define(MAX_STREAM_ID, 16#7FFFFFFF).
@@ -1447,17 +1450,31 @@ start_drain(#loop{streams = Streams} = State, Deadline) ->
 %% ACK comes after the client has read the GOAWAY, so every stream it
 %% opened before then has reached us by then: `final_goaway/2` names
 %% the last of them. A client that never answers gets the final GOAWAY
-%% an idle timeout later. A close already under way is left as it is.
+%% an idle timeout later, on a drain after `?DRAIN_PING_MS` at most: its open
+%% requests are served all the same, and one that it sends after that is refused,
+%% so it can send it again elsewhere. A close already under way is left as it is, but
+%% a drain does not wait longer for its ACK either.
 -spec announce_goaway(#loop{}, close_reason()) -> #loop{}.
-announce_goaway(#loop{cfg = #h2_cfg{idle_timeout = Timeout}, goaway = open} = State, Reason) ->
+announce_goaway(#loop{goaway = open} = State, Reason) ->
     _ = send_frame(State, [
         ?GOAWAY(?MAX_STREAM_ID, no_error),
         roadrunner_http2_frame:encode({ping, 0, ?GOAWAY_PING})
     ]),
-    TRef = erlang:start_timer(Timeout, self(), {?MODULE, goaway_ping}),
-    State#loop{goaway = {announced, TRef, Reason}};
+    State#loop{goaway = {announced, await_goaway_ping(State, Reason), Reason}};
+announce_goaway(#loop{goaway = {announced, TRef, Reason}} = State, drained) ->
+    _ = erlang:cancel_timer(TRef, [{async, true}, {info, false}]),
+    State#loop{goaway = {announced, await_goaway_ping(State, drained), Reason}};
 announce_goaway(State, _Reason) ->
     State.
+
+-spec await_goaway_ping(#loop{}, close_reason()) -> reference().
+await_goaway_ping(#loop{cfg = #h2_cfg{idle_timeout = Timeout}}, Reason) ->
+    Wait =
+        case Reason of
+            drained -> min(Timeout, ?DRAIN_PING_MS);
+            _ -> Timeout
+        end,
+    erlang:start_timer(Wait, self(), {?MODULE, goaway_ping}).
 
 %% The second step of a graceful close: the GOAWAY(NO_ERROR) naming the
 %% last stream this conn opened. Every stream up to it is served to its
