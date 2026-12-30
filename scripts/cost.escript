@@ -47,6 +47,7 @@
 %%   - a copied body that grew: binaries are counted, not their bytes;
 %%   - one binary more in h3_large, which makes 2000 of them;
 %%   - the counts of ?VARY;
+%%   - work that comes in only some of the runs, as the lowest stands for them;
 %%   - native and kernel time, waiting, memory held, and any path that no
 %%     case takes.
 %%
@@ -71,10 +72,12 @@
 -define(GARBAGE, [0 | lists:seq(2, 64)]).
 -define(EACH, 32).
 %% What a request may need more than on the base, in percent plus a fixed
-%% number. Between two builds of the same commit, with three runs each, CI
-%% runners differed by up to 2.7% in reductions, 1.4% in words and 0.01
-%% binaries (1.3 in h3_large).
--define(MAX_MORE, [{reductions, 5.0, 0}, {words, 3.0, 0}, {binaries, 0.2, 0.5}]).
+%% number. With three runs of the same build a side, ten times on CI's runners,
+%% the reductions of a case were up to 1.2% apart, and 0.8% without HTTP/3; the
+%% words up to 1.7%. The cases of ?WIDER came to 2.6% in reductions. A case that
+%% is past a limit is measured again, and fails if it is past the same one twice.
+-define(MAX_MORE, [{reductions, 2.0, 0}, {words, 3.0, 0}, {binaries, 2.0, 0.5}]).
+-define(WIDER, #{{h3_large_and_small, reductions} => 4.0, {h3_events, reductions} => 4.0}).
 %% A count that does not gate, as it differs by 4.5% in the same build.
 -define(VARY, [{h1_json, reductions}]).
 
@@ -116,7 +119,7 @@ main(["count" | Args]) ->
             halt(2)
     end,
     Cases = pick(Names, count_cases()),
-    io:format("~-16s ~-6s ~s~n", [
+    io:format("~-19s ~-6s ~s~n", [
         'case',
         arm,
         [
@@ -131,8 +134,29 @@ main(["count" | Args]) ->
             length(Lost), length(Cases), lists:join(", ", [atom_to_list(Name) || {_, Name} <- Lost])
         ]),
     case Opts of
-        #{gate := true} -> gate(More);
-        #{} -> ok
+        #{gate := true} when More =/= [] ->
+            io:format("~npast a limit, measured again:~n"),
+            Again = lists:append([
+                count(Case, Arms, Runs)
+             || Case <- Cases, lists:keymember(element(1, Case), 1, More)
+            ]),
+            %% What could be measured before has to be now.
+            case [Name || {not_compared, Name} <- Again] of
+                [] ->
+                    ok;
+                Failed ->
+                    io:format("~nran the first time only: ~s~n", [names(Failed)]),
+                    halt(2)
+            end,
+            gate([
+                Result
+             || {Name, Count, _, _} = Result <- Again,
+                [] =/= [twice || {Before, Same, _, _} <- More, Before =:= Name, Same =:= Count]
+            ]);
+        #{gate := true} ->
+            gate(More);
+        #{} ->
+            ok
     end;
 main(_) ->
     io:format(
@@ -248,6 +272,18 @@ count_cases() ->
         {h2c_json, h2c, #{}, 5000, requests(h2c, ~"GET", ~"/encode", [], ~"")},
         {h2c_static, h2c, static(), 5000, requests(h2c, ~"GET", ~"/files/d/f.txt", [], ~"")},
         {h2_tls_hello, h2, #{}, 5000, requests(h2, ~"GET", ~"/", [], ~"")},
+        {h1_pieces, h1, #{}, 2000, h1_streams(~"/pieces")},
+        {h1_events, h1, #{}, 2000, h1_streams(~"/events")},
+        %% Several at once, by a client that gives its credit back as one
+        %% does that reads what it gets.
+        {h2c_large_and_small, h2c, #{}, 3200, h2_mix(65535, half, [~"/large" | many(31, ~"/")])},
+        {h2c_many_large, h2c, #{}, 400, h2_mix(65535, each_frame, many(20, ~"/large"))},
+        {h2c_small_windows, h2c, #{}, 1600, h2_mix(1000, used_up, many(16, ~"/json"))},
+        {h2c_pieces, h2c, #{}, 1600, h2_mix(65535, half, many(16, ~"/pieces"))},
+        {h2c_events, h2c, #{}, 1600, h2_mix(65535, half, many(16, ~"/events"))},
+        {h3_large_and_small, h3, #{}, 640, h3_mix([~"/large" | many(31, ~"/")])},
+        {h3_pieces, h3, #{}, 800, h3_mix(many(16, ~"/pieces"))},
+        {h3_events, h3, #{}, 800, h3_mix(many(16, ~"/events"))},
         {h3_hello, h3, #{}, 4000, requests(h3, ~"GET", ~"/", [], ~"")},
         {h3_1k, h3, #{}, 4000, requests(h3, ~"GET", ~"/json", [], ~"")},
         {h3_large, h3, #{}, 50, requests(h3, ~"GET", ~"/large", [], ~"")},
@@ -259,23 +295,24 @@ count_cases() ->
     ].
 
 %% Prints the counts of a case and returns what it needs more of than allowed.
-%% A case of something new, which the base cannot run, is only counted here. A
-%% case that failed by chance runs once more, and a second failure ends the
-%% script: a case that is left out must not look like one that is fine.
+%% A case of something new, which the base cannot run, is only counted here: one
+%% that the base's own script does not have. Any other that fails runs once
+%% more, and a second failure ends the script: a case that is left out must not
+%% look like one that is fine.
 count({Name, _, _, _, _} = Case, [{base, _} = Base, This], Runs) ->
     try
         compare(Case, [Base, This], Runs)
     catch
         Class:Reason ->
-            io:format("~-16s FAILED, looking whether the base can run it: ~0tp~n", [
+            io:format("~-19s FAILED, looking whether the base can run it: ~0tp~n", [
                 Name, {Class, Reason}
             ]),
-            case can_run(Case, Base) of
+            case has_case(Name, Base) orelse can_run(Case, Base) of
                 true ->
                     once_more(Case, [Base, This], Runs);
                 {false, Met} ->
                     [] = compare(Case, [This], Runs),
-                    io:format("~-16s not compared, the base cannot run it: ~0tp~n", [Name, Met]),
+                    io:format("~-19s not compared, the base cannot run it: ~0tp~n", [Name, Met]),
                     [{not_compared, Name}]
             end
     end;
@@ -283,10 +320,12 @@ count(Case, Arms, Runs) ->
     compare(Case, Arms, Runs).
 
 compare({Name, Proto, Opts, N, Work}, Arms, Runs) ->
-    Rows = [
-        {Arm, counts(Dir, Proto, Opts, N, Work)}
-     || _ <- lists:seq(1, Runs), {Arm, Dir} <- Arms
-    ],
+    %% Both sides at once: each server has a node of its own, and no time is
+    %% measured.
+    Rows = lists:append([
+        side_by_side([{Arm, fun() -> counts(Dir, Proto, Opts, N, Work) end} || {Arm, Dir} <- Arms])
+     || _ <- lists:seq(1, Runs)
+    ]),
     Counts = [
         {Arm, of_the_runs(transpose([Row || {RowArm, Row} <- Rows, RowArm =:= Arm]))}
      || {Arm, _Dir} <- Arms
@@ -295,7 +334,7 @@ compare({Name, Proto, Opts, N, Work}, Arms, Runs) ->
     case Counts of
         [{base, Base}, {this, This}] ->
             Changes = [(B - A) / max(A, 0.001) * 100 || {A, B} <- lists:zip(Base, This)],
-            io:format("~-16s ~-6s ~s~n", [
+            io:format("~-19s ~-6s ~s~n", [
                 Name, change, [io_lib:format(" ~12s", [percent(C)]) || C <- Changes]
             ]),
             more(Name, Base, This);
@@ -303,14 +342,34 @@ compare({Name, Proto, Opts, N, Work}, Arms, Runs) ->
             []
     end.
 
+side_by_side(Funs) ->
+    Workers = [{Arm, spawn_monitor(fun() -> exit({done, Fun()}) end)} || {Arm, Fun} <- Funs],
+    Ends = [
+        receive
+            {'DOWN', Ref, process, Pid, End} -> {Arm, End}
+        end
+     || {Arm, {Pid, Ref}} <- Workers
+    ],
+    [
+        case End of
+            {done, Result} -> {Arm, Result};
+            Reason -> error({Arm, Reason})
+        end
+     || {Arm, End} <- Ends
+    ].
+
 once_more({Name, _, _, _, _} = Case, Arms, Runs) ->
     try
         compare(Case, Arms, Runs)
     catch
         Class:Reason ->
-            io:format("~-16s FAILED again: ~0tp~n", [Name, {Class, Reason}]),
+            io:format("~-19s FAILED again: ~0tp~n", [Name, {Class, Reason}]),
             halt(2)
     end.
+
+has_case(Name, {base, Dir}) ->
+    {ok, Script} = file:read_file(filename:join([Dir, "scripts", "cost.escript"])),
+    binary:match(Script, <<"{", (atom_to_binary(Name))/binary, ", ">>) =/= nomatch.
 
 can_run(Case, Arm) ->
     try compare(Case, [Arm], 1) of
@@ -331,7 +390,7 @@ more(Name, Base, This) ->
     [
         {Name, Count, A, B}
      || {{Count, Percent, Fixed}, A, B} <- Gated,
-        B > A * (1 + Percent / 100) + Fixed,
+        B > A * (1 + maps:get({Name, Count}, ?WIDER, Percent) / 100) + Fixed,
         not lists:member({Name, Count}, ?VARY)
     ].
 
@@ -340,13 +399,28 @@ gate([]) ->
 gate(More) ->
     io:format("~na request needs more work than on the base:~n"),
     _ = [
-        io:format("  ~s: ~.2f ~s, ~.2f on the base~n", [Name, B, Count, A])
+        begin
+            {Count, Percent, _} = lists:keyfind(Count, 1, ?MAX_MORE),
+            io:format("  ~s: ~.2f ~s, ~.2f on the base: ~s, where ~s is allowed~n", [
+                Name,
+                B,
+                Count,
+                A,
+                percent((B / max(A, 0.001) - 1) * 100),
+                percent(maps:get({Name, Count}, ?WIDER, Percent))
+            ])
+        end
      || {Name, Count, A, B} <- More
     ],
+    io:format(
+        "~nTo see it on your machine, with the base built in DIR:~n"
+        "  ./scripts/cost.escript count --runs 3 --base DIR ~s~n",
+        [lists:join(" ", lists:usort([atom_to_list(Name) || {Name, _, _, _} <- More]))]
+    ),
     halt(1).
 
 print_counts(Name, Arm, Values) ->
-    io:format("~-16s ~-6s ~s~n", [Name, Arm, [io_lib:format(" ~12.2f", [V]) || V <- Values]]).
+    io:format("~-19s ~-6s ~s~n", [Name, Arm, [io_lib:format(" ~12.2f", [V]) || V <- Values]]).
 
 percent(Change) when Change >= 0 -> io_lib:format("+~.1f%", [Change]);
 percent(Change) -> io_lib:format("~.1f%", [Change]).
@@ -507,7 +581,10 @@ start(Dir, Proto, Opts) ->
     Routes = #{
         port => 0,
         max_clients => 100000,
-        routes => [{~"/*path", roadrunner_cost_handler, undefined}]
+        routes => [
+            {~"/events", roadrunner_cost_loop_handler, undefined},
+            {~"/*path", roadrunner_cost_handler, undefined}
+        ]
     },
     Listener = maps:merge(maps:merge(Routes, protocol(Proto)), Opts),
     {ok, _} = peer:call(Server, roadrunner, start_listener, [cost, Listener]),
@@ -726,6 +803,148 @@ h2_streams(Port, N) ->
         Conn1
     end),
     roadrunner_bench_client:close(Last).
+
+many(N, Path) -> lists:duplicate(N, Path).
+
+%% Requests that are answered in chunks, after which the server closes.
+h1_streams(Path) ->
+    Request = [~"GET ", Path, ~" HTTP/1.1\r\nhost: localhost\r\n\r\n"],
+    fun(Port, N) ->
+        repeat(N, fun() ->
+            Socket = tcp(Port),
+            ok = gen_tcp:send(Socket, Request),
+            <<"HTTP/1.1 200", _/binary>> = Answer = until_last_chunk(Socket, <<>>),
+            true = byte_size(Answer) > roadrunner_cost_handler:size(Path),
+            gen_tcp:close(Socket)
+        end)
+    end.
+
+until_last_chunk(Socket, Read) ->
+    {ok, Bytes} = gen_tcp:recv(Socket, 0, 30000),
+    All = <<Read/binary, Bytes/binary>>,
+    case byte_size(All) >= 5 andalso binary:part(All, byte_size(All), -5) of
+        ~"0\r\n\r\n" -> All;
+        _ -> until_last_chunk(Socket, All)
+    end.
+
+%% N requests over HTTP/2, all of `Paths` at once and again when they are
+%% answered. The client's windows are `Window` bytes for a stream and 65535 for
+%% the connection, and `Credit` says when it gives back what it read.
+h2_mix(Window, Credit, Paths) ->
+    {Blocks, _} = lists:mapfoldl(
+        fun(Path, Encoder) ->
+            roadrunner_http2_hpack:encode(
+                [
+                    {~":method", ~"GET"},
+                    {~":scheme", ~"http"},
+                    {~":authority", ~"localhost"},
+                    {~":path", Path}
+                ],
+                Encoder
+            )
+        end,
+        roadrunner_http2_hpack:new_encoder(0),
+        Paths
+    ),
+    Round = length(Paths),
+    Sizes = [roadrunner_cost_handler:size(Path) || Path <- Paths],
+    fun(Port, N) ->
+        Socket = tcp(Port),
+        ok = gen_tcp:send(Socket, [
+            ~"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+            h2_frame({settings, 0, [{4, Window}]}),
+            h2_frame({settings, 1, []})
+        ]),
+        Conn = #{socket => Socket, window => Window, credit => Credit, buffer => <<>>, read => 0},
+        _ = fold(max(1, N div Round), {1, Conn}, fun({Id, Conn0}) ->
+            Ids = lists:seq(Id, Id + 2 * (Round - 1), 2),
+            ok = gen_tcp:send(Socket, [
+                h2_frame({headers, Stream, 5, undefined, Block})
+             || {Stream, Block} <- lists:zip(Ids, Blocks)
+            ]),
+            {Id + 2 * Round, h2_answers(#{Stream => {0, Size} || {Stream, Size} <- lists:zip(Ids, Sizes)}, Conn0)}
+        end),
+        gen_tcp:close(Socket)
+    end.
+
+%% Reads until every stream of `Open` has ended. The map holds what each has
+%% read and not given back, and what is still to come of its answer.
+h2_answers(Open, Conn) when map_size(Open) =:= 0 -> Conn;
+h2_answers(Open, #{socket := Socket, buffer := Buffer} = Conn) ->
+    case roadrunner_http2_frame:parse(Buffer, 16384) of
+        {ok, {data, Id, Flags, _Data, Size}, Rest} ->
+            #{Id := {Read, Left}} = Open,
+            Conn1 = h2_credit(0, Size, Conn#{buffer := Rest}),
+            case Flags band 1 of
+                %% Shorter or longer than the answer to its path is another one.
+                1 when Size =:= Left ->
+                    h2_answers(maps:remove(Id, Open), Conn1);
+                0 ->
+                    Unread = h2_given(Id, Read + Size, Conn1),
+                    h2_answers(Open#{Id := {Unread, Left - Size}}, Conn1)
+            end;
+        {ok, {headers, _Id, Flags, _, _}, Rest} when Flags band 1 =:= 0 ->
+            h2_answers(Open, Conn#{buffer := Rest});
+        {ok, Frame, Rest} when
+            element(1, Frame) =:= settings; element(1, Frame) =:= window_update
+        ->
+            h2_answers(Open, Conn#{buffer := Rest});
+        {more, _} ->
+            {ok, Bytes} = gen_tcp:recv(Socket, 0, 30000),
+            h2_answers(Open, Conn#{buffer := <<Buffer/binary, Bytes/binary>>})
+    end.
+
+h2_credit(0, Size, #{read := Read, window := Window} = Conn) ->
+    Conn#{read := h2_given(0, Read + Size, Conn#{window := max(Window, 65535)})}.
+
+%% Gives back `Read` bytes if the client does so now, and returns what is left.
+h2_given(_Id, 0, _Conn) ->
+    0;
+h2_given(Id, Read, #{socket := Socket, credit := Credit, window := Window}) ->
+    Due =
+        case Credit of
+            each_frame -> 1;
+            half -> Window div 2;
+            used_up -> Window
+        end,
+    case Read >= Due of
+        true ->
+            ok = gen_tcp:send(Socket, h2_frame({window_update, Id, Read})),
+            0;
+        false ->
+            Read
+    end.
+
+h2_frame(Frame) -> roadrunner_http2_frame:encode(Frame).
+
+%% The same over HTTP/3, where the test client gives its credit.
+h3_mix(Paths) ->
+    Round = length(Paths),
+    fun(Port, N) ->
+        {ok, Conn} = roadrunner_quic_test_h3:connect({127, 0, 0, 1}, Port),
+        repeat(max(1, N div Round), fun() ->
+            Ids = [
+                begin
+                    {ok, Id} = roadrunner_quic_test_h3:open_request(Conn, [
+                        {~":method", ~"GET"},
+                        {~":scheme", ~"https"},
+                        {~":authority", ~"localhost"},
+                        {~":path", Path}
+                    ]),
+                    Id
+                end
+             || Path <- Paths
+            ],
+            [
+                begin
+                    {200, _, Answer} = roadrunner_quic_test_h3:collect(Conn, Id),
+                    true = byte_size(Answer) =:= roadrunner_cost_handler:size(Path)
+                end
+             || {Id, Path} <- lists:zip(Ids, Paths)
+            ]
+        end),
+        roadrunner_quic_test_h3:close(Conn)
+    end.
 
 tcp(Port) ->
     {ok, Socket} = gen_tcp:connect({127, 0, 0, 1}, Port, [

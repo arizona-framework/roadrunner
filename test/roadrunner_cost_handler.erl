@@ -8,6 +8,8 @@
 
 -export([handle/1, handle_frame/2, unary/2, stream/2]).
 -export([start_sampler/0, stop_sampler/1]).
+%% How many bytes the answer to a path has.
+-export([size/1]).
 -export([handle_event/2]).
 %% Called by its full name, so that the compiler does not see the term go to waste.
 -export([garbage/2]).
@@ -16,6 +18,8 @@ handle(#{path := ~"/ws"} = Req) ->
     {{websocket, ?MODULE, undefined}, Req};
 handle(#{path := ~"/large"} = Req) ->
     {answer(binary:copy(~"x", 262144)), Req};
+handle(#{path := ~"/pieces"} = Req) ->
+    {{stream, 200, [{~"content-type", ~"text/plain"}], fun pieces/1}, Req};
 handle(#{path := ~"/json"} = Req) ->
     {answer(binary:copy(~"{\"id\":1,\"name\":\"abc\"},", 60)), Req};
 handle(#{path := ~"/encode"} = Req) ->
@@ -28,6 +32,18 @@ handle(#{path := <<"/garbage/", Words/binary>>} = Req) ->
     {answer(~"hello"), Req};
 handle(Req) ->
     {answer(~"hello"), Req}.
+
+size(~"/") -> 5;
+size(~"/json") -> 60 * 22;
+size(~"/large") -> 262144;
+size(~"/pieces") -> 20 * 200;
+size(~"/events") -> roadrunner_cost_loop_handler:size().
+
+%% 20 pieces of 200 bytes, each a write of its own.
+pieces(Send) ->
+    Piece = binary:copy(~"x", 200),
+    lists:foreach(fun(_) -> ok = Send(Piece, nofin) end, lists:seq(1, 19)),
+    Send(Piece, fin).
 
 %% A term of exactly so many words, 0 or at least 2.
 garbage(0, Term) -> Term;
