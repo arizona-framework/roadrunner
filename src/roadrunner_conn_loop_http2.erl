@@ -157,6 +157,22 @@
 %% RFC 9113 §6.5.2 default `MAX_FRAME_SIZE`.
 -define(MAX_FRAME_SIZE, 16_384).
 
+%% DATA that waited for credit goes on once there is this much for it
+%% (`worthwhile/1`), and the credit adds up until then. A client that gives
+%% back what each frame took would else get frames that only ever get
+%% smaller: two streams that meet at the end of a window split a frame, and
+%% its two parts never come together again.
+-define(WORTHWHILE, 4096).
+%% The least that counts as much for a client with small windows. One whose
+%% windows are smaller still gets each of them after `?CREDIT_WAIT`: without
+%% this floor a window of one byte would bring a frame for each byte.
+-define(LEAST_WORTHWHILE, 256).
+%% RFC 9113 §6.9.2: the connection's window at the start. No SETTINGS change it.
+-define(CONN_WINDOW, 65535).
+%% How long DATA waits for more credit than there is, in ms. A client may
+%% give none before it has all of its window's worth.
+-define(CREDIT_WAIT, 100).
+
 %% How much of the buffered responses waiting in the mailbox goes out in one
 %% write (`gather_responses/4`): no more are taken once it holds this many
 %% bytes, or this many responses. Both bound how long the first one
@@ -326,6 +342,9 @@
     %% `infinity` for a route that sets no cap.
     body_cap :: roadrunner_router:body_limit(),
     send_window :: integer(),
+    %% How far the client's updates have opened the send window beyond what
+    %% its SETTINGS give each stream (`stream_update_count/5`).
+    raised = 0 :: non_neg_integer(),
     recv_window :: non_neg_integer(),
     worker_pid :: undefined | pid(),
     worker_ref :: undefined | reference(),
@@ -507,7 +526,11 @@
     %% `handshake/1` when the peak is greater. Refilled to the peak
     %% whenever it drops below `recv_window_threshold`; a stream's to
     %% its peak below `stream_recv_window_threshold`.
-    conn_send_window = 65535 :: integer(),
+    conn_send_window = ?CONN_WINDOW :: integer(),
+    %% The most `conn_send_window` has ever been: many clients open it far
+    %% beyond its start at once. An update up to here gives back what our
+    %% DATA took.
+    conn_send_top = ?CONN_WINDOW :: integer(),
     %% The streams that hold DATA back for the connection's send window alone,
     %% each of which could send with more of it (`hold_back/4`). An update of
     %% that window serves these, one after the other until it is spent
@@ -562,6 +585,10 @@
     %% The one timer that checks `send_stall_timeout`, armed while a
     %% stream holds DATA back (`arm_stall_timer/1`).
     stall_timer = undefined :: reference() | undefined,
+    %% The one timer for DATA that waits for more credit than there is
+    %% (`arm_credit_timer/1`). `due` once it has fired and found no credit at
+    %% all: whatever comes next is enough then.
+    credit_timer = undefined :: reference() | due | undefined,
     %% The timer that brings back a look at all streams, the looks a client had
     %% for its SETTINGS and has not got back yet, and whether one is due to it
     %% (`flush_after_settings/1`).
@@ -1241,7 +1268,8 @@ too_many_pings(#loop{last_stream_id = LastId} = State, Ack) ->
 %% the window a stream the conn reset had left excepted), RST_STREAM on a
 %% stream no handler runs for, HEADERS the conn refuses, a malformed
 %% request, and field blocks on a stream it reset; a
-%% WINDOW_UPDATE that opens a window our DATA waited on is not counted.
+%% WINDOW_UPDATE that opens a window our DATA waited on, or gives back what
+%% our DATA took, is not counted (`stream_update_count/5`).
 %% Each
 %% HEADERS or DATA frame the conn sends takes `?CONTROL_CREDIT` off the
 %% count (`control_credit/2`), so a client opening its windows as it reads
@@ -1302,24 +1330,27 @@ data_credit(0, _Bytes) ->
 data_credit(Count, Bytes) ->
     control_credit(Count, (Bytes + ?MAX_FRAME_SIZE - 1) div ?MAX_FRAME_SIZE).
 
-%% The count after a WINDOW_UPDATE takes a stream's send window from `Old`
-%% to `New`. One that opens the window for DATA the stream holds back is
-%% not counted: that DATA goes out (or waits on the connection window
-%% alone), and a client cannot send another such one before more of ours
-%% spent the window, or a SETTINGS frame shrank it, which is charged for
-%% each stream it pushes to 0 (`apply_initial_window_size/2`).
--spec stream_update_count(integer(), integer(), #stream{}, #loop{}) -> control_frames().
-stream_update_count(
-    Old, New, #stream{pending_sends = Pending}, #loop{control_frames = Count} = State
-) when
-    Old =< 0, New > 0
-->
-    case queue:is_empty(Pending) of
-        false -> Count;
-        true -> control_count(State)
-    end;
-stream_update_count(_Old, _New, _Stream, State) ->
-    control_count(State).
+%% The count after a WINDOW_UPDATE takes a stream's send window from `Old` to
+%% `New`, `Top` being the most it has ever been. One that gives back what our
+%% DATA took is not counted, however small and whether or not the stream holds
+%% more: a client may give back each message of a stream as it reads it, or a
+%% large response a few bytes at a time. What it gives back came from us, which
+%% bounds them, though generously: each byte of DATA allows two, one for its
+%% stream and one for the connection, and they may all come at once later.
+%%
+%% Nor is one that opens a window DATA waits on: a client cannot send another
+%% such one before more of ours spent the window, or a SETTINGS frame shrank
+%% it, which is charged for each stream it pushes to 0
+%% (`apply_initial_window_size/2`).
+-spec stream_update_count(integer(), integer(), integer(), #stream{}, #loop{}) ->
+    control_frames().
+stream_update_count(_Old, New, Top, _Stream, #loop{control_frames = Count}) when New =< Top ->
+    Count;
+stream_update_count(Old, _New, _Top, #stream{pending_sends = Pending}, State) ->
+    case Old =< 0 andalso not queue:is_empty(Pending) of
+        true -> State#loop.control_frames;
+        false -> control_count(State)
+    end.
 
 %% Hibernate re-entry (see `recv_idle_expired/1`). Drops the idle
 %% timer and resumes the unified mailbox loop after an idle conn wakes
@@ -1425,6 +1456,7 @@ peer_goaway(State) ->
     | connection_age_grace
     | send_stall
     | settings
+    | credit
     | unfinished_request
 ) -> #loop{}.
 handle_timer(#loop{goaway = {announced, TRef, Reason}} = State, TRef, goaway_ping) ->
@@ -1435,10 +1467,10 @@ handle_timer(State, _TRef, {connection_age, Grace}) ->
 handle_timer(State, _TRef, connection_age_grace) ->
     grace_expired(State);
 handle_timer(State, _TRef, send_stall) ->
-    %% Credit that a SETTINGS has just given goes out first. The streams reset
-    %% held their responses back, which leaves room for queued streams
-    %% (`has_room/1`).
-    State1 = flush_settled(State),
+    %% Credit that the client has just given goes out first, by a SETTINGS or
+    %% too little to be worth a frame. The streams reset held their responses
+    %% back, which leaves room for queued streams (`has_room/1`).
+    State1 = send_held(flush_settled(State)),
     run_queued(maybe_exit_when_drained(reset_stalled(State1#loop{stall_timer = undefined})));
 handle_timer(#loop{settings_timer = {TRef, Looks, true}} = State, TRef, settings) ->
     run_queued(flush_moved(arm_settings_timer(State, Looks)));
@@ -1446,6 +1478,8 @@ handle_timer(#loop{settings_timer = {TRef, 1, false}} = State, TRef, settings) -
     State#loop{settings_timer = undefined};
 handle_timer(#loop{settings_timer = {TRef, Looks, false}} = State, TRef, settings) ->
     arm_settings_timer(State, Looks - 1);
+handle_timer(State, _TRef, credit) ->
+    run_queued(maybe_exit_when_drained(spend_credit(State)));
 handle_timer(State, _TRef, unfinished_request) ->
     run_queued(maybe_exit_when_drained(refuse_unfinished(State#loop{arrival_timer = undefined})));
 handle_timer(State, _TRef, goaway_ping) ->
@@ -1675,25 +1709,33 @@ handle_frame({ping, 0, Opaque}, State) ->
         too_many_pings ->
             too_many_pings(State, Ack)
     end;
-handle_frame({window_update, 0, Inc}, #loop{conn_send_window = Old} = State) ->
+handle_frame(
+    {window_update, 0, Inc}, #loop{conn_send_window = Old, conn_send_top = Top} = State
+) ->
     case Old + Inc of
         New when New > ?MAX_WINDOW ->
             goaway_exit(State, flow_control_error);
-        New when Old =< 0, New > 0 ->
-            %% It opens a window our DATA waited on (only our DATA spends
-            %% it), so it is not counted: the DATA it lets out is the work
-            %% it asked for, and a client cannot send another such one
-            %% before more of ours went out.
-            frame_loop(flush_conn_held(State#loop{conn_send_window = New}));
+        New when New =< Top; Old =< 0 ->
+            %% Only our DATA spends the window, so it is not counted: a
+            %% client cannot send more such ones before more of ours went
+            %% out.
+            frame_loop(
+                flush_conn_held(
+                    State#loop{conn_send_window = New, conn_send_top = max(New, Top)}
+                )
+            );
         New ->
-            %% The count lands in the update the window takes: a client
-            %% reading a large response sends many of these.
-            State1 = State#loop{conn_send_window = New, control_frames = control_count(State)},
-            frame_loop(flush_conn_held(State1))
+            frame_loop(
+                flush_conn_held(State#loop{
+                    conn_send_window = New,
+                    conn_send_top = New,
+                    control_frames = control_count(State)
+                })
+            )
     end;
 handle_frame({window_update, StreamId, Inc}, #loop{streams = Streams} = State0) ->
     case Streams of
-        #{StreamId := #stream{send_window = SW} = Stream} ->
+        #{StreamId := #stream{send_window = SW, raised = Raised} = Stream} ->
             case SW + Inc of
                 New when New > ?MAX_WINDOW ->
                     %% RFC 9113 §6.9.1: stream-level overflow is a
@@ -1705,10 +1747,13 @@ handle_frame({window_update, StreamId, Inc}, #loop{streams = Streams} = State0) 
                     _ = send_rst_stream(State, StreamId, flow_control_error),
                     frame_loop(reset_stream(State, StreamId, peer));
                 New ->
-                    Stream1 = Stream#stream{send_window = New},
+                    Start = State0#loop.peer_initial_window,
+                    Stream1 = Stream#stream{send_window = New, raised = max(Raised, New - Start)},
                     State = State0#loop{
                         streams = Streams#{StreamId := Stream1},
-                        control_frames = stream_update_count(SW, New, Stream, State0)
+                        control_frames = stream_update_count(
+                            SW, New, Start + Raised, Stream, State0
+                        )
                     },
                     frame_loop(flush_pending_data(State, StreamId))
             end;
@@ -3862,14 +3907,80 @@ ack(From, Ref) ->
     _ = (From ! {h2_send_ack, Ref}),
     ok.
 
-%% After a stream's send window grew, drain its pending DATA queue
-%% as far as windows allow.
-flush_pending_data(#loop{streams = Streams} = State, StreamId) ->
+%% After a stream's send window grew, or its turn came for that of the
+%% connection, drain its pending DATA queue as far as windows allow, once that
+%% is worth a frame: the rest of a piece, or `worthwhile/1`. Less stays in the
+%% windows and adds up. Only DATA that had to wait is held to this; new DATA
+%% takes what there is (`send_data_chunks/8`).
+flush_pending_data(#loop{streams = Streams, credit_timer = Timer} = State, StreamId) ->
     #{StreamId := #stream{pending_sends = Pending} = Stream} = Streams,
-    case queue:is_empty(Pending) of
-        true -> State;
-        false -> retire_drained(drain_pending(State, StreamId, Stream), StreamId)
+    case queue:peek(Pending) of
+        empty ->
+            State;
+        {value, {data, _Ref, _From, Bin, _EndStream}} ->
+            Enough = min(byte_size(Bin), worthwhile(State)),
+            case window_budget(State, Stream) of
+                Budget when Budget =:= 0; Budget >= Enough ->
+                    drain_and_retire(State, StreamId, Stream);
+                _ when Timer =:= due ->
+                    drain_and_retire(State#loop{credit_timer = undefined}, StreamId, Stream);
+                _ ->
+                    arm_credit_timer(wait_for_conn(State, StreamId, Enough))
+            end
     end.
+
+drain_and_retire(State, StreamId, Stream) ->
+    retire_drained(drain_pending(State, StreamId, Stream), StreamId).
+
+%% A stream that waits for more credit has its turn once the connection has
+%% `Enough`, unless it has that already and the stream waits for its own.
+-spec wait_for_conn(#loop{}, stream_id(), pos_integer()) -> #loop{}.
+wait_for_conn(#loop{conn_send_window = Window, conn_held = Held} = State, StreamId, Enough) when
+    Window < Enough
+->
+    State#loop{conn_held = Held#{StreamId => []}};
+wait_for_conn(State, _StreamId, _Enough) ->
+    State.
+
+%% `?WORTHWHILE`, or half of the window the client gives its streams when that
+%% is less: it may never give more. The connection's window starts at 65535
+%% and cannot be made smaller.
+-spec worthwhile(#loop{}) -> pos_integer().
+worthwhile(#loop{peer_initial_window = Window}) ->
+    min(?WORTHWHILE, max(?LEAST_WORTHWHILE, Window div 2)).
+
+%% One timer for the conn, armed as DATA starts to wait for more credit unless
+%% one is already. It is not put off by what goes out meanwhile, as small
+%% responses may take the credit that a large one waits to add up.
+-spec arm_credit_timer(#loop{}) -> #loop{}.
+arm_credit_timer(#loop{credit_timer = undefined} = State) ->
+    State#loop{credit_timer = erlang:start_timer(?CREDIT_WAIT, self(), {?MODULE, credit})};
+arm_credit_timer(State) ->
+    State.
+
+%% DATA has waited for more credit for `?CREDIT_WAIT`: send what there is of
+%% it, or take the next that comes when there is none.
+-spec spend_credit(#loop{}) -> #loop{}.
+spend_credit(#loop{conn_send_window = Before} = State) ->
+    case send_held(State) of
+        #loop{conn_send_window = Before} = State1 -> State1#loop{credit_timer = due};
+        State1 -> State1#loop{credit_timer = undefined}
+    end.
+
+%% Send of the DATA that waits what the windows take, however little.
+-spec send_held(#loop{}) -> #loop{}.
+send_held(#loop{streams = Streams} = State) ->
+    lists:foldl(
+        fun(StreamId, #loop{streams = Current} = Acc) ->
+            #{StreamId := #stream{pending_sends = Pending} = Stream} = Current,
+            case queue:is_empty(Pending) of
+                true -> Acc;
+                false -> drain_and_retire(Acc, StreamId, Stream)
+            end
+        end,
+        State#loop{conn_held = #{}},
+        maps:keys(Streams)
+    ).
 
 %% Drop a stream whose worker already exited (`finish_stream/2`) once its
 %% queued body is fully sent: nothing else will retire it, since the
@@ -3901,24 +4012,29 @@ retire_drained(#loop{streams = Streams} = State, StreamId) ->
     end.
 
 %% After the connection's send window grew, drain the streams that wait for it,
-%% until it is spent. What a stream still holds back then puts it into
-%% `conn_held` again (`hold_back/4`), so each is taken out before.
+%% until it is spent or not worth a frame for the next of them. That one is in
+%% `conn_held` again then (`hold_back/4`, `wait_for_conn/3`), so each is taken
+%% out before.
 -spec flush_conn_held(#loop{}) -> #loop{}.
 flush_conn_held(#loop{conn_held = Held} = State) when map_size(Held) =:= 0 ->
     State;
-flush_conn_held(#loop{conn_send_window = Window, conn_stalled_at = undefined} = State) when
-    Window =< 0
-->
-    %% The last to be served ended with the last byte of the window, so none was
-    %% held back again: those left wait anew from here (`reset_stalled/1`).
-    arm_stall_timer(State#loop{conn_stalled_at = stalled_since(undefined)});
 flush_conn_held(#loop{conn_send_window = Window} = State) when Window =< 0 ->
-    State;
+    still_conn_held(State);
 flush_conn_held(#loop{conn_held = Held} = State) ->
     {StreamId, [], _} = maps:next(maps:iterator(Held)),
-    flush_conn_held(
-        flush_pending_data(State#loop{conn_held = maps:remove(StreamId, Held)}, StreamId)
-    ).
+    case flush_pending_data(State#loop{conn_held = maps:remove(StreamId, Held)}, StreamId) of
+        #loop{conn_held = #{StreamId := []}} = State1 -> still_conn_held(State1);
+        State1 -> flush_conn_held(State1)
+    end.
+
+%% Streams go on waiting for the connection. The last to be served may have
+%% ended without holding anything back again: those left wait anew from here
+%% then (`reset_stalled/1`).
+-spec still_conn_held(#loop{}) -> #loop{}.
+still_conn_held(#loop{conn_stalled_at = undefined} = State) ->
+    arm_stall_timer(State#loop{conn_stalled_at = stalled_since(undefined)});
+still_conn_held(State) ->
+    State.
 
 %% After a SETTINGS moved the send window of every stream: drain them now. A
 %% client has `?SETTINGS_LOOKS` of these at once and gets one back in
@@ -4392,7 +4508,7 @@ apply_initial_window_size(Params, #loop{peer_initial_window = Old} = State) ->
             case shift_stream_send_windows(State#loop.streams, Delta) of
                 {ok, Streams1, Closed} ->
                     %% Each stream whose window it closes buys the client a
-                    %% WINDOW_UPDATE that is not counted (`stream_update_count/4`),
+                    %% WINDOW_UPDATE that is not counted (`stream_update_count/5`),
                     %% so it is charged for each (`control_frame/1`). And the server
                     %% goes through all streams for it, which costs more than another
                     %% frame that serves nothing (`settings_charge/1`).

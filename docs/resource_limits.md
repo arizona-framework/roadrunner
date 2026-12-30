@@ -318,13 +318,19 @@ client sent on a stream before it saw the server reset it is not
 counted, up to the receive window the stream had left, as that much may
 have been on its way (each frame is charged at least 16 KB of it, so a
 window sent a byte at a time is not free), nor is a WINDOW_UPDATE that
-lets out DATA the server was holding back. A SETTINGS frame that changes
+lets out DATA the server was holding back or gives back what DATA took
+from a window. On a stream that has ended every WINDOW_UPDATE is counted,
+as the server no longer knows what its DATA took. A SETTINGS frame that changes
 the initial window counts more, as the server has to go through all open
 streams for it: with up to 100 of them once more for each, with more 100
 times, or a quarter of their number if that is more, up to 500, and never
 less than once for each stream whose window it closes. Ten such frames let
 waiting DATA out at once, and one more every 100 ms; DATA that a further one
-makes room for goes out with the next. `control_frame_policy`
+makes room for goes out within 100 ms. DATA held back goes
+on once there is credit for half of the client's initial window, but for
+256 bytes at least and 4,096 at most, or for all that is left, or after
+100 ms: a client whose windows are smaller than 512 bytes may wait up to
+100 ms at a time for more. `control_frame_policy`
 bounds these frames, against the SETTINGS, empty frames
 (CVE-2019-9518), WINDOW_UPDATE and PRIORITY (CVE-2019-9513) floods. Each
 HEADERS or DATA frame the server sends takes 4 off the count. The first
