@@ -4188,6 +4188,81 @@ reset_stream_of_an_ended_send_side_sends_nothing_test() ->
     {_, E3} = ?M:handle_call(self(), make_ref(), {reset_stream, 4, 7}, ?NOW, State),
     ?assertEqual([], [F || {reset_stream, _, _, _} = F <- sent_app_frames(E3, ApSecret)]).
 
+%% What was lost of a response goes out again, and the word that the client's
+%% credit for it ran out, but not once its stream was reset (RFC 9000 §3.3),
+%% whoever wanted that: found lost by an ACK, or as the data of a probe.
+nothing_of_a_reset_stream_is_sent_again_test() ->
+    {State, ClientApSecret, ServerApSecret} = connect_owned(#{}, #{
+        transport_params => [
+            {initial_max_stream_data_bidi_local, 6000}, {initial_max_data, 1 bsl 20}
+        ]
+    }),
+    Request = app_datagram([{stream, 0, 0, ~"req", false}], 0, ClientApSecret),
+    {State1, _} = ?M:handle_datagram(?NOW, ?PEER, Request, State),
+    {Sending, Sent} = ?M:handle_send(
+        self(), make_ref(), 0, binary:copy(~"x", 9000), false, ?NOW, State1
+    ),
+    %% The kinds of frames that a sender may not send for a stream it has reset.
+    OfStream0 = fun(Effects) ->
+        lists:usort([
+            element(1, Frame)
+         || Frame <- sent_app_frames(Effects, ServerApSecret),
+            is_tuple(Frame),
+            lists:member(element(1, Frame), [stream, stream_data_blocked]),
+            element(2, Frame) =:= 0
+        ])
+    end,
+    ?assertEqual([stream, stream_data_blocked], OfStream0(Sent)),
+    Largest = largest_app_pn(Sent, ServerApSecret),
+    Resent = fun(Before) ->
+        %% Four small packets behind it arrived, so all that held data is lost.
+        {Behind, Later} = lists:foldl(
+            fun(N, {S, _}) -> ?M:handle_send(self(), make_ref(), 3, <<N>>, false, ?NOW, S) end,
+            {Before, []},
+            lists:seq(1, 4)
+        ),
+        Last = largest_app_pn(Later, ServerApSecret),
+        ?assert(Last - Largest >= 4),
+        Ack = app_datagram([{ack, Last, 0, 0, [], undefined}], 2, ClientApSecret),
+        {State2, OnAck} = ?M:handle_datagram(?NOW + 1, ?PEER, Ack, Behind),
+        {_State3, OnProbe} = ?M:handle_timeout(?NOW + 9000, pto, State2),
+        OfStream0(OnAck ++ OnProbe)
+    end,
+    ?assertEqual([stream, stream_data_blocked], Resent(Sending)),
+    {Reset, _} = ?M:handle_call(self(), make_ref(), {reset_stream, 0, 7}, ?NOW, Sending),
+    ?assertEqual([], Resent(Reset)),
+    Stop = app_datagram([{stop_sending, 0, 7}], 1, ClientApSecret),
+    {Stopped, _} = ?M:handle_datagram(?NOW, ?PEER, Stop, Sending),
+    ?assertEqual([], Resent(Stopped)).
+
+%% Nor what was found lost and waits for room in the congestion window as the
+%% stream is reset. Another stream's data does go out then.
+lost_data_that_waits_is_dropped_with_its_stream_test() ->
+    {State, ClientApSecret, ServerApSecret} = connect_owned(),
+    Requests = app_datagram(
+        [{stream, Sid, 0, ~"req", false} || Sid <- [0, 4]], 0, ClientApSecret
+    ),
+    {State1, _} = ?M:handle_datagram(?NOW, ?PEER, Requests, State),
+    Send = fun(Sid, Bytes, S) ->
+        ?M:handle_send(self(), make_ref(), Sid, binary:copy(~"x", Bytes), false, ?NOW, S)
+    end,
+    {State2, Sent} = Send(0, 100000, State1),
+    {State3, _} = Send(4, 5000, State2),
+    Largest = largest_app_pn(Sent, ServerApSecret),
+    Lost = app_datagram([{ack, Largest, 0, 0, [], undefined}], 1, ClientApSecret),
+    {Waiting, Resent} = ?M:handle_datagram(?NOW + 1, ?PEER, Lost, State3),
+    ?assert(length(sent_stream_frames(Resent, ServerApSecret)) < length(Sent) - 2),
+    %% The window opens once all that went out has arrived. Which streams send then?
+    Opened = fun(S, Out) ->
+        Ack = ack_through(largest_app_pn(Out, ServerApSecret), 2, ClientApSecret),
+        {_, Effects} = ?M:handle_datagram(?NOW + 2, ?PEER, Ack, S),
+        ?assertEqual([], close_frames(Effects, ServerApSecret)),
+        lists:usort([Sid || {stream, Sid, _, _, _} <- sent_stream_frames(Effects, ServerApSecret)])
+    end,
+    ?assert(lists:member(0, Opened(Waiting, Resent))),
+    {Reset, OnReset} = ?M:handle_call(self(), make_ref(), {reset_stream, 0, 7}, ?NOW + 1, Waiting),
+    ?assertEqual([4], Opened(Reset, Resent ++ OnReset)).
+
 %% A request fully received whose response we reset stays held until its
 %% owner releases it: a late write then fails and puts nothing on the wire,
 %% instead of opening the stream again from offset 0 (RFC 9000 §3.1, §4.5).

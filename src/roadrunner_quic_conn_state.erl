@@ -1526,14 +1526,44 @@ do_reset_stream(Sid, ErrorCode, Now, #state{streams = Streams} = State) ->
     end.
 
 %% Abandon a send side and queue its RESET_STREAM, the bytes already sent
-%% as its final size.
+%% as its final size. None of these is sent again if it was lost.
 -spec reset_send_side(
     non_neg_integer(), non_neg_integer(), roadrunner_quic_stream:t(), roadrunner_quic_flow:t(), t()
 ) -> t().
 reset_send_side(Sid, ErrorCode, Stream, Flow, State) ->
     FinalSize = roadrunner_quic_stream:send_offset(Stream),
-    State1 = put_stream(Sid, roadrunner_quic_stream:stop_sending(Stream), Flow, State),
+    State1 = put_stream(
+        Sid, roadrunner_quic_stream:stop_sending(Stream), Flow, forget_sent(Sid, FinalSize, State)
+    ),
     queue_frame(application, {reset_stream, Sid, ErrorCode, FinalSize}, State1).
+
+%% No STREAM or STREAM_DATA_BLOCKED frame goes out for a stream that was reset
+%% (RFC 9000 §3.3): not one waiting to be sent again, nor one that is on its
+%% way and gets lost. So they are taken out of what is kept of these.
+-spec forget_sent(non_neg_integer(), non_neg_integer(), t()) -> t().
+forget_sent(_Sid, 0, State) ->
+    State;
+forget_sent(Sid, _FinalSize, State) ->
+    #space{pending = Pending, loss = Loss} = Space = space(application, State),
+    put_space(
+        application,
+        Space#space{
+            pending = without_stream(Sid, Pending),
+            loss = roadrunner_quic_loss:map_data(fun(Kept) -> without_stream(Sid, Kept) end, Loss)
+        },
+        State
+    ).
+
+-spec without_stream(non_neg_integer(), kept()) -> kept().
+without_stream(Sid, Frames) when is_list(Frames) ->
+    [Frame || Frame <- Frames, not is_stream_frame(Sid, Frame)];
+without_stream(_Sid, LargestReported) ->
+    LargestReported.
+
+-spec is_stream_frame(non_neg_integer(), roadrunner_quic_frame:frame()) -> boolean().
+is_stream_frame(Sid, {stream, Sid, _Offset, _Data, _Fin}) -> true;
+is_stream_frame(Sid, {stream_data_blocked, Sid, _Limit}) -> true;
+is_stream_frame(_Sid, _Frame) -> false.
 
 %% Ask the peer to stop sending on a stream with a STOP_SENDING (RFC 9000
 %% §19.5): queue the frame at the application level and flush it. The h3 layer
