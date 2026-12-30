@@ -221,7 +221,9 @@ Parse the parameters of a structured header value (e.g. `Content-Type`,
 Param names are lowercased per RFC 9110 §8.3.1 (media-type parameter
 names are case-insensitive); values are returned as-is, with
 surrounding quotes stripped. A `;` inside a quoted value, as in
-`filename="a;b.txt"`, is part of the value.
+`filename="a;b.txt"`, is part of the value, and so is an escaped quote:
+`filename="a\"b.txt"` is `a"b.txt`. Any other backslash stays as it is, as
+browsers write one in a file name without escaping it.
 
 Examples:
 - `~"text/html; charset=utf-8"` → `#{~"charset" => ~"utf-8"}`
@@ -274,33 +276,63 @@ parse_pairs(Params, SemiCp, EqCp, QuoteCp, Acc) ->
 ) -> #{binary() => binary()}.
 parse_pair(Pair, Rest, Params, SemiCp, EqCp, QuoteCp, Acc) ->
     case binary:split(roadrunner_bin:trim_ows(Pair), EqCp) of
-        [Key, <<$", Quoted/binary>>] ->
-            case binary:match(Quoted, QuoteCp) of
-                {End, _} ->
-                    <<Val:End/binary, _/binary>> = Quoted,
-                    next_pair(Rest, SemiCp, EqCp, QuoteCp, add_pair(Key, Val, Acc));
-                nomatch ->
-                    %% The value goes on past the `;`: up to its closing
-                    %% quote, or to the end when it has none.
-                    [_, <<$", Open/binary>>] = binary:split(Params, EqCp),
-                    case binary:split(Open, QuoteCp) of
-                        [Val, After] ->
-                            next_pair(
-                                after_semicolon(After, SemiCp),
-                                SemiCp,
-                                EqCp,
-                                QuoteCp,
-                                add_pair(Key, Val, Acc)
-                            );
-                        [Val] ->
-                            add_pair(Key, Val, Acc)
-                    end
-            end;
+        [Key, <<$", _/binary>>] ->
+            %% The value may go on past the `;`: up to its closing quote, or
+            %% to the end when it has none.
+            [_, <<$", Open/binary>>] = binary:split(Params, EqCp),
+            {Val, After} = quoted(Open, QuoteCp, 0),
+            next_pair(
+                after_semicolon(After, SemiCp), SemiCp, EqCp, QuoteCp, add_pair(Key, Val, Acc)
+            );
         [Key, Val] ->
             next_pair(Rest, SemiCp, EqCp, QuoteCp, add_pair(Key, Val, Acc));
         _ ->
             next_pair(Rest, SemiCp, EqCp, QuoteCp, Acc)
     end.
+
+%% A quoted value, whose opening quote is gone already, and what follows its
+%% closing quote. `From` is where to look for the next quote.
+-spec quoted(binary(), binary:cp(), non_neg_integer()) -> {binary(), binary()}.
+quoted(Open, QuoteCp, From) ->
+    case binary:match(Open, QuoteCp, [{scope, {From, byte_size(Open) - From}}]) of
+        nomatch ->
+            {unescape(Open, From), <<>>};
+        {End, _} ->
+            <<Val:End/binary, $", After/binary>> = Open,
+            case is_escaped(Val) andalso goes_on(After) of
+                true -> quoted(Open, QuoteCp, End + 1);
+                false -> {unescape(Val, From), After}
+            end
+    end.
+
+%% Whether the quote behind `Val` is escaped: an even number of backslashes
+%% escapes only itself.
+-spec is_escaped(binary()) -> boolean().
+is_escaped(Val) ->
+    is_escaped(Val, byte_size(Val) - 1, false).
+
+-spec is_escaped(binary(), integer(), boolean()) -> boolean().
+is_escaped(Val, At, Odd) when At >= 0 ->
+    case binary:at(Val, At) of
+        $\\ -> is_escaped(Val, At - 1, not Odd);
+        _ -> Odd
+    end;
+is_escaped(_Val, _At, Odd) ->
+    Odd.
+
+%% Whether a value goes on after a `\"`. Browsers write a backslash in a file
+%% name as it is, so one that ends in it has a `\"` too: its closing quote,
+%% with the next parameter or nothing behind it.
+-spec goes_on(binary()) -> boolean().
+goes_on(<<C, Rest/binary>>) when C =:= $\s; C =:= $\t -> goes_on(Rest);
+goes_on(<<$;, _/binary>>) -> false;
+goes_on(<<>>) -> false;
+goes_on(_) -> true.
+
+%% No quote was passed over when the search never moved on.
+-spec unescape(binary(), non_neg_integer()) -> binary().
+unescape(Val, 0) -> Val;
+unescape(Val, _From) -> binary:replace(Val, ~"\\\"", ~"\"", [global]).
 
 -spec next_pair(binary(), binary:cp(), binary:cp(), binary:cp(), #{binary() => binary()}) ->
     #{binary() => binary()}.
