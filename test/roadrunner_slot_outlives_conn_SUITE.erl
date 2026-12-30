@@ -424,6 +424,10 @@ conn_closing_after_its_listener_stopped_exits_cleanly(Config) ->
     ok = roadrunner_listener:stop(Name),
     ok = await_down(KeeperMon),
     Mon = monitor(process, Conn),
+    %% The emulator holds a monitor back until the caller waits. Closing the socket is no
+    %% wait, and could end the connection before that knows of the monitor.
+    true = erlang:yield(),
+    ?assert(is_process_alive(Conn)),
     ok = gen_tcp:close(Sock),
     receive
         {'DOWN', Mon, process, Conn, Reason} -> ?assertEqual(normal, Reason)
