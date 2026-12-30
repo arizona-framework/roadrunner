@@ -3,7 +3,7 @@
 
 %% Worker -> conn synchronous frame round-trip, shared by the h2 stream /
 %% loop response emitters (a buffered response goes one way, see
-%% `roadrunner_http2_stream_worker:send_buffered/5`).
+%% `roadrunner_http2_stream_worker:send_response/6`).
 %% `sync/2` sends a frame request to the conn (via `SendFun`, handed the
 %% write's `Ref`) and blocks for the conn's answer to that write, given
 %% once on every path while the conn lives: `{h2_send_ack, Ref}` once it

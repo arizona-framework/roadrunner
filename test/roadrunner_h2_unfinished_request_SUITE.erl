@@ -83,7 +83,7 @@ unfinished_body_is_answered_408(_Config) ->
     }),
     post(Conn, 1, ~"/slow", []),
     data(Conn, 1, 0, ~"some"),
-    ?assertMatch([{headers, 1, ~"408"}, {data, 1}, {rst, 1, no_error}], ping_until_reset(Conn, 50)),
+    ?assertMatch([{answer, 1, ~"408"}, {rst, 1, no_error}], ping_until_reset(Conn, 50)),
     ?assertEqual(0, counters:get(Inflight, 1)),
     %% What the client sent before it saw the reset is dropped, and its
     %% window given back.
@@ -115,8 +115,8 @@ later_body_keeps_its_own_deadline(_Config) ->
     post(Conn, 1, ~"/slow", []),
     spin(300),
     post(Conn, 3, ~"/slow", []),
-    ?assertMatch([{headers, 1, _}, {data, 1}, {rst, 1, _}], ping_until_reset(Conn, 50)),
-    ?assertMatch([{headers, 3, _}, {data, 3}, {rst, 3, _}], ping_until_reset(Conn, 50)),
+    ?assertMatch([{answer, 1, _}, {rst, 1, _}], ping_until_reset(Conn, 50)),
+    ?assertMatch([{answer, 3, _}, {rst, 3, _}], ping_until_reset(Conn, 50)),
     stop(Conn).
 
 unfinished_header_block_closes_the_connection(_Config) ->
@@ -153,7 +153,7 @@ shed_request_is_answered_before_its_body(_Config) ->
     }),
     post(Conn, 1, ~"/slow", []),
     post(Conn, 3, ~"/over", []),
-    ?assertEqual([{headers, 3, ~"503"}, {rst, 3, no_error}], [
+    ?assertEqual([{answer, 3, ~"503"}, {rst, 3, no_error}], [
         F
      || F <- frames(2), element(1, F) =/= data
     ]),
@@ -227,11 +227,11 @@ rate_is_charged_before_the_slot(_Config) ->
     }),
     post(Conn, 1, ~"/slow", []),
     post(Conn, 3, ~"/slow", []),
-    ?assertEqual([{headers, 3, ~"429"}, {rst, 3, no_error}], frames(2)),
+    ?assertEqual([{answer, 3, ~"429"}, {rst, 3, no_error}], frames(2)),
     ?assertEqual(1, counters:get(Inflight, 1)),
     serve(Conn, {rst_stream, 1, cancel}),
     post(Conn, 5, ~"/slow", []),
-    ?assertEqual([{headers, 5, ~"429"}, {rst, 5, no_error}], frames(2)),
+    ?assertEqual([{answer, 5, ~"429"}, {rst, 5, no_error}], frames(2)),
     ?assertEqual(0, counters:get(Inflight, 1)),
     stop(Conn).
 
@@ -248,7 +248,7 @@ request_is_charged_once(_Config) ->
     ~"/two" = handled(),
     [{headers, 3, ~"200"}, {data, 3}] = frames(2),
     post(Conn, 5, ~"/three", []),
-    ?assertEqual([{headers, 5, ~"429"}, {rst, 5, no_error}], frames(2)),
+    ?assertEqual([{answer, 5, ~"429"}, {rst, 5, no_error}], frames(2)),
     stop(Conn).
 
 unanswered_request_holds_no_slot(_Config) ->
@@ -257,7 +257,7 @@ unanswered_request_holds_no_slot(_Config) ->
     Inflight = counters:new(1, []),
     Conn = start_routed_conn(#{max_concurrent_requests => 1, inflight_counter => Inflight}),
     post(Conn, 1, ~"/nowhere", []),
-    ?assertEqual([{headers, 1, ~"404"}, {data, 1}, {rst, 1, no_error}], frames(3)),
+    ?assertEqual([{answer, 1, ~"404"}, {rst, 1, no_error}], frames(2)),
     ok = wait_inflight(Inflight, 0),
     %% Sent before the reset was seen: dropped, its window given back.
     data(Conn, 1, ?END_STREAM, ~"late"),
@@ -272,7 +272,7 @@ unanswered_request_with_its_body_gets_one_answer(_Config) ->
         max_concurrent_requests => 1, inflight_counter => counters:new(1, [])
     }),
     serve_all(Conn, [post_frame(1, ~"/nowhere", []), {data, 1, ?END_STREAM, ~"x"}]),
-    ?assertEqual([{headers, 1, ~"404"}, {data, 1}], frames(2)),
+    ?assertEqual([{answer, 1, ~"404"}], frames(1)),
     ping_pong(Conn),
     {Trailers, _} = roadrunner_http2_hpack:encode(
         [{~"x-sum", ~"1"}], roadrunner_http2_hpack:new_encoder(0)
@@ -282,7 +282,7 @@ unanswered_request_with_its_body_gets_one_answer(_Config) ->
         {data, 3, 0, ~"x"},
         {headers, 3, ?END_HEADERS bor ?END_STREAM, undefined, Trailers}
     ]),
-    ?assertEqual([{headers, 3, ~"404"}, {data, 3}], frames(2)),
+    ?assertEqual([{answer, 3, ~"404"}], frames(1)),
     ping_pong(Conn),
     stop(Conn).
 
@@ -295,7 +295,7 @@ connect_is_answered_at_its_headers(_Config) ->
         roadrunner_http2_hpack:new_encoder(0)
     ),
     serve(Conn, {headers, 1, ?END_HEADERS, undefined, Block}),
-    ?assertEqual([{headers, 1, ~"501"}, {rst, 1, no_error}], frames(2)),
+    ?assertEqual([{answer, 1, ~"501"}, {rst, 1, no_error}], frames(2)),
     stop(Conn).
 
 %% =============================================================================
@@ -478,11 +478,17 @@ parse(Bin) ->
     {ok, Frame, Rest} = roadrunner_http2_frame:parse(Bin, 16384),
     [short(Frame) | parse(Rest)].
 
-short({headers, StreamId, _, _, Block}) ->
+%% `answer` for headers that end their stream.
+short({headers, StreamId, Flags, _, Block}) ->
     {ok, Fields, _} = roadrunner_http2_hpack:decode(
         Block, roadrunner_http2_hpack:new_decoder(4096)
     ),
-    {headers, StreamId, proplists:get_value(~":status", Fields)};
+    Frame =
+        case Flags band ?END_STREAM of
+            0 -> headers;
+            _ -> answer
+        end,
+    {Frame, StreamId, proplists:get_value(~":status", Fields)};
 short({data, StreamId, _, _, _}) ->
     {data, StreamId};
 short({rst_stream, StreamId, Code}) ->

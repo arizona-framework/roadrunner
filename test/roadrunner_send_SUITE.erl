@@ -26,6 +26,8 @@ fun does.
     head_sendfile_has_no_body/1,
     head_has_no_body_whatever_the_handler_sees/1,
     a_name_that_is_no_token_is_500/1,
+    own_answers_have_no_text/1,
+    refused_answers_have_no_text/1,
     no_response_is_500/1,
     no_request_is_500/1,
     no_request_after_the_response_keeps_it/1,
@@ -99,6 +101,7 @@ common() ->
         head_sendfile_has_no_body,
         head_has_no_body_whatever_the_handler_sees,
         a_name_that_is_no_token_is_500,
+        own_answers_have_no_text,
         no_response_is_500,
         no_request_is_500,
         no_request_after_the_response_keeps_it,
@@ -143,7 +146,8 @@ multiplexed() ->
         stream_over_the_client_limit_is_500,
         reply_over_the_client_limit_is_500,
         file_over_the_client_limit_is_500,
-        file_failing_after_the_head_is_cut
+        file_failing_after_the_head_is_cut,
+        refused_answers_have_no_text
     ].
 
 init_per_suite(Config) ->
@@ -256,6 +260,7 @@ routes(TestPid, File) ->
         {~"/small-empty-device", ?H, {report, TestPid, {file, {"/dev/null", 0, 4}}}},
         {~"/directory", ?H, {report, TestPid, {file, {filename:dirname(File), 0, 16385}}}},
         {~"/stated/:shape/:status/:statement", roadrunner_unframed_handler, undefined},
+        #{path => ~"/post", handler => ?H, state => reply, methods => [~"POST"]},
         {~"/returned/missing", ?H, returned({missing_file(File), 0, 4})},
         {~"/returned/large-missing", ?H, returned({missing_file(File), 0, 16385})},
         {~"/returned/short", ?H, returned({File, 6, 4})},
@@ -329,6 +334,35 @@ a_name_that_is_no_token_is_500(Config) ->
         end
      || Shape <- [~"binary", ~"file", ~"stream", ~"loop", ~"send_binary", ~"send_file"],
         Name <- maps:keys(roadrunner_unframed_handler:no_tokens())
+    ],
+    ok.
+
+own_answers_have_no_text(Config) ->
+    %% The same over every protocol, to a GET as to a HEAD.
+    _ = [
+        begin
+            At = {Method, Path},
+            {Statuses, Headers, Body, End} = request(Config, Method, Path, <<>>),
+            ?assertEqual({[Status], <<>>, complete}, {Statuses, Body, End}, At),
+            ?assertEqual(undefined, proplists:get_value(~"content-type", Headers), At)
+        end
+     || Method <- [~"GET", ~"HEAD"],
+        {Status, Path} <- [
+            {404, ~"/missing"}, {405, ~"/post"}, {500, ~"/crash-before"}, {500, ~"/nothing"}
+        ]
+    ],
+    ok.
+
+refused_answers_have_no_text(Config) ->
+    %% A shape that the protocol does not have, and headers over the client's limit.
+    _ = [
+        ?assertMatch(
+            {[Status], _, <<>>, complete},
+            request(?config(protocol, Config), Config, Method, Path, <<>>, 500),
+            {Method, Path}
+        )
+     || Method <- [~"GET", ~"HEAD"],
+        {Status, Path} <- [{501, ~"/upgrade"}, {500, ~"/big-reply"}, {500, ~"/big-stream"}]
     ],
     ok.
 

@@ -1618,7 +1618,7 @@ refuse_unfinished(
     ),
     State1 = lists:foldl(
         fun(StreamId, Acc) ->
-            Acc1 = refuse_request(Acc, StreamId, 408, ~"Request Timeout"),
+            Acc1 = refuse_request(Acc, StreamId, 408),
             _ = send_rst_stream(Acc1, StreamId, no_error),
             remove_reset_stream(Acc1, StreamId)
         end,
@@ -2310,9 +2310,7 @@ finalize_headers(
                     %% (decode succeeded, so the connection is intact), and
                     %% drop the stream; no worker is dispatched until
                     %% END_STREAM.
-                    State2 = refuse_request(
-                        State1, StreamId, 431, ~"Request Header Fields Too Large"
-                    ),
+                    State2 = refuse_request(State1, StreamId, 431),
                     _ = send_rst_stream(State2, StreamId, no_error),
                     frame_loop(remove_reset_stream(State2, StreamId));
                 false ->
@@ -2476,29 +2474,15 @@ send_continue(#loop{hpack_enc = Enc} = State, StreamId) ->
 %% dispatch is at END_STREAM).
 -spec reject_too_large(#loop{}, stream_id()) -> no_return().
 reject_too_large(State, StreamId) ->
-    State1 = refuse_request(State, StreamId, 413, ~"Payload Too Large"),
+    State1 = refuse_request(State, StreamId, 413),
     _ = send_rst_stream(State1, StreamId, no_error),
     frame_loop(remove_reset_stream(State1, StreamId)).
 
 %% The answer the conn gives a request it refuses itself, before any
-%% handler runs (431, 413, 408): its status and a short text when the client's
-%% flow-control windows take the text (RFC 9113 §6.9.1), else the status
-%% alone. The stream is reset right after, so a text held back for a
-%% window to open would never be sent.
--spec refuse_request(#loop{}, stream_id(), 408 | 413 | 431, binary()) -> #loop{}.
-refuse_request(#loop{streams = Streams} = State, StreamId, Status, Text) ->
-    #{StreamId := Stream} = Streams,
-    Len = byte_size(Text),
-    case window_budget(State, Stream) of
-        Budget when Budget >= Len ->
-            {Frames, Size, State1} = response_frames(
-                State, Stream, StreamId, Status, [{~"content-type", ~"text/plain"}], Text, Len, []
-            ),
-            _ = send(State1, Frames, Size),
-            State1;
-        _Short ->
-            encode_and_send_headers(State, StreamId, Status, [], true)
-    end.
+%% handler runs: its status alone, as over HTTP/1.1. The stream is reset right after.
+-spec refuse_request(#loop{}, stream_id(), 408 | 413 | 431) -> #loop{}.
+refuse_request(State, StreamId, Status) ->
+    encode_and_send_headers(State, StreamId, Status, [], true).
 
 %% --- DATA ---
 

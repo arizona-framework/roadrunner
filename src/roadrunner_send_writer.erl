@@ -257,9 +257,7 @@ unsent() ->
 
 -spec internal_error(emit(), roadrunner_req:request()) -> ok.
 internal_error(Emit, Req) ->
-    {_, Status, Headers} = Emit(
-        {reply, 500, [{~"content-type", ~"text/plain"}], ~"Internal Server Error"}, Req
-    ),
+    {_, Status, Headers} = Emit({reply, 500, [], ~""}, Req),
     _ = put(?KEY, {sent, buffered, Status, Headers}),
     ok.
 
