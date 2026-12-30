@@ -13,9 +13,13 @@ threading `Req` through the entire request lifecycle.
 `Response` is one of:
 
 - `{StatusCode, Headers, Body}` — buffered response, encoded and sent
-  in one shot. Without a `content-length` or `transfer-encoding`
-  header, HTTP/1.1 adds `content-length` from the body (HTTP/2 and
-  HTTP/3 frame the body themselves).
+  in one shot. Over HTTP/1.1 the server states the `content-length`, which
+  is that of the body: one in the headers that says something else is
+  replaced (HTTP/2 and HTTP/3 frame the body themselves). A response to
+  `HEAD` with an empty body and a `304` keep the one in the headers. With a
+  `transfer-encoding` in the headers the handler has coded the body itself,
+  so there is no `content-length`, and the connection closes after it. Use
+  `{stream, ...}` to send chunks.
 - `{stream, StatusCode, Headers, StreamFun}` — chunked streaming. The
   connection emits status + headers (with `Transfer-Encoding: chunked`
   auto-prepended) and calls `StreamFun(Send)` where
@@ -30,8 +34,9 @@ threading `Req` through the entire request lifecycle.
   response ends when the connection closes, and trailers are left out.
 - `{sendfile, StatusCode, Headers, {Filename, Offset, Length}}` —
   zero-copy file body. The connection emits status + headers
-  verbatim (the handler is responsible for `Content-Length` and
-  `Content-Type`), then dispatches `file:sendfile/5` for plain TCP
+  (the handler is responsible for `Content-Type`; over HTTP/1.1 the
+  server states `Length` as the `content-length`, over HTTP/2 and HTTP/3
+  the handler may), then dispatches `file:sendfile/5` for plain TCP
   (kernel-space copy) or a chunked read+send loop for TLS (where
   the kernel sendfile path can't see plaintext). A part of up to 16 KB
   is read and sent with the headers instead, on every protocol. Used by

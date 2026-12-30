@@ -41,6 +41,7 @@ accessors that operate on it.
 -export([header_list_size/1, fits_header_list_size/2]).
 -export([check_header_safe/2, is_header_safe/1, unsafe_header/1]).
 -export([strip_connection_specific_fields/1, strip_connection_specific_fields_safe/1]).
+-export([framing_field/1, without_framing/1]).
 -export([
     request_pseudo_headers/1,
     has_pseudo_header/1,
@@ -387,6 +388,35 @@ connection_specific_field(~"proxy-connection") -> true;
 connection_specific_field(~"transfer-encoding") -> true;
 connection_specific_field(~"upgrade") -> true;
 connection_specific_field(_) -> false.
+
+%% Whether a field of this name says where the content of an HTTP/1.1 message ends (RFC
+%% 9112 §6.3): `coding` for a `transfer-encoding`, `length` for a `content-length`, both in
+%% any case of letters, and `unclear` for one of them with spaces around its name.
+-doc false.
+-spec framing_field(binary()) -> none | coding | length | unclear.
+framing_field(~"content-length") ->
+    length;
+framing_field(~"transfer-encoding") ->
+    coding;
+framing_field(<<First, _:13/binary, _/binary>> = Name) when
+    First =:= $c; First =:= $t; First =:= $C; First =:= $T; First =:= $\s; First =:= $\t
+->
+    Bare = roadrunner_bin:trim_ows(Name),
+    case roadrunner_bin:ascii_lowercase(Bare) of
+        ~"content-length" when byte_size(Bare) =:= byte_size(Name) -> length;
+        ~"transfer-encoding" when byte_size(Bare) =:= byte_size(Name) -> coding;
+        ~"content-length" -> unclear;
+        ~"transfer-encoding" -> unclear;
+        _ -> none
+    end;
+framing_field(_Name) ->
+    none.
+
+%% `Headers` without the fields that say where the content ends.
+-doc false.
+-spec without_framing(headers()) -> headers().
+without_framing(Headers) ->
+    [Header || {Name, _} = Header <- Headers, framing_field(Name) =:= none].
 
 %% `Regular` without its `host` field. HTTP/2 and HTTP/3 clients usually
 %% send `:authority` alone, and `lists:keydelete/3` rebuilds the whole list

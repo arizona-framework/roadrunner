@@ -75,12 +75,7 @@ head(Status, UserHeaders, Framing) ->
 unframed(Headers, as_given) ->
     Headers;
 unframed(Headers, _Framing) ->
-    [
-        Header
-     || {Name, _} = Header <- Headers,
-        Name =/= ~"content-length",
-        Name =/= ~"transfer-encoding"
-    ].
+    roadrunner_http:without_framing(Headers).
 
 -spec coded(roadrunner_http:headers(), framing()) -> roadrunner_http:headers().
 coded(Headers, raw) -> Headers;

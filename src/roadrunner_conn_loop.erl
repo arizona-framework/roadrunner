@@ -4,7 +4,6 @@
 -include("roadrunner_proto_opts.hrl").
 -include("roadrunner_crash.hrl").
 -include("roadrunner_body_reader.hrl").
--include("roadrunner_length.hrl").
 
 %% Tail-recursive per-connection process for HTTP/1.1.
 %%
@@ -2164,7 +2163,7 @@ dispatch_phase(#loop_state{cfg = #h1_cfg{socket = Socket}} = S, Req, Resolved) -
 ) -> no_return().
 run_pipeline(S, Handler, #{method := Method} = Req, Pipeline) ->
     Span = roadrunner_event:request_start(Req),
-    try checked_result(S, Handler, Pipeline(Req)) of
+    try checked_result(S, Handler, Method, Pipeline(Req)) of
         {{send, Headers, Fun}, Req2} ->
             send_phase(raise_heap_floor(S), Handler, Method, Req2, Headers, Fun, Span);
         {Response, Req2} ->
@@ -2284,21 +2283,21 @@ report_crash(
 %%
 %% Keep-alive-vs-close is decided here, BEFORE the response is sent, so a
 %% server-initiated close (count ceiling) lands on the wire as
-%% `Connection: close` — see `ensure_close_signaled/3`. A handler-returned
+%% `Connection: close` — see `ensure_close_signaled/4`. A handler-returned
 %% 1xx becomes a 500 first, so the close signal, the response sent and
 %% telemetry all see the 500.
--spec checked_result(#loop_state{}, module(), roadrunner_handler:result()) ->
+-spec checked_result(#loop_state{}, module(), Method :: binary(), roadrunner_handler:result()) ->
     roadrunner_handler:result().
-checked_result(_S, _Handler, {{send, Headers, Fun}, Req} = Result) when
+checked_result(_S, _Handler, _Method, {{send, Headers, Fun}, Req} = Result) when
     is_list(Headers), is_function(Fun, 1), ?IS_REQUEST(Req)
 ->
     Result;
-checked_result(S, Handler, {Response0, Req}) when ?IS_REQUEST(Req) ->
+checked_result(S, Handler, Method, {Response0, Req}) when ?IS_REQUEST(Req) ->
     Response = roadrunner_conn:checked_response(
         roadrunner_conn:final_response(h1, Handler, Response0)
     ),
-    {ensure_close_signaled(S, Req, Response), Req};
-checked_result(_S, _Handler, Returned) ->
+    {ensure_close_signaled(S, Method, Req, Response), Req};
+checked_result(_S, _Handler, _Method, Returned) ->
     error({bad_return, Returned}).
 
 %% Run a `{send, ...}` fun. One that does not return the request, or that
@@ -2389,7 +2388,7 @@ send_finish(S, Req, _Kind, Headers) ->
 
 %% `roadrunner_send`'s writer for this connection. Each final response
 %% goes out at once, `Connection: close` added when the server closes after
-%% it (`with_close_if_closing/3`, on the request the fun holds then), and
+%% it (`with_close_if_closing/5`, on the request the fun holds then), and
 %% reports the headers it went out with for the keep-alive decision. A
 %% complete one answers the client, so a 100 Continue still owed is not
 %% sent after it (`roadrunner_conn:skip_continue/1`); a stream sends it
@@ -2401,10 +2400,13 @@ send_emit(#loop_state{cfg = #h1_cfg{socket = Socket, alt_svc = AltSvc}} = S, Han
             send_interim(Socket, Status, Headers, AltSvc, Req);
         ({reply, Status, Headers0, Body}, Req) ->
             ok = roadrunner_conn:skip_continue(Req),
-            Headers = with_close_if_closing(S, Req, Headers0),
-            {Framed, Size} = framed(Status, Headers, Body),
+            Headers = with_close_if_closing(S, Method, Req, Status, Headers0),
+            Size = body_size(Body),
             Resp = roadrunner_http1:response(
-                Status, Framed, reply_body(Method, Status, Body), AltSvc
+                Status,
+                framed(Method, Status, Headers, Size),
+                reply_body(Method, Status, Body),
+                AltSvc
             ),
             Result = roadrunner_event:response_send(
                 roadrunner_transport:send(Socket, Resp, reply_size(Method, Status, Size)),
@@ -2422,7 +2424,7 @@ send_emit(#loop_state{cfg = #h1_cfg{socket = Socket, alt_svc = AltSvc}} = S, Han
             {roadrunner_send_writer:started(Result, Send), Status, Headers};
         ({sendfile, Status, Headers0, Spec}, Req) ->
             ok = roadrunner_conn:skip_continue(Req),
-            Headers = with_close_if_closing(S, Req, Headers0),
+            Headers = with_close_if_closing(S, Method, Req, Status, Headers0),
             File = {sendfile, Status, Headers, Spec},
             case dispatch_response(S, Handler, asked_with(Method, Req), File) of
                 #loop_state{} ->
@@ -2478,22 +2480,22 @@ send_interim(Socket, Status, Headers, AltSvc, _Req) ->
         interim_response
     ).
 
-%% A response to HEAD (RFC 9110 §9.3.2), a 204 and a 304 (§6.4.1) carry no
-%% content.
+%% A response to HEAD (RFC 9110 §9.3.2), a 204 and a 304 (§6.4.1) and a 205 (§15.3.6)
+%% carry no content.
 -spec reply_body(binary(), roadrunner_http:status(), iodata()) -> iodata().
 reply_body(~"HEAD", _Status, _Body) -> ~"";
-reply_body(_Method, Status, _Body) when Status =:= 204; Status =:= 304 -> ~"";
+reply_body(_Method, Status, _Body) when Status =:= 204; Status =:= 205; Status =:= 304 -> ~"";
 reply_body(_Method, _Status, Body) -> Body.
 
 -spec reply_size(binary(), roadrunner_http:status(), non_neg_integer()) -> non_neg_integer().
 reply_size(~"HEAD", _Status, _Size) -> 0;
-reply_size(_Method, Status, _Size) when Status =:= 204; Status =:= 304 -> 0;
+reply_size(_Method, Status, _Size) when Status =:= 204; Status =:= 205; Status =:= 304 -> 0;
 reply_size(_Method, _Status, Size) -> Size.
 
 %% RFC 9112 §9.6: a server that closes the connection after a response SHOULD
 %% say so on it, also when the client asked for the close. A close the client
 %% cannot infer (`max_keep_alive_requests` reached, and the other cases
-%% `with_close_if_closing/3` lists) matters most: a fronting proxy (nginx,
+%% `with_close_if_closing/5` lists) matters most: a fronting proxy (nginx,
 %% ngrok) then stops reusing the connection, instead of racing a request onto
 %% it. Buffered + sendfile share Content-Length framing and are keep-alive
 %% eligible, so they get the header here. Websocket has already switched
@@ -2501,13 +2503,13 @@ reply_size(_Method, _Status, Size) -> Size.
 %% stream / loop always has the header (`roadrunner_stream_response:head/3`),
 %% so the three pass through this helper untouched.
 -spec ensure_close_signaled(
-    #loop_state{}, roadrunner_req:request(), roadrunner_handler:response()
+    #loop_state{}, Method :: binary(), roadrunner_req:request(), roadrunner_handler:response()
 ) -> roadrunner_handler:response().
-ensure_close_signaled(S, Req, {Status, Headers, Body}) when is_integer(Status) ->
-    {Status, with_close_if_closing(S, Req, Headers), Body};
-ensure_close_signaled(S, Req, {sendfile, Status, Headers, Spec}) when is_integer(Status) ->
-    {sendfile, Status, with_close_if_closing(S, Req, Headers), Spec};
-ensure_close_signaled(_S, _Req, Response) ->
+ensure_close_signaled(S, Method, Req, {Status, Headers, Body}) when is_integer(Status) ->
+    {Status, with_close_if_closing(S, Method, Req, Status, Headers), Body};
+ensure_close_signaled(S, Method, Req, {sendfile, Status, Headers, Spec}) when is_integer(Status) ->
+    {sendfile, Status, with_close_if_closing(S, Method, Req, Status, Headers), Spec};
+ensure_close_signaled(_S, _Method, _Req, Response) ->
     Response.
 
 %% Prepend `Connection: close` when the connection closes after this response:
@@ -2519,19 +2521,43 @@ ensure_close_signaled(_S, _Req, Response) ->
 %% or the request declared a manual-mode body over its cap, which is never
 %% read, or whose read failed or is unaccounted for
 %% (`roadrunner_conn:closes_after/1`), so the connection cannot go on past it.
+%% So it does after content that the handler has put a transfer coding on
+%% itself, as then only the handler knows where it ends (`own_coding/3`).
 %% In the common case the response has no `connection` header, so the prepend
 %% is the only token; if a handler set one without `close`, `close` is the
 %% first token on the wire and takes precedence (RFC 9112 §9.6). Every other
 %% case is left byte-for-byte unchanged.
--spec with_close_if_closing(#loop_state{}, roadrunner_req:request(), roadrunner_http:headers()) ->
-    roadrunner_http:headers().
-with_close_if_closing(#loop_state{cfg = #h1_cfg{body_buffering = manual}} = S, Req, Headers) ->
-    case roadrunner_conn:closes_after(maps:get(body_reader, Req, none)) of
+-spec with_close_if_closing(
+    #loop_state{},
+    Method :: binary(),
+    roadrunner_req:request(),
+    roadrunner_http:status(),
+    roadrunner_http:headers()
+) -> roadrunner_http:headers().
+with_close_if_closing(S, Method, Req, Status, Headers) ->
+    case own_coding(Method, Status, Headers) orelse body_ends_connection(S, Req) of
         true -> with_close(Headers);
         false -> close_if_last(S, Req, Headers)
-    end;
-with_close_if_closing(S, Req, Headers) ->
-    close_if_last(S, Req, Headers).
+    end.
+
+-spec body_ends_connection(#loop_state{}, roadrunner_req:request()) -> boolean().
+body_ends_connection(#loop_state{cfg = #h1_cfg{body_buffering = manual}}, Req) ->
+    roadrunner_conn:closes_after(maps:get(body_reader, Req, none));
+body_ends_connection(_S, _Req) ->
+    false.
+
+%% Whether content goes out that the handler has put a transfer coding on itself, as chunks.
+-spec own_coding(Method :: binary(), roadrunner_http:status(), roadrunner_http:headers()) ->
+    boolean().
+own_coding(~"HEAD", _Status, _Headers) -> false;
+own_coding(_Method, Status, _Headers) when Status =:= 204; Status =:= 205; Status =:= 304 -> false;
+own_coding(_Method, _Status, Headers) -> is_coded(Headers).
+
+-spec is_coded(roadrunner_http:headers()) -> boolean().
+is_coded([{Name, _} | Rest]) ->
+    roadrunner_http:framing_field(Name) =:= coding orelse is_coded(Rest);
+is_coded([]) ->
+    false.
 
 %% The response that reaches `max_keep_alive_requests` is the
 %% connection's last. An integer sorts below every atom, so `infinity` is
@@ -2690,18 +2716,18 @@ dispatch_response(
 dispatch_response(
     #loop_state{cfg = #h1_cfg{socket = Socket, alt_svc = AltSvc}} = S0,
     _Handler,
-    Req,
+    #{method := Method},
     {sendfile, Status, Headers0, {Filename, Offset, Length}}
 ) when
     is_integer(Status)
 ->
     %% The file goes out on its own (via kernel sendfile when it is large),
     %% so queued responses are flushed ahead of it.
-    try roadrunner_http1:response(Status, Headers0, ~"", AltSvc) of
+    try roadrunner_http1:response(Status, framed(Method, Status, Headers0, Length), ~"", AltSvc) of
         Head ->
             S = flush_out(S0),
-            case roadrunner_req:method(Req) of
-                Method when Method =:= ~"HEAD"; Status =:= 204; Status =:= 304 ->
+            case Status of
+                _ when Method =:= ~"HEAD"; Status =:= 204; Status =:= 205; Status =:= 304 ->
                     _ = roadrunner_event:response_send(
                         roadrunner_transport:send(Socket, Head, 0), sendfile_response_head
                     ),
@@ -2732,7 +2758,7 @@ dispatch_response(
     is_integer(Status)
 ->
     try
-        {Headers, _Size} = framed(Status, Headers0, Body),
+        Headers = framed(~"HEAD", Status, Headers0, body_size(Body)),
         roadrunner_http1:response(Status, Headers, ~"", AltSvc)
     of
         Resp -> queue_response(S, Resp, 0)
@@ -2740,22 +2766,22 @@ dispatch_response(
         Class:Reason:Stack -> {response_crashed, Class, Reason, Stack, S}
     end;
 dispatch_response(S, Handler, Req, {Status, Headers, Body}) when
-    (Status =:= 204 orelse Status =:= 304), Body =/= ~""
+    (Status =:= 204 orelse Status =:= 205 orelse Status =:= 304), Body =/= ~""
 ->
-    %% Neither carries content (RFC 9110 §6.4.1): the client would read the
+    %% None carries content (RFC 9110 §6.4.1, §15.3.6): the client would read the
     %% body as the start of the next response.
     dispatch_response(S, Handler, Req, {Status, Headers, ~""});
 dispatch_response(
     #loop_state{cfg = #h1_cfg{alt_svc = AltSvc}} = S,
     _Handler,
-    _Req,
+    #{method := Method},
     {Status, Headers0, Body}
 ) when
     is_integer(Status)
 ->
     try
-        {Headers, Size} = framed(Status, Headers0, Body),
-        roadrunner_http1:response(Status, Headers, Body, AltSvc)
+        Size = body_size(Body),
+        roadrunner_http1:response(Status, framed(Method, Status, Headers0, Size), Body, AltSvc)
     of
         Resp -> queue_response(S, Resp, Size)
     catch
@@ -2788,69 +2814,87 @@ run_writer(S, Run) ->
         Class:Reason:Stack -> {writer_crashed, Class, Reason, Stack, S}
     end.
 
-%% A buffered response with neither `content-length` nor
-%% `transfer-encoding` has no end an HTTP/1.1 client can find on a
-%% kept-alive connection (RFC 9112 §6.3), so it gets a `content-length`
-%% from its body. For HEAD that is the length the GET would send (RFC
-%% 9110 §8.6). A 204 and a 304 carry no body and get none, and a 204
-%% loses the handler's (RFC 9110 §8.6). A 1xx never comes here
-%% (`roadrunner_conn:final_response/3`).
--spec framed(roadrunner_http:status(), roadrunner_http:headers(), iodata()) ->
-    {roadrunner_http:headers(), non_neg_integer()}.
-framed(Status, Headers, Body) when Status =:= 204; Status =:= 304 ->
-    {roadrunner_conn:no_content_headers(Status, Headers), body_size(Body)};
-framed(_Status, Headers, Body) when is_binary(Body) ->
-    Size = byte_size(Body),
-    case has_framing(Headers) of
-        true -> {Headers, Size};
-        false -> {[{~"content-length", integer_to_binary(Size)} | Headers], Size}
+%% The headers that a whole response or a file goes out with. Where its content ends is
+%% for the server to say, as it knows how much goes out (`Size`): the `content-length` is
+%% that of the body (RFC 9112 §6.3). The handler's stays where nobody else knows it: in a
+%% 304, which has that of the 200 it stands for, and in a response to HEAD whose body the
+%% handler left out, which has that of the GET (RFC 9110 §8.6). A 204 has none, and a 205
+%% has no content (§15.3.6). A 1xx never comes here (`roadrunner_conn:final_response/3`).
+%% A `transfer-encoding` of the handler's stays, alone (RFC 9112 §6.2): it has coded the
+%% body itself then, and the connection ends with the response (`own_coding/3`).
+-spec framed(binary(), roadrunner_http:status(), roadrunner_http:headers(), non_neg_integer()) ->
+    roadrunner_http:headers().
+framed(_Method, 204, Headers, _Size) ->
+    roadrunner_http:without_framing(Headers);
+framed(_Method, 205, Headers, _Size) ->
+    [{~"content-length", ~"0"} | roadrunner_http:without_framing(Headers)];
+framed(_Method, 304, Headers, _Size) ->
+    as_stated(Headers);
+framed(~"HEAD", _Status, Headers, 0) ->
+    case stated(Headers) of
+        none -> sized(Headers, 0);
+        _ -> as_stated(Headers)
     end;
-framed(_Status, Headers, Body) ->
-    case content_length(Headers) of
-        none ->
-            Size = iolist_size(Body),
-            {[{~"content-length", integer_to_binary(Size)} | Headers], Size};
-        transfer_encoding ->
-            {Headers, iolist_size(Body)};
-        Value ->
-            {Headers, content_length_size(Value, Body)}
+framed(_Method, _Status, Headers, Size) ->
+    sized(Headers, Size).
+
+%% `Headers` with `Size` as the length of the content. One that says so already stays as
+%% it is.
+-spec sized(roadrunner_http:headers(), non_neg_integer()) -> roadrunner_http:headers().
+sized(Headers, Size) ->
+    Length = integer_to_binary(Size),
+    case stated(Headers) of
+        none -> [{~"content-length", Length} | Headers];
+        Length -> Headers;
+        coded -> coding_alone(Headers);
+        _ -> [{~"content-length", Length} | roadrunner_http:without_framing(Headers)]
     end.
 
-%% The size a handler's own `content-length` gives an iolist body, which
-%% spares the send measuring it; the body's own size when the value is
-%% not a number. The digits are folded by hand: no exception handler and
-%% no result tuple for a value of a few bytes.
--spec content_length_size(binary(), iodata()) -> non_neg_integer().
-content_length_size(<<C, Rest/binary>>, Body) when C >= $0, C =< $9 ->
-    content_length_digits(Rest, Body, C - $0);
-content_length_size(_Value, Body) ->
-    iolist_size(Body).
+%% `Headers` with what the handler states itself: a coding, or a length that is one plain
+%% number.
+-spec as_stated(roadrunner_http:headers()) -> roadrunner_http:headers().
+as_stated(Headers) ->
+    maybe
+        Length = <<_/binary>> ?= stated(Headers),
+        {ok, _} ?= roadrunner_bin:digits_to_integer(Length),
+        Headers
+    else
+        none -> Headers;
+        coded -> coding_alone(Headers);
+        _ -> roadrunner_http:without_framing(Headers)
+    end.
 
--spec content_length_digits(binary(), iodata(), non_neg_integer()) -> non_neg_integer().
-content_length_digits(<<C, Rest/binary>>, Body, Acc) when C >= $0, C =< $9 ->
-    content_length_digits(Rest, Body, Acc * 10 + (C - $0));
-content_length_digits(<<>>, _Body, Acc) when Acc =< ?MAX_DECLARED_LENGTH ->
-    Acc;
-content_length_digits(_Value, Body, _Acc) ->
-    iolist_size(Body).
+-spec coding_alone(roadrunner_http:headers()) -> roadrunner_http:headers().
+coding_alone(Headers) ->
+    [
+        Header
+     || {Name, _} = Header <- Headers,
+        Field <- [roadrunner_http:framing_field(Name)],
+        Field =:= none orelse Field =:= coding
+    ].
+
+%% What the handler's headers say about where the content ends: nothing, that it is coded,
+%% or its one `content-length`.
+-spec stated(roadrunner_http:headers()) -> none | coded | binary() | unclear.
+stated([]) ->
+    none;
+stated([{~"content-length", Length} | Rest]) when is_binary(Length) ->
+    case stated(Rest) of
+        none -> Length;
+        coded -> coded;
+        _ -> unclear
+    end;
+stated([{Name, _} | Rest]) ->
+    case {roadrunner_http:framing_field(Name), stated(Rest)} of
+        {none, Stated} -> Stated;
+        {coding, _} -> coded;
+        {_, coded} -> coded;
+        _ -> unclear
+    end.
 
 -spec body_size(iodata()) -> non_neg_integer().
 body_size(Body) when is_binary(Body) -> byte_size(Body);
 body_size(Body) -> iolist_size(Body).
-
--spec has_framing(roadrunner_http:headers()) -> boolean().
-has_framing([{~"content-length", _} | _]) -> true;
-has_framing([{~"transfer-encoding", _} | _]) -> true;
-has_framing([_ | Rest]) -> has_framing(Rest);
-has_framing([]) -> false.
-
-%% The handler's own `content-length` value, or how the body is framed
-%% without one.
--spec content_length(roadrunner_http:headers()) -> binary() | none | transfer_encoding.
-content_length([{~"content-length", Value} | _]) -> Value;
-content_length([{~"transfer-encoding", _} | _]) -> transfer_encoding;
-content_length([_ | Rest]) -> content_length(Rest);
-content_length([]) -> none.
 
 -spec dispatch_websocket(
     #loop_state{},
@@ -2988,7 +3032,7 @@ buffered_finish(S0, Req, Headers) ->
             case roadrunner_conn:keep_alive_decision(Req, Headers) of
                 close ->
                     %% Either the client/handler asked to close, or
-                    %% `with_close_if_closing/3` added `Connection: close`
+                    %% `with_close_if_closing/5` added `Connection: close`
                     %% because this request tripped `max_keep_alive_requests`
                     %% — both land here, and both close the connection.
                     exit_closing(S, Req, ManualLeftover);
