@@ -40,6 +40,7 @@
     oldest_ack_eliciting/1,
     unacked_since/1,
     unacked_ack_eliciting/1,
+    map_data/2,
     smoothed_rtt/1,
     rtt_var/1,
     latest_rtt/1,
@@ -543,6 +544,24 @@ which a probe can carry again (RFC 9002 §6.2.4): `[]` if none is in flight.
 -spec unacked_ack_eliciting(t()) -> [term()].
 unacked_ack_eliciting(#loss{sent = Sent}) ->
     [Data || #sent{ack_eliciting = true, data = Data} <- queue:to_list(Sent)].
+
+-doc """
+Change the caller data of every packet that is not yet acknowledged or lost,
+as to leave out what is not to be sent again.
+""".
+-spec map_data(fun((term()) -> term()), t()) -> t().
+map_data(Fun, #loss{sent = Sent} = Loss) ->
+    Loss#loss{
+        sent = queue:filtermap(
+            fun(#sent{data = Data} = Packet) ->
+                case Fun(Data) of
+                    Data -> true;
+                    Changed -> {true, Packet#sent{data = Changed}}
+                end
+            end,
+            Sent
+        )
+    }.
 
 -doc "Record a PTO expiry, which doubles the next probe timeout.".
 -spec on_pto_expired(t()) -> t().
