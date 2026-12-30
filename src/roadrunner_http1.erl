@@ -1783,10 +1783,10 @@ status_line(Status) -> [~"HTTP/1.1 ", integer_to_binary(Status), ~" \r\n"].
 encode_headers([]) ->
     [];
 encode_headers([{Name, Value} | Rest]) ->
-    %% Reject CR/LF/NUL in a name or value: either would let an attacker
-    %% who controls part of it inject a new header or terminate the block
-    %% early. Crash hard so a handler echoing unvalidated user input into
-    %% a header turns into a 500, not a wire-level vulnerability.
+    %% Reject CR/LF/NUL in a value, and a name that is no token: either would
+    %% let an attacker who controls part of it inject a new header or terminate
+    %% the block early. Crash hard so a handler echoing unvalidated user input
+    %% into a header turns into a 500, not a wire-level vulnerability.
     ok = roadrunner_http:check_header_safe(Name, name),
     ok = roadrunner_http:check_header_safe(Value, value),
     [Name, ~": ", Value, ~"\r\n" | encode_headers(Rest)].

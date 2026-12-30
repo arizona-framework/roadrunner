@@ -87,6 +87,14 @@ accessors that operate on it.
 %% to a payload this long and many times a short one.
 -define(GATHER_BELOW, 512).
 
+%% A byte of a token (RFC 9110 §5.6.2).
+-define(IS_TCHAR(C),
+    (C >= $a andalso C =< $z orelse C =:= $- orelse C >= $A andalso C =< $Z orelse
+        C >= $0 andalso C =< $9 orelse C =:= $_ orelse C =:= $. orelse C =:= $! orelse
+        C >= $# andalso C =< $' orelse C =:= $* orelse C =:= $+ orelse C =:= $^ orelse
+        C =:= $` orelse C =:= $| orelse C =:= $~)
+).
+
 %% The gathered payloads are the tail of the list, which iodata allows.
 -dialyzer({no_improper_lists, [append_body/2, gather_body/2, own_body/3]}).
 
@@ -239,10 +247,12 @@ format_http_date(Posix) ->
     roadrunner_clock:format(Posix).
 
 -doc """
-Validate that a header name or value contains no CR, LF, or NUL —
-the bytes that would let an attacker who controls the value inject
-new headers (or terminate the header block early). Crashes with
-`{header_injection, Kind, Bin}` when an unsafe byte is present.
+Validate a header name or value before it goes on the wire. A name has to
+be a token (RFC 9110 §5.6.2), so it has no space and no colon. A value
+contains no CR, LF, or NUL — the bytes that would let an attacker who
+controls the value inject new headers (or terminate the header block
+early). Crashes with `{header_injection, Kind, Bin}` on one that is not
+like that.
 
 Public so any response path emitting a single header (e.g.
 `roadrunner_stream_response` for chunked-response trailers) can run
@@ -250,20 +260,24 @@ the check before writing to the wire.
 """.
 -spec check_header_safe(binary(), name | value) -> ok.
 check_header_safe(Bin, Kind) ->
-    case is_header_safe(Bin) of
+    case is_safe(Kind, Bin) of
         true -> ok;
         false -> error({header_injection, Kind, Bin})
     end.
 
-%% The kind of the first field with CR, LF or NUL in it, or `none`: the
-%% check a response path that answers 500 for an unsafe header, instead
+-spec is_safe(name | value, binary()) -> boolean().
+is_safe(name, Name) -> is_token(Name);
+is_safe(value, Value) -> is_header_safe(Value).
+
+%% The kind of the first field that must not go on the wire (`check_header_safe/2`),
+%% or `none`: the check a response path that answers 500 for one, instead
 %% of crashing on it, runs before anything is sent.
 -doc false.
 -spec unsafe_header(headers()) -> none | name | value.
 unsafe_header([]) ->
     none;
 unsafe_header([{Name, Value} | Rest]) ->
-    case is_header_safe(Name) of
+    case is_token(Name) of
         true ->
             case is_header_safe(Value) of
                 true -> unsafe_header(Rest);
@@ -272,6 +286,45 @@ unsafe_header([{Name, Value} | Rest]) ->
         false ->
             name
     end.
+
+%% Whether `Name` can be the name of a header, in any case of letters. The names that many
+%% responses have stand here as they are: it takes less to find one of them than to go over
+%% its bytes.
+-spec is_token(binary()) -> boolean().
+is_token(~"content-type") -> true;
+is_token(~"content-length") -> true;
+is_token(~"date") -> true;
+is_token(~"server") -> true;
+is_token(~"connection") -> true;
+is_token(~"cache-control") -> true;
+is_token(~"etag") -> true;
+is_token(~"last-modified") -> true;
+is_token(~"vary") -> true;
+is_token(~"location") -> true;
+is_token(~"set-cookie") -> true;
+is_token(~"content-encoding") -> true;
+is_token(~"accept-ranges") -> true;
+is_token(~"content-range") -> true;
+is_token(~"transfer-encoding") -> true;
+is_token(~"allow") -> true;
+is_token(~"retry-after") -> true;
+is_token(~"expires") -> true;
+is_token(~"content-disposition") -> true;
+is_token(~"x-request-id") -> true;
+is_token(~"access-control-allow-origin") -> true;
+is_token(~"content-security-policy") -> true;
+is_token(~"referrer-policy") -> true;
+is_token(~"strict-transport-security") -> true;
+is_token(~"x-content-type-options") -> true;
+is_token(~"x-frame-options") -> true;
+is_token(~"grpc-status") -> true;
+is_token(~"grpc-message") -> true;
+is_token(<<C, Rest/binary>>) when ?IS_TCHAR(C) -> is_token_rest(Rest);
+is_token(_Name) -> false.
+
+-spec is_token_rest(binary()) -> boolean().
+is_token_rest(<<C, Rest/binary>>) when ?IS_TCHAR(C) -> is_token_rest(Rest);
+is_token_rest(Rest) -> Rest =:= ~"".
 
 %% `true` when `Bin` holds no CR, LF or NUL. SWAR, 7 bytes per step (see
 %% `roadrunner_swar.hrl`): a word with no byte below 0x0E is safe; a word
@@ -393,22 +446,17 @@ connection_specific_field(_) -> false.
 
 %% Whether a field of this name says where the content of an HTTP/1.1 message ends (RFC
 %% 9112 §6.3): `coding` for a `transfer-encoding`, `length` for a `content-length`, both in
-%% any case of letters, and `unclear` for one of them with spaces around its name.
+%% any case of letters.
 -doc false.
--spec framing_field(binary()) -> none | coding | length | unclear.
+-spec framing_field(binary()) -> none | coding | length.
 framing_field(~"content-length") ->
     length;
 framing_field(~"transfer-encoding") ->
     coding;
-framing_field(<<First, _:13/binary, _/binary>> = Name) when
-    First =:= $c; First =:= $t; First =:= $C; First =:= $T; First =:= $\s; First =:= $\t
-->
-    Bare = roadrunner_bin:trim_ows(Name),
-    case roadrunner_bin:ascii_lowercase(Bare) of
-        ~"content-length" when byte_size(Bare) =:= byte_size(Name) -> length;
-        ~"transfer-encoding" when byte_size(Bare) =:= byte_size(Name) -> coding;
-        ~"content-length" -> unclear;
-        ~"transfer-encoding" -> unclear;
+framing_field(Name) when byte_size(Name) =:= 14; byte_size(Name) =:= 17 ->
+    case roadrunner_bin:ascii_lowercase(Name) of
+        ~"content-length" -> length;
+        ~"transfer-encoding" -> coding;
         _ -> none
     end;
 framing_field(_Name) ->

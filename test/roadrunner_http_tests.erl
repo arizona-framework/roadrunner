@@ -187,6 +187,62 @@ check_header_safe_low_byte_then_cr_in_the_tail_test() ->
     %% A tab flags the short tail, whose exact check must find the CR.
     ?assertError({header_injection, value, _}, roadrunner_http:check_header_safe(~"a\t\rb", value)).
 
+check_header_safe_takes_tokens_as_names_test() ->
+    %% RFC 9110 §5.6.2, each byte as the first, in the middle and as the last.
+    Tokens = lists:seq($a, $z) ++ lists:seq($A, $Z) ++ lists:seq($0, $9) ++ "!#$%&'*+-.^_`|~",
+    [
+        case lists:member(B, Tokens) of
+            true ->
+                ?assertEqual(ok, roadrunner_http:check_header_safe(Name, name));
+            false ->
+                ?assertError(
+                    {header_injection, name, Name}, roadrunner_http:check_header_safe(Name, name)
+                )
+        end
+     || B <- lists:seq(0, 255), Name <- [<<B>>, <<B, "x">>, <<"x", B, "x">>, <<"x-", B>>]
+    ].
+
+check_header_safe_takes_no_name_that_is_empty_or_no_binary_test() ->
+    [
+        ?assertError({header_injection, name, Name}, roadrunner_http:check_header_safe(Name, name))
+     || Name <- [~"", etag, "etag"]
+    ].
+
+check_header_safe_knows_the_names_of_most_responses_test() ->
+    [
+        ?assertEqual(ok, roadrunner_http:check_header_safe(Name, name))
+     || Name <- [
+            ~"content-type",
+            ~"content-length",
+            ~"date",
+            ~"server",
+            ~"connection",
+            ~"cache-control",
+            ~"etag",
+            ~"last-modified",
+            ~"vary",
+            ~"location",
+            ~"set-cookie",
+            ~"content-encoding",
+            ~"accept-ranges",
+            ~"content-range",
+            ~"transfer-encoding",
+            ~"allow",
+            ~"retry-after",
+            ~"expires",
+            ~"content-disposition",
+            ~"x-request-id",
+            ~"access-control-allow-origin",
+            ~"content-security-policy",
+            ~"referrer-policy",
+            ~"strict-transport-security",
+            ~"x-content-type-options",
+            ~"x-frame-options",
+            ~"grpc-status",
+            ~"grpc-message"
+        ]
+    ].
+
 %% --- request_pseudo_headers/1: :path and CONNECT ---
 
 pseudo_path_follows_the_target_rules_test() ->
@@ -560,13 +616,8 @@ framing_field_knows_names_in_any_letters_test() ->
      || {Field, Names} <- [
             {length, [~"content-length", ~"Content-Length", ~"CONTENT-LENGTH"]},
             {coding, [~"transfer-encoding", ~"Transfer-Encoding", ~"tRANSFER-eNCODING"]},
-            {unclear, [
-                ~"content-length ",
-                ~" Content-Length",
-                ~"\ttransfer-encoding",
-                ~"Transfer-Encoding \t"
-            ]},
-            {none, [~"", ~"te", ~"content-type", ~"content-lengths", ~"content length", ~"etag"]}
+            {none, [~"", ~"te", ~"content-type", ~"content-lengths", ~"content.length", ~"etag"]},
+            {none, [~"x-ratelimit-limit", ~"content-length "]}
         ],
         Name <- Names
     ].
@@ -585,11 +636,8 @@ without_framing_drops_what_says_where_the_content_ends_test() ->
         ~"content-length",
         ~"Content-Length",
         ~"CONTENT-LENGTH",
-        ~"content-length ",
-        ~" \tContent-Length\t ",
         ~"transfer-encoding",
-        ~"Transfer-Encoding",
-        ~"\ttransfer-encoding "
+        ~"Transfer-Encoding"
     ],
     ?assertEqual(Kept, roadrunner_http:without_framing(Kept)),
     ?assertEqual(

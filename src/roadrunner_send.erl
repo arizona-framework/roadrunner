@@ -40,8 +40,9 @@ one from the fun, as `handle/1` does.
 What a call returns and when it raises:
 
 - `ok` (or `{ok, Send}` from `stream/3`) once the response went out.
-- `{error, Reason}` when it could not: the transport failed, a header has
-  CR/LF/NUL (`unsafe_header`), the headers are over the client's HTTP/2
+- `{error, Reason}` when it could not: the transport failed, a header has a
+  name that is no token or CR/LF/NUL in its value (`unsafe_header`), the
+  headers are over the client's HTTP/2
   or HTTP/3 limit, `file/4`'s file is missing or shorter than its range,
   or an upgrade was refused. A final response that could not go out is
   answered `500` in its place.
@@ -75,8 +76,10 @@ Interim responses get only the headers they are given.
 `roadrunner_compress` does not compress a response sent this way.
 
 The rules of the other response shapes apply. Header names must be
-lowercase. A response with a CR, LF or NUL in a header, or (on HTTP/2
-and HTTP/3) headers over the client's header size limit, is not sent:
+lowercase. A response with a header whose name is no token (RFC 9110
+§5.6.2), such as one with a space or a colon in it, or whose value has a CR,
+LF or NUL, or (on HTTP/2 and HTTP/3) with headers over the client's header
+size limit, is not sent:
 the final ones are answered `500` and the call returns an error. A HEAD
 request gets no body from `reply/2,4` or `file/4`. An interim response
 to an HTTP/1.0 client is skipped, as RFC 9110 §15.2 asks.
