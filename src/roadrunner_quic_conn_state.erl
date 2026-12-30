@@ -1476,6 +1476,9 @@ owner_close(
     {State1#state{phase = closed, pending_close = undefined}, Effects};
 owner_close(_ErrorCode, _Reason, _Now, #state{phase = handshaking} = State) ->
     {State#state{phase = closed}, []};
+owner_close(_ErrorCode, _Reason, _Now, #state{phase = draining} = State) ->
+    %% Closing already: a CONNECTION_CLOSE was sent or received.
+    {State, []};
 owner_close(ErrorCode, Reason, Now, State) ->
     send_owner_close(ErrorCode, Reason, Now, State).
 
@@ -3945,6 +3948,11 @@ send_on(_Now, State) ->
     {State, []}.
 
 -spec send_pass(integer(), t()) -> {t(), [effect()]}.
+send_pass(_Now, #state{phase = draining} = State) ->
+    %% Nothing but a CONNECTION_CLOSE goes out any more (RFC 9000 §10.2), also
+    %% for an owner that still reads what came before the close. The drain
+    %% timer runs on.
+    {State, []};
 send_pass(Now, #state{later_at = At} = State) when is_integer(At) ->
     send_pass(Now, State#state{later_at = undefined});
 send_pass(Now, #state{phase = Before} = State) ->
@@ -4765,6 +4773,12 @@ of what is in flight for the whole `SendTimeout`, whatever else it sent, and
 otherwise comes back when that would be so.
 """.
 -spec handle_timeout(integer(), atom(), t()) -> {t(), [effect()]}.
+handle_timeout(_Now, _Kind, #state{phase = draining} = State) ->
+    %% The drain window elapsed (RFC 9000 §10.2): become closed so the shell
+    %% tears the connection down. The owner already knows of the close: it
+    %% made it, or heard `{closed, _}` as the connection began to close. It is
+    %% the one timer there is then.
+    {State#state{phase = closed}, []};
 handle_timeout(Now, pto, State) ->
     State1 = lists:foldl(fun(Level, S) -> on_pto(Now, Level, S) end, State, present_levels(State)),
     {State2, Effects} = send_pass(Now, rechallenge_stranded(State1)),
@@ -4782,13 +4796,6 @@ handle_timeout(Now, idle, #state{idle_since = Since, idle_timeout = IdleTimeout}
         _Deadline ->
             close_silently(idle_timeout, State)
     end;
-handle_timeout(_Now, Kind, #state{phase = Phase} = State) when
-    Kind =:= ack orelse Kind =:= path orelse Kind =:= stall orelse Kind =:= unacked,
-    Phase =:= closed orelse Phase =:= draining
-->
-    %% A closing connection sends nothing more, a delayed ACK, a path
-    %% challenge or a reset included.
-    {State, []};
 handle_timeout(Now, stall, State) ->
     {Stalled, Next} = stalled(Now, State),
     {State1, Releases} = lists:foldl(
@@ -4811,12 +4818,7 @@ handle_timeout(Now, path, #state{peer = Peer} = State) ->
 handle_timeout(Now, ack, State) ->
     %% The wait of a delayed ACK, or of a write that waits as it does, ran out
     %% with no packet to carry it: send it now.
-    send_pass(Now, State);
-handle_timeout(_Now, drain, State) ->
-    %% The drain window elapsed (RFC 9000 §10.2): become closed so the shell
-    %% tears the connection down. The owner already knows of the close: it
-    %% made it, or heard `{closed, _}` as the connection began to close.
-    {State#state{phase = closed}, []}.
+    send_pass(Now, State).
 
 %% When the client will have acknowledged nothing of what is in flight for the
 %% whole `send_timeout`, or `undefined` with nothing there. At least three
