@@ -173,11 +173,15 @@ deliver_disconnect(Handler, Push, State, Reason) ->
 -spec make_push(roadrunner_transport:socket(), roadrunner_stream_response:framing()) ->
     roadrunner_handler:push_fun().
 make_push(Socket, raw) ->
-    fun(Data) -> roadrunner_transport:send(Socket, Data, iolist_size(Data)) end;
+    fun(Data) ->
+        roadrunner_crash_log:wrote(roadrunner_transport:send(Socket, Data, iolist_size(Data)))
+    end;
 make_push(Socket, _Chunks) ->
     fun(Data) ->
         case roadrunner_stream_response:chunk_or_empty(Data) of
-            {[], 0} -> ok;
-            {Chunk, Size} -> roadrunner_transport:send(Socket, Chunk, Size)
+            {[], 0} ->
+                ok;
+            {Chunk, Size} ->
+                roadrunner_crash_log:wrote(roadrunner_transport:send(Socket, Chunk, Size))
         end
     end.

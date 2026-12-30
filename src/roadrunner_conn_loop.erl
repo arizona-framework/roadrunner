@@ -2342,16 +2342,9 @@ report_crash(
     #loop_state{cfg = #h1_cfg{listener_name = ListenerName}}, Handler, Span, Class, Reason, Stack
 ) ->
     ok = roadrunner_event:request_exception(Span, Class, Reason, Stack),
-    {Shown, ShownStack} = roadrunner_crash_log:shown(
-        ListenerName, Reason, Stack
-    ),
-    logger:error(#{
-        msg => "roadrunner handler crashed",
-        handler => Handler,
-        class => Class,
-        reason => Shown,
-        stacktrace => ShownStack
-    }).
+    roadrunner_crash_log:report(
+        "roadrunner handler crashed", Handler, ListenerName, Class, Reason, Stack
+    ).
 
 %% The handler's return, its response ready to be sent. It runs under the
 %% handler's `try`, so a return of another shape is answered as a crash of
@@ -2451,7 +2444,7 @@ send_finish(S, Req, _Kind, Headers) ->
 send_emit(#loop_state{cfg = #h1_cfg{socket = Socket, alt_svc = AltSvc}} = S, Handler, Method) ->
     fun
         ({inform, Status, Headers}, Req) ->
-            send_interim(Socket, Status, Headers, AltSvc, Req);
+            roadrunner_crash_log:wrote(send_interim(Socket, Status, Headers, AltSvc, Req));
         ({reply, Status, Headers0, Body}, Req) ->
             ok = roadrunner_conn:skip_continue(Req),
             Headers = with_close_if_closing(S, Method, Req, Status, Headers0),
@@ -2466,7 +2459,7 @@ send_emit(#loop_state{cfg = #h1_cfg{socket = Socket, alt_svc = AltSvc}} = S, Han
                 roadrunner_transport:send(Socket, Resp, reply_size(Method, Status, Size)),
                 buffered_response
             ),
-            {Result, Status, Headers};
+            {roadrunner_crash_log:wrote(Result), Status, Headers};
         ({stream, Status, Headers}, Req) ->
             %% The heap floor drops before the stream starts, as for a
             %% returned one. The connection closes after a stream, so the
@@ -2475,6 +2468,7 @@ send_emit(#loop_state{cfg = #h1_cfg{socket = Socket, alt_svc = AltSvc}} = S, Han
             ok = roadrunner_conn:continue_before_stream(Req),
             {Framing, Head} = stream_head(Status, Headers, AltSvc, asked_with(Method, Req)),
             {Result, Send} = roadrunner_stream_response:start(Socket, Head, Framing),
+            _ = roadrunner_crash_log:wrote(Result),
             {roadrunner_send_writer:started(Result, Send), Status, Headers};
         ({sendfile, Status, Headers0, Spec}, Req) ->
             ok = roadrunner_conn:skip_continue(Req),

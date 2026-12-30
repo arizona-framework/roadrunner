@@ -194,8 +194,10 @@ over_peer_limit(Conn, StreamId, Handler, Fields) ->
 send_interim(Conn, StreamId, Status, Headers) ->
     Fields = field_section(Status, Headers),
     case fits_peer_limit(Fields, get(?PEER_LIMIT_KEY)) of
-        true -> send_data(Conn, StreamId, header_frame(Fields), false);
-        false -> {error, field_section_too_large}
+        true ->
+            roadrunner_crash_log:wrote(send_data(Conn, StreamId, header_frame(Fields), false));
+        false ->
+            {error, field_section_too_large}
     end.
 
 %% The head of a `roadrunner_send:stream/3` response, with the status
@@ -209,7 +211,9 @@ start_stream(Conn, StreamId, Handler, Status, Headers) ->
     Fields = field_section(Status, Headers),
     case fits_peer_limit(Fields, get(?PEER_LIMIT_KEY)) of
         true ->
-            Result = send_data(Conn, StreamId, header_frame(Fields), false),
+            Result = roadrunner_crash_log:wrote(
+                send_data(Conn, StreamId, header_frame(Fields), false)
+            ),
             Send = fun(Data, FinFlag) -> stream_send(Conn, StreamId, Data, FinFlag) end,
             {roadrunner_send_writer:started(Result, Send), Status};
         false ->
@@ -423,15 +427,13 @@ stream_send(Conn, StreamId, Data, nofin) ->
         0 ->
             ok;
         Len ->
-            send_data(
-                Conn, StreamId, roadrunner_quic_h3_frame:encode_data(Data, Len), false
-            )
+            Frame = roadrunner_quic_h3_frame:encode_data(Data, Len),
+            wrote(get(?FIN_KEY), send_data(Conn, StreamId, Frame, false))
     end;
 stream_send(Conn, StreamId, Data, fin) ->
-    put(?FIN_KEY, true),
-    send_data(
-        Conn, StreamId, roadrunner_quic_h3_frame:encode_data(Data, iolist_size(Data)), true
-    );
+    Ended = put(?FIN_KEY, true),
+    Frame = roadrunner_quic_h3_frame:encode_data(Data, iolist_size(Data)),
+    wrote(Ended, send_data(Conn, StreamId, Frame, true));
 stream_send(Conn, StreamId, Data, {fin, Trailers}) ->
     %% Trailers go out after the status + body, so an injected one cannot
     %% become a 500. One pass crashes on the RFC 9110 §5.5 check (so the conn
@@ -443,14 +445,17 @@ stream_send(Conn, StreamId, Data, {fin, Trailers}) ->
     %% (RFC 9114 §4.2.2), which cannot become a 500 either.
     Stripped = roadrunner_http:strip_connection_specific_fields_safe(Trailers),
     ok = check_trailers(Stripped),
-    put(?FIN_KEY, true),
-    TrailersFrame = header_frame(Stripped),
-    send_data(
-        Conn,
-        StreamId,
-        [roadrunner_quic_h3_frame:encode_data(Data, iolist_size(Data)), TrailersFrame],
-        true
-    ).
+    Ended = put(?FIN_KEY, true),
+    Frames = [
+        roadrunner_quic_h3_frame:encode_data(Data, iolist_size(Data)), header_frame(Stripped)
+    ],
+    wrote(Ended, send_data(Conn, StreamId, Frames, true)).
+
+%% A write fails as well when the response has ended before (`?FIN_KEY`): then the
+%% client is not what is wrong.
+-spec wrote(Ended :: true | undefined, Result) -> Result when Result :: ok | {error, term()}.
+wrote(true, Result) -> Result;
+wrote(undefined, Result) -> roadrunner_crash_log:wrote(Result).
 
 %% `{sendfile, ...}` response. A small part goes out as any whole response
 %% does: one message for the headers and the data, and nothing to wait for. When
@@ -597,13 +602,14 @@ loop_push(Conn, StreamId, Data) ->
         0 ->
             ok;
         Len ->
-            try
-                send_data(
-                    Conn, StreamId, roadrunner_quic_h3_frame:encode_data(Data, Len), false
-                )
-            catch
-                exit:{quic_conn_down, _} -> {error, closed}
-            end
+            Frame = roadrunner_quic_h3_frame:encode_data(Data, Len),
+            Result =
+                try
+                    send_data(Conn, StreamId, Frame, false)
+                catch
+                    exit:{quic_conn_down, _} -> {error, closed}
+                end,
+            roadrunner_crash_log:wrote(Result)
     end.
 
 %% The response field section as sent: `:status` + the handler's headers,

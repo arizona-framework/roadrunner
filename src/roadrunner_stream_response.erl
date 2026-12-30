@@ -111,20 +111,34 @@ start(Socket, Head, Framing) ->
 
 -spec send_fun(roadrunner_transport:socket(), framing()) -> roadrunner_handler:send_fun().
 send_fun(Socket, raw) ->
-    fun(Data, FinFlag) ->
-        _ = FinFlag =:= nofin orelse put(?FIN_KEY, true),
-        roadrunner_transport:send(Socket, Data, iolist_size(Data))
+    fun
+        (Data, nofin) ->
+            sent(roadrunner_transport:send(Socket, Data, iolist_size(Data)));
+        (Data, _Fin) ->
+            Ended = put(?FIN_KEY, true),
+            wrote(Ended, roadrunner_transport:send(Socket, Data, iolist_size(Data)))
     end;
 send_fun(Socket, _Chunks) ->
     fun
         (Data, nofin) ->
             {Frame, Size} = stream_frame(Data, nofin),
-            roadrunner_transport:send(Socket, Frame, Size);
+            sent(roadrunner_transport:send(Socket, Frame, Size));
         (Data, FinFlag) ->
-            _ = put(?FIN_KEY, true),
+            Ended = put(?FIN_KEY, true),
             {Frame, Size} = stream_frame(Data, FinFlag),
-            roadrunner_transport:send(Socket, Frame, Size)
+            wrote(Ended, roadrunner_transport:send(Socket, Frame, Size))
     end.
+
+%% What a piece gave that does not end the response. Only one that failed asks whether
+%% the response had ended before, so the others cost nothing more.
+-spec sent(Result) -> Result when Result :: ok | {error, term()}.
+sent(ok) -> ok;
+sent(Failed) -> wrote(get(?FIN_KEY), Failed).
+
+%% `Ended` says whether the response had ended before this write.
+-spec wrote(Ended :: true | undefined, Result) -> Result when Result :: ok | {error, term()}.
+wrote(true, Result) -> Result;
+wrote(undefined, Result) -> roadrunner_crash_log:wrote(Result).
 
 %% Build the wire frame for one chunked-stream emission.
 %%

@@ -124,7 +124,7 @@ make_push(ConnPid, StreamId) ->
                 catch
                     exit:conn_down ->
                         _ = roadrunner_http2_worker_sync:monitor_conn(ConnPid),
-                        {error, closed}
+                        roadrunner_crash_log:wrote({error, closed})
                 end
         end
     end.
@@ -135,5 +135,5 @@ make_push(ConnPid, StreamId) ->
 closed_push(Data) ->
     case iolist_size(Data) of
         0 -> ok;
-        _ -> {error, closed}
+        _ -> roadrunner_crash_log:wrote({error, closed})
     end.

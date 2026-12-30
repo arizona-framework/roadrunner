@@ -656,15 +656,10 @@ run_response(Worker, Protocol, Conn, StreamId, Handler, Req, Kind, Final, Span, 
     erlang:stacktrace()
 ) -> ok.
 report_crash(Protocol, Listener, Handler, Span, Class, Reason, Stack) ->
-    {Shown, ShownStack} = roadrunner_crash_log:shown(Listener, Reason, Stack),
     ok = roadrunner_event:request_exception(Span, Class, Reason, Stack),
-    logger:error(#{
-        msg => crash_message(Protocol),
-        handler => Handler,
-        class => Class,
-        reason => Shown,
-        stacktrace => ShownStack
-    }).
+    roadrunner_crash_log:report(
+        crash_message(Protocol), Handler, Listener, Class, Reason, Stack
+    ).
 
 %% Sample the heap before a streamed or file response goes out (see
 %% raise_heap_floor/1).
