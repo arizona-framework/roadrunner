@@ -106,6 +106,7 @@
 
 -export([
     settings/9,
+    with_certificate/3,
     new/7,
     handle_datagram/4,
     handle_datagrams/4,
@@ -709,6 +710,11 @@ settings(
         send_stall = SendStall,
         send_timeout = SendTimeout
     }.
+
+-doc "The same settings with another certificate chain, leaf first, and what signs for it.".
+-spec with_certificate([binary()], roadrunner_quic_tls_auth:signer(), settings()) -> settings().
+with_certificate(CertChain, Signer, Settings) ->
+    Settings#settings{cert_chain = CertChain, signer = Signer}.
 
 -doc """
 Build the connection state from its listener's `Settings` and the birth time

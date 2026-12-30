@@ -459,6 +459,116 @@ stretched_inside(<<16#30, 16#82, _:16, 16#30, 16#82, Length:16, Rest/binary>>, M
     First = stretched(<<16#30, 16#82, Length:16, Fields/binary>>, More),
     <<16#30, 16#82, (byte_size(First) + byte_size(Others)):16, First/binary, Others/binary>>.
 
+%% =============================================================================
+%% When it looks again
+%% =============================================================================
+
+%% Which files count: those that are read, of each of several certificates.
+looks_at_the_files_it_reads_test_() ->
+    in_dir(fun(Dir) ->
+        [A, B] = [pem(Dir, Name, [entry('PrivateKeyInfo', on(ed25519))]) || Name <- ["a", "b"]],
+        Files = fun(Opts) ->
+            case roadrunner_quic_cert:look(Opts) of
+                none -> none;
+                Seen -> [File || {File, _} <- Seen]
+            end
+        end,
+        [
+            ?_assertEqual(Seen, Files(Opts))
+         || {Seen, Opts} <- [
+                {[A, B], [{certfile, A}, {keyfile, B}]},
+                {[A], [{certfile, A}]},
+                {[A], [{certfile, A}, {keyfile, undefined}]},
+                {[B], [{cert, ~"der"}, {certfile, A}, {keyfile, B}]},
+                {[A], [{certfile, A}, {key, {'PrivateKeyInfo', ~"der"}}, {keyfile, B}]},
+                {[A, B], [{certs_keys, [#{certfile => A}, #{cert => ~"der", keyfile => B}]}]},
+                {none, [{cert, ~"der"}, {key, {'PrivateKeyInfo', ~"der"}}]}
+            ]
+        ]
+    end).
+
+%% From each kind of key to the next one, in the two steps of a renewal: between them the
+%% certificate and the key do not fit, and the one from before stays.
+renews_every_kind_of_key_test_() ->
+    in_dir(fun(Dir) ->
+        fun() ->
+            Cert = fun(Key) -> pem(Dir, "cert", [{'Certificate', cert(Key), not_encrypted}]) end,
+            Kept = fun(Key) -> pem(Dir, "key", [entry('PrivateKeyInfo', Key)]) end,
+            [{_, First} | Others] = keys(),
+            Opts = [{certfile, Cert(First)}, {keyfile, Kept(First)}],
+            Store = roadrunner_quic_cert:new_store(roadrunner_quic_cert:load(Opts)),
+            Now = fun() ->
+                {_Leaf, _Chain, Signer} = roadrunner_quic_cert:current(Store),
+                signs_with(Signer)
+            end,
+            lists:foldl(
+                fun({_Kind, Key}, {Before, Seen}) ->
+                    _ = Cert(Key),
+                    Seen1 = roadrunner_quic_cert:renew(Store, Opts, Seen),
+                    ?assertEqual(bare(Before), Now()),
+                    _ = Kept(Key),
+                    Seen2 = roadrunner_quic_cert:renew(Store, Opts, Seen1),
+                    ?assertEqual(bare(Key), Now()),
+                    {Key, Seen2}
+                end,
+                {First, roadrunner_quic_cert:look(Opts)},
+                Others
+            )
+        end
+    end).
+
+%% What looks like a certificate and has no public key changes nothing.
+renewed_with_nonsense_test_() ->
+    in_dir(fun(Dir) ->
+        [
+            ?_test(begin
+                Key = on(secp256r1),
+                File = fun(Der) -> pem(Dir, "cert", [{'Certificate', Der, not_encrypted}]) end,
+                KeyFile = pem(Dir, "key", [entry('PrivateKeyInfo', Key)]),
+                Opts = [{certfile, File(cert(Key))}, {keyfile, KeyFile}],
+                Cert = roadrunner_quic_cert:load(Opts),
+                Store = roadrunner_quic_cert:new_store(Cert),
+                Seen = roadrunner_quic_cert:look(Opts),
+                _ = File(<<16#30, (byte_size(Parts)), Parts/binary>>),
+                ?assertMatch({_, _, _}, roadrunner_quic_cert:load(Opts)),
+                ?assertNotEqual(Seen, roadrunner_quic_cert:renew(Store, Opts, Seen)),
+                ?assertEqual(Cert, roadrunner_quic_cert:current(Store))
+            end)
+         || Parts <- [
+                %% Its first part is not built of parts, or has no fields.
+                <<16#10, 1, 7, 16#30, 0, 16#03, 1, 0>>,
+                <<16#30, 0, 16#30, 0, 16#03, 1, 0>>
+            ]
+        ]
+    end).
+
+%% The files are read again only when one of them changed.
+reads_again_what_changed_test_() ->
+    in_dir(fun(Dir) ->
+        fun() ->
+            Write = fun(Key) ->
+                pem(Dir, "both", [
+                    {'Certificate', cert(Key), not_encrypted}, entry('PrivateKeyInfo', Key)
+                ])
+            end,
+            Key = on(secp256r1),
+            Opts = [{certfile, Write(Key)}],
+            Seen = roadrunner_quic_cert:look(Opts),
+            Cert = roadrunner_quic_cert:load(Opts),
+            Store = roadrunner_quic_cert:new_store(Cert),
+            ?assertEqual(Seen, roadrunner_quic_cert:renew(Store, Opts, Seen)),
+            ?assertEqual(Cert, roadrunner_quic_cert:current(Store)),
+            %% Another size.
+            _ = Write(on(secp384r1)),
+            Seen1 = roadrunner_quic_cert:renew(Store, Opts, Seen),
+            ?assertNotEqual(Seen, Seen1),
+            {Leaf, _, _} = roadrunner_quic_cert:current(Store),
+            {New, _, _} = roadrunner_quic_cert:load(Opts),
+            ?assertEqual(New, Leaf),
+            ?assertNotEqual(element(1, Cert), Leaf)
+        end
+    end).
+
 load(Opts) ->
     {Leaf, Chain, Signer} = roadrunner_quic_cert:load(Opts),
     {Leaf, Chain, signs_with(Signer)}.
