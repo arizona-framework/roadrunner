@@ -20,6 +20,7 @@ smaller and smaller.
     credit_with_nothing_held_is_no_flood/1,
     credit_only_once_the_window_is_used_up/1,
     streamed_pieces_and_credit_once_used_up/1,
+    small_responses_end_beside_a_large_one/1,
     a_large_response_ends_beside_small_ones/1,
     a_window_made_smaller_holds_the_response/1,
     all_credit_is_spent_when_the_client_waits/1,
@@ -43,6 +44,7 @@ all() ->
         credit_with_nothing_held_is_no_flood,
         credit_only_once_the_window_is_used_up,
         streamed_pieces_and_credit_once_used_up,
+        small_responses_end_beside_a_large_one,
         a_large_response_ends_beside_small_ones,
         a_window_made_smaller_holds_the_response,
         all_credit_is_spent_when_the_client_waits,
@@ -199,6 +201,31 @@ streamed_pieces_and_credit_once_used_up(Config) ->
     ].
 
 %% Small responses take the credit that the large one waits to add up.
+%% The large response came first and waits for the connection's window, as its stream has
+%% a larger one. The small ones wait behind it and have their turn, whenever they come.
+small_responses_end_beside_a_large_one(Config) ->
+    #{socket := Socket} = Conn = connect(Config, 2 * ?MB, [?MB]),
+    #{got := #{1 := 65535}} = Conn1 = until_got(65535, Conn),
+    Conn2 = lists:foldl(fun ask/2, Conn1, [5, 5, 5]),
+    #{got := #{1 := Large} = Got} = credit_until_small_ones_end(Conn2),
+    ok = gen_tcp:close(Socket),
+    ?assertEqual(#{3 => 5, 5 => 5, 7 => 5}, maps:remove(1, Got)),
+    ?assert(Large < ?MB).
+
+until_got(Bytes, #{got := #{1 := Got}} = Conn) when Got >= Bytes -> Conn;
+until_got(Bytes, Conn) -> until_got(Bytes, read(10000, Conn)).
+
+%% A frame's worth and the small ones at a time, for the connection alone.
+credit_until_small_ones_end(#{got := #{1 := Large, 3 := 5, 5 := 5, 7 := 5}} = Conn) when
+    Large < ?MB
+->
+    Conn;
+credit_until_small_ones_end(#{got := #{1 := Large}} = Conn) when Large >= ?MB ->
+    Conn;
+credit_until_small_ones_end(#{socket := Socket} = Conn) ->
+    ok = gen_tcp:send(Socket, frame({window_update, 0, 16384 + 15})),
+    credit_until_small_ones_end(read_for(20, Conn)).
+
 a_large_response_ends_beside_small_ones(Config) ->
     Small = lists:duplicate(2000, 700),
     #{responses := [Large | Others]} =
