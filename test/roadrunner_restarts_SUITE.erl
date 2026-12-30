@@ -1,6 +1,7 @@
 -module(roadrunner_restarts_SUITE).
 -moduledoc """
-What ends with what: a listener comes back whatever ended it.
+What ends with what: a listener comes back whatever ended it, and takes no
+client before all of it has started.
 """.
 
 -behaviour(ct_suite).
@@ -11,7 +12,8 @@ What ends with what: a listener comes back whatever ended it.
 -export([suite/0, all/0, init_per_suite/1, end_per_suite/1, end_per_testcase/2]).
 -export([
     a_listener_comes_back_when_its_quic_pool_gives_up/1,
-    a_listener_that_is_told_to_shut_down_stays_down/1
+    a_listener_that_is_told_to_shut_down_stays_down/1,
+    no_client_is_served_by_a_listener_that_fails_to_start/1
 ]).
 %% Handler callback.
 -export([handle/1]).
@@ -22,7 +24,8 @@ suite() ->
 all() ->
     [
         a_listener_comes_back_when_its_quic_pool_gives_up,
-        a_listener_that_is_told_to_shut_down_stays_down
+        a_listener_that_is_told_to_shut_down_stays_down,
+        no_client_is_served_by_a_listener_that_fails_to_start
     ].
 
 init_per_suite(Config) ->
@@ -64,6 +67,20 @@ a_listener_that_is_told_to_shut_down_stays_down(_Config) ->
     Child = fun() -> [Pid || {?MODULE, Pid, _, _} <- supervisor:which_children(roadrunner_sup)] end,
     ok = until(fun() -> Child() =/= [Listener] end),
     ?assertEqual([], [Pid || Pid <- Child(), is_pid(Pid)]).
+
+no_client_is_served_by_a_listener_that_fails_to_start(_Config) ->
+    %% Its TCP port is free and its UDP port is not, so its start fails at HTTP/3, and a
+    %% client that is there from the first moment on must not get an answer before that.
+    {ok, Taken} = gen_udp:open(0, [{ip, {127, 0, 0, 1}}]),
+    {ok, Port} = inet:port(Taken),
+    Client = self(),
+    Asks = spawn_link(fun() -> Client ! {self(), ask(Port)} end),
+    ?assertMatch({error, _}, start(Port, #{ip => {127, 0, 0, 1}})),
+    Asks ! stop,
+    receive
+        {Asks, Answers} -> ?assertEqual([], Answers)
+    end,
+    ok = gen_udp:close(Taken).
 
 %% --- helpers ---
 
@@ -119,4 +136,25 @@ until(Holds) ->
             receive
             after 20 -> until(Holds)
             end
+    end.
+
+%% Asks again and again, and gives back each answer.
+ask(Port) ->
+    receive
+        stop -> []
+    after 0 ->
+        case
+            ssl:connect({127, 0, 0, 1}, Port, [binary, {active, false}, {verify, verify_none}], 500)
+        of
+            {ok, Sock} ->
+                _ = ssl:send(Sock, ~"GET / HTTP/1.1\r\nhost: x\r\n\r\n"),
+                Answer = ssl:recv(Sock, 0, 500),
+                _ = ssl:close(Sock),
+                case Answer of
+                    {ok, Data} -> [Data | ask(Port)];
+                    {error, _} -> ask(Port)
+                end;
+            {error, _} ->
+                ask(Port)
+        end
     end.
