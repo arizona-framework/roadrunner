@@ -12,6 +12,9 @@
 
 handle(#{path := ~"/events"} = Req) ->
     self() ! {event, ?EVENTS},
+    {{loop, 200, [{~"content-type", ~"text/event-stream"}], undefined}, Req};
+%% Begins and says no more.
+handle(#{path := ~"/wait"} = Req) ->
     {{loop, 200, [{~"content-type", ~"text/event-stream"}], undefined}, Req}.
 
 size() -> ?EVENTS * byte_size(?EVENT).
@@ -22,4 +25,7 @@ handle_info({event, 0}, _Push, State) ->
 handle_info({event, Left}, Push, State) ->
     ok = Push(?EVENT),
     self() ! {event, Left - 1},
-    {ok, State}.
+    {ok, State};
+%% The client is gone.
+handle_info({roadrunner_disconnect, _}, _Push, State) ->
+    {stop, State}.

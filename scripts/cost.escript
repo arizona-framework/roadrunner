@@ -40,6 +40,12 @@
 %%       out dearer: a change says something only if it is clearly larger
 %%       than how far the two are apart.
 %%
+%%   ./scripts/cost.escript memory [--runs N] [--base DIR [--gate]] [case...]
+%%       What a connection holds in the server's node, in KB, when it is idle
+%%       after three requests or has requests that wait. The kernel's part is
+%%       not in it. `--base` and `--gate` are as for `count`, and more than
+%%       ?MAX_MORE_HELD fails.
+%%
 %%   ./scripts/cost.escript turns
 %%       How often a connection of a busy server goes to the end of its
 %%       scheduler's run queue for an HTTP/1.1 request or a WebSocket
@@ -90,6 +96,13 @@
 %% is past a limit is measured again, and fails if it is past the same one twice.
 -define(MAX_MORE, [{reductions, 2.0, 0}, {words, 3.0, 0}, {binaries, 2.0, 0.5}]).
 -define(WIDER, #{{h3_large_and_small, reductions} => 4.0, {h3_events, reductions} => 4.0}).
+%% What a connection may hold more than on the base, in percent and KB. A few
+%% words more can take a heap to the emulator's next size, from 609 to 987 words,
+%% which is 3 KB.
+-define(MAX_MORE_HELD, 5.0).
+-define(MAX_KB_MORE, 3.0).
+%% The connections that `memory` opens for each case.
+-define(HELD_CONNS, 200).
 %% A count that does not gate, as it differs by 4.5% in the same build.
 -define(VARY, [{h1_json, reductions}]).
 
@@ -122,14 +135,7 @@ main(["turns"]) ->
 main(["count" | Args]) ->
     #{runs := Runs, names := Names} = Opts = opts(Args, #{runs => 1, names => []}),
     ok = setup(),
-    Arms = [{base, Dir} || #{base := Dir} <- [Opts]] ++ [{this, project_dir()}],
-    case [Dir || {base, Dir} <- Arms, ebins(Dir) =:= []] of
-        [] ->
-            ok;
-        [NoBuild] ->
-            io:format("no build found in ~s~n", [NoBuild]),
-            halt(2)
-    end,
+    Arms = arms(Opts),
     Cases = pick(Names, count_cases()),
     %% Read in any case, so that a wrong line fails the pull request it comes with.
     Accepted = accepted(maps:get(since, Opts, none)),
@@ -187,9 +193,27 @@ main(["native" | Args]) ->
         #{} ->
             main([])
     end;
+main(["memory" | Args]) ->
+    #{runs := Runs, names := Names} = Opts = opts(Args, #{runs => 3, names => []}),
+    ok = setup(),
+    Arms = arms(Opts),
+    Cases = pick(Names, memory_cases()),
+    case [Case || Case <- Cases, holds_more(Case, Arms, Runs)] of
+        More when More =/= [], is_map_key(gate, Opts) ->
+            io:format("~npast the limit, measured again:~n"),
+            case [element(1, Case) || Case <- More, holds_more(Case, Arms, Runs)] of
+                [] ->
+                    ok;
+                Failed ->
+                    io:format("~na connection holds more than on the base: ~s~n", [names(Failed)]),
+                    halt(1)
+            end;
+        _ ->
+            ok
+    end;
 main(_) ->
     io:format(
-        "usage: cost.escript growth|count [--runs N] [--base DIR [--gate [--since RELEASE]]] [case...]~n"
+        "usage: cost.escript growth|count|memory [--runs N] [--base DIR [--gate [--since RELEASE]]] [case...]~n"
         "       cost.escript native --base DIR [--runs N] [case...]~n"
         "       cost.escript turns~n"
     ),
@@ -201,6 +225,17 @@ opts(["--since", Release | Rest], #{base := _} = Opts) -> opts(Rest, Opts#{since
 opts(["--gate" | Rest], #{base := _} = Opts) -> opts(Rest, Opts#{gate => true});
 opts(["--" ++ _ | _], _Opts) -> main([]);
 opts(Names, Opts) -> Opts#{names := [list_to_atom(Name) || Name <- Names]}.
+
+%% The checkouts to run, the base first if there is one.
+arms(Opts) ->
+    Arms = [{base, Dir} || #{base := Dir} <- [Opts]] ++ [{this, project_dir()}],
+    case [Dir || {base, Dir} <- Arms, ebins(Dir) =:= []] of
+        [] ->
+            Arms;
+        [NoBuild] ->
+            io:format("no build found in ~s~n", [NoBuild]),
+            halt(2)
+    end.
 
 pick([], Cases) ->
     Cases;
@@ -586,6 +621,165 @@ instructions(Dir, Proto, Opts, N, Work) ->
     lists:sum(Counted) / N / 1000.
 
 %% ===========================================================================
+%% Memory: {Name, Protocol, ListenerOpts, Open(Port)}, where Open returns a
+%% function that closes the connection.
+%% ===========================================================================
+
+memory_cases() ->
+    [
+        {h1_idle, h1, #{}, h1_open(~"/", 3)},
+        {h1_tls_idle, h2, #{}, fun h1_tls_open/1},
+        {h1_waiting, h1, not_learned(), h1_open(~"/wait", 1)},
+        {h1_half_a_body, h1, #{}, fun h1_half_a_body/1},
+        {ws_idle, h1, not_learned(), fun ws_idle/1},
+        {h2c_idle, h2c, #{}, h2_open(~"/", 3)},
+        {h2c_8_waiting, h2c, #{}, h2_open(~"/wait", 8)},
+        {h3_idle, h3, #{}, h3_open(~"/", 3)},
+        {h3_8_waiting, h3, #{}, h3_open(~"/wait", 8)}
+    ].
+
+%% Without the heaps that a listener and a WebSocket session learn from what they
+%% did before: in these cases they come out as one size or another by chance.
+not_learned() ->
+    #{handler_spawn => #{heap_floor => false}, ws => #{heap_floor => false}}.
+
+%% As for a count, only a case of something new may be left out.
+holds_more({Name, _, _, _} = Case, Arms, Runs) ->
+    try
+        compare_held(Case, Arms, Runs)
+    catch
+        error:{Arm, Reason} when Arm =:= base; Arm =:= this ->
+            io:format("~-19s ~-6s FAILED: ~0tp~n", [Name, Arm, Reason]),
+            case Arm =:= base andalso not has_case(Name, hd(Arms)) of
+                true ->
+                    false = compare_held(Case, tl(Arms), Runs),
+                    io:format("~-19s not compared, the base cannot run it~n", [Name]),
+                    false;
+                false ->
+                    halt(2)
+            end
+    end.
+
+compare_held({Name, Proto, Opts, Open}, Arms, Runs) ->
+    %% All at once, as most of it is waiting and no time is measured.
+    Rows = side_by_side([
+        {Arm, fun() -> held(Dir, Proto, Opts, Open) end}
+     || _ <- lists:seq(1, Runs), {Arm, Dir} <- Arms
+    ]),
+    Held = [{Arm, lists:min([KB || {Of, KB} <- Rows, Of =:= Arm])} || {Arm, _} <- Arms],
+    _ = [io:format("~-19s ~-6s ~8.2f KB~n", [Name, Arm, KB]) || {Arm, KB} <- Held],
+    case Held of
+        [{base, Base}, {this, This}] ->
+            Change = (This - Base) / Base * 100,
+            io:format("~-19s ~-6s ~8s~n", [Name, change, percent(Change)]),
+            This > Base * (1 + ?MAX_MORE_HELD / 100) + ?MAX_KB_MORE;
+        _ ->
+            false
+    end.
+
+%% The KB a connection holds, once all are open and the server is done.
+held(Dir, Proto, Opts, Open) ->
+    {Server, Port} = start(Dir, Proto, Opts),
+    %% What the first ones bring in, such as code, is not theirs.
+    _ = [(Open(Port))() || _ <- lists:seq(1, 10)],
+    ok = timer:sleep(300),
+    Before = peer:call(Server, erlang, memory, [total]),
+    Close = [Open(Port) || _ <- lists:seq(1, ?HELD_CONNS)],
+    %% An HTTP/3 connection gives up its large heap after about a second.
+    ok = timer:sleep(1500),
+    After = peer:call(Server, erlang, memory, [total]),
+    %% All still there, or what is measured is what they left behind.
+    #{active_clients := ?HELD_CONNS} = peer:call(Server, roadrunner_listener, info, [cost]),
+    _ = [Closed() || Closed <- Close],
+    ok = peer:stop(Server),
+    (After - Before) / ?HELD_CONNS / 1024.
+
+h1_open(Path, N) ->
+    Request = [~"GET ", Path, ~" HTTP/1.1\r\nhost: localhost\r\n\r\n"],
+    fun(Port) ->
+        Socket = tcp(Port),
+        repeat(N, fun() ->
+            ok = gen_tcp:send(Socket, Request),
+            {ok, <<"HTTP/1.1 200", _/binary>>} = gen_tcp:recv(Socket, 0, 30000)
+        end),
+        fun() -> gen_tcp:close(Socket) end
+    end.
+
+h1_half_a_body(Port) ->
+    Socket = tcp(Port),
+    ok = gen_tcp:send(Socket, [
+        ~"POST /upload HTTP/1.1\r\nhost: localhost\r\ncontent-length: 65536\r\n\r\n", x(32768)
+    ]),
+    fun() -> gen_tcp:close(Socket) end.
+
+h1_tls_open(Port) ->
+    {ok, Socket} = ssl:connect({127, 0, 0, 1}, Port, [
+        binary, {active, false}, {verify, verify_none}, {alpn_advertised_protocols, [~"http/1.1"]}
+    ]),
+    repeat(3, fun() ->
+        ok = ssl:send(Socket, ~"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n"),
+        {ok, <<"HTTP/1.1 200", _/binary>>} = ssl:recv(Socket, 0, 30000)
+    end),
+    fun() -> ssl:close(Socket) end.
+
+%% After some messages: what the upgrade left on the heap is a matter of chance.
+ws_idle(Port) ->
+    Socket = ws_open(Port),
+    ok = ws_echoes(Socket, 40),
+    fun() -> gen_tcp:close(Socket) end.
+
+h2_open(Path, N) ->
+    fun(Port) ->
+        Socket = tcp(Port),
+        {Blocks, _} = lists:mapfoldl(
+            fun(One, Encoder) -> roadrunner_http2_hpack:encode(h2_get(One), Encoder) end,
+            roadrunner_http2_hpack:new_encoder(0),
+            many(N, Path)
+        ),
+        ok = gen_tcp:send(Socket, [
+            ~"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+            h2_frame({settings, 0, []}),
+            h2_frame({settings, 1, []}),
+            [
+                h2_frame({headers, 2 * I - 1, 5, undefined, Block})
+             || {I, Block} <- lists:enumerate(Blocks)
+            ]
+        ]),
+        ok = h2_heads(Socket, <<>>, N),
+        fun() -> gen_tcp:close(Socket) end
+    end.
+
+%% Until N responses have begun.
+h2_heads(_Socket, _Buffer, 0) ->
+    ok;
+h2_heads(Socket, Buffer, N) ->
+    case roadrunner_http2_frame:parse(Buffer, 16384) of
+        {ok, {headers, _, _, _, _}, Rest} ->
+            h2_heads(Socket, Rest, N - 1);
+        {ok, _, Rest} ->
+            h2_heads(Socket, Rest, N);
+        {more, _} ->
+            {ok, Bytes} = gen_tcp:recv(Socket, 0, 30000),
+            h2_heads(Socket, <<Buffer/binary, Bytes/binary>>, N)
+    end.
+
+h3_open(Path, N) ->
+    fun(Port) ->
+        {ok, Conn} = roadrunner_quic_test_h3:connect({127, 0, 0, 1}, Port),
+        Ids = [element(2, roadrunner_quic_test_h3:open_request(Conn, h3_get(Path))) || _ <- many(N, Path)],
+        ok = lists:foreach(
+            fun(Id) ->
+                receive
+                    {quic_test_stream, Conn, Id, _, _} -> ok
+                after 30000 -> error(timeout)
+                end
+            end,
+            Ids
+        ),
+        fun() -> roadrunner_quic_test_h3:close(Conn) end
+    end.
+
+%% ===========================================================================
 %% Turns: process switches of the server's node per request.
 %% ===========================================================================
 
@@ -697,6 +891,7 @@ start(Dir, Proto, Opts) ->
         max_clients => 100000,
         routes => [
             {~"/events", roadrunner_cost_loop_handler, undefined},
+            {~"/wait", roadrunner_cost_loop_handler, undefined},
             {~"/*path", roadrunner_cost_handler, undefined}
         ]
     },
@@ -876,13 +1071,16 @@ ws_open(Port) ->
 
 ws_echo(Port, N) ->
     Socket = ws_open(Port),
+    ok = ws_echoes(Socket, N),
+    gen_tcp:close(Socket).
+
+ws_echoes(Socket, N) ->
     %% A final text frame of 64 bytes; a mask of zeros leaves it as it is.
     Frame = <<16#81, 1:1, 64:7, 0:32, (x(64))/binary>>,
     repeat(N, fun() ->
         ok = gen_tcp:send(Socket, Frame),
         {ok, <<16#81, 2, "64">>} = gen_tcp:recv(Socket, 4, 30000)
-    end),
-    gen_tcp:close(Socket).
+    end).
 
 h2_bodies(N, Size) ->
     fun(Port) -> (requests(h2c, ~"POST", ~"/upload", [], x(Size)))(Port, N) end.
@@ -947,15 +1145,7 @@ until_last_chunk(Socket, Read) ->
 h2_mix(Window, Credit, Paths) ->
     {Blocks, _} = lists:mapfoldl(
         fun(Path, Encoder) ->
-            roadrunner_http2_hpack:encode(
-                [
-                    {~":method", ~"GET"},
-                    {~":scheme", ~"http"},
-                    {~":authority", ~"localhost"},
-                    {~":path", Path}
-                ],
-                Encoder
-            )
+            roadrunner_http2_hpack:encode(h2_get(Path), Encoder)
         end,
         roadrunner_http2_hpack:new_encoder(0),
         Paths
@@ -1029,6 +1219,18 @@ h2_given(Id, Read, #{socket := Socket, credit := Credit, window := Window}) ->
             Read
     end.
 
+h2_get(Path) -> request_fields(~"http", Path).
+
+h3_get(Path) -> request_fields(~"https", Path).
+
+request_fields(Scheme, Path) ->
+    [
+        {~":method", ~"GET"},
+        {~":scheme", Scheme},
+        {~":authority", ~"localhost"},
+        {~":path", Path}
+    ].
+
 h2_frame(Frame) -> roadrunner_http2_frame:encode(Frame).
 
 %% The same over HTTP/3, where the test client gives its credit.
@@ -1039,12 +1241,7 @@ h3_mix(Paths) ->
         repeat(max(1, N div Round), fun() ->
             Ids = [
                 begin
-                    {ok, Id} = roadrunner_quic_test_h3:open_request(Conn, [
-                        {~":method", ~"GET"},
-                        {~":scheme", ~"https"},
-                        {~":authority", ~"localhost"},
-                        {~":path", Path}
-                    ]),
+                    {ok, Id} = roadrunner_quic_test_h3:open_request(Conn, h3_get(Path)),
                     Id
                 end
              || Path <- Paths
