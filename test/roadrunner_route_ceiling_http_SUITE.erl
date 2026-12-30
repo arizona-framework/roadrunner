@@ -458,9 +458,12 @@ pipelined_requests_take_turns(Config) ->
     Sock = connect(Config),
     ok = gen_tcp:send(Sock, [get_request(~"/fast"), get_request(~"/fast"), get_request(~"/fast")]),
     [{200, _, _} = recv_response(Sock) || _ <- [1, 2, 3]],
+    Name = ?config(listener, Config),
+    %% The last one gives it back once its response is out, which the client can have by then.
+    ok = wait_in_flight(Name, ~"/fast", 0),
     ?assertMatch(
         #{routes := [_, #{path := ~"/fast", throttled := 0, in_flight := 0} | _]},
-        roadrunner_listener:info(?config(listener, Config))
+        roadrunner_listener:info(Name)
     ).
 
 pipelined_refusal_keeps_the_rest(Config) ->
