@@ -85,9 +85,9 @@ send_tuple_has_no_returned_kind_test() ->
 crash_in_the_protocol_writer_cuts_the_response_test() ->
     %% Part of the response may be out when the writer crashes: no 500 is
     %% sent after it, and the response counts as open, to be cut.
-    Emit = fun({reply, _, _, _}, _Req) -> error(wire_failed) end,
+    Emit = fun({stream, _, _}, _Req) -> error(wire_failed) end,
     Fun = fun(Req) ->
-        ok = roadrunner_send:reply(200, [], ~"b", Req),
+        {ok, _Send} = roadrunner_send:stream(200, [], Req),
         Req
     end,
     ?assertMatch(
@@ -98,14 +98,29 @@ crash_in_the_protocol_writer_cuts_the_response_test() ->
 shutdown_inside_the_protocol_writer_is_a_crash_test() ->
     %% A `{shutdown, _}` exit is a quiet stop only from the fun: raised inside
     %% the protocol's writer, part of the response may be out, so it is cut.
-    Emit = fun({reply, _, _, _}, _Req) -> exit({shutdown, wire_gone}) end,
+    Emit = fun({stream, _, _}, _Req) -> exit({shutdown, wire_gone}) end,
     Fun = fun(Req) ->
-        ok = roadrunner_send:reply(200, [], ~"b", Req),
+        {ok, _Send} = roadrunner_send:stream(200, [], Req),
         Req
     end,
     ?assertMatch(
         {crashed, exit, {shutdown, wire_gone}, _, open},
         roadrunner_send_writer:run(?MODULE, Fun, [], request(), Emit)
+    ).
+
+reply_writer_crash_is_before_the_response_test() ->
+    %% A whole response goes out in one write, after anything that raises (a body
+    %% that is no iodata), so the crash is answered 500.
+    Emit = fun({reply, _, _, Body}, _Req) -> iolist_size(Body) end,
+    ?assertMatch(
+        {crashed, error, badarg, _, none},
+        roadrunner_send_writer:run(
+            ?MODULE,
+            fun(Req) -> roadrunner_send:reply(200, [], not_iodata, Req) end,
+            [],
+            request(),
+            Emit
+        )
     ).
 
 websocket_writer_crash_is_before_the_response_test() ->
@@ -137,18 +152,18 @@ websocket_writer_crash_is_before_the_response_test() ->
 
 caught_writer_crash_is_a_handler_bug_test() ->
     %% A fun that swallows the writer's crash and returns leaves a response
-    %% in an unknown state: the caller crashes, which cuts it.
-    Emit = fun({reply, _, _, _}, _Req) -> error(wire_failed) end,
+    %% in an unknown state: that is a crash as well, which cuts it.
+    Emit = fun({stream, _, _}, _Req) -> error(wire_failed) end,
     Fun = fun(Req) ->
         try
-            roadrunner_send:reply(200, [], ~"b", Req)
+            roadrunner_send:stream(200, [], Req)
         catch
             error:wire_failed -> ok
         end,
         Req
     end,
-    ?assertError(
-        unfinished_response,
+    ?assertEqual(
+        {crashed, error, unfinished_response, [], open},
         roadrunner_send_writer:run(?MODULE, Fun, [], request(), Emit)
     ).
 

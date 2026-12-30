@@ -85,6 +85,17 @@ send_fun(shutdown_open_stream) ->
     end;
 send_fun(nothing) ->
     fun(Req) -> Req end;
+send_fun(bad_body) ->
+    fun(Req) -> roadrunner_send:reply(200, [], [~"part", not_iodata], Req) end;
+send_fun(bad_body_caught) ->
+    fun(Req) ->
+        try
+            roadrunner_send:reply(200, [], [~"part", not_iodata], Req)
+        catch
+            error:badarg -> roadrunner_send:reply(200, [], ~"whole", Req)
+        end,
+        Req
+    end;
 send_fun(crash_before) ->
     fun(_Req) -> error(boom) end;
 send_fun(crash_after) ->
@@ -193,6 +204,15 @@ send_fun({report, Pid, {file, Spec}}) ->
     fun(Req) ->
         Headers = [{~"content-type", ~"text/plain"}, {~"content-length", ~"4"}],
         Pid ! {send_result, roadrunner_send:file(200, Headers, Spec, Req)},
+        Req
+    end;
+send_fun({catches, {file, Spec}}) ->
+    fun(Req) ->
+        try
+            roadrunner_send:file(200, [], Spec, Req)
+        catch
+            error:_ -> caught
+        end,
         Req
     end;
 send_fun({report, Pid, reply_then_read}) ->

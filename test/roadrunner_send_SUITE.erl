@@ -37,6 +37,7 @@ fun does.
     shutdown_in_a_stream_ends_it/1,
     shutdown_closes_the_connection/1,
     crash_before_the_response_is_500/1,
+    a_body_that_is_no_iodata_is_500/1,
     crash_after_the_response_keeps_it/1,
     crash_in_an_open_stream_cuts_it/1,
     second_final_response_raises/1,
@@ -110,6 +111,7 @@ common() ->
         shutdown_before_a_response_is_500,
         shutdown_in_a_stream_ends_it,
         crash_before_the_response_is_500,
+        a_body_that_is_no_iodata_is_500,
         crash_after_the_response_keeps_it,
         crash_in_an_open_stream_cuts_it,
         second_final_response_raises,
@@ -233,6 +235,8 @@ routes(TestPid, File) ->
         {~"/empty-map", ?H, {returns, #{}}},
         {~"/part-of-a-request", ?H, replies_and_returns_a_part},
         {~"/no-request-open", ?H, leaves_a_stream_open_and_returns_no_request},
+        {~"/bad-body", ?H, bad_body},
+        {~"/bad-body-caught", ?H, bad_body_caught},
         {~"/crash-before", ?H, crash_before},
         {~"/crash-after", ?H, crash_after},
         {~"/crash-open", ?H, crash_open},
@@ -258,6 +262,7 @@ routes(TestPid, File) ->
         {~"/short-file", ?H, {report, TestPid, {file, {File, 6, 4}}}},
         {~"/empty-device", ?H, {report, TestPid, {file, {"/dev/null", 0, 16385}}}},
         {~"/small-empty-device", ?H, {report, TestPid, {file, {"/dev/null", 0, 4}}}},
+        {~"/empty-device-caught", ?H, {catches, {file, {"/dev/null", 0, 16385}}}},
         {~"/directory", ?H, {report, TestPid, {file, {filename:dirname(File), 0, 16385}}}},
         {~"/stated/:shape/:status/:statement", roadrunner_unframed_handler, undefined},
         #{path => ~"/post", handler => ?H, state => reply, methods => [~"POST"]},
@@ -410,6 +415,13 @@ no_request_ends_an_open_stream(Config) ->
 crash_before_the_response_is_500(Config) ->
     ?assertMatch({[500], _, _, complete}, get(Config, ~"/crash-before")),
     ?assertEqual(boom, crashed()).
+
+a_body_that_is_no_iodata_is_500(Config) ->
+    %% Nothing of the response is out then, so a fun that catches it can send another one.
+    ?assertMatch({[500], _, _, complete}, get(Config, ~"/bad-body")),
+    ?assertEqual(badarg, crashed()),
+    ?assertMatch({[200], _, ~"whole", complete}, get(Config, ~"/bad-body-caught")),
+    ?assertEqual({200, buffered}, stopped()).
 
 crash_after_the_response_keeps_it(Config) ->
     ?assertMatch({[200], _, ~"sent", complete}, get(Config, ~"/crash-after")),
@@ -623,7 +635,11 @@ file_failing_after_the_head_is_cut(Config) ->
     %% HEADERS: the stream is reset, no 500 follows the 200.
     {[200], _, <<>>, End} = get(Config, ~"/empty-device"),
     ?assertMatch({reset, _}, End),
-    ?assertMatch({badmatch, eof}, crashed()).
+    ?assertMatch({badmatch, eof}, crashed()),
+    %% The same for a fun that catches that, as nobody knows what went out.
+    {[200], _, <<>>, Caught} = get(Config, ~"/empty-device-caught"),
+    ?assertMatch({reset, _}, Caught),
+    ?assertEqual(unfinished_response, crashed()).
 
 client_reset_ends_the_fun(Config) ->
     %% The stream reset under a write ends the worker as for the `stream`
