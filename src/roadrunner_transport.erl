@@ -82,6 +82,8 @@
 %% client has left to take. The first looks come sooner, so the wait past
 %% the client's last read is never longer than the time it took.
 -define(MAX_UNSENT_CHECK_MS, 250).
+%% How often `take_arrived/1` reads at most, as many times as a socket that is armed gives.
+-define(ARRIVED_READS, 16).
 
 -export([
     listen/2,
@@ -125,6 +127,7 @@
     build_tls_opts/2,
     negotiated_alpn/1
 ]).
+-export([take_arrived/1]).
 -export([sendfile_result/2, emulator_send_timeout/1, ssl_call/1]).
 
 -export_type([socket/0, source/0]).
@@ -336,6 +339,47 @@ catch_up({ssl, S}) ->
     ok;
 catch_up(_Socket) ->
     ok.
+
+%% For a process that is behind: all that the peer has sent by now and that it has not read,
+%% be it in its mailbox, with the emulator or with the kernel, and whether the peer has
+%% closed. After so many messages a socket gives no more until it is armed again. It is
+%% passive from here on. A peer that sends without a pause is read ?ARRIVED_READS times.
+-doc false.
+-spec take_arrived(socket()) -> {binary(), open | closed}.
+take_arrived(Socket) ->
+    _ = setopts(Socket, [{active, false}]),
+    {MData, _MClosed, _MError} = messages(Socket),
+    Told = told(MData, message_socket(Socket)),
+    {Read, End} = read_arrived(Socket, ?ARRIVED_READS),
+    {iolist_to_binary([Told | Read]), End}.
+
+-spec told(atom(), term()) -> [binary()].
+told(MData, MSock) ->
+    receive
+        {MData, MSock, Bytes} -> [Bytes | told(MData, MSock)]
+    after 0 -> []
+    end.
+
+-spec read_arrived(socket(), non_neg_integer()) -> {[binary()], open | closed}.
+read_arrived({fake, _Pid}, _Left) ->
+    {[], open};
+read_arrived(_Socket, 0) ->
+    {[], open};
+read_arrived(Socket, Left) ->
+    case recv(Socket, 0, arrived_timeout(Socket)) of
+        {ok, Bytes} ->
+            {More, End} = read_arrived(Socket, Left - 1),
+            {[Bytes | More], End};
+        {error, timeout} ->
+            {[], open};
+        {error, _Reason} ->
+            {[], closed}
+    end.
+
+%% Over TLS another process reads from the kernel, and needs its turn for that.
+-spec arrived_timeout(socket()) -> non_neg_integer().
+arrived_timeout({ssl, _}) -> 10;
+arrived_timeout(_Socket) -> 0.
 
 -doc """
 Send bytes on the socket.
