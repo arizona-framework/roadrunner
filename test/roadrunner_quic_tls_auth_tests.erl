@@ -59,6 +59,75 @@ signing_keys() ->
         ]
     ].
 
+%% An RSA key signs with its primes, in a third of the time (RFC 8017 §5.1.2), and
+%% without them when it has none.
+rsa_signs_with_its_primes_test() ->
+    Key = public_key:generate_key({rsa, 2048, 65537}),
+    #'RSAPrivateKey'{
+        publicExponent = E,
+        modulus = N,
+        privateExponent = D,
+        prime1 = P1,
+        prime2 = P2,
+        exponent1 = E1,
+        exponent2 = E2,
+        coefficient = C
+    } = Key,
+    ?assertEqual([E, N, D, P1, P2, E1, E2, C], signs_with(Key)),
+    ?assertEqual([E, N, D], signs_with(without_primes(Key))).
+
+%% However its primes are, the signature is right.
+rsa_with_odd_primes_test_() ->
+    Key = public_key:generate_key({rsa, 2048, 65537}),
+    #'RSAPrivateKey'{prime1 = P1, prime2 = P2, coefficient = C} = Key,
+    [
+        {What, ?_test(certificate_verify_roundtrip(rsa_pss_rsae_sha256, Odd))}
+     || {What, Odd} <- [
+            {"none", without_primes(Key)},
+            {"swapped", Key#'RSAPrivateKey'{prime1 = P2, prime2 = P1}},
+            {"a wrong coefficient", Key#'RSAPrivateKey'{coefficient = C bxor 2}},
+            {"even", Key#'RSAPrivateKey'{prime1 = P1 + 1, prime2 = P2 + 1}},
+            {"three, of which the key names two", of_three_primes(Key)}
+        ]
+    ].
+
+%% A key of three primes (RFC 8017 §3.2): the third stands apart from the two that
+%% every key has, so those two do not make up its modulus.
+of_three_primes(#'RSAPrivateKey'{publicExponent = E, prime1 = P1, prime2 = P2} = Key) ->
+    #'RSAPrivateKey'{prime1 = P3} = public_key:generate_key({rsa, 2048, E}),
+    D = inverse(E, (P1 - 1) * (P2 - 1) * (P3 - 1)),
+    Key#'RSAPrivateKey'{
+        version = 'multi',
+        modulus = P1 * P2 * P3,
+        privateExponent = D,
+        exponent1 = D rem (P1 - 1),
+        exponent2 = D rem (P2 - 1),
+        otherPrimeInfos = [
+            #'OtherPrimeInfo'{
+                prime = P3, exponent = D rem (P3 - 1), coefficient = inverse(P1 * P2, P3)
+            }
+        ]
+    }.
+
+%% The number that gives 1 when multiplied with `A`, modulo `M`.
+inverse(A, M) ->
+    {1, X, _Y} = gcd(A rem M, M),
+    (X rem M + M) rem M.
+
+gcd(0, B) ->
+    {B, 0, 1};
+gcd(A, B) ->
+    {G, X, Y} = gcd(B rem A, A),
+    {G, Y - (B div A) * X, X}.
+
+%% What some tools write for a key whose primes are not known.
+without_primes(Key) ->
+    Key#'RSAPrivateKey'{prime1 = 0, prime2 = 0, exponent1 = 0, exponent2 = 0, coefficient = 0}.
+
+signs_with(Key) ->
+    {ok, {_Scheme, Secret}} = ?M:signer(Key),
+    [binary:decode_unsigned(Number) || Number <- roadrunner_secret:reveal(Secret)].
+
 %% A kind of key that TLS 1.3 has no scheme for is named, and nothing of it.
 signer_refuses_other_keys_test_() ->
     On = fun(Curve) -> public_key:generate_key({namedCurve, Curve}) end,
