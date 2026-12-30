@@ -100,6 +100,11 @@
 %% the wait on one that is far behind, not the usual case.
 -define(SHUTDOWN_CLOSE_TIMEOUT, 1000).
 
+%% How long after its start a listener looks for connections in its pool's table
+%% that have ended (`tidy_later/1`): long enough for those of a listener that just
+%% crashed to be gone too.
+-define(TIDY_AFTER, 1000).
+
 %% Whether a listener takes new connections. Shared by a whole pool, so one
 %% write stops every listener in it (and a restarted listener keeps it, as
 %% the gate rides in its child spec). Closing it only refuses new clients:
@@ -302,7 +307,7 @@ start(
             %% shared one outlives any single listener.
             Registry =
                 case Opts of
-                    #{registry := Injected} -> Injected;
+                    #{registry := Injected} -> tidy_later(Injected);
                     #{} -> roadrunner_quic_cid_registry:new()
                 end,
             Settings = roadrunner_quic_conn_state:settings(
@@ -338,9 +343,19 @@ start(
             exit(normal)
     end.
 
+%% This listener may take the place of one that crashed, whose connections ended
+%% with it before they could take their ids out of the shared table.
+-spec tidy_later(roadrunner_quic_cid_registry:t()) -> roadrunner_quic_cid_registry:t().
+tidy_later(Registry) ->
+    _ = erlang:send_after(?TIDY_AFTER, self(), {?MODULE, tidy}),
+    Registry.
+
 -spec loop(#listener{}) -> no_return().
 loop(#listener{socket = Socket, parent = Parent} = State) ->
     receive
+        {?MODULE, tidy} ->
+            ok = roadrunner_quic_cid_registry:delete_dead(State#listener.registry),
+            loop(State);
         {system, From, Req} ->
             roadrunner_loop_sys:handle_system(Req, From, State, fun loop/1);
         {'$gen_call', From, get_port} ->
