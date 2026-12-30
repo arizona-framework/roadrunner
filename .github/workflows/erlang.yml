@@ -489,7 +489,7 @@ jobs:
           cd ../base
           rebar3 as test compile
 
-      - name: Check that no request needs more work than on the base branch
+      - name: Check that no request or connection needs more than on the base branch
         if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -497,7 +497,9 @@ jobs:
         run: |
           echo "Compared with $(git log -1 --format='%H %s' HEAD^1)"
           status=0
-          ./scripts/cost.escript count --runs 3 --base ../base --gate || status=$?
+          ./scripts/cost.escript memory --base ../base --gate || status=$?
+          # A check that could not run (2) is not excused by one that is red (1).
+          ./scripts/cost.escript count --runs 3 --base ../base --gate || status=$(( $? > status ? $? : status ))
           [ "${status}" -eq 0 ] && exit 0
           # Read now, as the event has the labels from before a re-run.
           labels="$(gh api "${LABELS}" --jq '.[].name')"
