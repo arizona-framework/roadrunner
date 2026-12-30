@@ -179,8 +179,10 @@ a_handler_that_clears_itself_does_no_harm(Config) ->
     #{user := alice} = ask(Config, ~"/leave_and_clear"),
     ?assertEqual(settled(First), settled(ask(Config, ~"/look"))).
 
+%% In the process of its handler, which is a new one (`roadrunner_fresh_process_SUITE`).
 a_session_goes_on_with_what_its_handler_left(Config) ->
-    #{pid := Pid} = ask(Config, ~"/leave"),
+    receive_events(),
+    #{} = ask(Config, ~"/leave"),
     ok = send(Config, [
         ~"GET /upgrade",
         ?HOST,
@@ -188,6 +190,7 @@ a_session_goes_on_with_what_its_handler_left(Config) ->
         ~"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
     ]),
     {match, _} = re:run(head(Config), ~"^HTTP/1.1 101 "),
+    Pid = next_event(),
     ?assertEqual(bob, element(2, process_info(Pid, {dictionary, user}))),
     ?assertEqual(undefined, element(2, process_info(Pid, {dictionary, {a, tuple}}))).
 
@@ -255,6 +258,7 @@ handle(#{path := ~"/mailbox"} = Req) ->
     {dictionary(ok), Req};
 handle(#{path := ~"/upgrade"} = Req) ->
     _ = put(user, bob),
+    roadrunner_leftovers_events ! {event, self()},
     {{websocket, roadrunner_ws_echo_handler, undefined}, Req};
 handle(Req) ->
     {dictionary(ok), Req}.

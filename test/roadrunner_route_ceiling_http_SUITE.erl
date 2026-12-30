@@ -4,7 +4,8 @@ A route's own `max_concurrent_requests` as clients meet it over HTTP/1.1,
 HTTP/2 (h2c) and HTTP/3. `/slow` runs one request at a time and holds it
 until the test releases its handler (`roadrunner_h2_slot_handler`);
 `/cheap` has no ceiling. The `h2_` and `h3_` cases run their protocol
-alone.
+alone. All cases run twice, the second time with `fresh_process => true` on every
+route, which the ceiling stands beside.
 """.
 
 -behaviour(ct_suite).
@@ -12,8 +13,8 @@ alone.
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
 
--export([suite/0, all/0, init_per_suite/1, end_per_suite/1]).
--export([init_per_testcase/2, end_per_testcase/2]).
+-export([suite/0, all/0, groups/0, init_per_suite/1, end_per_suite/1]).
+-export([init_per_group/2, end_per_group/2, init_per_testcase/2, end_per_testcase/2]).
 -export([
     shed_answers_503_and_keeps_the_connection/1,
     shed_with_a_body_to_come_closes/1,
@@ -59,7 +60,10 @@ suite() ->
     [{timetrap, {seconds, 60}}].
 
 all() ->
-    [
+    [{group, same_process}, {group, new_process}].
+
+groups() ->
+    Cases = [
         shed_answers_503_and_keeps_the_connection,
         shed_with_a_body_to_come_closes,
         cheap_route_is_never_throttled,
@@ -96,7 +100,16 @@ all() ->
         h3_killed_worker_frees_its_slot,
         h3_owned_slot_frees_in_order,
         slot_and_down_share_every_receive
-    ].
+    ],
+    [{same_process, [], Cases}, {new_process, [], Cases}].
+
+init_per_group(same_process, Config) ->
+    [{every_route, #{}} | Config];
+init_per_group(new_process, Config) ->
+    [{every_route, #{fresh_process => true}} | Config].
+
+end_per_group(_Group, _Config) ->
+    ok.
 
 init_per_suite(Config) ->
     {ok, _} = roadrunner_test_event_handler:start(),
@@ -110,9 +123,8 @@ init_per_testcase(Case, Config) ->
     true = register(?COLLECTOR, self()),
     {Slow, Listener0} = case_opts(Case),
     Listener = maps:merge(Listener0, protocol_opts(Case)),
-    {ok, _} = roadrunner_listener:start_link(Case, Listener#{
-        port => 0,
-        routes => [
+    Routes =
+        [
             maps:merge(
                 #{
                     path => ~"/slow",
@@ -122,7 +134,7 @@ init_per_testcase(Case, Config) ->
                 },
                 Slow
             ),
-            {~"/cheap", roadrunner_keepalive_handler},
+            #{path => ~"/cheap", handler => roadrunner_keepalive_handler},
             #{
                 path => ~"/fast",
                 handler => roadrunner_keepalive_handler,
@@ -139,8 +151,11 @@ init_per_testcase(Case, Config) ->
                 handler => roadrunner_route_heap_handler,
                 max_concurrent_requests => 4
             },
-            {~"/heap_free", roadrunner_route_heap_handler}
-        ]
+            #{path => ~"/heap_free", handler => roadrunner_route_heap_handler}
+        ],
+    {ok, _} = roadrunner_listener:start_link(Case, Listener#{
+        port => 0,
+        routes => [maps:merge(Route, ?config(every_route, Config)) || Route <- Routes]
     }),
     [{listener, Case}, {port, roadrunner_listener:port(Case)} | Config].
 
@@ -1218,9 +1233,9 @@ regs(Name) ->
     element(3, slow_ceiling(Name)).
 
 slow_ceiling(Name) ->
-    {ok, _, _, _, _, {_Body, Ceiling}} =
+    {ok, _, _, _, _, Limits} =
         roadrunner_router:resolve(~"GET", ~"/slow", persistent_term:get({roadrunner_routes, Name})),
-    Ceiling.
+    element(2, Limits).
 
 route(Name, Path) ->
     #{routes := Routes} = roadrunner_listener:info(Name),

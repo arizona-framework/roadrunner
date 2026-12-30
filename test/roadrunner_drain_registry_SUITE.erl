@@ -190,7 +190,7 @@ a_stuck_acceptor_holds_no_stop_up(_Config) ->
             stop -> ok
         end
     end),
-    ?assertEqual(ok, roadrunner_listener:await_acceptors([Stuck], 0)),
+    ?assertEqual(ok, roadrunner_listener:await_ends([Stuck], 0)),
     ?assertEqual({monitors, []}, process_info(self(), monitors)),
     Stuck ! stop,
     ok.

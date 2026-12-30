@@ -57,7 +57,8 @@ it: they still come from every site under your own domain.
 ## The session's process
 
 The session runs in the connection's own process, the one that served
-the upgrade request, so `self()` in a callback is the connection.
+the upgrade request, so `self()` in a callback is the connection. No request
+before that one had this process (see `roadrunner_handler`).
 Anything that raises while the session runs, in a callback or in what
 the session does with a callback's return (an unknown return shape, an
 invalid close code), ends the session: it is logged (unless it is an

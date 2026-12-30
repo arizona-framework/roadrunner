@@ -447,6 +447,8 @@ raise_heap_floor(Cell, Floor, Heap, Cap) ->
 %% the wait: nobody is left to answer.
 -spec route_slot(roadrunner_router:limits(), h2 | h3, pid(), non_neg_integer()) ->
     granted | {refused, pos_integer()} | reset.
+route_slot({Body, Ceiling, _Fresh}, Protocol, Conn, StreamId) when Ceiling =/= undefined ->
+    route_slot({Body, Ceiling}, Protocol, Conn, StreamId);
 route_slot({_Body, Ceiling}, Protocol, Conn, StreamId) ->
     case
         roadrunner_route_keeper:acquire(
@@ -493,6 +495,8 @@ own_answer(Worker, Conn, StreamId, Span, Status, Headers, Body) ->
 route_body(undefined, Req) ->
     Req;
 route_body({Max, _Ceiling}, Req) ->
+    route_body(Max, Req);
+route_body({Max, _Ceiling, _Fresh}, Req) ->
     route_body(Max, Req);
 route_body(Max, #{body := Body} = Req) ->
     case iolist_size(Body) > Max of

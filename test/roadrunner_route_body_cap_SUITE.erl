@@ -5,7 +5,9 @@ reads) and HTTP/2 (h2c). The listener caps bodies at 8 bytes; `/up` raises
 its cap to 64, `/small` lowers it to 2, `/open` sets none with manual body
 reads (`infinity`) and `/plain` keeps the listener's. `/up_capped` and
 `/plain_capped` are `/up` and `/plain` with a `max_concurrent_requests`,
-which leaves their body caps as they are. The HTTP/3 cases live in `roadrunner_http3_SUITE`.
+which leaves their body caps as they are. All cases run twice, the second time with
+`fresh_process => true` on every route, which the caps stand beside. The HTTP/3 cases
+live in `roadrunner_http3_SUITE`.
 """.
 
 -include_lib("common_test/include/ct.hrl").
@@ -50,7 +52,7 @@ suite() ->
     [{timetrap, {seconds, 30}}].
 
 all() ->
-    [{group, http1}, {group, http1_manual}, {group, http2}].
+    [{group, same_process}, {group, new_process}].
 
 groups() ->
     Http1 = [
@@ -63,7 +65,10 @@ groups() ->
         expect_continue_over_lowered_cap,
         capped_route_keeps_its_body_cap
     ],
+    Protocols = [{group, http1}, {group, http1_manual}, {group, http2}],
     [
+        {same_process, [], Protocols},
+        {new_process, [], Protocols},
         {http1, [], [
             unmatched_path_keeps_listener_cap,
             open_route_keeps_the_listener_cap_when_buffered
@@ -85,6 +90,10 @@ groups() ->
         ]}
     ].
 
+init_per_group(same_process, Config) ->
+    [{every_route, #{}} | Config];
+init_per_group(new_process, Config) ->
+    [{every_route, #{fresh_process => true}} | Config];
 init_per_group(http1, Config) ->
     [{listener_opts, #{protocols => [http1]}} | Config];
 init_per_group(http1_manual, Config) ->
@@ -97,6 +106,15 @@ end_per_group(_Group, _Config) ->
 
 init_per_testcase(_Case, Config) ->
     {ok, _} = roadrunner_test_event_handler:start(),
+    Handler = roadrunner_body_size_handler,
+    Routes = [
+        #{path => ~"/up", max_content_length => 64},
+        #{path => ~"/small", max_content_length => 2},
+        #{path => ~"/open", max_content_length => infinity},
+        #{path => ~"/plain"},
+        #{path => ~"/up_capped", max_content_length => 64, max_concurrent_requests => 4},
+        #{path => ~"/plain_capped", max_concurrent_requests => 4}
+    ],
     {ok, _} = roadrunner_listener:start_link(
         ?MODULE,
         maps:merge(
@@ -104,33 +122,8 @@ init_per_testcase(_Case, Config) ->
                 port => 0,
                 max_content_length => ?LISTENER_CAP,
                 routes => [
-                    #{
-                        path => ~"/up",
-                        handler => roadrunner_body_size_handler,
-                        max_content_length => 64
-                    },
-                    #{
-                        path => ~"/small",
-                        handler => roadrunner_body_size_handler,
-                        max_content_length => 2
-                    },
-                    #{
-                        path => ~"/open",
-                        handler => roadrunner_body_size_handler,
-                        max_content_length => infinity
-                    },
-                    {~"/plain", roadrunner_body_size_handler},
-                    #{
-                        path => ~"/up_capped",
-                        handler => roadrunner_body_size_handler,
-                        max_content_length => 64,
-                        max_concurrent_requests => 4
-                    },
-                    #{
-                        path => ~"/plain_capped",
-                        handler => roadrunner_body_size_handler,
-                        max_concurrent_requests => 4
-                    }
+                    maps:merge(Route#{handler => Handler}, ?config(every_route, Config))
+                 || Route <- Routes
                 ]
             },
             ?config(listener_opts, Config)

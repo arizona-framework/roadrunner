@@ -1,21 +1,22 @@
 -module(roadrunner_route_pause).
 -moduledoc """
-Stops a process at a named point of `roadrunner_route_keeper` (a
-`?PAUSE(Point)` there, compiled only into Common Test builds) until the test lets
-it go on, so a test can run what races that process between two of its
-steps: a request between its insert and its check, the keeper between
-closing its gate and parking a request, and so on.
+Stops a process at a named point of `roadrunner_route_keeper`,
+`roadrunner_fresh_process` or the listener (a `?PAUSE(Point)` there, compiled only
+into Common Test builds) until the test lets it go on, so a test can run what
+races that process between two of its steps: a request between its insert and its
+check, the keeper between closing its gate and parking a request, and so on.
 
 A test arms a point with `arm/1,2` (once: the first process to reach it
 stops, any other goes on), waits for the stop with `await/1`, does what it
-wants to race, then lets the process go on with `resume/2`. Nothing stops
+wants to race, then lets the process go on with `resume/2`, or with an error with
+`fail/3`. Nothing stops
 while nothing is armed, so the points cost a test build one
 `persistent_term` read.
 """.
 
--export([here/1, arm/1, arm/2, await/1, resume/2]).
+-export([here/1, arm/1, arm/2, await/1, resume/2, fail/3]).
 
-%% Called by `roadrunner_route_keeper` at each point.
+%% Called at each point.
 -spec here(atom()) -> ok.
 here(Point) ->
     case persistent_term:get(?MODULE, false) of
@@ -35,7 +36,8 @@ here(Point, Table) ->
                 1 ->
                     Test ! {paused, Point, Self},
                     receive
-                        {resume, Point} -> ok
+                        {resume, Point} -> ok;
+                        {fail, Point, Reason} -> error(Reason)
                     end;
                 0 ->
                     ok
@@ -75,4 +77,10 @@ await(Point) ->
 -spec resume(pid(), atom()) -> ok.
 resume(Pid, Point) ->
     Pid ! {resume, Point},
+    ok.
+
+%% Let a stopped process go on as if what comes next raised `Reason`.
+-spec fail(pid(), atom(), term()) -> ok.
+fail(Pid, Point, Reason) ->
+    Pid ! {fail, Point, Reason},
     ok.

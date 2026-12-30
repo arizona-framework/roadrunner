@@ -236,7 +236,10 @@ Notable differences:
 Cowboy runs each request in a process of its own. Roadrunner does so over
 HTTP/2 and HTTP/3, while all requests of an HTTP/1.1 connection share the
 connection's process. The process dictionary and the mailbox are cleared
-between them; process flags, links, monitors and timers are not.
+between them; process flags, links, monitors and timers are not. Only a
+handler that waits for messages gets a process that no request had before it: a
+`{loop, ...}` and a WebSocket by themselves, and a `{stream, ...}` with a
+`receive` of its own when its route says `fresh_process => true`.
 
 ## Reading the request
 

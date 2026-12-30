@@ -323,10 +323,11 @@ known(route) ->
         max_content_length,
         rate_limit,
         max_concurrent_requests,
-        overload_mode
+        overload_mode,
+        fresh_process
     ];
 known(handler) ->
-    [handler, state, middlewares];
+    [handler, state, middlewares, fresh_process];
 known(no_config) ->
     [];
 known(cors) ->

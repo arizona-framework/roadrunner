@@ -93,6 +93,7 @@
     handshake/2,
     handshake/3,
     controlling_process/2,
+    give_away/2,
     recv/3,
     catch_up/1,
     send/2,
@@ -300,6 +301,23 @@ controlling_process({ssl, S}, Pid) ->
     ask_ssl(fun() -> ssl:controlling_process(S, Pid) end);
 controlling_process({fake, _Pid}, _NewPid) ->
     ok.
+
+%% `controlling_process/2` for the caller that takes what the socket has sent it out of its
+%% mailbox itself. `gen_tcp` does that too, and for it asks how the socket is read, sets it
+%% passive and arms it again. Changing the owner of a port is all that is left without it,
+%% and `gen_tcp` does it with the same two calls.
+-doc false.
+-spec give_away(socket(), pid()) -> ok | {error, term()}.
+give_away({gen_tcp, S}, Pid) when is_port(S) ->
+    try erlang:port_connect(S, Pid) of
+        true ->
+            true = unlink(S),
+            ok
+    catch
+        error:badarg -> {error, closed}
+    end;
+give_away(Socket, Pid) ->
+    controlling_process(Socket, Pid).
 
 -doc """
 Receive bytes from the socket.

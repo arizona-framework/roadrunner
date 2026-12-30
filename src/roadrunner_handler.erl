@@ -74,6 +74,14 @@ undo those yourself, or do such work in a process of its own. Do not call
 `erase/0`: the connection has entries of its own there. HTTP/2 and HTTP/3
 run each request in a new process.
 
+A handler that waits for messages gets a new process there too. Before a
+handler that exports `handle_info/3`, so before every `{loop, ...}`, and before a
+request that asks for a WebSocket, the connection goes on in a new process,
+unless it is its first request. The old one ends, and its process flags,
+registered names, links, monitors, timers and ETS tables with it. For a
+`{stream, ...}` or `{send, ...}` fun, or a handler, with a `receive` of its own,
+set `fresh_process => true` on its route (`t:roadrunner_router:route/0`).
+
 So do not keep a connection to a database or a linked process in the process
 dictionary: each request would open a new one, and the old ones stay until the
 connection ends. Take it from a pool.

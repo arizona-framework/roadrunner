@@ -1194,7 +1194,28 @@ parse_request(Bin, {MaxReqLine, MaxHdrLine, MaxHdrBlock, MaxHdrCount}) when is_b
             headers => Headers,
             cached_decisions => Decisions
         },
-        {ok, Req, Rest2}
+        #cached_decisions{connection_lower = Connection} = Decisions,
+        case Connection of
+            _ when Connection =:= ~""; Connection =:= ~"keep-alive"; Connection =:= ~"close" ->
+                {ok, Req, Rest2};
+            _ ->
+                {ok, asking_for_websocket(Connection, Req), Rest2}
+        end
+    end.
+
+%% A client that asks for a WebSocket names it in `Upgrade` and says so in `Connection`
+%% (RFC 9110 §7.8). Some proxies say `Connection: upgrade` with every request, and some
+%% clients ask for `h2c`. A longer word that has one of these in it counts too, as the
+%% mark is there to miss none (`roadrunner_conn_loop:route/4`).
+-spec asking_for_websocket(binary(), roadrunner_req:request()) -> roadrunner_req:request().
+asking_for_websocket(Connection, #{headers := Headers} = Req) ->
+    maybe
+        {_, Protocol} ?= lists:keyfind(~"upgrade", 1, Headers),
+        {_, _} ?= binary:match(roadrunner_bin:ascii_lowercase(Protocol), ~"websocket"),
+        {_, _} ?= binary:match(Connection, ~"upgrade"),
+        Req#{asks_for_websocket => true}
+    else
+        _ -> Req
     end.
 
 -doc """

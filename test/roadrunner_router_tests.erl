@@ -717,17 +717,17 @@ compile_rejects_invalid_max_content_length_test_() ->
 %% `infinity` sets no cap on a body the handler reads as it arrives; one
 %% the listener reads whole first keeps the listener's cap.
 infinity_max_content_length_needs_manual_buffering_test() ->
-    Routes = [#{path => ~"/x", handler => h, max_content_length => infinity}],
+    Routes = [#{path => ~"/x", handler => ?MODULE, max_content_length => infinity}],
     ?assertMatch(
-        {ok, h, _, _, _, infinity},
+        {ok, ?MODULE, _, _, _, infinity},
         roadrunner_router:resolve(~"POST", ~"/x", roadrunner_router:compile(Routes, [], manual))
     ),
     ?assertMatch(
-        {ok, h, _, _, _, undefined},
+        {ok, ?MODULE, _, _, _, undefined},
         roadrunner_router:resolve(~"POST", ~"/x", roadrunner_router:compile(Routes, [], auto))
     ),
     ?assertMatch(
-        {ok, h, _, _, _, undefined},
+        {ok, ?MODULE, _, _, _, undefined},
         roadrunner_router:resolve(~"POST", ~"/x", roadrunner_router:compile(Routes, []))
     ),
     ?assertEqual(ok, roadrunner_router:validate(Routes)).
@@ -903,13 +903,18 @@ ceiling_needs_a_listener_count_test() ->
     %% route carries its body cap alone.
     Compiled = roadrunner_router:compile(
         [
-            #{path => ~"/a", handler => h, max_concurrent_requests => 1},
-            #{path => ~"/b", handler => h, max_concurrent_requests => 1, max_content_length => 9}
+            #{path => ~"/a", handler => ?MODULE, max_concurrent_requests => 1},
+            #{
+                path => ~"/b",
+                handler => ?MODULE,
+                max_concurrent_requests => 1,
+                max_content_length => 9
+            }
         ],
         []
     ),
-    ?assertMatch({ok, h, _, _, _, undefined}, roadrunner_router:resolve(~"GET", ~"/a", Compiled)),
-    ?assertMatch({ok, h, _, _, _, 9}, roadrunner_router:resolve(~"GET", ~"/b", Compiled)).
+    ?assertEqual(undefined, limits(~"/a", Compiled)),
+    ?assertEqual(9, limits(~"/b", Compiled)).
 
 validate_reports_a_bad_rate_limit_test() ->
     ?assertEqual(
@@ -922,30 +927,119 @@ resolve_carries_the_route_limits_test() ->
     %% or `undefined` for every route form that sets none.
     Compiled = roadrunner_router:compile(
         [
-            #{path => ~"/upload", handler => up, max_content_length => 0},
-            #{path => ~"/map", handler => map_h},
-            {~"/pair", pair_h},
-            {~"/triple", triple_h, st}
+            #{path => ~"/upload", handler => ?MODULE, max_content_length => 0},
+            #{path => ~"/map", handler => ?MODULE},
+            {~"/pair", ?MODULE},
+            {~"/triple", ?MODULE, st}
         ],
         []
     ),
     ?assertMatch(
-        {ok, up, #{}, _, _, 0},
+        {ok, ?MODULE, #{}, _, _, 0},
         roadrunner_router:resolve(~"POST", ~"/upload", Compiled)
     ),
     ?assertMatch(
-        {ok, map_h, #{}, _, _, undefined}, roadrunner_router:resolve(~"GET", ~"/map", Compiled)
+        {ok, ?MODULE, #{}, _, _, undefined}, roadrunner_router:resolve(~"GET", ~"/map", Compiled)
     ),
     ?assertMatch(
-        {ok, pair_h, #{}, _, _, undefined}, roadrunner_router:resolve(~"GET", ~"/pair", Compiled)
+        {ok, ?MODULE, #{}, _, _, undefined}, roadrunner_router:resolve(~"GET", ~"/pair", Compiled)
     ),
     ?assertMatch(
-        {ok, triple_h, #{}, _, st, undefined},
+        {ok, ?MODULE, #{}, _, st, undefined},
         roadrunner_router:resolve(~"GET", ~"/triple", Compiled)
     ),
     ?assertEqual(not_found, roadrunner_router:resolve(~"GET", ~"/none", Compiled)),
     %% `match/3` keeps its shape: no limits.
-    ?assertMatch({ok, up, #{}, _, _}, roadrunner_router:match(~"POST", ~"/upload", Compiled)).
+    ?assertMatch({ok, ?MODULE, #{}, _, _}, roadrunner_router:match(~"POST", ~"/upload", Compiled)).
+
+compile_rejects_a_fresh_process_that_is_no_boolean_test_() ->
+    [
+        ?_assertError(
+            {invalid_route_fresh_process, Bad},
+            roadrunner_router:compile(
+                [#{path => ~"/x", handler => ?MODULE, fresh_process => Bad}], []
+            )
+        )
+     || Bad <- [undefined, yes, 1, ~"true"]
+    ].
+
+resolve_says_whose_handler_gets_a_new_process_test() ->
+    Loops = roadrunner_waiting_handler,
+    Compiled = roadrunner_router:compile(
+        [
+            {~"/loop", Loops},
+            {~"/loop_with_state", Loops, st},
+            #{path => ~"/loop_capped", handler => Loops, max_content_length => 9},
+            #{path => ~"/loop_in_the_same", handler => Loops, fresh_process => false},
+            #{path => ~"/stream", handler => ?MODULE, fresh_process => true},
+            #{
+                path => ~"/in_the_same",
+                handler => ?MODULE,
+                fresh_process => false,
+                max_content_length => 9
+            },
+            {~"/not_there_yet", roadrunner_no_such_handler}
+        ],
+        []
+    ),
+    [
+        ?assertEqual({Path, Limits}, {Path, limits(Path, Compiled)})
+     || {Path, Limits} <- [
+            {~"/loop", {undefined, undefined, fresh_process}},
+            {~"/loop_with_state", {undefined, undefined, fresh_process}},
+            {~"/loop_capped", {9, undefined, fresh_process}},
+            {~"/loop_in_the_same", undefined},
+            {~"/stream", {undefined, undefined, fresh_process}},
+            {~"/in_the_same", 9},
+            %% It might export `handle_info/3` once it is.
+            {~"/not_there_yet", {undefined, undefined, fresh_process}}
+        ]
+    ],
+    ?assertEqual([], roadrunner_router:compiled_ceilings(Compiled)).
+
+a_new_process_stands_beside_the_ceiling_test() ->
+    Compiled = roadrunner_router:compile(
+        [
+            #{
+                path => ~"/loop",
+                handler => roadrunner_waiting_handler,
+                max_concurrent_requests => 2
+            },
+            #{
+                path => ~"/stream",
+                handler => ?MODULE,
+                fresh_process => true,
+                max_concurrent_requests => 2,
+                max_content_length => 9
+            },
+            #{path => ~"/plain", handler => ?MODULE, max_concurrent_requests => 2},
+            #{
+                path => ~"/in_the_same",
+                handler => roadrunner_waiting_handler,
+                fresh_process => false,
+                max_concurrent_requests => 2
+            }
+        ],
+        [],
+        auto,
+        #{
+            {Path, undefined} => Path
+         || Path <- [~"/loop", ~"/stream", ~"/plain", ~"/in_the_same"]
+        }
+    ),
+    ?assertEqual({undefined, ~"/loop", fresh_process}, limits(~"/loop", Compiled)),
+    ?assertEqual({9, ~"/stream", fresh_process}, limits(~"/stream", Compiled)),
+    ?assertEqual({undefined, ~"/plain"}, limits(~"/plain", Compiled)),
+    ?assertEqual({undefined, ~"/in_the_same"}, limits(~"/in_the_same", Compiled)),
+    ?assertEqual(
+        [~"/loop", ~"/stream", ~"/plain", ~"/in_the_same"],
+        roadrunner_router:compiled_ceilings(Compiled)
+    ).
+
+limits(Path, Compiled) ->
+    {ok, _Handler, _Bindings, _Pipeline, _State, Limits} =
+        roadrunner_router:resolve(~"GET", Path, Compiled),
+    Limits.
 
 compile_rejects_method_specific_route_below_an_all_methods_one_test() ->
     %% An all-methods route short-circuits every method on its path, so a later

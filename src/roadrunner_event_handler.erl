@@ -41,7 +41,10 @@ element of the events that follow:
 
 - `request_start` -> `request_stop` or `request_exception`, in the
   same process
-- `listener_accept` -> `listener_conn_close`, in the same process
+- `listener_accept` -> `listener_conn_close`, in the connection's
+  process. Over HTTP/1.1 that can be a new one by then, which has taken over
+  the process dictionary, but no link, monitor, name or process flag (see
+  `fresh_process` in `t:roadrunner_router:route/0`)
 - `ws_upgrade` -> `ws_frame_in`, `ws_frame_out`, and
   `ws_frame_rejected`, in the WebSocket session process
 - `grpc_call_start` -> `grpc_call_stop` or `grpc_call_exception`, in

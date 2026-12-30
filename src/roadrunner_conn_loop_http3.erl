@@ -2349,9 +2349,9 @@ headers_in(Block, Stream) ->
     roadrunner_qpack_table:t()
 ) ->
     {ok, #h3_stream{}} | too_large | {conn_error, non_neg_integer(), binary()}.
-raise_body_cap(
-    _Stream, _Payload, _NewLen, #proto_opts{dispatch = {handler, _, _, _}}, _Qpack
-) ->
+raise_body_cap(_Stream, _Payload, _NewLen, #proto_opts{dispatch = Dispatch}, _Qpack) when
+    element(1, Dispatch) =:= handler
+->
     too_large;
 raise_body_cap(
     #h3_stream{headers = undefined, header_block = Block} = Stream,
