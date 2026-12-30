@@ -231,3 +231,26 @@ is_key_in_test_() ->
             end
         ]
     ].
+
+%% What a key signs is good for its own public key and for no other, of its kind or another.
+signs_for_its_own_certificate_test_() ->
+    Bits = fun(Key) ->
+        case public(Key) of
+            [E, N] when is_integer(E) ->
+                public_key:der_encode('RSAPublicKey', #'RSAPublicKey'{
+                    publicExponent = E, modulus = N
+                });
+            [Point, _Curve] ->
+                Point
+        end
+    end,
+    Keys = [Key || {_Scheme, Key} <- signing_keys()],
+    Others = [Bits(Key) || {_Scheme, Key} <- signing_keys()] ++ [~"", ~"no key"],
+    [
+        ?_test(begin
+            {ok, Signer} = ?M:signer(Key),
+            ?assert(?M:signs_for(Bits(Key), Signer)),
+            ?assertEqual([], [Other || Other <- Others, ?M:signs_for(Other, Signer)])
+        end)
+     || Key <- Keys
+    ].

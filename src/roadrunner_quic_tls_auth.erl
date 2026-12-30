@@ -24,6 +24,7 @@
 -export([
     signer/1,
     is_key_in/2,
+    signs_for/2,
     scheme_code/1,
     build_certificate/1,
     build_certificate_verify/2,
@@ -132,6 +133,31 @@ is_key_in(Bytes, {_Scheme, Key}) ->
             [_E, _N, D] -> binary:encode_unsigned(D)
         end,
     binary:match(Bytes, Private) =/= nomatch.
+
+-doc """
+Whether what the key signs is good for the public key of a certificate, given as it stands
+there: the point of a curve, or an RSAPublicKey.
+""".
+-spec signs_for(binary(), signer()) -> boolean().
+signs_for(PublicKey, {Scheme, Key} = Signer) ->
+    Content = ~"roadrunner",
+    Signature = sign(Signer, Content),
+    {_Code, Algorithm, Hash, Options} = scheme(Scheme),
+    try
+        Public =
+            case roadrunner_secret:reveal(Key) of
+                [_Private, Curve] ->
+                    [PublicKey, Curve];
+                _Rsa ->
+                    #'RSAPublicKey'{publicExponent = E, modulus = N} =
+                        public_key:der_decode('RSAPublicKey', PublicKey),
+                    [E, N]
+            end,
+        crypto:verify(Algorithm, Hash, Content, Signature, Public, Options)
+    catch
+        %% Another kind of key.
+        _:_ -> false
+    end.
 
 -spec rsa_signer(scheme(), #'RSAPrivateKey'{}) -> signer().
 rsa_signer(Scheme, #'RSAPrivateKey'{publicExponent = E, modulus = N, privateExponent = D}) ->
