@@ -166,6 +166,9 @@
 %% the first time (RFC 9000 §5.1.2: an endpoint SHOULD limit them, to no
 %% fewer than twice its active_connection_id_limit, which is 2 here).
 -define(UNSENT_RETIRE_LIMIT, 16).
+%% The least that a graceful close waits for a client that is owed nothing to
+%% acknowledge what is in flight, the owner's GOAWAY (`gone_at/1`).
+-define(CLOSE_ACK_MS, 1000).
 %% RFC 9000 §8.2.1 / §8.2.2: a datagram carrying PATH_CHALLENGE or
 %% PATH_RESPONSE is expanded to the smallest allowed maximum datagram size.
 -define(MIN_PATH_DATAGRAM, 1200).
@@ -1371,7 +1374,14 @@ handle_call(
     %% once the requests it accepted are answered. The answers are on this
     %% connection's streams, so it is this side that sees the last one go:
     %% the send pass closes as soon as none is left, here when none is.
-    {State1, Effects} = send_pass(Now, State#state{close_when_done = {ErrorCode, Reason}}),
+    {State1, Effects} = send_pass(
+        Now,
+        State#state{
+            close_when_done = {ErrorCode, Reason},
+            %% Look then whether the client is still there (`gone_at/1`).
+            unacked_at = min_defined(State#state.unacked_at, Now + ?CLOSE_ACK_MS)
+        }
+    ),
     {State1, [{reply, From, Ref, ok} | Effects]};
 handle_call(From, Ref, {close_when_done, _ErrorCode, _Reason}, _Now, State) ->
     %% Already closing: the owner hears that close's own {closed, _}.
@@ -4068,7 +4078,8 @@ pass_tail(Now, #state{close_when_done = {ErrorCode, Reason}, owner = Owner} = St
 %% §5.2). A response whose final write is still on its way to this
 %% connection leaves its stream waiting, so a close never overtakes it. A
 %% stream reset by either side waits on nothing (`send_owed/1`). A peer that
-%% never acknowledges is bounded by the listener's drain deadline.
+%% never acknowledges is bounded by `gone_at/1` once it has every response, else
+%% by the listener's drain deadline.
 -spec responses_done(t()) -> boolean().
 responses_done(#state{sendable = [], streams = Streams} = State) ->
     all_acknowledged(space(application, State)) andalso
@@ -4836,13 +4847,20 @@ handle_timeout(Now, stall, State) ->
     {State2, Effects} = send_pass(Now, State1),
     {State3, Emits} = drain_emits(State2),
     {State3, Releases ++ Emits ++ Effects};
-handle_timeout(Now, unacked, State) ->
-    case unacked_deadline(State) of
+handle_timeout(Now, unacked, #state{close_when_done = undefined} = State) ->
+    look_for_acks(Now, unacked_deadline(State), State);
+handle_timeout(Now, unacked, #state{close_when_done = {ErrorCode, Reason}, owner = Owner} = State) ->
+    case gone_at(State) of
         At when is_integer(At), At =< Now ->
-            give_up(Now, State);
-        Next ->
-            State1 = State#state{unacked_at = Next},
-            {State1, timer_effects(State1)}
+            {State1, Effects} = send_owner_close(
+                ErrorCode, Reason, Now, State#state{close_when_done = undefined}
+            ),
+            {State1, Effects ++ [{emit, Owner, {closed, drained}}]};
+        undefined ->
+            %% It is owed a response, which can end before the next look.
+            look_for_acks(Now, min_defined(unacked_deadline(State), Now + ?CLOSE_ACK_MS), State);
+        At ->
+            look_for_acks(Now, min_defined(unacked_deadline(State), At), State)
     end;
 handle_timeout(Now, path, #state{peer = Peer} = State) ->
     {State1, Effects} = path_timeout(Now, State),
@@ -4851,6 +4869,44 @@ handle_timeout(Now, ack, State) ->
     %% The wait of a delayed ACK, or of a write that waits as it does, ran out
     %% with no packet to carry it: send it now.
     send_pass(Now, State).
+
+%% Give the connection up if its time is over, else look again then.
+-spec look_for_acks(integer(), integer() | undefined, t()) -> {t(), [effect()]}.
+look_for_acks(Now, At, State) when is_integer(At), At =< Now ->
+    give_up(Now, State);
+look_for_acks(_Now, At, State) ->
+    State1 = State#state{unacked_at = At},
+    {State1, timer_effects(State1)}.
+
+%% When a graceful close takes the client for gone, or `undefined` while it is
+%% owed a response. One that has all its responses still has to acknowledge the
+%% owner's GOAWAY, which one that has vanished never does, and it would hold the
+%% listener's drain up to its deadline. It gets `?CLOSE_ACK_MS` for that, and
+%% three probe timeouts at least, so a lost packet has been sent again.
+%%
+%% A response counts as owed until all of it is acknowledged: a client with a bad
+%% connection may yet get it.
+-spec gone_at(t()) -> integer() | undefined.
+gone_at(#state{streams = Streams, amp = Amp} = State) ->
+    #space{loss = Loss, pending = Pending} = space(application, State),
+    maybe
+        %% At an address not validated yet that may not be sent more, it cannot be told.
+        false ?= roadrunner_quic_amp:blocked(Amp),
+        true ?= no_response_owed(maps:next(maps:iterator(Streams))),
+        false ?= has_response(Pending),
+        false ?= lists:any(fun has_response/1, roadrunner_quic_loss:in_flight_data(Loss)),
+        Since = roadrunner_quic_loss:unacked_since(Loss),
+        true ?= is_integer(Since),
+        Since + max(?CLOSE_ACK_MS, min(3 * max_pto_period(State), ?MAX_DRAIN))
+    else
+        _ -> undefined
+    end.
+
+%% Whether frames carry a part of a response, on a stream that the client opened.
+-spec has_response(kept()) -> boolean().
+has_response([{stream, Sid, _Offset, _Data, _Fin} | _]) when Sid rem 4 =:= 0 -> true;
+has_response([_ | Frames]) -> has_response(Frames);
+has_response(_NoneLeft) -> false.
 
 %% When the client will have acknowledged nothing of what is in flight for the
 %% whole `send_timeout`, or `undefined` with nothing there. At least three
@@ -4864,7 +4920,7 @@ unacked_deadline(
     #state{
         spaces = #{application := #space{loss = Loss}}, cfg = #quic_cfg{send_timeout = Timeout}
     } = State
-) ->
+) when is_integer(Timeout) ->
     case roadrunner_quic_loss:unacked_since(Loss) of
         undefined -> undefined;
         Since -> Since + max(Timeout, min(3 * max_pto_period(State), ?MAX_DRAIN))

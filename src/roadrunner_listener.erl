@@ -1943,7 +1943,9 @@ refuses nothing and a PING, then, once the client answers the PING (or
 after a second if it doesn't, so that one that has vanished doesn't hold
 the drain up), the GOAWAY that names the last request served, so a
 request the client sent before it saw the first GOAWAY is served rather
-than refused. A conn still waiting for its
+than refused. An HTTP/3 conn closes once its client has acknowledged all
+of its responses and the GOAWAY, or, with only the GOAWAY left, after
+about a second without an answer. A conn still waiting for its
 PROXY protocol header (`proxy_protocol`) closes too on plain TCP; on a
 TLS listener it is read without looking for the drain, so it ends at
 its `tls_handshake_timeout`, or is killed at the drain's deadline. The
