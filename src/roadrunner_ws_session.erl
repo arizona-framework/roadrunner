@@ -699,7 +699,7 @@ adaptive_buf(_WsBuffer, _Mode, _Socket) ->
 serve(Finish, {_Socket, Mod, _State, {ListenerName, _Span}, _Negotiated, _Buffered, _Opts} = Args) ->
     proc_lib:set_label({?MODULE, ListenerName}),
     try session_data(Finish, Args) of
-        Data -> guarded(fun() -> start_session(Data) end, Data)
+        Data -> guarded(fun() -> start_session(Data) end, Data#data.cfg)
     catch
         Class:Reason:Stack ->
             ok = log_crash(Class, Reason, Stack, Mod, ListenerName),
@@ -787,12 +787,15 @@ start_session(Data) ->
 %% own `exit(normal)` is how the connection ends. Hibernating discards
 %% the stack, `try` included, so the session resumes through `resume/1`,
 %% which guards again.
--spec guarded(fun(() -> finished), #data{}) -> no_return().
-guarded(Body, #data{cfg = #ws_cfg{finish = Finish}} = Data) ->
+%%
+%% The `try` takes the settings only: the handler's state and the read buffer it was
+%% started with would stay alive for as long as the session runs.
+-spec guarded(fun(() -> finished), #ws_cfg{}) -> no_return().
+guarded(Body, #ws_cfg{finish = Finish} = Cfg) ->
     try Body() of
         finished -> ok
     catch
-        Class:Reason:Stack -> ok = session_crashed(Class, Reason, Stack, Data)
+        Class:Reason:Stack -> ok = session_crashed(Class, Reason, Stack, Cfg)
     end,
     Finish().
 
@@ -802,7 +805,7 @@ guarded(Body, #data{cfg = #ws_cfg{finish = Finish}} = Data) ->
 resume(Data) ->
     %% The connection's close path has no other `try` left around it.
     try
-        guarded(fun() -> recv_loop(Data) end, Data)
+        guarded(fun() -> recv_loop(Data) end, Data#data.cfg)
     catch
         Class:Reason:Stack when ?IS_CRASH(Class, Reason) ->
             roadrunner_redact:crash(Class, Reason, Stack)
@@ -1006,13 +1009,15 @@ exit_clean(
 %% when the session had a process of its own; anything else is logged like
 %% an HTTP handler crash. What the session held of an unfinished message
 %% goes back to the listener's budget first.
--spec session_crashed(error | exit | throw, term(), list(), #data{}) -> ok.
-session_crashed(Class, Reason, Stack, #data{
-    cfg =
-        #ws_cfg{
-            mod = Mod, listener_name = ListenerName, inflate_z = InflateZ, deflate_z = DeflateZ
-        } = Cfg
-}) ->
+-spec session_crashed(error | exit | throw, term(), list(), #ws_cfg{}) -> ok.
+session_crashed(
+    Class,
+    Reason,
+    Stack,
+    #ws_cfg{
+        mod = Mod, listener_name = ListenerName, inflate_z = InflateZ, deflate_z = DeflateZ
+    } = Cfg
+) ->
     ok = release_unfinished(Cfg),
     ok = log_crash(Class, Reason, Stack, Mod, ListenerName),
     close_zlib(InflateZ),
