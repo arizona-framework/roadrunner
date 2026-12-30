@@ -1,7 +1,8 @@
 -module(roadrunner_stream_response).
 -moduledoc false.
 
-%% Per-connection `{stream, ...}` response — chunked Transfer-Encoding.
+%% Per-connection `{stream, ...}` response — chunked Transfer-Encoding, but for an
+%% HTTP/1.0 client.
 %%
 %% Called by `roadrunner_conn_loop:dispatch_response/4` after a handler returns
 %% `{stream, Status, Headers, Fun}`. Writes the status line + chunked
@@ -22,57 +23,105 @@
 %% for it, so the client sees a complete chunked body (as HTTP/2 and
 %% HTTP/3 end such a stream) instead of one the close cuts short.
 %%
+%% An HTTP/1.0 client gets the data as it is, and the end of the connection ends
+%% the body. There is no place for trailers then.
+%%
 %% No process spawn — runs in the conn process.
 
--export([head/2, run/3, start/2]).
+-export([framing/2, head/3, run/4, start/3]).
 %% Shared with `roadrunner_loop_response`'s push.
 -export([chunk_or_empty/1]).
 
+-export_type([framing/0]).
+
 %% Process-dict flag: set once `Send` writes a fin variant. The conn runs
-%% one stream response at a time, and `start/2` clears it first.
+%% one stream response at a time, and `start/3` clears it first.
 -define(FIN_KEY, '$roadrunner_stream_fin').
 
+%% How what the handler writes goes out: in chunks, or as it is until the connection
+%% closes. `as_given` is a response that has no content (`roadrunner_conn:has_content/2`):
+%% in chunks too, with the handler's own headers.
+-type framing() :: chunked | raw | as_given.
+
+%% An HTTP/1.0 client must not get chunks, which are a transfer coding (RFC 9112 §6.1).
+-doc false.
+-spec framing(roadrunner_req:request(), roadrunner_http:status()) -> framing().
+framing(#{method := Method, version := Version}, Status) ->
+    case roadrunner_conn:has_content(Method, Status) of
+        true when Version =:= {1, 0} -> raw;
+        true -> chunked;
+        false -> as_given
+    end.
+
 -doc """
-The chunked-response head for `Status` and the handler's headers, for a
-stream or a loop response. Raises, before anything is sent, on a header
-that cannot go on the wire (`roadrunner_http1:response/3`).
+The head for `Status` and the handler's headers, for a stream or a loop
+response. Raises, before anything is sent, on a header that cannot go on
+the wire (`roadrunner_http1:response/3`).
 """.
--spec head(roadrunner_http:status(), roadrunner_http:headers()) -> iodata().
-head(Status, UserHeaders) ->
+-spec head(roadrunner_http:status(), roadrunner_http:headers(), framing()) -> iodata().
+head(Status, UserHeaders, Framing) ->
     %% A stream response always closes the connection (the conn loop force-
     %% closes once this returns), so advertise it on the wire per RFC 9112
     %% §9.6 — without it a fronting proxy treats the connection as reusable
     %% and can race a request onto a socket we are about to drop.
-    Headers = [{~"transfer-encoding", ~"chunked"}, {~"connection", ~"close"} | UserHeaders],
-    roadrunner_http1:response(Status, Headers, ~"").
+    Headers = [{~"connection", ~"close"} | unframed(UserHeaders, Framing)],
+    roadrunner_http1:response(Status, coded(Headers, Framing), ~"").
+
+%% The handler's headers without those that say how the body is framed, as the server
+%% says that itself. A length must not stand beside chunks (RFC 9112 §6.2), and a coding, as
+%% in headers passed on from another server, would stand there twice. A response
+%% without content keeps its length, that of the content a GET or a 200 would have.
+-spec unframed(roadrunner_http:headers(), framing()) -> roadrunner_http:headers().
+unframed(Headers, as_given) ->
+    Headers;
+unframed(Headers, _Framing) ->
+    [
+        Header
+     || {Name, _} = Header <- Headers,
+        Name =/= ~"content-length",
+        Name =/= ~"transfer-encoding"
+    ].
+
+-spec coded(roadrunner_http:headers(), framing()) -> roadrunner_http:headers().
+coded(Headers, raw) -> Headers;
+coded(Headers, _Chunks) -> [{~"transfer-encoding", ~"chunked"} | Headers].
 
 -doc """
-Send the chunked-response head (`head/2`), then call the user's stream
+Send the head (`head/3`), then call the user's stream
 fun with a `Send/2` callback. Returns once the stream fun returns;
 the caller is responsible for closing the connection (stream
 responses always return `close` from the conn's keep-alive
 decision).
 """.
--spec run(roadrunner_transport:socket(), iodata(), roadrunner_handler:stream_fun()) ->
+-spec run(roadrunner_transport:socket(), iodata(), roadrunner_handler:stream_fun(), framing()) ->
     ok | {error, term()}.
-run(Socket, Head, Fun) ->
-    {_, Send} = start(Socket, Head),
+run(Socket, Head, Fun, Framing) ->
+    {_, Send} = start(Socket, Head, Framing),
     _ = Fun(Send),
-    _ = erase(?FIN_KEY) =:= true orelse roadrunner_transport:send(Socket, ~"0\r\n\r\n"),
+    _ = erase(?FIN_KEY) =:= true orelse Send(~"", fin),
     ok.
 
-%% Send the chunked-response head and return the head write's result with
-%% the `Send/2` that writes the body: `run/3`'s first half, for a
+%% Send the head and return the head write's result with
+%% the `Send/2` that writes the body: `run/4`'s first half, for a
 %% `roadrunner_send:stream/3` call, whose fun goes on after it.
 -doc false.
--spec start(roadrunner_transport:socket(), iodata()) ->
+-spec start(roadrunner_transport:socket(), iodata(), framing()) ->
     {ok | {error, term()}, roadrunner_handler:send_fun()}.
-start(Socket, Head) ->
+start(Socket, Head, Framing) ->
     Result = roadrunner_event:response_send(
         roadrunner_transport:send(Socket, Head, 0), stream_response_head
     ),
     _ = erase(?FIN_KEY),
-    Send = fun
+    {Result, send_fun(Socket, Framing)}.
+
+-spec send_fun(roadrunner_transport:socket(), framing()) -> roadrunner_handler:send_fun().
+send_fun(Socket, raw) ->
+    fun(Data, FinFlag) ->
+        _ = FinFlag =:= nofin orelse put(?FIN_KEY, true),
+        roadrunner_transport:send(Socket, Data, iolist_size(Data))
+    end;
+send_fun(Socket, _Chunks) ->
+    fun
         (Data, nofin) ->
             {Frame, Size} = stream_frame(Data, nofin),
             roadrunner_transport:send(Socket, Frame, Size);
@@ -80,8 +129,7 @@ start(Socket, Head) ->
             _ = put(?FIN_KEY, true),
             {Frame, Size} = stream_frame(Data, FinFlag),
             roadrunner_transport:send(Socket, Frame, Size)
-    end,
-    {Result, Send}.
+    end.
 
 %% Build the wire frame for one chunked-stream emission.
 %%

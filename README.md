@@ -235,8 +235,8 @@ Resp = roadrunner_resp:text(200, ~"welcome"),
 ### Streaming
 
 Return `{stream, Status, Headers, Fun}` and call `Send` as data is ready.
-On HTTP/1.1 the body goes out chunked, and `{fin, Trailers}` sends trailer
-headers:
+On HTTP/1.1 the body goes out chunked, so a `content-length` in the headers is
+left out, and `{fin, Trailers}` sends trailer headers:
 
 ```erlang
 handle(Req) ->

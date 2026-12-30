@@ -24,7 +24,10 @@ threading `Req` through the entire request lifecycle.
   terminator followed by the given trailer headers (RFC 9112 §7.1.2).
   Trailer names should be advertised in the response's `Trailer`
   header. A `StreamFun` that returns without a `fin` has the stream
-  ended for it.
+  ended for it. A `content-length` in the headers does not go out over
+  HTTP/1.1, as the chunks say where the body ends, unless the response has no
+  content, as to a `HEAD` request. An HTTP/1.0 client gets no chunks: its
+  response ends when the connection closes, and trailers are left out.
 - `{sendfile, StatusCode, Headers, {Filename, Offset, Length}}` —
   zero-copy file body. The connection emits status + headers
   verbatim (the handler is responsible for `Content-Length` and

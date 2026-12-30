@@ -133,6 +133,7 @@
     checked_response/1,
     returned/1,
     response_kind/1,
+    has_content/2,
     head_response/2,
     no_content_headers/2,
     take_request_slot/5
@@ -2759,6 +2760,13 @@ response_kind({websocket, _, _}) -> websocket;
 %% The status guard keeps `{send, ...}` out: its kind is the response
 %% its fun sent, which the dispatch sites report themselves.
 response_kind({Status, _, _}) when is_integer(Status) -> buffered.
+
+%% Whether a response carries content. One to a HEAD request never does (RFC 9110
+%% §9.3.2), nor does a 204 or a 304 (§6.4.1).
+-doc false.
+-spec has_content(binary(), roadrunner_http:status()) -> boolean().
+has_content(~"HEAD", _Status) -> false;
+has_content(_Method, Status) -> Status =/= 204 andalso Status =/= 304.
 
 %% RFC 9110 §9.3.2: a HEAD response carries the same headers the GET
 %% would but no content. Collapse the body-bearing shapes (buffered,
