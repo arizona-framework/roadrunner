@@ -61,7 +61,9 @@
     held = 0 :: non_neg_integer(),
     headers :: undefined | roadrunner_grpc_client:metadata(),
     final = undefined :: final(),
-    waiter :: undefined | {headers | message, pid(), reference()}
+    %% The read that waits: what for, who, the reference its answer goes
+    %% under, and the connection's monitor of who.
+    waiter :: undefined | {headers | message, pid(), reference(), reference()}
 }).
 
 -record(state, {

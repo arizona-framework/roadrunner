@@ -77,6 +77,8 @@ module is this one) and a client-side codec (`proto` subtype) whose
     writer_ends_with_the_connection/1,
     deadline_timer_stops/1,
     concurrent_reads_are_busy/1,
+    killed_reader_frees_the_stream/1,
+    readers_leave_no_monitor/1,
     stream_ids_run_out/1
 ]).
 
@@ -121,7 +123,9 @@ groups() ->
             close_ends_calls,
             sys_and_stray_messages,
             deadline_timer_stops,
-            concurrent_reads_are_busy
+            concurrent_reads_are_busy,
+            killed_reader_frees_the_stream,
+            readers_leave_no_monitor
         ]},
         {limits, [], [max_concurrent_streams_queue, stream_ids_run_out]},
         {tls, [], [tls_alpn, tls_without_h2]},
@@ -2043,6 +2047,54 @@ concurrent_reads_are_busy(Config) ->
     end,
     ok = roadrunner_grpc_client:close_send(S),
     ?assertMatch({eof, _}, roadrunner_grpc_client:recv(S)).
+
+%% A process that is killed while it waits in a read of another process's call
+%% takes no message with it: the next one goes to whoever reads next. The
+%% other calls and their readers stay as they are.
+killed_reader_frees_the_stream(Config) ->
+    Conn = connect(Config),
+    Pid = conn_pid(Conn),
+    {ok, Other} = roadrunner_grpc_client:stream(Conn, path(~"Chat")),
+    OtherRead = async(fun() -> roadrunner_grpc_client:recv(Other) end),
+    ok = until(fun() -> readers(Pid) =:= 1 end),
+    {ok, S} = roadrunner_grpc_client:stream(Conn, path(~"Chat")),
+    lists:foreach(
+        fun(Read) ->
+            {Reader, Mon} = spawn_monitor(fun() -> Read(S) end),
+            ok = until(fun() -> readers(Pid) =:= 2 end),
+            true = exit(Reader, kill),
+            receive
+                {'DOWN', Mon, process, Reader, killed} -> ok
+            end,
+            ok = until(fun() -> readers(Pid) =:= 1 end)
+        end,
+        [fun roadrunner_grpc_client:headers/1, fun roadrunner_grpc_client:recv/1]
+    ),
+    ok = roadrunner_grpc_client:send(S, ~"next"),
+    ?assertEqual({ok, ~"next"}, roadrunner_grpc_client:recv(S, 5000)),
+    ok = roadrunner_grpc_client:send(Other, ~"other"),
+    ?assertEqual({ok, ~"other"}, answer(OtherRead)).
+
+%% The connection watches a reader only while it waits, also one that gives
+%% up or whose call ends.
+readers_leave_no_monitor(Config) ->
+    Conn = connect(Config),
+    Pid = conn_pid(Conn),
+    {ok, S} = roadrunner_grpc_client:stream(Conn, path(~"Chat")),
+    Before = process_info(Pid, monitors),
+    ok = roadrunner_grpc_client:send(S, ~"one"),
+    {ok, ~"one"} = roadrunner_grpc_client:recv(S),
+    {ok, _} = roadrunner_grpc_client:headers(S),
+    {error, timeout} = roadrunner_grpc_client:recv(S, 0),
+    Read = async(fun() -> roadrunner_grpc_client:recv(S) end),
+    ok = until(fun() -> readers(Pid) =:= 1 end),
+    ok = roadrunner_grpc_client:cancel(S),
+    {error, {grpc, cancelled, _, _}} = answer(Read),
+    ?assertEqual(Before, process_info(Pid, monitors)).
+
+%% How many reads wait at the connection.
+readers(Pid) ->
+    length([waits || #stream{waiter = Waiter} <- streams(Pid), Waiter =/= undefined]).
 
 %% Once the stream ids run out, the call that took the last one runs, the
 %% calls waiting for a slot end `closed`, new calls are refused, and the
