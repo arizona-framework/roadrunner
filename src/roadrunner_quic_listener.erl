@@ -49,11 +49,8 @@
 %% Exported for direct eunit branch coverage of the Stateless Reset size and
 %% rate rules (RFC 9000 §10.3, §10.3.3).
 -export([reset_size/1, reset_budget/2]).
-%% `take_unvalidated/3` is exported for direct eunit coverage of the budget,
-%% its race between two listeners included.
--export([new_unvalidated_budget/2, take_unvalidated/3]).
 
--export_type([opts/0, accept_gate/0, unvalidated_budget/0]).
+-export_type([opts/0, accept_gate/0]).
 
 -include("roadrunner_quic.hrl").
 
@@ -143,10 +140,10 @@
     %% dropped (RFC 9000 lets a server ignore an Initial). Unset, the
     %% listener always accepts.
     accept_gate => accept_gate(),
-    %% What the listeners of a pool may start together for clients whose
-    %% address is not validated; past it a new client is sent a Retry first
-    %% (RFC 9000 §8.1.2). Unset, none ever is.
-    unvalidated_budget => unvalidated_budget(),
+    %% How many clients whose address is not validated may start a handshake in a
+    %% period of so many milliseconds, those that finish it not counted; past it a
+    %% new client is sent a Retry first (RFC 9000 §8.1.2). Unset, none ever is.
+    max_unvalidated => {non_neg_integer(), Period :: pos_integer()},
     %% Counts the datagrams dropped because too much waited for their
     %% connection already.
     dropped_datagrams => atomics:atomics_ref(),
@@ -156,14 +153,6 @@
     listeners => pos_integer(),
     %% Handed to each connection's process (`t:roadrunner_quic_connection:opts/0`).
     conn_opts => roadrunner_quic_connection:opts()
-}.
-
-%% A rate shared by the listeners that hold it: a connection moves the time in
-%% the atomic one interval on, and may start while that is no more than the
-%% burst ahead of the clock (all in monotonic microseconds). Any period then
-%% starts one for each interval in it, plus a burst.
--opaque unvalidated_budget() :: {
-    atomics:atomics_ref(), Interval :: pos_integer(), Burst :: pos_integer()
 }.
 
 %% The Destination Connection IDs last sent a Retry that a listener
@@ -185,7 +174,11 @@
     %% The second (monotonic) the Stateless Resets counted were sent in, and
     %% how many (RFC 9000 §10.3.3).
     resets = undefined :: undefined | {integer(), non_neg_integer()},
-    unvalidated_budget :: unvalidated_budget() | undefined,
+    %% When each connection for a client whose address was not validated started,
+    %% in monotonic milliseconds, until its handshake is finished or the period
+    %% over (`make_room/1`).
+    unvalidated = #{} :: #{pid() => integer()},
+    max_unvalidated :: {non_neg_integer(), Period :: pos_integer()} | undefined,
     %% What waits for the connections that are behind.
     crowd :: roadrunner_quic_backlog:crowd(),
     dropped_datagrams :: atomics:atomics_ref(),
@@ -326,7 +319,7 @@ start(
                 settings = Settings,
                 handler = Handler,
                 accept_gate = maps:get(accept_gate, Opts, undefined),
-                unvalidated_budget = maps:get(unvalidated_budget, Opts, undefined),
+                max_unvalidated = maps:get(max_unvalidated, Opts, undefined),
                 crowd = roadrunner_quic_backlog:crowd(
                     roadrunner_quic_transport_params:initial_max_data(TransportParams),
                     maps:get(listeners, Opts, 1)
@@ -352,6 +345,9 @@ loop(#listener{socket = Socket, parent = Parent} = State) ->
         {?MODULE, tidy} ->
             ok = roadrunner_quic_cid_registry:delete_dead(State#listener.registry),
             loop(State);
+        {quic_connected, Conn} ->
+            Unvalidated = maps:remove(Conn, State#listener.unvalidated),
+            loop(State#listener{unvalidated = Unvalidated});
         {system, From, Req} ->
             roadrunner_loop_sys:handle_system(Req, From, State, fun loop/1);
         {'$gen_call', From, get_port} ->
@@ -549,12 +545,12 @@ opens(Datagram, DCID) ->
 %% client's address starts its connection. An invalid Retry token closes it:
 %% the client takes no second Retry, so it would only time out (RFC 9000
 %% §8.1.3). Any other token is no token (`token_validates/3`), and such a
-%% client starts a connection too, unless `unvalidated_budget` is spent on
-%% clients like it: then it is sent a Retry, which costs it a round trip
-%% and the server nothing to remember. That keeps Initials sent from
-%% addresses that are not the sender's from holding the listener's slots: the
-%% connections they start are bounded, and clients at real addresses still
-%% get in.
+%% client starts a connection too, unless `max_unvalidated` clients like it did
+%% and have not finished their handshake: then it is sent a Retry, which costs
+%% it a round trip and the server nothing to remember, nor a handshake's
+%% computation (RFC 9000 §21.1.1.2). So those that are not at the address they
+%% name cost no more than that many handshakes in the period, and clients at
+%% real addresses still get in.
 -spec admit(
     binary(), {inet:ip_address(), inet:port_number()}, binary(), binary(), #listener{}
 ) -> #listener{}.
@@ -578,7 +574,7 @@ admit(Datagram, {Ip, _Port} = Peer, DCID, SCID, #listener{registry = Registry} =
 
 %% A client whose first Initial drew a Retry gets one for every further
 %% Initial to the same id too: a ClientHello in two datagrams must not have
-%% its second half start a connection because the budget had room again in
+%% its second half start a connection because there was room again in
 %% between. The client drops the later ones (RFC 9000 §17.2.5.2) unless the
 %% first was lost, and starts over with the token, so that connection would
 %% only hold a slot. The kernel gives a client's datagrams to one listener.
@@ -590,9 +586,10 @@ admit_unvalidated(
     Peer,
     DCID,
     SCID,
-    #listener{unvalidated_budget = Budget, retried = Retried} = State
+    #listener{retried = Retried} = State0
 ) ->
-    case not lists:member(DCID, Retried) andalso take_unvalidated(Budget) of
+    {Room, State} = make_room(State0),
+    case Room andalso not lists:member(DCID, Retried) of
         true ->
             spawn_connection(Datagram, Peer, DCID, SCID, false, State);
         false ->
@@ -601,39 +598,22 @@ admit_unvalidated(
             send_retry(DCID, SCID, Peer, State#listener{retried = Retried1})
     end.
 
--doc """
-A budget for listeners to share: no more than `Count` connections, burst
-included, in any `Period` milliseconds.
-""".
--spec new_unvalidated_budget(pos_integer(), pos_integer()) -> unvalidated_budget().
-new_unvalidated_budget(Count, Period) ->
-    %% A fifth of the period as burst, over six fifths of `Period / Count` for
-    %% each, adds up to `Count`.
-    Interval = max(1, Period * 1200 div Count),
-    Ref = atomics:new(1, []),
-    ok = atomics:put(Ref, 1, erlang:monotonic_time(microsecond)),
-    {Ref, Interval, max(Interval, Period * 200)}.
-
--spec take_unvalidated(unvalidated_budget() | undefined) -> boolean().
-take_unvalidated(undefined) ->
-    true;
-take_unvalidated({Ref, _Interval, _Burst} = Budget) ->
-    take_unvalidated(Budget, erlang:monotonic_time(microsecond), atomics:get(Ref, 1)).
-
-%% Take one from the budget at `Now`, its atomic last seen at `Seen`: another
-%% listener that moved it since makes this one look again.
--doc false.
--spec take_unvalidated(unvalidated_budget(), integer(), integer()) -> boolean().
-take_unvalidated({Ref, Interval, Burst} = Budget, Now, Seen) ->
-    case max(Seen, Now) + Interval of
-        Next when Next - Now > Burst ->
-            false;
-        Next ->
-            case atomics:compare_exchange(Ref, 1, Seen, Next) of
-                ok -> true;
-                Moved -> take_unvalidated(Budget, Now, Moved)
-            end
-    end.
+%% Whether one more client may start whose address is not validated. The handshake
+%% of one that did is computed whatever becomes of it, so it counts until the
+%% client has finished it, which takes the server's answer and so shows that the
+%% address is its own, or until the period is over. That its connection has ended
+%% shows nothing.
+-spec make_room(#listener{}) -> {boolean(), #listener{}}.
+make_room(#listener{max_unvalidated = undefined} = State) ->
+    {true, State};
+make_room(#listener{unvalidated = Unvalidated, max_unvalidated = {Max, _Period}} = State) when
+    map_size(Unvalidated) < Max
+->
+    {true, State};
+make_room(#listener{unvalidated = Unvalidated, max_unvalidated = {Max, Period}} = State) ->
+    Since = erlang:monotonic_time(millisecond) - Period,
+    Counted = #{Conn => Start || Conn := Start <- Unvalidated, Start > Since},
+    {map_size(Counted) < Max, State#listener{unvalidated = Counted}}.
 
 %% The token of a datagram's Initial, empty when it carries none (or one too
 %% long to be ours).
@@ -890,11 +870,19 @@ spawn_connection(
             Registry, ClientDCID, ServerSCID, ConnPid, Backlog
         ),
         ok = install_owner(ConnPid, Handler),
-        forward(Datagram, Peer, ConnPid, Backlog, State)
+        forward(Datagram, Peer, ConnPid, Backlog, count_unvalidated(ConnPid, Validated, State))
     end,
     %% Without a process to spare it is as if the datagram had been lost: the client
     %% sends it again.
     roadrunner_conn:start_process(Start, Go, State).
+
+-spec count_unvalidated(pid(), roadrunner_quic_conn_state:validated(), #listener{}) ->
+    #listener{}.
+count_unvalidated(Conn, false, #listener{max_unvalidated = {_Max, _Period}} = State) ->
+    Unvalidated = State#listener.unvalidated,
+    State#listener{unvalidated = Unvalidated#{Conn => erlang:monotonic_time(millisecond)}};
+count_unvalidated(_Conn, _Validated, State) ->
+    State.
 
 %% The key address validation tokens are sealed under.
 -spec with_token_key(roadrunner_quic_cid_registry:t(), fun((<<_:256>>) -> Result)) -> Result.

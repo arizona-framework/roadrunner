@@ -100,7 +100,7 @@ process with its own listener, mirroring `roadrunner_http2_*_SUITE`.
     co_listen_on_tls_1_3_alone/1,
     rejects_http3_with_required_client_certs/1,
     max_clients_refuse/1,
-    unproven_addresses_hold_a_quarter_of_max_clients/1,
+    unproven_addresses_wait_for_a_place/1,
     single_listener_ephemeral_port/1,
     max_concurrent_requests_refuse/1,
     max_concurrent_requests_shed/1,
@@ -243,7 +243,7 @@ all() ->
         co_listen_on_tls_1_3_alone,
         rejects_http3_with_required_client_certs,
         max_clients_refuse,
-        unproven_addresses_hold_a_quarter_of_max_clients,
+        unproven_addresses_wait_for_a_place,
         single_listener_ephemeral_port,
         max_concurrent_requests_refuse,
         max_concurrent_requests_shed,
@@ -335,7 +335,7 @@ init_per_testcase(Case, Config) when
     Case =:= co_listen_on_tls_1_3_alone;
     Case =:= rejects_http3_with_required_client_certs;
     Case =:= max_clients_refuse;
-    Case =:= unproven_addresses_hold_a_quarter_of_max_clients;
+    Case =:= unproven_addresses_wait_for_a_place;
     Case =:= rebound_client_is_served_through_other_listeners;
     Case =:= single_listener_ephemeral_port;
     Case =:= max_concurrent_requests_refuse;
@@ -2011,24 +2011,46 @@ max_clients_refuse(_Config) ->
         roadrunner_listener:stop(Name)
     end.
 
-unproven_addresses_hold_a_quarter_of_max_clients(_Config) ->
-    %% Clients whose address is not proven get 20 of the 80 places in the time
-    %% a handshake has, here an hour, and three of those at once, whichever
-    %% listener they come in on: the fourth client is asked to prove its
-    %% address first (RFC 9000 §8.1.2), and is served all the same.
-    Name = listener_name(unproven_addresses_hold_a_quarter_of_max_clients),
-    {ok, _} = start_h3(Name, #{max_clients => 80, tls_handshake_timeout => 3600000}),
-    Port = roadrunner_listener:port(Name),
-    Conns = [connect(Port) || _ <- [1, 2, 3, 4]],
-    try
-        ?assertEqual(
-            [false, false, false, true], [roadrunner_quic_test_conn:retried(Conn) || Conn <- Conns]
-        ),
-        [?assertEqual({200, ~"ok"}, status_body(get(Conn, ~"/"))) || Conn <- Conns]
-    after
-        [close(Conn) || Conn <- Conns],
-        roadrunner_listener:stop(Name)
-    end.
+unproven_addresses_wait_for_a_place(_Config) ->
+    %% Of the clients whose address is not proven, 16 may start without finishing at
+    %% each listener, and a quarter of `max_clients` in all, in the time a handshake
+    %% has, here an hour. With as many that never answer, the next client is asked to
+    %% prove its address first (RFC 9000 §8.1.2), and is served all the same.
+    [
+        begin
+            Name = listener_name(unproven_addresses_wait_for_a_place),
+            {ok, _} = start_h3(Name, Opts#{
+                protocols => [{http3, #{listeners => 1}}], tls_handshake_timeout => 3600000
+            }),
+            Port = roadrunner_listener:port(Name),
+            {ok, Silent} = roadrunner_quic_socket:open(0),
+            try
+                [ok = first_packet(Silent, Port) || _ <- lists:seq(2, Places)],
+                ?assertNot(asked_to_prove_its_address(Port)),
+                ok = first_packet(Silent, Port),
+                ?assert(asked_to_prove_its_address(Port))
+            after
+                roadrunner_quic_socket:close(Silent),
+                roadrunner_listener:stop(Name)
+            end
+        end
+     || {Opts, Places} <- [{#{}, 16}, {#{max_clients => 8}, 2}, {#{max_clients => 3}, 1}]
+    ].
+
+%% The first packet of a client that never says more.
+first_packet(Socket, Port) ->
+    DCID = crypto:strong_rand_bytes(8),
+    Initial = roadrunner_quic_test_client:seal(
+        initial, 0, roadrunner_quic_keys:initial_client(DCID), [ping], DCID, ~"silent01"
+    ),
+    roadrunner_quic_socket:send(Socket, {127, 0, 0, 1}, Port, Initial).
+
+asked_to_prove_its_address(Port) ->
+    Conn = connect(Port),
+    ?assertEqual({200, ~"ok"}, status_body(get(Conn, ~"/"))),
+    Retried = roadrunner_quic_test_conn:retried(Conn),
+    close(Conn),
+    Retried.
 
 single_listener_ephemeral_port(_Config) ->
     %% A pool of one binds without reuseport, so it takes the ephemeral port

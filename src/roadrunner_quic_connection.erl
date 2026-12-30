@@ -49,7 +49,7 @@
 -include("roadrunner_crash.hrl").
 
 -export([start/10]).
--export([init/10]).
+-export([init/11]).
 %% Re-entered when a hibernated process wakes.
 -export([run/1]).
 
@@ -94,6 +94,8 @@
     timer :: {reference(), integer()} | undefined,
     %% The core's current deadline: the timer kind to run, and when.
     deadline :: {atom(), integer()} | undefined,
+    %% Counts the handshakes not finished, so it is told when this one is.
+    listener :: pid(),
     %% The listener's connection-id routing table, where the ids the core
     %% issues are routed to this process.
     registry :: roadrunner_quic_cid_registry:t(),
@@ -114,7 +116,8 @@ Spawn a connection shell over the (shared) socket, with the listener's
 client at `Peer` (the connection state's `new/7` takes the rest). The first
 Initial arrives later as a `{quic_datagram, _, _}` message, the same as every
 subsequent datagram, and each counts in `Backlog` until it is taken from the
-mailbox.
+mailbox. The process that calls this is the connection's listener, which is
+sent `{quic_connected, Pid}` once the handshake is finished.
 """.
 -spec start(
     roadrunner_quic_socket:socket(),
@@ -129,11 +132,14 @@ mailbox.
     opts()
 ) -> {ok, pid()}.
 start(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated, Backlog, Opts) ->
-    Args = [Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated, Backlog, Opts],
+    Args = [
+        self(), Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated, Backlog, Opts
+    ],
     {ok, proc_lib:spawn_opt(?MODULE, init, Args, [])}.
 
 -doc false.
 -spec init(
+    pid(),
     roadrunner_quic_socket:socket(),
     roadrunner_quic_cid_registry:t(),
     roadrunner_quic_conn_state:settings(),
@@ -146,7 +152,7 @@ start(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated, Backlog
     opts()
 ) ->
     ok | no_return().
-init(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated, Backlog, Opts) ->
+init(Listener, Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated, Backlog, Opts) ->
     proc_lib:set_label({?MODULE, Peer}),
     Now = erlang:monotonic_time(millisecond),
     run(#shell{
@@ -157,6 +163,7 @@ init(Socket, Registry, Settings, Peer, DCID, SCID, PeerSCID, Validated, Backlog,
         ),
         timer = undefined,
         deadline = undefined,
+        listener = Listener,
         registry = Registry,
         backlog = Backlog,
         busy = roadrunner_busy_heap:counter(
@@ -386,6 +393,7 @@ take_sends(Effects) ->
 
 -spec perform_effect(roadrunner_quic_conn_state:effect(), integer(), #shell{}) -> #shell{}.
 perform_effect({emit, Owner, {connected, _} = Event}, _Now, State) ->
+    _ = State#shell.listener ! {quic_connected, self()},
     _ = Owner ! {quic, self(), Event},
     ok = roadrunner_busy_heap:settle_later(State#shell.busy),
     State;
