@@ -52,25 +52,37 @@
 %% other message. The h2 and h3 loops get the same: their conn passes
 %% the message on to the stream worker the loop runs in.
 
--export([run/4]).
+-export([run/5]).
 
 -doc """
-Send the chunked-response head (`roadrunner_stream_response:head/2`), then
+Send the head (`roadrunner_stream_response:head/3`), then
 enter the message-receive loop. Returns when the handler's `handle_info/3`
 returns `{stop, _}`.
 """.
--spec run(roadrunner_transport:socket(), iodata(), module(), term()) -> ok.
-run(Socket, Head, Handler, State) ->
+-spec run(
+    roadrunner_transport:socket(),
+    iodata(),
+    module(),
+    term(),
+    roadrunner_stream_response:framing()
+) -> ok.
+run(Socket, Head, Handler, State, Framing) ->
     _ = roadrunner_event:response_send(
         roadrunner_transport:send(Socket, Head, 0), loop_response_head
     ),
-    Push = make_push(Socket),
+    Push = make_push(Socket, Framing),
     %% Active-mode tags for this transport (`{tcp, tcp_closed, tcp_error}`
     %% / `{ssl, ssl_closed, ssl_error}`), matched in `info_loop` so a peer
     %% close surfaces as a message rather than only on the next write.
     {Data, Closed, Error} = roadrunner_transport:messages(Socket),
     Tags = {Data, Closed, Error, roadrunner_transport:message_socket(Socket)},
-    arm_and_loop(Socket, Tags, Handler, Push, State).
+    case arm_and_loop(Socket, Tags, Handler, Push, State) of
+        stopped when Framing =/= raw ->
+            _ = roadrunner_transport:send(Socket, ~"0\r\n\r\n"),
+            ok;
+        _Ended ->
+            ok
+    end.
 
 %% The tags of the connection's socket messages and the socket in them: those
 %% of a socket the handler opened go to it like any other message.
@@ -78,14 +90,14 @@ run(Socket, Head, Handler, State) ->
 
 %% Arm `{active, once}` and enter the loop. If arming fails the socket
 %% is already gone, so deliver the disconnect straight away. Shared by
-%% `run/4` (initial arm) and the inbound-data clause (re-arm).
+%% `run/5` (initial arm) and the inbound-data clause (re-arm).
 -spec arm_and_loop(
     roadrunner_transport:socket(),
     tags(),
     module(),
     roadrunner_handler:push_fun(),
     term()
-) -> ok.
+) -> ok | stopped.
 arm_and_loop(Socket, Tags, Handler, Push, State) ->
     case roadrunner_transport:setopts(Socket, [{active, once}]) of
         ok -> info_loop(Socket, Tags, Handler, Push, State);
@@ -102,7 +114,7 @@ arm_and_loop(Socket, Tags, Handler, Push, State) ->
 %% protocol handler, `{'$gen_call', _, _}` is replied
 %% `{error, not_supported}`, and `{'$gen_cast', _}` is a no-op. Non-OTP
 %% messages fall through to the catch-all `Info` clause. On `{stop, _}`
-%% we emit the size-0 chunked terminator and return.
+%% it returns `stopped`, and `run/5` emits the size-0 chunked terminator.
 %%
 %% **No `after` clause:** absent a peer disconnect the loop blocks
 %% indefinitely until the handler returns `{stop, _}` from
@@ -115,7 +127,7 @@ arm_and_loop(Socket, Tags, Handler, Push, State) ->
     module(),
     roadrunner_handler:push_fun(),
     term()
-) -> ok.
+) -> ok | stopped.
 info_loop(Socket, {DataTag, ClosedTag, ErrorTag, Sock} = Tags, Handler, Push, State) ->
     receive
         {ClosedTag, Sock} ->
@@ -140,8 +152,7 @@ info_loop(Socket, {DataTag, ClosedTag, ErrorTag, Sock} = Tags, Handler, Push, St
                 {ok, NewState} ->
                     info_loop(Socket, Tags, Handler, Push, NewState);
                 {stop, _NewState} ->
-                    _ = roadrunner_transport:send(Socket, ~"0\r\n\r\n"),
-                    ok
+                    stopped
             end
     end.
 
@@ -159,8 +170,11 @@ deliver_disconnect(Handler, Push, State, Reason) ->
 %% as `0\r\n\r\n` — the chunked terminator — which would end the
 %% response mid-loop, so an empty push sends nothing
 %% (`roadrunner_stream_response:chunk_or_empty/1`).
--spec make_push(roadrunner_transport:socket()) -> roadrunner_handler:push_fun().
-make_push(Socket) ->
+-spec make_push(roadrunner_transport:socket(), roadrunner_stream_response:framing()) ->
+    roadrunner_handler:push_fun().
+make_push(Socket, raw) ->
+    fun(Data) -> roadrunner_transport:send(Socket, Data, iolist_size(Data)) end;
+make_push(Socket, _Chunks) ->
     fun(Data) ->
         case roadrunner_stream_response:chunk_or_empty(Data) of
             {[], 0} -> ok;

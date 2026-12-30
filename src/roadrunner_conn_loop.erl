@@ -2410,12 +2410,8 @@ send_emit(#loop_state{cfg = #h1_cfg{socket = Socket, alt_svc = AltSvc}} = S, Han
             %% state it leaves is never read again.
             #loop_state{} = disarm(reset_heap_floor(S)),
             ok = roadrunner_conn:continue_before_stream(Req),
-            {Result, Send} = roadrunner_stream_response:start(
-                Socket,
-                roadrunner_stream_response:head(
-                    Status, roadrunner_http:auto_headers(Headers, AltSvc)
-                )
-            ),
+            {Framing, Head} = stream_head(Status, Headers, AltSvc, Req),
+            {Result, Send} = roadrunner_stream_response:start(Socket, Head, Framing),
             {roadrunner_send_writer:started(Result, Send), Status, Headers};
         ({sendfile, Status, Headers0, Spec}, Req) ->
             ok = roadrunner_conn:skip_continue(Req),
@@ -2494,7 +2490,7 @@ reply_size(_Method, _Status, Size) -> Size.
 %% it. Buffered + sendfile share Content-Length framing and are keep-alive
 %% eligible, so they get the header here. Websocket has already switched
 %% protocols (its 101 carried `Connection: Upgrade`), and the head of a
-%% stream / loop always has the header (`roadrunner_stream_response:head/2`),
+%% stream / loop always has the header (`roadrunner_stream_response:head/3`),
 %% so the three pass through this helper untouched.
 -spec ensure_close_signaled(
     #loop_state{}, roadrunner_req:request(), roadrunner_handler:response()
@@ -2655,11 +2651,11 @@ dispatch_response(
     %% hold its body back for ahead of the head. The heap floor drops
     %% first: a stream can run for long, and would otherwise hold the
     %% heap the requests before it needed for all that time.
-    try roadrunner_stream_response:head(Status, roadrunner_http:auto_headers(Headers0, AltSvc)) of
-        Head ->
+    try stream_head(Status, Headers0, AltSvc, Req) of
+        {Framing, Head} ->
             S = flush_out(disarm(reset_heap_floor(S0))),
             ok = roadrunner_conn:continue_before_stream(Req),
-            run_writer(S, fun() -> roadrunner_stream_response:run(Socket, Head, Fun) end)
+            run_writer(S, fun() -> roadrunner_stream_response:run(Socket, Head, Fun, Framing) end)
     catch
         Class:Reason:Stack -> {response_crashed, Class, Reason, Stack, S0}
     end;
@@ -2673,12 +2669,12 @@ dispatch_response(
 ->
     %% A loop response lives as long as its handler keeps it, so the heap
     %% floor drops first, as for a stream.
-    try roadrunner_stream_response:head(Status, roadrunner_http:auto_headers(Headers0, AltSvc)) of
-        Head ->
+    try stream_head(Status, Headers0, AltSvc, Req) of
+        {Framing, Head} ->
             S = flush_out(disarm(reset_heap_floor(S0))),
             ok = roadrunner_conn:continue_before_stream(Req),
             run_writer(S, fun() ->
-                roadrunner_loop_response:run(Socket, Head, Handler, LoopState)
+                roadrunner_loop_response:run(Socket, Head, Handler, LoopState, Framing)
             end)
     catch
         Class:Reason:Stack -> {response_crashed, Class, Reason, Stack, S0}
@@ -2757,6 +2753,18 @@ dispatch_response(
     catch
         Class:Reason:Stack -> {response_crashed, Class, Reason, Stack, S}
     end.
+
+%% How the body of a stream or a loop goes out, with the head that says so.
+-spec stream_head(
+    roadrunner_http:status(),
+    roadrunner_http:headers(),
+    binary() | undefined,
+    roadrunner_req:request()
+) -> {roadrunner_stream_response:framing(), iodata()}.
+stream_head(Status, Headers, AltSvc, Req) ->
+    Framing = roadrunner_stream_response:framing(Req, Status),
+    AutoHeaders = roadrunner_http:auto_headers(Headers, AltSvc),
+    {Framing, roadrunner_stream_response:head(Status, AutoHeaders, Framing)}.
 
 %% Run a stream's or a loop's writer, the handler's code in this process:
 %% a raise is returned, so the connection still ends through its close path

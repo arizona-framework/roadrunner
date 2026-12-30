@@ -30,7 +30,7 @@ loop_skips_otp_internal_messages_test() ->
     %% mailbox via the messages it forwards to Probe.
     Worker = spawn(fun() ->
         roadrunner_loop_response:run(
-            {fake, Sink}, roadrunner_stream_response:head(200, []), ?MODULE, Probe
+            {fake, Sink}, roadrunner_stream_response:head(200, [], chunked), ?MODULE, Probe, chunked
         ),
         Self ! {worker_done, self()}
     end),
@@ -106,7 +106,11 @@ loop_arm_failure_delivers_disconnect_test_() ->
         Probe = self(),
         Worker = spawn(fun() ->
             roadrunner_loop_response:run(
-                {fake, DeadSink}, roadrunner_stream_response:head(200, []), ?MODULE, Probe
+                {fake, DeadSink},
+                roadrunner_stream_response:head(200, [], chunked),
+                ?MODULE,
+                Probe,
+                chunked
             ),
             Self ! {worker_done, self()}
         end),
@@ -155,7 +159,7 @@ start_loop_worker(State) ->
     Sink = spawn_send_log_sink(self(), make_ref()),
     spawn_monitor(fun() ->
         roadrunner_loop_response:run(
-            {fake, Sink}, roadrunner_stream_response:head(200, []), ?MODULE, State
+            {fake, Sink}, roadrunner_stream_response:head(200, [], chunked), ?MODULE, State, chunked
         )
     end).
 
@@ -175,7 +179,7 @@ start_disconnect_worker() ->
     Sink = spawn_send_log_sink(Self, Tag),
     Worker = spawn(fun() ->
         roadrunner_loop_response:run(
-            {fake, Sink}, roadrunner_stream_response:head(200, []), ?MODULE, Self
+            {fake, Sink}, roadrunner_stream_response:head(200, [], chunked), ?MODULE, Self, chunked
         ),
         Self ! {worker_done, self()}
     end),
