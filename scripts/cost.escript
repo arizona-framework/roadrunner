@@ -31,6 +31,15 @@
 %%       `--since RELEASE` adds what test/cost/accepted.eterm allows against
 %%       that release, for a base that is one.
 %%
+%%   ./scripts/cost.escript native --base DIR [--runs N] [case...]
+%%       The cases of `count` by the instructions of the server's node outside
+%%       the kernel, which `perf` counts: what encryption, zlib and copying
+%%       cost, and what a collection does. For a machine with such counters,
+%%       which most of CI's runners do not have. The base runs as two arms, and the
+%%       order turns round each time, as the server that runs second can come
+%%       out dearer: a change says something only if it is clearly larger
+%%       than how far the two are apart.
+%%
 %%   ./scripts/cost.escript turns
 %%       How often a connection of a busy server goes to the end of its
 %%       scheduler's run queue for an HTTP/1.1 request or a WebSocket
@@ -164,9 +173,24 @@ main(["count" | Args]) ->
         #{} ->
             ok
     end;
+main(["native" | Args]) ->
+    case opts(Args, #{runs => 3, names => []}) of
+        #{runs := Runs, names := Names, base := Base} ->
+            ok = setup(),
+            os:find_executable("perf") =:= false andalso
+                begin
+                    io:format("no perf found~n"),
+                    halt(2)
+                end,
+            io:format("~-19s ~14s ~10s ~10s~n", ['case', "instructions", "change", "base twice"]),
+            lists:foreach(fun(Case) -> ok = native(Case, Base, Runs) end, pick(Names, count_cases()));
+        #{} ->
+            main([])
+    end;
 main(_) ->
     io:format(
         "usage: cost.escript growth|count [--runs N] [--base DIR [--gate [--since RELEASE]]] [case...]~n"
+        "       cost.escript native --base DIR [--runs N] [case...]~n"
         "       cost.escript turns~n"
     ),
     halt(2).
@@ -502,6 +526,64 @@ binaries(Server) ->
         {Call, Giga, Calls} <- proplists:get_value(calls, Info),
         Call =:= binary_alloc orelse Call =:= binary_realloc
     ]).
+
+%% ===========================================================================
+%% Native: instructions outside the kernel, by `perf`.
+%% ===========================================================================
+
+native({Name, Proto, Opts, N, Work}, Base, Runs) ->
+    Arms = [{base, Base}, {this, project_dir()}, {twice, Base}],
+    Counted = [
+        {Arm, instructions(Dir, Proto, Opts, N, Work)}
+     || Run <- lists:seq(1, Runs), {Arm, Dir} <- turned(Run, Arms)
+    ],
+    [A, B, C] = [median([Count || {Of, Count} <- Counted, Of =:= Arm]) || {Arm, _} <- Arms],
+    io:format("~-19s ~14.1f ~10s ~10s~n", [
+        Name, B, percent((B / ((A + C) / 2) - 1) * 100), percent((C / A - 1) * 100)
+    ]).
+
+turned(Run, Arms) when Run rem 2 =:= 0 -> lists:reverse(Arms);
+turned(_Run, Arms) -> Arms.
+
+median(Values) -> lists:nth((length(Values) + 1) div 2, lists:sort(Values)).
+
+%% In thousands for each request.
+instructions(Dir, Proto, Opts, N, Work) ->
+    {Server, Port} = start(Dir, Proto, Opts),
+    ok = Work(Port, min(N, max(?WARM_UP, N div 10))),
+    Counts = filename:join(work_dir(), "perf." ++ os:getpid()),
+    Perf = open_port({spawn_executable, os:find_executable("perf")}, [
+        exit_status,
+        {args, [
+            "stat", "-x,", "-e", "instructions:u", "-o", Counts, "-p", peer:call(Server, os, getpid, [])
+        ]}
+    ]),
+    {os_pid, Pid} = erlang:port_info(Perf, os_pid),
+    ok = timer:sleep(300),
+    ok = Work(Port, N),
+    _ = os:cmd("kill -INT " ++ integer_to_list(Pid)),
+    receive
+        {Perf, {exit_status, _}} -> ok
+    after 10000 -> error(perf)
+    end,
+    ok = peer:stop(Server),
+    {ok, Text} = file:read_file(Counts),
+    ok = file:delete(Counts),
+    %% A line for each kind of core, of which one may have counted nothing.
+    Counted = [
+        binary_to_integer(Count)
+     || Line <- binary:split(Text, ~"\n", [global]),
+        [<<Digit, _/binary>> = Count, _, Event | _] <- [binary:split(Line, ~",", [global])],
+        Digit >= $0,
+        Digit =< $9,
+        binary:match(Event, ~"instructions") =/= nomatch
+    ],
+    Counted =:= [] andalso
+        begin
+            io:format("perf cannot count the instructions here:~n~ts", [Text]),
+            halt(2)
+        end,
+    lists:sum(Counted) / N / 1000.
 
 %% ===========================================================================
 %% Turns: process switches of the server's node per request.
