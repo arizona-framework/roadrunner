@@ -98,7 +98,8 @@ the response with this module's functions, and returns the request.
 -doc """
 Send an interim response: a 1xx status, `102` to `199`, ahead of the
 final response. Returns `ok` once it is written, or `{error, Reason}`
-when it could not be sent.
+when it could not be sent. It has no content, so a `content-length` or a
+`transfer-encoding` among its headers is left out.
 """.
 -spec inform(roadrunner_http:status(), roadrunner_http:headers(), roadrunner_req:request()) ->
     ok | {error, term()}.
