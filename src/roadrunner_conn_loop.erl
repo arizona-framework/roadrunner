@@ -2194,8 +2194,9 @@ run_pipeline(S, Handler, #{method := Method} = Req, Pipeline) ->
                     finishing_phase(S3, Req2, Response);
                 {response_crashed, Class, Reason, Stack, S3} ->
                     %% A response that cannot be put on the wire (a header
-                    %% with CR, LF or NUL, a value that is not a binary): a
-                    %% handler bug, found before any of it was sent.
+                    %% with CR, LF or NUL, a value that is not a binary, a file
+                    %% that is not there): a handler bug, found before any of
+                    %% it was sent.
                     handler_crashed(S3, Handler, Span, Class, Reason, Stack);
                 {writer_crashed, Class, Reason, Stack, S3} ->
                     %% A stream fun or a loop's `handle_info/3` raised with
@@ -2419,6 +2420,8 @@ send_emit(#loop_state{cfg = #h1_cfg{socket = Socket, alt_svc = AltSvc}} = S, Han
             case dispatch_response(S, Handler, asked_with(Method, Req), File) of
                 #loop_state{} ->
                     {ok, Status, Headers};
+                {response_crashed, error, {unreadable_file, Reason}, [], _S} ->
+                    {{unread, Reason}, Status, Headers};
                 {cut, _S} ->
                     %% Nothing can follow, as for a returned one. The client
                     %% learns it now, whatever the fun still does. A TLS
@@ -2723,13 +2726,15 @@ dispatch_response(
                     ),
                     S;
                 _ ->
-                    SendResult = roadrunner_transport:send_file(
-                        Socket, Head, Filename, Offset, Length
-                    ),
-                    _ = roadrunner_event:response_send(SendResult, sendfile_body),
-                    case SendResult of
-                        ok -> S;
-                        {error, _} -> {cut, S}
+                    case roadrunner_transport:send_file(Socket, Head, Filename, Offset, Length) of
+                        {unread, Reason} ->
+                            {response_crashed, error, {unreadable_file, Reason}, [], S};
+                        SendResult ->
+                            _ = roadrunner_event:response_send(SendResult, sendfile_body),
+                            case SendResult of
+                                ok -> S;
+                                {error, _} -> {cut, S}
+                            end
                     end
             end
     catch

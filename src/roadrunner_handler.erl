@@ -39,7 +39,9 @@ threading `Req` through the entire request lifecycle.
   the handler may), then dispatches `file:sendfile/5` for plain TCP
   (kernel-space copy) or a chunked read+send loop for TLS (where
   the kernel sendfile path can't see plaintext). A part of up to 16 KB
-  is read and sent with the headers instead, on every protocol. Used by
+  is read and sent with the headers instead, on every protocol. A file
+  that cannot be opened, or a part of up to 16 KB that is not all there,
+  is answered `500`, and logged as a crash of the handler. Used by
   `roadrunner_static` so large assets don't get copied through the
   Erlang heap.
 - `{loop, StatusCode, Headers, State}` — message-driven streaming.

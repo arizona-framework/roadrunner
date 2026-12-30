@@ -47,7 +47,8 @@ fun does.
     continue_goes_before_a_reply_after_reading/1,
     short_file_is_500/1,
     file_failing_after_the_head_is_cut/1,
-    small_file_that_ends_early_is_not_answered/1,
+    file_that_cannot_be_opened_is_500/1,
+    returned_file_that_cannot_be_read_is_500/1,
     keeps_the_connection_alive/1,
     signals_close_at_the_keep_alive_ceiling/1,
     skips_interims_for_http10/1,
@@ -111,6 +112,8 @@ common() ->
         unsafe_reply_is_500,
         missing_file_is_500,
         short_file_is_500,
+        file_that_cannot_be_opened_is_500,
+        returned_file_that_cannot_be_read_is_500,
         calls_from_another_process_raise,
         monitor_connection_by_protocol,
         status_follows_the_response,
@@ -138,8 +141,7 @@ multiplexed() ->
         stream_over_the_client_limit_is_500,
         reply_over_the_client_limit_is_500,
         file_over_the_client_limit_is_500,
-        file_failing_after_the_head_is_cut,
-        small_file_that_ends_early_is_not_answered
+        file_failing_after_the_head_is_cut
     ].
 
 init_per_suite(Config) ->
@@ -249,8 +251,17 @@ routes(TestPid, File) ->
         {~"/missing-file", ?H, {report, TestPid, {file, {missing_file(File), 0, 4}}}},
         {~"/short-file", ?H, {report, TestPid, {file, {File, 6, 4}}}},
         {~"/empty-device", ?H, {report, TestPid, {file, {"/dev/null", 0, 16385}}}},
-        {~"/small-empty-device", ?H, {report, TestPid, {file, {"/dev/null", 0, 4}}}}
+        {~"/small-empty-device", ?H, {report, TestPid, {file, {"/dev/null", 0, 4}}}},
+        {~"/directory", ?H, {report, TestPid, {file, {filename:dirname(File), 0, 16385}}}},
+        {~"/returned/missing", ?H, returned({missing_file(File), 0, 4})},
+        {~"/returned/large-missing", ?H, returned({missing_file(File), 0, 16385})},
+        {~"/returned/short", ?H, returned({File, 6, 4})},
+        {~"/returned/directory", ?H, returned({filename:dirname(File), 0, 16385})}
     ].
+
+returned({_File, _Offset, Length} = Spec) ->
+    Headers = [{~"content-length", integer_to_binary(Length)}],
+    {respond, {sendfile, 200, Headers, Spec}}.
 
 missing_file(File) ->
     filename:join(filename:dirname(File), "missing.txt").
@@ -385,6 +396,34 @@ short_file_is_500(Config) ->
     ?assertMatch({[500], _, _, complete}, get(Config, ~"/short-file")),
     ?assertEqual({error, file_too_short}, result()),
     ?assertEqual({500, buffered}, stopped()).
+
+file_that_cannot_be_opened_is_500(Config) ->
+    %% Neither has a size to check it by: the device ends before the range
+    %% does, and a directory cannot be opened.
+    [
+        begin
+            ?assertMatch({[500], _, _, complete}, get(Config, Path)),
+            ?assertEqual({error, Reason}, result()),
+            ?assertEqual({500, buffered}, stopped())
+        end
+     || {Path, Reason} <- [{~"/small-empty-device", short_read}, {~"/directory", eisdir}]
+    ].
+
+%% As a `{sendfile, ...}` response of the handler. Up to 16 KB are read before
+%% the head goes out, and a larger file is opened before.
+returned_file_that_cannot_be_read_is_500(Config) ->
+    [
+        begin
+            ?assertMatch({[500], _, _, complete}, get(Config, Path)),
+            ?assertEqual({unreadable_file, Reason}, crashed())
+        end
+     || {Path, Reason} <- [
+            {~"/returned/missing", enoent},
+            {~"/returned/large-missing", enoent},
+            {~"/returned/short", short_read},
+            {~"/returned/directory", eisdir}
+        ]
+    ].
 
 %% Over HTTP/2 and HTTP/3 a fun can monitor its connection's process; over
 %% HTTP/1.1 it runs in it.
@@ -535,12 +574,6 @@ file_failing_after_the_head_is_cut(Config) ->
     {[200], _, <<>>, End} = get(Config, ~"/empty-device"),
     ?assertMatch({reset, _}, End),
     ?assertMatch({badmatch, eof}, crashed()).
-
-small_file_that_ends_early_is_not_answered(Config) ->
-    %% Up to 16 KB are read before the HEADERS go out, so of one that ends
-    %% early nothing is sent: the stream is reset, with no status at all.
-    ?assertMatch({[], [], <<>>, {reset, _}}, get(Config, ~"/small-empty-device")),
-    ?assertMatch({case_clause, {error, short_read}}, crashed()).
 
 client_reset_ends_the_fun(Config) ->
     %% The stream reset under a write ends the worker as for the `stream`

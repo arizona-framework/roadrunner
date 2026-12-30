@@ -2058,15 +2058,8 @@ sendfile_at_keep_alive_ceiling_signals_close_test() ->
     file:delete(Path).
 
 sendfile_dispatch_closes_socket_on_error_test() ->
-    %% Sendfile responses honor keep-alive (per finishing_phase/3), so a
-    %% mid-write failure would otherwise leave the conn idling for a
-    %% truncated request the client will never send. The conn closes
-    %% instead.
-    %%
-    %% We trigger the error by returning a sendfile response pointing at
-    %% a missing path: `roadrunner_transport:sendfile/4` returns
-    %% `{error, enoent}` from `file:open/2`, exercising the same
-    %% close-on-error path a short_write would take in production.
+    %% A missing file is a crash of the handler, after which the conn
+    %% closes: it does not idle until `keep_alive_timeout`.
     Self = self(),
     Tag = make_ref(),
     Sink = spawn_active_sink_once(

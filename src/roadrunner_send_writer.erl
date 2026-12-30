@@ -152,8 +152,16 @@ final(Kind, Op0, #{send := #writer{emit = Emit, headers = Extra, owner = Owner}}
     case check(Op) of
         ok ->
             _ = put(?KEY, emitting),
-            {Result, Status, Headers} = Emit(Op, Req),
-            record(Kind, Result, Status, Headers);
+            case Emit(Op, Req) of
+                {{unread, Reason}, _Status, _Headers} ->
+                    %% The file was there when it was checked, and cannot be
+                    %% opened: nothing is sent.
+                    _ = erase(?KEY),
+                    ok = internal_error(Emit, Req),
+                    log_file(Reason);
+                {Result, Status, Headers} ->
+                    record(Kind, Result, Status, Headers)
+            end;
         {error, _} = Error ->
             ok = internal_error(Emit, Req),
             Error

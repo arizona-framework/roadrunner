@@ -41,7 +41,7 @@ all() ->
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(ssl),
     File = filename:join(?config(priv_dir, Config), "short.txt"),
-    ok = file:write_file(File, ~"abcdefgh"),
+    ok = file:write_file(File, short()),
     [{file, File} | Config].
 
 end_per_suite(_Config) ->
@@ -85,7 +85,7 @@ short_file_ends_the_connection(Transport, Opts) ->
             ok = Transport:send(Sock, Requests),
             Conn = served(~"/short"),
             [_Head, Body] = binary:split(recv_all(Transport, Sock), ~"\r\n\r\n"),
-            ?assertEqual(~"abcdefgh", Body),
+            ?assertEqual(short(), Body),
             ok = ended(Conn)
         end
      || Requests <- [[?REQUEST("/short")], [?REQUEST("/short"), ?REQUEST("/next")]]
@@ -115,6 +115,9 @@ file_cut_before_the_request_body_came_ends_the_connection(Config) ->
     ?assert(byte_size(Start) + byte_size(recv_all(ssl, Sock)) < ?LARGE),
     ok = ended(Conn).
 
+%% Too much for one write with the head, for which the file is read first.
+short() -> binary:copy(~"abcdefgh", 2_500).
+
 resize(File, Size) ->
     {ok, Fd} = file:open(File, [read, write, raw]),
     {ok, Size} = file:position(Fd, Size),
@@ -124,10 +127,9 @@ resize(File, Size) ->
 handle(#{target := Path} = Req) ->
     File = persistent_term:get(?MODULE),
     ?CLIENT ! {served, Path, self()},
-    Headers = [{~"content-length", ~"20"}],
     case Path of
         ~"/short" ->
-            {{sendfile, 200, Headers, {File, 0, 20}}, Req};
+            {{sendfile, 200, [{~"content-length", ~"30000"}], {File, 0, 30_000}}, Req};
         ~"/send" ->
             Fun = fun(Req2) ->
                 receive

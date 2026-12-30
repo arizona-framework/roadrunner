@@ -11,11 +11,12 @@
 -export([handle/1]).
 
 handle(Req) ->
-    {
-        {send, [{~"x-tuple", ~"tuple"}, {~"x-both", ~"tuple"}],
-            send_fun(roadrunner_req:state(Req))},
-        Req
-    }.
+    case roadrunner_req:state(Req) of
+        {respond, Response} ->
+            {Response, Req};
+        State ->
+            {{send, [{~"x-tuple", ~"tuple"}, {~"x-both", ~"tuple"}], send_fun(State)}, Req}
+    end.
 
 send_fun(reply) ->
     fun(Req) ->

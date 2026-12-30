@@ -672,7 +672,7 @@ setopts_on_real_ssl_socket_test() ->
     end.
 
 %% =============================================================================
-%% sendfile/4 — gen_tcp covered via roadrunner_static integration tests; the
+%% sendfile/5 — gen_tcp covered via roadrunner_static integration tests; the
 %% remaining variants (fake, ssl) and error branches need direct coverage.
 %% =============================================================================
 
@@ -680,13 +680,16 @@ sendfile_via_fake_forwards_slice_test() ->
     Path = tmp_path(?FUNCTION_NAME),
     ok = file:write_file(Path, ~"abcdefghij"),
     try
-        ok = roadrunner_transport:sendfile({fake, self()}, Path, 2, 5),
-        receive
-            {roadrunner_fake_send, From, Data} ->
-                ?assertEqual(self(), From),
-                ?assertEqual(~"cdefg", iolist_to_binary(Data))
-        after 1000 -> error(no_send_message)
-        end
+        ok = roadrunner_transport:sendfile({fake, self()}, ~"head ", Path, 2, 5),
+        [
+            receive
+                {roadrunner_fake_send, From, Data} ->
+                    ?assertEqual(self(), From),
+                    ?assertEqual(Expected, iolist_to_binary(Data))
+            after 1000 -> error(no_send_message)
+            end
+         || Expected <- [~"head ", ~"cdefg"]
+        ]
     after
         file:delete(Path)
     end.
@@ -711,11 +714,16 @@ sendfile_result_propagates_error_test() ->
         roadrunner_transport:sendfile_result(100, {error, closed})
     ).
 
-sendfile_missing_file_returns_error_test() ->
-    ?assertMatch(
-        {error, _},
-        roadrunner_transport:sendfile({fake, self()}, "/no/such/path/roadrunner_xx", 0, 1)
-    ).
+sendfile_missing_file_sends_nothing_test_() ->
+    {spawn, fun() ->
+        ?assertEqual(
+            {unread, enoent},
+            roadrunner_transport:sendfile(
+                {fake, self()}, ~"head ", "/no/such/path/roadrunner_xx", 0, 1
+            )
+        ),
+        ?assertEqual([], sent())
+    end}.
 
 sendfile_via_ssl_streams_through_chunked_fallback_test() ->
     %% TLS hides the kernel sendfile path, so roadrunner_transport falls
@@ -745,7 +753,7 @@ sendfile_via_ssl_streams_through_chunked_fallback_test() ->
         {ok, ClientSock} = ssl:connect({127, 0, 0, 1}, Port, ClientOpts, 5000),
         try
             ok = roadrunner_transport:sendfile(
-                {ssl, ClientSock}, Path, 0, byte_size(Payload)
+                {ssl, ClientSock}, ~"", Path, 0, byte_size(Payload)
             )
         after
             ssl:close(ClientSock),
@@ -760,8 +768,7 @@ sendfile_via_ssl_streams_through_chunked_fallback_test() ->
     end.
 
 sendfile_via_closed_gen_tcp_returns_error_test() ->
-    %% Covers the `{error, _}` branch of `do_sendfile/4` for gen_tcp:
-    %% file:sendfile/5 against a closed socket returns `{error, _}`.
+    %% The write of the head fails already.
     Path = tmp_path(?FUNCTION_NAME),
     ok = file:write_file(Path, ~"hello"),
     try
@@ -773,45 +780,49 @@ sendfile_via_closed_gen_tcp_returns_error_test() ->
             {127, 0, 0, 1}, Port, [binary, {active, false}], 1000
         ),
         ok = gen_tcp:close(Sock),
-        ?assertMatch({error, _}, roadrunner_transport:sendfile({gen_tcp, Sock}, Path, 0, 5)),
+        ?assertMatch({error, _}, roadrunner_transport:sendfile({gen_tcp, Sock}, ~"", Path, 0, 5)),
         gen_tcp:close(LSock)
     after
         file:delete(Path)
     end.
 
 sendfile_via_ssl_send_error_returns_error_test() ->
-    %% Covers the SendFun-error branch in `sendfile_chunked_loop`: the
-    %% client closes the SSL socket before `roadrunner_transport:sendfile`
-    %% runs, so `ssl:send` inside the loop returns `{error, closed}`.
+    %% Covers the SendFun-error branch in `sendfile_chunked_loop`: the peer
+    %% leaves once it has the head, and the file is more than the sockets
+    %% hold, so a write of the file fails. The file is sparse.
     {ok, _} = application:ensure_all_started(ssl),
     Path = tmp_path(?FUNCTION_NAME),
-    ok = file:write_file(Path, binary:copy(<<"x">>, 96 * 1024)),
+    Size = 256 * 1024 * 1024,
+    {ok, File} = file:open(Path, [write, raw, binary]),
+    ok = file:pwrite(File, Size - 1, ~"x"),
+    ok = file:close(File),
     try
         ServerOpts =
             roadrunner_test_certs:server_opts() ++
                 [binary, {active, false}, {reuseaddr, true}],
         {ok, LSock} = ssl:listen(0, ServerOpts),
         {ok, {_, Port}} = ssl:sockname(LSock),
-        spawn_link(fun() ->
-            case ssl:transport_accept(LSock) of
-                {ok, Pre} ->
-                    case ssl:handshake(Pre) of
-                        {ok, ServerSock} -> ssl:close(ServerSock);
-                        _ -> ok
-                    end;
-                _ ->
-                    ok
-            end
+        Peer = spawn_monitor(fun() ->
+            {ok, Pre} = ssl:transport_accept(LSock),
+            {ok, ServerSock} = ssl:handshake(Pre),
+            {ok, ~"head"} = ssl:recv(ServerSock, 4),
+            ssl:close(ServerSock)
         end),
         ClientOpts =
             [{verify, verify_none} | roadrunner_test_certs:client_opts()] ++
                 [binary, {active, false}],
         {ok, ClientSock} = ssl:connect({127, 0, 0, 1}, Port, ClientOpts, 5000),
-        ok = ssl:close(ClientSock),
         ?assertMatch(
             {error, _},
-            roadrunner_transport:sendfile({ssl, ClientSock}, Path, 0, 96 * 1024)
+            roadrunner_transport:sendfile({ssl, ClientSock}, ~"head", Path, 0, Size)
         ),
+        {Pid, Ref} = Peer,
+        %% It had the head: what failed is a write of the file.
+        receive
+            {'DOWN', Ref, process, Pid, Reason} -> ?assertEqual(normal, Reason)
+        after 5000 -> error(peer_did_not_end)
+        end,
+        ssl:close(ClientSock),
         ssl:close(LSock)
     after
         file:delete(Path)
@@ -845,7 +856,7 @@ sendfile_via_ssl_with_length_past_eof_is_a_short_write_test() ->
         {ok, ClientSock} = ssl:connect({127, 0, 0, 1}, Port, ClientOpts, 5000),
         try
             {error, short_write} = roadrunner_transport:sendfile(
-                {ssl, ClientSock}, Path, 0, byte_size(Payload) + 1024
+                {ssl, ClientSock}, ~"", Path, 0, byte_size(Payload) + 1024
             )
         after
             ssl:close(ClientSock),
@@ -867,7 +878,7 @@ sendfile_of_no_bytes_sends_nothing_test() ->
     {ok, Port} = inet:port(LSock),
     {ok, Client} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}]),
     {ok, Server} = gen_tcp:accept(LSock),
-    ?assertEqual(ok, roadrunner_transport:sendfile({gen_tcp, Server}, Path, 0, 0)),
+    ?assertEqual(ok, roadrunner_transport:sendfile({gen_tcp, Server}, ~"", Path, 0, 0)),
     ok = gen_tcp:close(Server),
     ?assertEqual({error, closed}, gen_tcp:recv(Client, 0, 5000)),
     ok = gen_tcp:close(Client),
@@ -907,17 +918,16 @@ send_file_of_no_bytes_sends_the_head_test_() ->
     end}.
 
 send_file_of_a_file_that_ends_early_test_() ->
-    %% The client was promised more, so nothing can follow on the connection.
+    %% A small part is read before the head goes out, a large one behind it.
     {spawn, fun() ->
         Path = tmp_path(?FUNCTION_NAME),
         ok = file:write_file(Path, ~"abcdef"),
-        ?assertEqual({error, short_write}, send_file(Path, 4, 10)),
-        ?assertEqual([~"head ef"], sent()),
-        ?assertEqual({error, short_write}, send_file(Path, 6, 10)),
-        ?assertEqual([~"head "], sent()),
+        ?assertEqual({unread, short_read}, send_file(Path, 4, 10)),
+        ?assertEqual({unread, short_read}, send_file(Path, 6, 10)),
         ok = file:delete(Path),
-        ?assertEqual({error, enoent}, send_file(Path, 0, 10)),
-        ?assertEqual([~"head "], sent())
+        ?assertEqual({unread, enoent}, send_file(Path, 0, 10)),
+        ?assertEqual({unread, enoent}, send_file(Path, 0, 16385)),
+        ?assertEqual([], sent())
     end}.
 
 send_file_to_a_closed_socket_test() ->
