@@ -69,6 +69,8 @@ end_per_testcase(the_socket_backend_shares_the_port, Config) ->
     ok = persistent_term:put({kernel, inet_backend}, proplists:get_value(inet_backend, Config)),
     restore_env(proplists:get_value(inet_backend_env, Config));
 end_per_testcase(_Case, _Config) ->
+    %% A listener that takes this node for a Mac's turns on sliced sends for the node.
+    _ = persistent_term:erase({roadrunner_transport, slice_sends}),
     _ = persistent_term:erase(?PROC),
     _ = persistent_term:erase(?LISTEN_OS),
     _ = persistent_term:erase(?SCHEDULERS),
