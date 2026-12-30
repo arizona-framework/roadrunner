@@ -29,7 +29,8 @@ session or starts a stream or loop response. The handler is `roadrunner_heap_flo
     floor_resets_for_a_websocket_session/1,
     floor_resets_for_a_stream_response/1,
     floor_resets_for_a_send_stream/1,
-    floor_resets_for_a_loop_response/1
+    floor_resets_for_a_loop_response/1,
+    floor_goes_along_to_a_new_process/1
 ]).
 
 -define(H, roadrunner_heap_floor_handler).
@@ -54,21 +55,29 @@ all() ->
         floor_resets_for_a_websocket_session,
         floor_resets_for_a_stream_response,
         floor_resets_for_a_send_stream,
-        floor_resets_for_a_loop_response
+        floor_resets_for_a_loop_response,
+        floor_goes_along_to_a_new_process
     ].
 
 init_per_testcase(Case, Config) ->
+    %% The handler can answer with a loop, so each request but a connection's first would
+    %% have a process of its own (`roadrunner_fresh_process`).
+    Same = fun(Path, State) ->
+        #{path => Path, handler => ?H, state => State, fresh_process => false}
+    end,
     {ok, _} = roadrunner_listener:start_link(
         ?MODULE,
         maps:merge(listener_opts(Case), #{
             port => 0,
             routes => [
-                {~"/alloc", ?H, {alloc, self()}},
-                {~"/report", ?H, report},
-                {~"/ws", ?H, {ws, self()}},
-                {~"/stream", ?H, stream_min_heap},
-                {~"/send_stream", ?H, send_stream_min_heap},
-                {~"/loop", ?H, {loop, self()}}
+                Same(~"/alloc", {alloc, self()}),
+                Same(~"/report", report),
+                Same(~"/ws", {ws, self()}),
+                Same(~"/stream", stream_min_heap),
+                Same(~"/send_stream", send_stream_min_heap),
+                Same(~"/loop", {loop, self()}),
+                {~"/new/report", ?H, report},
+                {~"/new/loop", ?H, {loop, self()}}
             ]
         })
     ),
@@ -236,13 +245,32 @@ stream_resets_the_floor(Config, Path) ->
 
 %% So does a loop response, which lives as long as its handler keeps it.
 floor_resets_for_a_loop_response(Config) ->
+    {Before, Conn} = loop_after_alloc(Config, ~"/loop"),
+    ?assertEqual(Before, Conn),
+    ?assertEqual({min_heap_size, base()}, process_info(Conn, min_heap_size)).
+
+%% The connection keeps what it has learned, and drops it for a loop there too.
+floor_goes_along_to_a_new_process(Config) ->
     Sock = connect(Config),
     ok = alloc(Sock),
+    Floor = report(Sock),
+    ?assert(Floor > least()),
+    ?assertEqual(Floor, binary_to_integer(get(Sock, ~"/new/report"))),
+    ok = gen_tcp:close(Sock),
+    {Before, Conn} = loop_after_alloc(Config, ~"/new/loop"),
+    ?assertNotEqual(Before, Conn),
+    ?assertEqual({min_heap_size, base()}, process_info(Conn, min_heap_size)).
+
+loop_after_alloc(Config, Loop) ->
+    ok = forget_conn_pids(),
+    Sock = connect(Config),
+    ok = alloc(Sock),
+    Before = conn_pid(),
     ?assert(report(Sock) > base()),
-    ok = gen_tcp:send(Sock, ~"GET /loop HTTP/1.1\r\nHost: x\r\n\r\n"),
+    ok = gen_tcp:send(Sock, [~"GET ", Loop, ~" HTTP/1.1\r\nHost: x\r\n\r\n"]),
     Conn = conn_pid(),
     ok = read_head(Sock, <<>>),
-    ?assertEqual({min_heap_size, base()}, process_info(Conn, min_heap_size)).
+    {Before, Conn}.
 
 %% =============================================================================
 %% Helpers
@@ -279,6 +307,12 @@ alloc(Sock) ->
 
 report(Sock) ->
     binary_to_integer(get(Sock, ~"/report")).
+
+forget_conn_pids() ->
+    receive
+        {conn, _} -> forget_conn_pids()
+    after 0 -> ok
+    end.
 
 conn_pid() ->
     receive

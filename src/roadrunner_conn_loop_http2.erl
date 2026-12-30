@@ -5075,7 +5075,7 @@ route_ceilings({router, ListenerName}) ->
     roadrunner_router:compiled_ceilings(
         persistent_term:get({roadrunner_routes, ListenerName}, {none, {}})
     );
-route_ceilings({handler, _Mod, _Pipeline, _State}) ->
+route_ceilings(_Handler) ->
     [].
 
 %% The in-flight slots the conn still holds as it exits, counted in its

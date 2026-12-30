@@ -1588,7 +1588,7 @@ read_body_phase(
 ) ->
     case roadrunner_conn:rate_limit(RateLimit, Req, ListenerName) of
         allow ->
-            route(S, Req, Deadline);
+            route(S, Req, Deadline, S#loop_state.phase =:= first);
         {deny, RetryAfter} ->
             refuse_retry_later(S, 429, RetryAfter, roadrunner_conn:body_framing(Req));
         listener_gone ->
@@ -1596,10 +1596,25 @@ read_body_phase(
     end.
 
 %% Route the request, then take the slots it needs.
--spec route(#loop_state{}, roadrunner_req:request(), integer()) -> no_return().
-route(#loop_state{cfg = #h1_cfg{dispatch = Dispatch}} = S, Req, Deadline) ->
+%%
+%% A handler that waits for messages runs in a process that had no request before this
+%% one. So unless this process is `New`, the connection goes on in another first: where
+%% the route's limits say so (`t:roadrunner_router:limits/0`), and for a client that asks
+%% for a WebSocket.
+-spec route(#loop_state{}, roadrunner_req:request(), integer(), boolean()) -> no_return().
+route(#loop_state{cfg = #h1_cfg{dispatch = Dispatch}} = S, Req, Deadline, New) ->
     Resolved = roadrunner_conn:resolve_handler(Dispatch, Req),
     case Resolved of
+        {ok, _Handler, _Bindings, _Pipeline, _State, {_Body, _Ceiling, _Fresh}} when not New ->
+            go_on_in_new_process(S, Req, Deadline);
+        {ok, _Handler, _Bindings, _Pipeline, _State, _Limits} when
+            not New, is_map_key(asks_for_websocket, Req)
+        ->
+            go_on_in_new_process(S, Req, Deadline);
+        {ok, _Handler, _Bindings, _Pipeline, _State, {_Body, undefined, _Fresh}} ->
+            admit(S, Req, Deadline, Resolved);
+        {ok, _Handler, _Bindings, _Pipeline, _State, {_Body, Ceiling, _Fresh}} ->
+            take_route_slot(S, Req, Deadline, Resolved, Ceiling);
         {ok, _Handler, _Bindings, _Pipeline, _State, {_Body, Ceiling}} ->
             take_route_slot(S, Req, Deadline, Resolved, Ceiling);
         listener_gone ->
@@ -1607,6 +1622,45 @@ route(#loop_state{cfg = #h1_cfg{dispatch = Dispatch}} = S, Req, Deadline) ->
         _NoCeiling ->
             admit(S, Req, Deadline, Resolved)
     end.
+
+%% The new process starts with the heap this one has learned its requests to need, and
+%% routes the request again. The answers to requests pipelined ahead go out first, as they
+%% would ahead of a stream. On a node without a process to spare the request is turned
+%% away, as by a route that is full.
+-spec go_on_in_new_process(#loop_state{}, roadrunner_req:request(), integer()) -> no_return().
+go_on_in_new_process(S0, Req, Deadline) ->
+    #loop_state{
+        cfg = #h1_cfg{socket = Socket, proto_opts = ProtoOpts, kept = Kept},
+        recv_mode = Mode,
+        heap_floor = HeapFloor
+    } = S = flush_out(S0),
+    #proto_opts{handler_spawn_opts = SpawnOpts0} = ProtoOpts,
+    SpawnOpts =
+        case HeapFloor of
+            undefined ->
+                SpawnOpts0;
+            {Floor, _Least, _Base, _Cap} ->
+                lists:keystore(min_heap_size, 1, SpawnOpts0, {min_heap_size, Floor})
+        end,
+    no_process = roadrunner_fresh_process:go_on(
+        Socket,
+        active_count(Mode),
+        SpawnOpts,
+        roadrunner_leftovers:handed_on(Kept),
+        ProtoOpts,
+        fun(More) -> route(with_more(S, More), Req, Deadline, true) end
+    ),
+    refuse_route(S, Req, 1).
+
+%% Bytes that came behind the request's head before its body is read.
+-spec with_more(#loop_state{}, binary()) -> #loop_state{}.
+with_more(S, ~"") ->
+    S;
+with_more(#loop_state{buffered = Buffered, recv_phase_bytes = Bytes} = S, More) ->
+    S#loop_state{
+        buffered = roadrunner_bin:append(Buffered, More),
+        recv_phase_bytes = Bytes + byte_size(More)
+    }.
 
 %% A request that found its listener's routes or rate-limit store gone: the
 %% connection outlived the listener (`roadrunner_listener:stop/1` does not

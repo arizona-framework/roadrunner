@@ -92,7 +92,7 @@ of trying every route in turn.
 
 -export([compile/2, compile/3, validate/1, match/3, resolve/3, init_handler_state/3]).
 -export([compile/4, ceilings/1, ceiling_key/1, compiled_ceilings/1]).
--export([path_segments/1, one_spelling/1, implements/2]).
+-export([path_segments/1, one_spelling/1, implements/2, handler_limits/2]).
 
 %% An internal type that `-doc false` exported functions take: hidden from
 %% the docs like those functions.
@@ -126,7 +126,8 @@ A single route entry. Three shapes are accepted:
 - `#{path := Path, handler := Handler, state => State,
    middlewares => Mws, methods => [~"GET", ...],
    max_content_length => Bytes, rate_limit => RateLimit,
-   max_concurrent_requests => N, overload_mode => Mode}` — map form; use
+   max_concurrent_requests => N, overload_mode => Mode,
+   fresh_process => Boolean}` — map form; use
   this to attach per-route middlewares, an HTTP-method allowlist, a
   request-body cap, a request-rate limit or a concurrency ceiling.
 
@@ -153,6 +154,20 @@ what happens to a request over it (`t:overload_mode/0`), by default
 `{shed, #{}}`; it needs `max_concurrent_requests`. Both take effect in a
 listener, which counts the route's requests (see
 `roadrunner_listener`'s `routes`).
+
+`fresh_process` is for a handler that waits for messages. HTTP/2 and HTTP/3 run
+each request in a process of its own. Over HTTP/1.1 the requests of a connection
+run in its process, one after the other. With `true` the connection goes on in a
+new process there before each of the route's requests, so the handler waits in one
+that no request had before it. Unset, it is `true` for a handler that
+exports `handle_info/3` when the routes compile, so for every `{loop, ...}`, and
+`false` for any other. A request that asks for a WebSocket gets a new process
+whatever the route says. So set `true` for a `{stream, ...}` or `{send, ...}` fun,
+or a handler, that has a `receive` of its own. The new
+process costs a request some 10 microseconds. So where one module answers a route
+with a loop and others with a plain response, give the loop a module of its own, or
+the other routes a `false`. On the route of a loop, `false` is only for one that
+takes no message but those with a reference of its own.
 """.
 -type route() ::
     {Path :: binary(), Handler :: module()}
@@ -166,7 +181,8 @@ listener, which counts the route's requests (see
         max_content_length => body_limit(),
         rate_limit => rate_limit(),
         max_concurrent_requests => roadrunner_listener:positive_limit(),
-        overload_mode => overload_mode()
+        overload_mode => overload_mode(),
+        fresh_process => boolean()
     }.
 
 -doc """
@@ -270,6 +286,8 @@ Why a route table was rejected, as returned by `validate/1` and raised by
 - `{invalid_route_overload_mode, Value}`: an `overload_mode` key that is
   not a `t:overload_mode/0`, or `{Mode, requires_max_concurrent_requests}`
   for one on a route without `max_concurrent_requests`.
+- `{invalid_route_fresh_process, Value}`: a `fresh_process` key that is no
+  boolean.
 - `{invalid_route_path, Path, wildcard_not_last}` — a segment after the
   pattern's `*wildcard`, which no request could ever reach.
 - `{unreachable_route, Position, Path, ShadowedBy}` — the entries above this
@@ -284,6 +302,7 @@ Why a route table was rejected, as returned by `validate/1` and raised by
     | {invalid_route_rate_limit, term()}
     | {invalid_route_max_concurrent_requests, term()}
     | {invalid_route_overload_mode, term()}
+    | {invalid_route_fresh_process, term()}
     | {invalid_route_path, binary(), wildcard_not_last}
     | {unreachable_route, pos_integer(), binary(), [{pos_integer(), binary()}]}.
 
@@ -301,7 +320,9 @@ A route's request limits the connection reads before dispatch, carried in its
 compiled entry so the one dispatch match yields them: `undefined` for a route
 that sets none, else the body cap its `max_content_length` declares, paired
 with the count of its `max_concurrent_requests` when a listener keeps one
-(the body cap is then `undefined` when the route sets none). A route's
+(the body cap is then `undefined` when the route sets none). A third element is
+there for a route whose handler gets a new process over HTTP/1.1
+(`fresh_process`); the count is then `undefined` when the route has none. A route's
 `rate_limit` is not here: it is a stage of the route's pipeline
 (`roadrunner_route_rate_limit`).
 """.
@@ -310,7 +331,8 @@ with the count of its `max_concurrent_requests` when a listener keeps one
 -type limits() ::
     undefined
     | body_limit()
-    | {body_limit() | undefined, Ceiling :: term()}.
+    | {body_limit() | undefined, Ceiling :: term()}
+    | {body_limit() | undefined, Ceiling :: term() | undefined, fresh_process}.
 
 -doc "An ordered list of routes; matched first-to-last.".
 -type routes() :: [route()].
@@ -490,11 +512,13 @@ validate(Routes) when is_list(Routes) ->
 compile_route({Path, Handler}, ResolvedListener, _BodyBuffering, _Ceilings) when
     is_binary(Path), is_atom(Handler)
 ->
-    build_route(Path, Handler, no_state, [], undefined, undefined, ResolvedListener);
+    Limits = with_fresh(fresh(Handler, #{}), undefined),
+    build_route(Path, Handler, no_state, [], undefined, Limits, ResolvedListener);
 compile_route({Path, Handler, State}, ResolvedListener, _BodyBuffering, _Ceilings) when
     is_binary(Path), is_atom(Handler)
 ->
-    build_route(Path, Handler, {state, State}, [], undefined, undefined, ResolvedListener);
+    Limits = with_fresh(fresh(Handler, #{}), undefined),
+    build_route(Path, Handler, {state, State}, [], undefined, Limits, ResolvedListener);
 compile_route(
     #{path := Path, handler := Handler} = Route, ResolvedListener, BodyBuffering, Ceilings
 ) when
@@ -511,7 +535,7 @@ compile_route(
         StateArg,
         route_middlewares(Route),
         compile_methods(maps:get(methods, Route, undefined)),
-        route_limits(Route, BodyBuffering, Ceilings),
+        with_fresh(fresh(Handler, Route), route_limits(Route, BodyBuffering, Ceilings)),
         ResolvedListener
     ).
 
@@ -598,6 +622,34 @@ route_limits(#{max_concurrent_requests := _} = Route, BodyBuffering, Ceilings) -
     end;
 route_limits(Route, BodyBuffering, _Ceilings) ->
     body_limit(Route, BodyBuffering).
+
+%% The limits of a listener's single handler, whose map form takes a `fresh_process` as
+%% a route does.
+-doc false.
+-spec handler_limits(module(), map()) -> {ok, limits()} | {error, validation_error()}.
+handler_limits(Handler, Route) ->
+    case check_fresh_process(Route) of
+        ok -> {ok, with_fresh(fresh(Handler, Route), undefined)};
+        {error, _} = Error -> Error
+    end.
+
+-spec with_fresh(boolean(), limits()) -> limits().
+with_fresh(false, Limits) -> Limits;
+with_fresh(true, {Body, Ceiling}) -> {Body, Ceiling, fresh_process};
+with_fresh(true, Body) -> {Body, undefined, fresh_process}.
+
+%% Whether an HTTP/1.1 connection goes on in a new process before the route's handler
+%% (`roadrunner_fresh_process`): what the route says, else `true` for a handler that can
+%% answer with a `{loop, ...}`, as it exports `handle_info/3`. One that cannot be loaded
+%% yet might export it (`has_init_route/1`).
+-spec fresh(module(), map()) -> boolean().
+fresh(_Handler, #{fresh_process := Fresh}) ->
+    Fresh;
+fresh(Handler, _Route) ->
+    case code:ensure_loaded(Handler) of
+        {module, Handler} -> erlang:function_exported(Handler, handle_info, 3);
+        {error, _Reason} -> true
+    end.
 
 %% A route's `max_content_length => infinity` holds for bodies read as they
 %% arrive; one the listener reads whole first keeps the listener's cap.
@@ -762,6 +814,7 @@ route_spec(Route, Pos) ->
         ok ?= check_max_content_length(Route),
         ok ?= check_rate_limit(Route),
         ok ?= check_ceiling(Route),
+        ok ?= check_fresh_process(Route),
         {ok, {Pos, Path, Pattern, Methods}}
     end.
 
@@ -882,15 +935,26 @@ ceilings(Routes) ->
      || #{max_concurrent_requests := Max} = Route <- Routes
     ].
 
+-spec check_fresh_process(route() | map()) -> ok | {error, validation_error()}.
+check_fresh_process(#{fresh_process := Fresh}) when not is_boolean(Fresh) ->
+    {error, {invalid_route_fresh_process, Fresh}};
+check_fresh_process(_Route) ->
+    ok.
+
 -doc false.
 %% The counts of the ceilings a compiled table carries, one per route with
 %% a ceiling a listener keeps.
 -spec compiled_ceilings(compiled()) -> [roadrunner_route_keeper:ceiling()].
 compiled_ceilings({_Tree, Entries}) ->
-    [
-        Ceiling
-     || {_Handler, _Pipeline, _State, _Methods, {_Body, Ceiling}} <- tuple_to_list(Entries)
-    ].
+    lists:append([
+        ceiling_in(Limits)
+     || {_Handler, _Pipeline, _State, _Methods, Limits} <- tuple_to_list(Entries)
+    ]).
+
+-spec ceiling_in(limits()) -> [roadrunner_route_keeper:ceiling()].
+ceiling_in({_Body, Ceiling}) -> [Ceiling];
+ceiling_in({_Body, Ceiling, _Fresh}) when Ceiling =/= undefined -> [Ceiling];
+ceiling_in(_Limits) -> [].
 
 -spec ceiling_mode(roadrunner_listener:positive_limit(), overload_mode()) ->
     {shed, #{retry_after := roadrunner_listener:positive_limit()}}

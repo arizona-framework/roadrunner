@@ -54,7 +54,7 @@ a secret. Options given as a function that fails end the start with
 %% Exported for a direct test of the listen socket count on each system.
 -export([port_sharing/2, checked_sharing/3, listen_sockets/4, auto_listen_sockets/2]).
 %% Exported for a direct test of an acceptor that does not end in time.
--export([await_acceptors/2, try_acceptor/4, closed_from_outside/1, ask_within/2]).
+-export([await_ends/2, try_acceptor/4, closed_from_outside/1, ask_within/2]).
 -export([answer/1]).
 %% Exported for a direct test of the backlog on each socket backend, and of
 %% the backend.
@@ -161,6 +161,12 @@ least one must have needed to raise it (`min`).
 -type heap_floor() :: false | #{max => pos_integer(), min => non_neg_integer()}.
 
 -define(DEFAULT_MAX_CONTENT_LENGTH, 10485760).
+%% A point where a test can stop this process (`roadrunner_route_pause`).
+-ifdef(COMMON_TEST).
+-define(PAUSE(Point), roadrunner_route_pause:here(Point)).
+-else.
+-define(PAUSE(Point), ok).
+-endif.
 -define(DEFAULT_REQUEST_TIMEOUT, 30000).
 %% Bound on `ssl:handshake/2`, run by the connection process after the
 %% acceptor hands the socket over. Without one, a client that connects
@@ -208,6 +214,9 @@ least one must have needed to raise it (`min`).
 %% How long the start of `ssl` may take. It takes some 25 ms, and longer on a small
 %% device that loads its code from a slow card.
 -define(START_SSL_MS, 10000).
+%% The longest a drain waits at its deadline for the processes it killed to end.
+%% They do at once, unless native code keeps a scheduler.
+-define(KILLED_END_MS, 500).
 %% How long after an acceptor ended the listener looks whether to start a new one,
 %% how many processes the node should have to spare then, and after how many looks
 %% it makes do with `?FEW_PROCESSES`. With fewer than those it starts none: a TLS
@@ -317,9 +326,10 @@ Routing (pick one):
   per-handler state. The opaque second element is reachable from
   the handler via `roadrunner_req:state/1`.
 - `routes => #{handler := module(), state => term(),
-   middlewares => [...]}`: map form for single-handler dispatch;
-  use it to attach per-handler middlewares (or future per-handler
-  framework knobs) alongside the state.
+   middlewares => [...], fresh_process => boolean()}`: map form for
+  single-handler dispatch; use it to attach per-handler middlewares, or to
+  say whether each request gets a new process on HTTP/1.1
+  (`t:roadrunner_router:route/0`), alongside the state.
 - `routes => roadrunner_router:routes()`: list of route entries;
   each entry is either a `{Path, Handler}` / `{Path, Handler, State}`
   tuple or a `#{path := Path, handler := Handler, state => ...,
@@ -1012,7 +1022,8 @@ ops-tuning rationale.
         | #{
             handler := module(),
             state => term(),
-            middlewares => roadrunner_middleware:middlewares()
+            middlewares => roadrunner_middleware:middlewares(),
+            fresh_process => boolean()
         }
         | roadrunner_router:routes(),
     middlewares => roadrunner_middleware:middlewares(),
@@ -2883,27 +2894,30 @@ close_sockets(LSockets, UnixFile) ->
     _ = [ok = roadrunner_transport:close(LSocket) || LSocket <- LSockets],
     remove_unix_socket(UnixFile).
 
-%% Wait for the acceptors to end, `Ms` milliseconds at most, for a stop: a
-%% drain hears of it as they end (`linked_exit/3`). Each ends at its next
-%% accept once its listen socket is closed, and has by then registered every
-%% connection it took (`roadrunner_conn_loop:start/2`), so what is sent to
-%% the registry afterwards reaches them all. Exported for a direct test.
+%% Wait for processes to end, `Ms` milliseconds at most. Exported for a direct
+%% test.
+%%
+%% A stop waits for its acceptors so, as a drain hears of it when they end
+%% (`linked_exit/3`). Each ends at its next accept once its listen socket is
+%% closed, and has by then registered every connection it took
+%% (`roadrunner_conn_loop:start/2`), so what is sent to the registry afterwards
+%% reaches them all.
 -doc false.
--spec await_acceptors([pid()], non_neg_integer()) -> ok.
-await_acceptors(Acceptors, Ms) ->
-    Refs = [monitor(process, Pid) || Pid <- Acceptors],
-    await_acceptors_until(Refs, erlang:monotonic_time(millisecond) + Ms).
+-spec await_ends([pid()], non_neg_integer()) -> ok.
+await_ends(Pids, Ms) ->
+    Refs = [monitor(process, Pid) || Pid <- Pids],
+    await_ends_until(Refs, erlang:monotonic_time(millisecond) + Ms).
 
--spec await_acceptors_until([reference()], integer()) -> ok.
-await_acceptors_until([], _Deadline) ->
+-spec await_ends_until([reference()], integer()) -> ok.
+await_ends_until([], _Deadline) ->
     ok;
-await_acceptors_until([Ref | Refs], Deadline) ->
+await_ends_until([Ref | Refs], Deadline) ->
     receive
         {'DOWN', Ref, process, _Pid, _Reason} -> ok
     after max(0, Deadline - erlang:monotonic_time(millisecond)) ->
         true = demonitor(Ref, [flush])
     end,
-    await_acceptors_until(Refs, Deadline).
+    await_ends_until(Refs, Deadline).
 
 %% The connections waiting in the queues of all listen sockets, how many fit
 %% there, and how many the kernel dropped at them. None once they are closed (a
@@ -4949,39 +4963,44 @@ validate_rate_limit(Opts) ->
     end.
 
 build_dispatch(#{routes := Module} = Opts, _ListenerName) when is_atom(Module) ->
-    bake_dispatch(Module, Opts, [], no_state);
+    bake_dispatch(Module, Opts, #{}, no_state);
 build_dispatch(#{routes := {Module, State}} = Opts, _ListenerName) when is_atom(Module) ->
-    bake_dispatch(Module, Opts, [], {state, State});
+    bake_dispatch(Module, Opts, #{}, {state, State});
 build_dispatch(#{routes := #{handler := Module} = Route} = Opts, _ListenerName) when
     is_atom(Module)
 ->
-    HandlerMws = maps:get(middlewares, Route, []),
     StateArg =
         case Route of
             #{state := S} -> {state, S};
             _ -> no_state
         end,
-    bake_dispatch(Module, Opts, HandlerMws, StateArg);
+    bake_dispatch(Module, Opts, Route, StateArg);
 build_dispatch(#{routes := Routes}, ListenerName) when is_list(Routes) ->
     {router, ListenerName};
 build_dispatch(Opts, _ListenerName) ->
-    bake_dispatch(roadrunner_default_handler, Opts, [], no_state).
+    bake_dispatch(roadrunner_default_handler, Opts, #{}, no_state).
 
 %% Single-handler dispatch counterpart of the router's compile path.
 %% Defers to `roadrunner_middleware:compile_pipeline/3` after combining
 %% the listener-wide and per-handler mws lists. State is exposed
 %% alongside the pipeline so `roadrunner_router:match/3`-shaped
 %% callers (and other introspection paths) can read it without
-%% running the pipeline.
+%% running the pipeline. `Route` is the map form's, empty for the others.
 -spec bake_dispatch(
     module(),
     opts(),
-    roadrunner_middleware:middlewares(),
+    map(),
     no_state | {state, term()}
 ) -> roadrunner_conn:dispatch().
-bake_dispatch(Handler, Opts, HandlerMws, StateArg0) ->
+bake_dispatch(Handler, Opts, Route, StateArg0) ->
+    Limits =
+        case roadrunner_router:handler_limits(Handler, Route) of
+            {ok, Known} -> Known;
+            {error, Reason} -> error(Reason)
+        end,
     %% The handler's `init_route/1` runs here, as it does for a routed one.
     StateArg = roadrunner_router:init_handler_state(undefined, Handler, StateArg0),
+    HandlerMws = maps:get(middlewares, Route, []),
     ListenerMws = maps:get(middlewares, Opts, []),
     Pipeline = roadrunner_middleware:compile_pipeline(
         ListenerMws ++ HandlerMws, Handler, StateArg
@@ -4991,7 +5010,10 @@ bake_dispatch(Handler, Opts, HandlerMws, StateArg0) ->
             no_state -> undefined;
             {state, S} -> S
         end,
-    {handler, Handler, Pipeline, State}.
+    case Limits of
+        undefined -> {handler, Handler, Pipeline, State};
+        _ -> {handler, Handler, Pipeline, State, Limits}
+    end.
 
 -doc false.
 -spec handle_call(
@@ -5120,10 +5142,10 @@ do_reload_routes(
     else
         {error, _Reason} = Error -> {Error, State}
     end;
-do_reload_routes(#state{proto_opts = #proto_opts{dispatch = {handler, _, _, _}}} = State, _Routes) ->
-    {{error, no_routes}, State};
+do_reload_routes(#state{proto_opts = #proto_opts{dispatch = {router, _Name}}} = State, _Routes) ->
+    {{error, routes_are_no_list}, State};
 do_reload_routes(State, _Routes) ->
-    {{error, routes_are_no_list}, State}.
+    {{error, no_routes}, State}.
 
 %% Compile a validated replacement table and publish it. Once `validate/1`
 %% has passed, compiling can only fail in a hook that runs for the new table,
@@ -5355,7 +5377,7 @@ check_drain(
             Remaining = Deadline - erlang:monotonic_time(millisecond),
             case Remaining =< 0 of
                 true ->
-                    _ = [exit(Pid, kill) || {Pid, _Cell} <- ets:tab2list(Table)],
+                    ok = kill_conns(Table, #{}),
                     finish_drain({timeout, N}, State);
                 false ->
                     _ = erlang:send_after(min(50, Remaining), self(), drain_check),
@@ -5382,10 +5404,32 @@ finish_drain(Reply, #state{quic_listener = QuicListener, drain = #{waiters := Wa
 %% HTTP/1.1 conn that is idle or still reading a request closes at once;
 %% one running a non-loop handler sees it at the next keep-alive boundary,
 %% or at once, as `{error, drained}`, from a `manual` body read.
+%%
+%% An HTTP/1.1 conn can be going on in a new process just then, whose row
+%% this may miss: it looks itself whether it was told meanwhile
+%% (`roadrunner_fresh_process`).
 -spec notify_conns(ets:table(), integer()) -> ok.
 notify_conns(Table, Deadline) ->
-    _ = [Pid ! {roadrunner_drain, Deadline} || {Pid, _Cell} <- ets:tab2list(Table)],
-    ok.
+    ok = roadrunner_fresh_process:telling(Table, Deadline),
+    Registered = ets:tab2list(Table),
+    ok = ?PAUSE(telling),
+    _ = [Pid ! {roadrunner_drain, Deadline} || {Pid, _Cell} <- Registered],
+    roadrunner_fresh_process:told(Table).
+
+%% End what is still registered at a drain's deadline. An HTTP/1.1 conn can
+%% give its row to a new process until it is dead, so the table is looked at
+%% again once they are, until there is nobody new.
+-spec kill_conns(ets:table(), #{pid() => []}) -> ok.
+kill_conns(Table, Killed) ->
+    case [Pid || {Pid, _Cell} <- ets:tab2list(Table), not is_map_key(Pid, Killed)] of
+        [] ->
+            ok;
+        Pids ->
+            ok = ?PAUSE(killing),
+            _ = [exit(Pid, kill) || Pid <- Pids],
+            ok = await_ends(Pids, ?KILLED_END_MS),
+            kill_conns(Table, maps:merge(Killed, maps:from_keys(Pids, [])))
+    end.
 
 -doc false.
 -spec handle_cast(term(), #state{}) -> {noreply, #state{}}.
@@ -5533,6 +5577,8 @@ handle_info(_Msg, State) ->
 reap_dead(Table, ProtoOpts) ->
     lists:foldl(
         fun({Pid, Holds}, {Live, Dead} = Counts) ->
+            %% One that hands its place to a new process does so in one step with its
+            %% own row, which holds none from then on (`roadrunner_fresh_process`).
             case is_process_alive(Pid) of
                 true when Holds =:= no_slot ->
                     Counts;
@@ -5551,7 +5597,7 @@ reap_dead(Table, ProtoOpts) ->
             end
         end,
         {0, 0},
-        ets:tab2list(Table)
+        [Row || {_Pid, _Holds} = Row <- ets:tab2list(Table)]
     ).
 
 %% The in-flight slots a conn that died without its exit path still held
@@ -5584,7 +5630,7 @@ terminate(_Reason, #state{
     %% (`closed`), and an HTTP/3-only listener never had one (`none`).
     %% The acceptors finish first, unless a drain has waited for them already.
     ok = close_tcp(LSockets, UnixFile),
-    ok = await_acceptors([Pid || not told(Drain), Pid := _Number <- Acceptors], ?ACCEPTORS_END_MS),
+    ok = await_ends([Pid || not told(Drain), Pid := _Number <- Acceptors], ?ACCEPTORS_END_MS),
     ok = tell_conns_of_stop(Phase, Table),
     ok = unpublish(ProtoOpts),
     Loops = watch_http3_loops(QuicListener, ProtoOpts),

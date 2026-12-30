@@ -67,6 +67,9 @@ care which protocol delivered the bytes.
     %% per-request header re-lowercasing. Absent on h2 and h3 requests
     %% and on manually-built request maps.
     cached_decisions => cached_decisions(),
+    %% Set, and `true`, only on an HTTP/1.1 request that asks for a WebSocket. Internal,
+    %% for the connection.
+    asks_for_websocket => true,
     %% Body is set by `roadrunner_conn` before the handler is
     %% invoked. Auto mode delivers the full body as `iodata()` (an
     %% iolist of recv chunks for multi-chunk bodies, a single binary

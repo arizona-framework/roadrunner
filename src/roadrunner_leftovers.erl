@@ -10,11 +10,13 @@
 %% process of its own and have nothing to clear.
 %%
 %% Not covered are process flags, links, monitors, timers, and what else a
-%% handler opened in its process.
+%% handler opened in its process. Before a handler that waits for messages the
+%% connection goes on in a new process (`roadrunner_fresh_process`), which takes
+%% over the dictionary (`handed_on/1`).
 
--export([kept/0, forget/1, drop_messages/1]).
+-export([kept/0, forget/1, drop_messages/1, handed_on/1, take_over/1]).
 
--export_type([kept/0]).
+-export_type([kept/0, handed_on/0]).
 
 %% What the process had before its first request, with the values: the entries
 %% of `proc_lib`, and those that an event handler put there as the connection was
@@ -23,10 +25,15 @@
     ancestors :: term(),
     initial_call :: term(),
     label :: term(),
+    leader :: pid(),
     others :: #{term() => term()}
 }).
 
 -opaque kept() :: #kept{}.
+
+%% What the next process of a connection takes over: the group leader the first one
+%% had, and the dictionary.
+-opaque handed_on() :: {pid(), [{term(), term()}]}.
 
 %% Taken once for each connection, before it serves.
 -spec kept() -> kept().
@@ -35,6 +42,7 @@ kept() ->
         ancestors = get('$ancestors'),
         initial_call = get('$initial_call'),
         label = get('$process_label'),
+        leader = group_leader(),
         others = #{}
     },
     Others = [Entry || Entry <- get(), not known(Entry, Kept), stays(Entry)],
@@ -124,3 +132,21 @@ put_back(Key, undefined) ->
 put_back(Key, Value) ->
     _ = put(Key, Value),
     ok.
+
+%% The dictionary of a connection that goes on in a new process: all that is in it
+%% after `forget/1`, and what the request at hand has put there since. The keepers of
+%% routes know the keys they gave to the connection by its process, so the new one asks
+%% for keys of its own.
+-spec handed_on(kept()) -> handed_on().
+handed_on(#kept{leader = Leader}) ->
+    {Leader, [Entry || Entry <- get(), not is_route_key(Entry)]}.
+
+-spec is_route_key({term(), term()}) -> boolean().
+is_route_key({{roadrunner_route_keeper, _}, _}) -> true;
+is_route_key(_Entry) -> false.
+
+%% In the new process, which starts with the group leader the last one had at its end.
+-spec take_over(handed_on()) -> ok.
+take_over({Leader, Entries}) ->
+    true = group_leader(Leader, self()),
+    lists:foreach(fun({Key, Value}) -> _ = put(Key, Value) end, Entries).

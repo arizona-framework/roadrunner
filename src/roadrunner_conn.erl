@@ -216,8 +216,10 @@ in milliseconds, and `max_queued`. The shed form answers it `503` with the
     | {queue, pid(), atomics:atomics_ref(), pos_integer(), pos_integer()}
     | {shed, pos_integer()}.
 
+%% A listener with one handler has its limits here when there are any.
 -type dispatch() ::
     {handler, module(), roadrunner_middleware:next(), State :: term()}
+    | {handler, module(), roadrunner_middleware:next(), State :: term(), roadrunner_router:limits()}
     | {router, ListenerName :: atom()}.
 
 %% A request's body reader in manual body mode (`roadrunner_body_reader.hrl`),
@@ -1510,6 +1512,8 @@ scheme({fake, _}) -> http.
 -spec resolve_handler(dispatch(), roadrunner_req:request()) -> resolved().
 resolve_handler({handler, Mod, Pipeline, State}, _Req) ->
     {ok, Mod, #{}, Pipeline, State, undefined};
+resolve_handler({handler, Mod, Pipeline, State, Limits}, _Req) ->
+    {ok, Mod, #{}, Pipeline, State, Limits};
 resolve_handler({router, ListenerName}, Req) ->
     %% Routes are stored in `persistent_term` by `roadrunner_listener` so
     %% the lookup is O(1) and `roadrunner_listener:reload_routes/2` can
@@ -1543,6 +1547,10 @@ body_cap({ok, _Handler, _Bindings, _Pipeline, _State, undefined}, Default) ->
 body_cap({ok, _Handler, _Bindings, _Pipeline, _State, {undefined, _Ceiling}}, Default) ->
     Default;
 body_cap({ok, _Handler, _Bindings, _Pipeline, _State, {Max, _Ceiling}}, _Default) ->
+    Max;
+body_cap({ok, _Handler, _Bindings, _Pipeline, _State, {undefined, _Ceiling, _Fresh}}, Default) ->
+    Default;
+body_cap({ok, _Handler, _Bindings, _Pipeline, _State, {Max, _Ceiling, _Fresh}}, _Default) ->
     Max;
 body_cap({ok, _Handler, _Bindings, _Pipeline, _State, Max}, _Default) ->
     Max;
@@ -1579,7 +1587,7 @@ route_body_cap({router, ListenerName}, Headers, Default) ->
         _ ->
             Default
     end;
-route_body_cap({handler, _Mod, _Pipeline, _State}, _Headers, Default) ->
+route_body_cap(_Handler, _Headers, Default) ->
     Default.
 
 %% What an HTTP/2 or HTTP/3 stream keeps of its request's headers once the request

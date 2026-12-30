@@ -18,7 +18,8 @@ HTTP/3, on a node of its own with room for 1,024 processes.
     full_listener_refuses_and_stays/1,
     acceptor_is_replaced/1,
     acceptors_that_keep_ending_stop_the_listener/1,
-    drain_ends_without_acceptors/1
+    drain_ends_without_acceptors/1,
+    request_that_needs_a_process_is_turned_away/1
 ]).
 %% On the node under test.
 -export([start_control/2, control/2]).
@@ -37,7 +38,8 @@ groups() ->
         full_listener_refuses_and_stays,
         acceptor_is_replaced,
         acceptors_that_keep_ending_stop_the_listener,
-        drain_ends_without_acceptors
+        drain_ends_without_acceptors,
+        request_that_needs_a_process_is_turned_away
     ],
     [{plain, Tcp}, {tls, Tcp}, {h3, [listener_stays_and_serves_again]}].
 
@@ -75,7 +77,12 @@ opts(Transport, Case) ->
             _ -> 500
         end,
     (opts(Transport))#{
-        port => 0, routes => roadrunner_keepalive_handler, max_clients => MaxClients
+        port => 0,
+        routes => [
+            {~"/", roadrunner_keepalive_handler},
+            #{path => ~"/fresh", handler => roadrunner_keepalive_handler, fresh_process => true}
+        ],
+        max_clients => MaxClients
     }.
 
 opts(plain) ->
@@ -246,6 +253,48 @@ drain_ends_without_acceptors(Config) ->
     %% The time of a replacement: none came.
     timer:sleep(300),
     ?assertEqual([], on(Config, fun acceptors/0)).
+
+%% Its connection would go on in a new process (`roadrunner_fresh_process`). It stays, and
+%% serves what needs none.
+request_that_needs_a_process_is_turned_away(Config) ->
+    {Module, Sock} = Open = open(Config),
+    Fresh = fun(More) ->
+        ok = Module:send(Sock, [~"POST /fresh HTTP/1.1\r\nHost: x\r\n", More]),
+        {ok, Answer} = Module:recv(Sock, 0, 5000),
+        Answer
+    end,
+    %% A process of the node can end at any time, and leaves room for one more.
+    Refused = fun(More, Answered) ->
+        until(fun() ->
+            ok = on(Config, fun refill/0),
+            case Fresh(More) of
+                <<"HTTP/1.1 503 ", _/binary>> = Answer -> Answered(Answer);
+                <<"HTTP/1.1 200 ", _/binary>> -> false
+            end
+        end)
+    end,
+    ok = ask(Open),
+    ?assertMatch(<<"HTTP/1.1 200 ", _/binary>>, Fresh(~"\r\n")),
+    ok = on(Config, fun fill/0),
+    [
+        begin
+            ok = Refused(~"\r\n", fun(Answer) ->
+                nomatch =/= re:run(Answer, ~"\r\nretry-after: 1\r\n", [caseless])
+            end),
+            ok = ask(Open)
+        end
+     || _ <- lists:seq(1, 3)
+    ],
+    ok = on(Config, fun free/0),
+    ok = until(fun() -> on(Config, fun() -> is_pid(spawn(fun() -> ok end)) end) end),
+    ?assertMatch(<<"HTTP/1.1 200 ", _/binary>>, Fresh(~"\r\n")),
+    ok = on(Config, fun fill/0),
+    %% With a body to come it closes, as whenever a request is refused ahead of its body.
+    ok = Refused(~"Content-Length: 1\r\n\r\nx", fun(_Answer) -> true end),
+    ?assertEqual({error, closed}, Module:recv(Sock, 0, 5000)),
+    ok = on(Config, fun free/0),
+    ok = close(Open),
+    ok = until(fun() -> on(Config, fun active/0) =:= 0 end).
 
 %% --- helpers ---
 
