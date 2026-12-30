@@ -1055,8 +1055,8 @@ loop(State0) ->
             loop(stop(State));
         {'DOWN', Closer, process, _, _} ->
             loop(State#state{closer = undefined});
-        {'DOWN', _, process, Pid, _} ->
-            loop(owner_down(Pid, State));
+        {'DOWN', Mon, process, Pid, _} ->
+            loop(down(Mon, Pid, State));
         {timeout, Timer, {deadline, Ref}} ->
             loop(deadline(Ref, Timer, State));
         {system, From, Request} ->
@@ -1259,9 +1259,8 @@ handle({?MODULE, From, Mon, {send, Ref, Data, Fin}}, #state{streams = Streams} =
 handle({?MODULE, From, Mon, {recv, Ref, What}}, #state{streams = Streams} = State) ->
     case Streams of
         #{Ref := #stream{waiter = undefined} = S} ->
-            deliver(Ref, State#state{
-                streams = Streams#{Ref := S#stream{waiter = {What, From, Mon}}}
-            });
+            Waiter = {What, From, Mon, erlang:monitor(process, From)},
+            deliver(Ref, State#state{streams = Streams#{Ref := S#stream{waiter = Waiter}}});
         #{Ref := _} ->
             %% Another read of the stream is waiting already.
             reply(From, Mon, {error, busy}, State);
@@ -1272,10 +1271,9 @@ handle({?MODULE, From, Mon, {withdraw, Ref}}, #state{streams = Streams} = State)
     %% The wait is still on: it ends `withdrawn`. Otherwise its answer went
     %% out already.
     case Streams of
-        #{Ref := #stream{waiter = {_, From, Mon}} = S} ->
-            reply(From, Mon, withdrawn, State#state{
-                streams = Streams#{Ref := S#stream{waiter = undefined}}
-            });
+        #{Ref := #stream{waiter = {_, From, Mon, _} = Waiter} = S} ->
+            ok = answer(Waiter, withdrawn),
+            State#state{streams = Streams#{Ref := S#stream{waiter = undefined}}};
         #{} ->
             State
     end;
@@ -1313,6 +1311,24 @@ stop_timer(#stream{cfg = #call_cfg{timer = undefined}}) ->
 stop_timer(#stream{cfg = #call_cfg{timer = Timer}}) ->
     _ = erlang:cancel_timer(Timer),
     ok.
+
+%% A process that started calls is gone, or one that waits in a read of
+%% another's call.
+-spec down(reference(), pid(), #state{}) -> #state{}.
+down(Mon, Pid, #state{owners = Owners} = State) ->
+    case Owners of
+        #{Pid := Mon} -> owner_down(Pid, State);
+        #{} -> reader_down(Mon, State)
+    end.
+
+%% The next message is for whoever reads next.
+-spec reader_down(reference(), #state{}) -> #state{}.
+reader_down(Mon, #state{streams = Streams} = State) ->
+    State#state{streams = #{Ref => without_reader(Mon, S) || Ref := S <- Streams}}.
+
+-spec without_reader(reference(), #stream{}) -> #stream{}.
+without_reader(Mon, #stream{waiter = {_, _, _, Mon}} = S) -> S#stream{waiter = undefined};
+without_reader(_Mon, S) -> S.
 
 -spec owner_down(pid(), #state{}) -> #state{}.
 owner_down(Pid, #state{streams = Streams, owners = Owners} = State) ->
@@ -2003,29 +2019,36 @@ keep(Kept, _Final) -> Kept.
 -spec deliver(reference(), #state{}) -> #state{}.
 deliver(Ref, #state{streams = Streams} = State) ->
     case Streams of
-        #{Ref := #stream{waiter = {headers, From, Mon}} = S} ->
+        #{Ref := #stream{waiter = {headers, _, _, _} = Waiter} = S} ->
             case headers_reply(S) of
                 wait ->
                     State;
                 Reply ->
-                    From ! {Mon, Reply},
+                    ok = answer(Waiter, Reply),
                     State#state{streams = Streams#{Ref := S#stream{waiter = undefined}}}
             end;
-        #{Ref := #stream{waiter = {message, From, Mon}} = S} ->
+        #{Ref := #stream{waiter = {message, _, _, _} = Waiter} = S} ->
             case message_reply(S) of
                 wait ->
                     State;
                 {Reply, #stream{final = delivered}} ->
-                    From ! {Mon, Reply},
+                    ok = answer(Waiter, Reply),
                     State#state{streams = maps:remove(Ref, Streams)};
                 {Reply, S1} ->
-                    From ! {Mon, Reply},
+                    ok = answer(Waiter, Reply),
                     {S2, State1} = refill(S1#stream{waiter = undefined}, State),
                     State1#state{streams = Streams#{Ref := S2}}
             end;
         #{} ->
             State
     end.
+
+%% Answer the read that waits, and watch its process no longer.
+-spec answer({headers | message, pid(), reference(), reference()}, term()) -> ok.
+answer({_What, From, Mon, Watch}, Reply) ->
+    true = erlang:demonitor(Watch, [flush]),
+    From ! {Mon, Reply},
+    ok.
 
 -spec headers_reply(#stream{}) -> wait | {ok, metadata()} | {error, error()}.
 headers_reply(#stream{headers = Headers}) when Headers =/= undefined ->
