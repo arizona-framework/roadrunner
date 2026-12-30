@@ -11,7 +11,8 @@
 %% `--limit` says whose, default user). An attack is survived when the
 %% server did what the attack's comment says, answered an honest client all
 %% the while, gave back all places of `max_clients` and nearly all memory,
-%% and logged no crash. How long the honest client waits is not judged, as CI's
+%% used no more CPU time than ?CPU or the attack's own `cpu`, and logged no
+%% crash. How long the honest client waits is not judged, as CI's
 %% machines are uneven: a slow answer passes. One attack that is not survived
 %% fails the run (exit 1).
 %%
@@ -33,6 +34,9 @@
 -define(SERVER_MEMORY, 512 * ?MB).
 %% What a server may hold more afterwards than before.
 -define(MEMORY_LEFT, 16 * ?MB).
+%% The CPU time in ms that an attack may cost the server. Most cost it under
+%% 0.5 s on a laptop, and CI's machines may take several times as long.
+-define(CPU, 3000).
 -define(HTTP3_IDLE, 15000).
 -define(PREFACE, "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").
 
@@ -121,6 +125,7 @@ attacks() ->
             name => body_of_single_bytes_over_tls,
             proto => h2,
             opts => #{protocols => [http1, http2], tls => tls()},
+            cpu => 6000,
             run => fun(Server) -> single_bytes(Server, ssl) end
         },
         %% A length that two readers could take in two ways, such as two of
@@ -332,6 +337,7 @@ attacks() ->
                 max_concurrent_requests => 10,
                 overload_mode => {queue, #{max_queued => 1000, timeout => 10000}}
             },
+            cpu => 20000,
             run => fun leave_queue/1
         },
         %% The rest is over HTTP/3 (GHSA-28r3-3c7w-4536). Datagrams that only
@@ -367,7 +373,13 @@ attacks() ->
         },
         %% 60000 small datagrams at once on one connection: those beyond what
         %% may wait are dropped, and do not pile up in its mailbox.
-        #{name => http3_datagram_flood, proto => h3, opts => http3(#{}), run => fun h3_flood/1},
+        #{
+            name => http3_datagram_flood,
+            proto => h3,
+            opts => http3(#{}),
+            cpu => 6000,
+            run => fun h3_flood/1
+        },
         %% Rapid reset (CVE-2023-44487): streams opened and reset at once run
         %% no more handlers than `max_concurrent_streams`.
         #{name => rapid_reset, proto => h2c, opts => Http2, run => fun rapid_reset/1},
@@ -407,6 +419,7 @@ attacks() ->
             proto => h1,
             opts => #{send_timeout => 1000, max_unsent_bytes => ?MB},
             older => #{},
+            cpu => 8000,
             run => fun never_reads/1
         },
         %% Clients that say nothing on a TLS port, and stay: ended at
@@ -1576,14 +1589,15 @@ attack(#{proto := Proto, opts := AttackOpts, run := Run} = Attack, #{weak := Wea
         ok = honest_request(Proto, Server),
         Server
     of
-        Started -> attack(Proto, Run, Started)
+        Started -> attack(Proto, Run, maps:get(cpu, Attack, ?CPU), Started)
     catch
         Class:Reason -> {no_server, {Class, Reason}}
     end.
 
-attack(Proto, Run, #{node := Node} = Server) ->
+attack(Proto, Run, MaxCpu, #{node := Node} = Server) ->
     Before = ask(Server, settled, []),
     Honest = spawn_link(fun() -> honest(Proto, Server, 0) end),
+    Cpu = cpu(Server),
     Result = Run(Server),
     Answers = stop_honest(Honest),
     Left =
@@ -1592,11 +1606,14 @@ attack(Proto, Run, #{node := Node} = Server) ->
             _ -> given_back(Server, 50)
         end,
     After = ask(Server, settled, []),
+    %% What the server still did after the last answer counts too.
+    Used = cpu(Server) - Cpu,
     Errors = ask(Server, errors, []),
     ok = peer:stop(Node),
     all_ok([
         {attack, Result},
         {honest_client, Answers},
+        {cpu_ms, at_most(MaxCpu, Used)},
         {places, Left},
         {memory, at_most(Before + ?MEMORY_LEFT, After)},
         {errors_logged, at_most(0, Errors)}
