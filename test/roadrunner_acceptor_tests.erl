@@ -144,7 +144,7 @@ acceptor_retries_on_transient_accept_error_test() ->
     %% Survived the transient error.
     ?assert(is_process_alive(Pid)),
     %% Closing the socket turns the next accept into {error, closed} → exit.
-    MRef = erlang:monitor(process, Pid),
+    MRef = watch(Pid),
     ok = gen_tcp:close(CSock),
     receive
         {'DOWN', MRef, process, Pid, normal} -> ok
@@ -322,7 +322,7 @@ acceptor_hands_tls_sockets_off_before_the_handshake_test() ->
     %% Survived the noise connection.
     ?assert(is_process_alive(Pid)),
     %% Closing the listen socket ends the loop cleanly.
-    MRef = erlang:monitor(process, Pid),
+    MRef = watch(Pid),
     ok = roadrunner_transport:close(LSock),
     receive
         {'DOWN', MRef, process, Pid, normal} -> ok
@@ -330,6 +330,13 @@ acceptor_hands_tls_sockets_off_before_the_handshake_test() ->
         error(acceptor_did_not_stop)
     end,
     ok = telemetry:detach(HandlerId).
+
+%% The emulator holds a monitor back until the caller waits. Closing a socket is no wait, and
+%% could end the process before that knows of the monitor.
+watch(Pid) ->
+    MRef = monitor(process, Pid),
+    true = erlang:yield(),
+    MRef.
 
 priority_after_test() ->
     %% Exhaustive over the transition table: a rejection at `max_clients`
