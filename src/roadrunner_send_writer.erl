@@ -170,7 +170,7 @@ final(_Kind, _Op, #{}) ->
     error(not_in_send_fun).
 
 %% What keeps a final response from going out, found before any of it
-%% does: a header with CR/LF/NUL, or a file that is not there or shorter
+%% does: a header that must not, or a file that is not there or shorter
 %% than its range. A file can still change before it is read; a read
 %% failing after the head cuts the response.
 -spec check(op()) -> ok | {error, term()}.
@@ -264,7 +264,7 @@ internal_error(Emit, Req) ->
 
 -spec log_unsafe(name | value) -> ok.
 log_unsafe(Kind) ->
-    logger:error(#{msg => "roadrunner send call had a header with CR/LF/NUL", kind => Kind}).
+    logger:error(#{msg => "roadrunner send call had a header that must not be sent", kind => Kind}).
 
 %% Run the fun under its own `try`, so a crash is reported with what had
 %% gone out by then. Its return is the request; anything else is a crash of

@@ -25,6 +25,7 @@ fun does.
     head_reply_has_no_body/1,
     head_sendfile_has_no_body/1,
     head_has_no_body_whatever_the_handler_sees/1,
+    a_name_that_is_no_token_is_500/1,
     no_response_is_500/1,
     no_request_is_500/1,
     no_request_after_the_response_keeps_it/1,
@@ -97,6 +98,7 @@ common() ->
         head_reply_has_no_body,
         head_sendfile_has_no_body,
         head_has_no_body_whatever_the_handler_sees,
+        a_name_that_is_no_token_is_500,
         no_response_is_500,
         no_request_is_500,
         no_request_after_the_response_keeps_it,
@@ -253,6 +255,7 @@ routes(TestPid, File) ->
         {~"/empty-device", ?H, {report, TestPid, {file, {"/dev/null", 0, 16385}}}},
         {~"/small-empty-device", ?H, {report, TestPid, {file, {"/dev/null", 0, 4}}}},
         {~"/directory", ?H, {report, TestPid, {file, {filename:dirname(File), 0, 16385}}}},
+        {~"/stated/:shape/:status/:statement", roadrunner_unframed_handler, undefined},
         {~"/returned/missing", ?H, returned({missing_file(File), 0, 4})},
         {~"/returned/large-missing", ?H, returned({missing_file(File), 0, 16385})},
         {~"/returned/short", ?H, returned({File, 6, 4})},
@@ -315,6 +318,19 @@ head_has_no_body_whatever_the_handler_sees(Config) ->
     %% A middleware gives it another method.
     ok = head_reply_has_no_body(Config),
     ok = head_sendfile_has_no_body(Config).
+
+a_name_that_is_no_token_is_500(Config) ->
+    %% RFC 9110 §5.1. Nothing of the response goes out, whatever its shape.
+    _ = [
+        begin
+            Path = <<"/stated/", Shape/binary, "/200/", Name/binary>>,
+            {[500], Headers, _, complete} = get(Config, Path),
+            ?assertEqual(undefined, proplists:get_value(~"content-language", Headers), Path)
+        end
+     || Shape <- [~"binary", ~"file", ~"stream", ~"loop", ~"send_binary", ~"send_file"],
+        Name <- maps:keys(roadrunner_unframed_handler:no_tokens())
+    ],
+    ok.
 
 no_response_is_500(Config) ->
     ?assertMatch({[500], _, _, complete}, get(Config, ~"/nothing")),

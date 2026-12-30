@@ -3,21 +3,24 @@
 Test fixture: buffered responses built as plain tuples, most without a
 `content-length`, keyed by path, for the HTTP/1.1 framing checks.
 `/stated/<shape>/<status>/<statement>` is a response of 5 bytes whose headers
-say where they end in one of the ways that `statements/0` and `codings/0` have.
+say where they end in one of the ways that `statements/0` and `codings/0` have,
+or that have a name of `no_tokens/0`.
 """.
 
 -behaviour(roadrunner_handler).
 
 -export([handle/1]).
--export([statements/0, codings/0]).
+-export([statements/0, codings/0, no_tokens/0]).
 
 -spec handle(roadrunner_req:request()) -> roadrunner_handler:result().
 handle(Req) ->
     case roadrunner_req:path(Req) of
         <<"/stated/", Path/binary>> ->
             [Shape, Status, Statement] = binary:split(Path, ~"/", [global]),
-            #{Statement := Headers} = maps:merge(statements(), codings()),
-            {stated(Shape, binary_to_integer(Status), kept() ++ Headers ++ kept()), Req};
+            Statements = maps:merge(statements(), maps:merge(codings(), no_tokens())),
+            #{Statement := Headers} = Statements,
+            Kept = kept(roadrunner_req:version(Req)),
+            {stated(Shape, binary_to_integer(Status), Kept ++ Headers ++ Kept), Req};
         <<"/send", Path/binary>> ->
             %% The same response, sent by a `{send, ...}` fun.
             Fun = fun(SendReq) ->
@@ -41,6 +44,10 @@ stated(~"list", Status, Headers) ->
     {Status, Headers, [~"hel", ~"lo"]};
 stated(~"no_body", Status, Headers) ->
     {Status, Headers, ~""};
+stated(~"stream", Status, Headers) ->
+    {stream, Status, Headers, fun(Send) -> Send(~"hello", fin) end};
+stated(~"loop", Status, Headers) ->
+    {loop, Status, Headers, none};
 stated(~"file", Status, Headers) ->
     {sendfile, Status, Headers, {code:which(?MODULE), 0, 5}};
 stated(<<"send_", Shape/binary>>, Status, Headers) ->
@@ -55,9 +62,12 @@ stated(<<"send_", Shape/binary>>, Status, Headers) ->
         Req
     end}.
 
-%% These say nothing about it, though their names begin as those that do.
-kept() ->
-    [{~"content-language", ~"en"}, {~"Timing-Allow-Origin", ~"*"}, {~"te", ~"x"}].
+%% These say nothing about it, though their names begin as those that do. Over HTTP/2 and
+%% HTTP/3 a name has no capital letters (RFC 9113 §8.2.1).
+kept({1, _}) ->
+    [{~"content-language", ~"en"}, {~"Timing-Allow-Origin", ~"*"}, {~"te", ~"x"}];
+kept(_Version) ->
+    [{~"content-language", ~"en"}, {~"timing-allow-origin", ~"*"}].
 
 -spec statements() -> #{binary() => roadrunner_http:headers()}.
 statements() ->
@@ -77,12 +87,19 @@ statements() ->
         ~"short_and_right" => [{~"content-length", ~"2"}, {~"content-length", ~"5"}],
         ~"right_and_short" => [{~"content-length", ~"5"}, {~"Content-Length", ~"2"}],
         ~"letters" => [{~"Content-Length", ~"2"}],
-        ~"space_behind_the_name" => [{~"content-length ", ~"2"}],
-        ~"tab_ahead_of_the_name" => [{~"\tContent-Length", ~"2"}],
+        ~"shouted" => [{~"CONTENT-LENGTH", ~"5"}, {~"content-length", ~"2"}]
+    }.
+
+%% Names that are no tokens, which no response can have.
+-spec no_tokens() -> #{binary() => roadrunner_http:headers()}.
+no_tokens() ->
+    #{
+        ~"space_behind" => [{~"content-length ", ~"2"}],
+        ~"tab_ahead" => [{~"\tcontent-length", ~"2"}],
         ~"space_behind_a_coding" => [{~"transfer-encoding ", ~"chunked"}],
-        ~"right_and_tab_ahead_of_a_coding" => [
-            {~"content-length", ~"5"}, {~"\tTransfer-Encoding", ~"chunked"}
-        ]
+        ~"colon" => [{~"content-length:2", ~"x"}],
+        ~"space_inside" => [{~"x y", ~"z"}],
+        ~"no_letters" => [{~"", ~"x"}]
     }.
 
 %% The same for a body that the handler has coded itself.
@@ -94,10 +111,8 @@ codings() ->
         ~"another" => [{~"transfer-encoding", ~"identity"}],
         ~"with_the_length" => [{~"transfer-encoding", ~"chunked"}, {~"content-length", ~"5"}],
         ~"behind_a_length" => [{~"content-length", ~"2"}, {~"transfer-encoding", ~"chunked"}],
-        ~"behind_odd_ones" => [
-            {~"Content-Length ", ~"2"},
-            {~"transfer-encoding\t", ~"chunked"},
-            {~"transfer-encoding", ~"chunked"}
+        ~"behind_one_in_other_letters" => [
+            {~"Content-Length", ~"2"}, {~"transfer-encoding", ~"chunked"}
         ],
         ~"kept_alive" => [{~"transfer-encoding", ~"chunked"}, {~"connection", ~"keep-alive"}]
     }.

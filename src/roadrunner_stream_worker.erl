@@ -894,10 +894,10 @@ sent(_Protocol, _Status, {unread, _} = Unread) -> Unread;
 sent(h2, _Status, _Sent) -> {error, header_list_too_large};
 sent(h3, _Status, _Sent) -> {error, field_section_too_large}.
 
-%% RFC 9110 §5.5: a response header name or value containing CR, LF or
-%% NUL is a handler bug (usually unvalidated user input echoed into a
-%% header) that would put malformed bytes on the wire, or split at a
-%% downstream h2/h3->h1 reverse proxy. Answer 500 instead, in every
+%% RFC 9110 §5.1, §5.5: a response header name that is no token, or a value
+%% containing CR, LF or NUL, is a handler bug (usually unvalidated user input
+%% echoed into a header) that would put malformed bytes on the wire, or split
+%% at a downstream h2/h3->h1 reverse proxy. Answer 500 instead, in every
 %% shape, before anything is sent; only the kind is logged, never the
 %% raw bytes. Checking here, in the worker, keeps the bug on its own
 %% stream: the h2 conn process that encodes the headers is shared by
@@ -929,8 +929,8 @@ response_headers({sendfile, _, Headers, _}) -> Headers;
 response_headers({_, Headers, _}) -> Headers.
 
 -spec unsafe_message(h2 | h3) -> string().
-unsafe_message(h2) -> "roadrunner h2 handler returned a header with CR/LF/NUL";
-unsafe_message(h3) -> "roadrunner h3 handler returned a header with CR/LF/NUL".
+unsafe_message(h2) -> "roadrunner h2 handler returned a header that must not be sent";
+unsafe_message(h3) -> "roadrunner h3 handler returned a header that must not be sent".
 
 %% A response that streams may read the body as it goes: the 100 Continue
 %% its client may still be waiting on goes out first
