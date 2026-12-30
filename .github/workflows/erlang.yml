@@ -11,7 +11,7 @@
 # Job dependency structure (all fan out from cache-erlang, run in parallel):
 # - cache-erlang: sets up Erlang, computes cache keys, compiles + caches
 #                 _build / rebar3. Exposes cache keys as outputs.
-# - Lint:      fmt-check + xref + hank + ex_doc (fast static checks).
+# - Lint:      fmt-check + xref + hank + escripts + ex_doc (fast static checks).
 # - Dialyzer:  PLT analysis on its own (slow, independent).
 # - Test:      eunit + ct (both with cover), then the aggregated 100 %
 #              coverage gate — kept in one job because the gate sums the
@@ -119,7 +119,7 @@ jobs:
       - name: Compile test profile
         run: rebar3 as test compile
 
-  # Fast static checks: fmt-check + xref + hank + ex_doc. All run in seconds,
+  # Fast static checks: fmt-check + xref + hank + escripts + ex_doc. All run in seconds,
   # so they share one job rather than paying the runner-setup tax four times.
   lint:
     name: Lint
@@ -139,7 +139,7 @@ jobs:
           build-cache-prefix: ${{ needs.cache-erlang.outputs.build-cache-prefix }}
           rebar-cache-key: ${{ needs.cache-erlang.outputs.rebar-cache-key }}
 
-      - name: Run lint (fmt-check, xref, hank, doc)
+      - name: Run lint (fmt-check, xref, hank, escripts, doc)
         run: make lint
 
       # ex_doc fails on a reference to a function that does not exist, but not
@@ -232,7 +232,8 @@ jobs:
           otp-version: ${{ matrix.otp }}
           rebar3-version: "3.28.1"
 
-      - name: Compile
+      # `warnings_as_errors` in rebar.config makes a warning in `src` or `test` red.
+      - name: Compile without warnings
         run: rebar3 as test compile
 
       - name: Run eunit + ct

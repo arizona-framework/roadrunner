@@ -3,7 +3,7 @@
 SHELL := /bin/bash
 
 .PHONY: all help compile test precommit doc fmt fmt-check \
-	xref hank dialyzer eunit ct cover lint \
+	xref hank dialyzer check-scripts eunit ct cover lint \
 	bench bench-quick cost attacks wrk2 wrk2-quick h2spec h3spec h3interop http11probe autobahn redbot \
 	clean clean-doc clean-build distclean
 
@@ -18,7 +18,8 @@ help:
 	@echo "  doc           rebar3 ex_doc (writes ./doc/)"
 	@echo "  fmt           rebar3 fmt (writes)"
 	@echo "  fmt-check     rebar3 fmt --check (CI / pre-push)"
-	@echo "  lint          fmt-check + xref + hank + doc (CI Lint job)"
+	@echo "  lint          fmt-check + xref + hank + check-scripts + doc (CI Lint job)"
+	@echo "  check-scripts the escripts compile, without a warning"
 	@echo "  xref / hank / dialyzer / eunit / ct / cover  individual rebar3 stages"
 	@echo ""
 	@echo "  bench         scripts/bench_matrix.sh (full closed-loop matrix)"
@@ -63,6 +64,14 @@ hank:
 dialyzer:
 	rebar3 dialyzer
 
+# rebar3 compiles no script, and `escript -s` ends well with a warning.
+check-scripts:
+	@files=$$(find scripts -name '*.escript'); \
+	[ -n "$$files" ] || { echo "no escript found"; exit 1; }; \
+	out=$$(for f in $$files; do \
+	    escript -s "$$f" 2>&1 || echo "$$f doesn't compile"; done); \
+	[ -z "$$out" ] || { echo "$$out"; exit 1; }
+
 eunit:
 	rebar3 eunit --cover
 
@@ -75,7 +84,7 @@ cover:
 # The fast static checks, grouped for the split CI `Lint` job (erlang.yml).
 # `make precommit` stays the single local pre-push gate; CI runs `lint`,
 # `dialyzer`, and the eunit/ct/cover trio as separate parallel jobs.
-lint: fmt-check xref hank doc
+lint: fmt-check xref hank check-scripts doc
 
 bench:
 	./scripts/bench_matrix.sh

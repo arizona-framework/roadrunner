@@ -68,6 +68,8 @@ accessors that operate on it.
 
 %% An internal type that `-doc false` exported functions take: hidden from
 %% the docs like those functions.
+%% The compiler warns of a hidden type even when only hidden functions use it, on
+%% OTP 27 to 29, though its own comment in `beam_doc` says otherwise.
 -compile({nowarn_hidden_doc, [{request_context, 0}]}).
 
 -include("roadrunner_swar.hrl").
