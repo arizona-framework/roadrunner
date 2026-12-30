@@ -2816,15 +2816,16 @@ lost_path_challenge_not_resent_test() ->
     ?assertEqual([], challenge_data(sends(AckEffects) ++ sends(PtoEffects), ServerApSecret)).
 
 path_timer_without_validation_test() ->
-    %% A path timer that outlived its validation only re-arms the timer; on
-    %% a closing connection it does nothing.
+    %% A path timer that outlived its validation only re-arms the timer. A
+    %% closing connection it ends.
     {State, ClientApSecret} = connected_with_owner(),
     {State1, Effects} = ?M:handle_timeout(?NOW, path, State),
     ?assertEqual(connected, ?M:phase(State1)),
     ?assertMatch([{arm_timer, _, _}], [T || {arm_timer, _, _} = T <- Effects]),
     Close = app_datagram([{connection_close, transport, 0, 0, <<>>}], 0, ClientApSecret),
     {Draining, _} = ?M:handle_datagram(?NOW, ?PEER, Close, State1),
-    ?assertEqual({Draining, []}, ?M:handle_timeout(?NOW, path, Draining)).
+    {Closed, AtDraining} = ?M:handle_timeout(?NOW, path, Draining),
+    ?assertEqual({closed, []}, {?M:phase(Closed), AtDraining}).
 
 retransmit_of_several_lost_packets_fits_datagrams_test() ->
     %% RFC 9000 §14: every datagram stays within 1200 bytes. Losing several
@@ -4349,6 +4350,277 @@ assert_close_within_limit(CertSize) ->
     ?assert(iolist_size(sends(Effects1) ++ sends(Effects2)) =< 3 * byte_size(Initial)),
     ?assertEqual(closed, ?M:phase(State2)).
 
+%% However the connection came to close, and whatever its owner, a worker or a
+%% timer asks of it by then: nothing goes out any more (RFC 9000 §10.2), and
+%% the drain timer runs on.
+nothing_goes_out_of_a_draining_connection_test_() ->
+    Draining = draining_connections(),
+    [
+        {
+            lists:flatten(io_lib:format("~s, then ~0p", [How, Ask])),
+            fun() ->
+                {State1, Effects} = ask_draining(Ask, State),
+                ?assertEqual(draining, ?M:phase(State1)),
+                ?assertEqual([], [
+                    Effect
+                 || Effect <- Effects, not lists:member(element(1, Effect), [reply, emit])
+                ])
+            end
+        }
+     || {How, State} <- Draining,
+        Ask <- [
+            {call, {reset_stream, 0, 7}},
+            {call, {stop_sending, 4, 8}},
+            {call, {release_stream, 4}},
+            {call, open_uni},
+            {call, {queue_data, 3, ~"late"}},
+            {call, {close, 16#0100}},
+            {call, {close, 16#0100, ~"again"}},
+            {call, {close_when_done, 16#0100, ~""}},
+            {call, {shutdown, 16#0100}},
+            {handle_send, [self(), make_ref(), 0, ~"late", true, ?NOW]},
+            {handle_send_finals, [[{0, ~"late"}], ?NOW]},
+            {handle_send_later, [3, ~"late", ?NOW]},
+            {handle_consumed, [4, 1 bsl 20, ?NOW]},
+            {handle_mark, [{connection, 1 bsl 20}, ?NOW]},
+            {send_on, before, [?NOW]}
+        ]
+    ].
+
+%% A connection that closes has one timer. It ends with it, whatever it was
+%% armed for, and nothing goes out.
+any_timer_ends_a_draining_connection_test_() ->
+    [
+        {
+            lists:flatten(io_lib:format("~s, then the ~s timer", [How, Kind])),
+            fun() ->
+                {State1, Effects} = ?M:handle_timeout(?NOW + 60000, Kind, State),
+                ?assertEqual({closed, []}, {?M:phase(State1), Effects})
+            end
+        }
+     || {How, State} <- draining_connections(),
+        Kind <- [drain, pto, idle, ack, path, stall, unacked]
+    ].
+
+ask_draining({call, Request}, State) ->
+    ?M:handle_call(self(), make_ref(), Request, ?NOW, State);
+ask_draining({Function, before, Args}, State) ->
+    apply(?M, Function, Args ++ [State]);
+ask_draining({Function, Args}, State) ->
+    apply(?M, Function, Args ++ [State]).
+
+%% A connection in each of the ways it can begin to close, with an answered
+%% request whose response is held back on stream 0, one whose body is still to
+%% come on stream 4, and no unidirectional stream left to open. Its client has
+%% acknowledged nothing of the response yet, for which it has a time limit.
+draining_connections() ->
+    {State0, ClientApSecret, _ServerApSecret} = connect_owned(#{send_timeout => 60000}, #{}),
+    Requests = app_datagram(
+        [{stream, 0, 0, ~"req", true}, {stream, 4, 0, ~"req", false}], 0, ClientApSecret
+    ),
+    {State1, _} = ?M:handle_datagram(?NOW, ?PEER, Requests, State0),
+    {State2, _} = ?M:handle_send(
+        self(), make_ref(), 0, binary:copy(~"x", 100000), false, ?NOW, State1
+    ),
+    State = open_all_uni(State2),
+    Datagram = fun(Peer, Frames) ->
+        {Draining, _} = ?M:handle_datagram(
+            ?NOW, Peer, app_datagram(Frames, 1, ClientApSecret), State
+        ),
+        Draining
+    end,
+    Close = {connection_close, application, 9, undefined, <<>>},
+    {OwnerClosed, _} = ?M:handle_call(self(), make_ref(), {close, 16#0100}, ?NOW, State),
+    {ShutDown, _} = ?M:handle_call(self(), make_ref(), {shutdown, 16#0100}, ?NOW, State),
+    Token = <<5:128>>,
+    {Reset, _} = ?M:handle_datagram(
+        ?NOW,
+        ?PEER,
+        <<16#40, (binary:copy(<<7>>, 30))/binary, Token/binary>>,
+        addressing_client_spare(Token)
+    ),
+    Draining = [
+        {"closed by the peer", Datagram(?PEER, [Close])},
+        {"closed by a peer that has moved", Datagram(?PEER2, [Close])},
+        {"reset by a peer that lost its state", Reset},
+        {"closed for an error of the peer", Datagram(?PEER, [{reset_stream, 1, 7, 0}])},
+        {"closed by its owner", OwnerClosed},
+        {"closed by the listener", ShutDown}
+    ],
+    [?assertEqual({How, draining}, {How, ?M:phase(Closed)}) || {How, Closed} <- Draining],
+    Draining.
+
+open_all_uni(State) ->
+    Ref = make_ref(),
+    {State1, Effects} = ?M:handle_call(self(), Ref, open_uni, ?NOW, State),
+    case replies_for(Effects, Ref) of
+        [{ok, _Sid}] -> open_all_uni(State1);
+        [{error, stream_limit}] -> State1
+    end.
+
+%% Whatever a client, the owner and the timers do, in whatever order: a
+%% connection has a timer armed until it is closed, and once it closes that is
+%% the end of its drain. The client moves to other addresses, acknowledges
+%% little, and is silent for seconds now and then. Each run is a seed of its
+%% own, with timeouts of its own.
+a_connection_has_a_timer_until_it_is_closed_test_() ->
+    {timeout, 60, fun() ->
+        Ended = [random_connection(Seed, 60) || Seed <- lists:seq(1, 500)],
+        %% The runs are worth something only if many of them close, and not all at once.
+        ?assert(length([closed || closed <- Ended]) > 250)
+    end}.
+
+random_connection(Seed, Steps) ->
+    _ = rand:seed(exsss, Seed),
+    Idle = one_of([1000, 5000, 30000]),
+    Timeouts = #{
+        transport_params => roadrunner_quic_transport_params:set(
+            max_idle_timeout, Idle, transport_params()
+        ),
+        send_timeout => one_of([1000, 5000, 60000, infinity]),
+        send_stall => one_of([infinity, {5000, 16#010C}])
+    },
+    {State, Effects, ClientApSecret, _ServerApSecret} = connect_owned_effects(Timeouts, #{}),
+    random_steps(Steps, 0, 0, #{}, ClientApSecret, watched(Seed, start, Effects, State, none)).
+
+one_of(List) ->
+    lists:nth(rand:uniform(length(List)), List).
+
+random_steps(0, _Now, _PN, _Sent, _Secret, {State, _Armed}) ->
+    ?M:phase(State);
+random_steps(Left, Now, PN, Sent, Secret, {State, {_Kind, Due} = Armed}) ->
+    At = Now + rand:uniform(one_of([10000 | lists:duplicate(9, 30)])),
+    %% What is due by then comes first.
+    Ask =
+        case Due - ?NOW =< At of
+            true -> timer;
+            false -> random_ask(PN, Sent, Secret)
+        end,
+    {{State1, Effects}, PN1, Sent1, Now1} =
+        case Ask of
+            {client, From, Datagram, SentNow} ->
+                {?M:handle_datagram(?NOW + At, From, Datagram, State), PN + 1, SentNow, At};
+            timer ->
+                {Kind, Deadline} = Armed,
+                Fired = max(Now, Deadline - ?NOW),
+                {?M:handle_timeout(?NOW + Fired, Kind, State), PN, Sent, Fired};
+            {call, Request} ->
+                Ref = make_ref(),
+                {?M:handle_call(self(), Ref, Request, ?NOW + At, State), PN, Sent, At};
+            {Function, Args} ->
+                {apply(?M, Function, Args ++ [?NOW + At, State]), PN, Sent, At}
+        end,
+    Before =
+        case Ask of
+            timer -> none;
+            _ -> Armed
+        end,
+    case watched(Ask, ?M:phase(State), Effects, State1, Before) of
+        closed -> closed;
+        Watched -> random_steps(Left - 1, Now1, PN1, Sent1, Secret, Watched)
+    end.
+
+%% The timer as the process has it after these effects.
+watched(Ask, Phase, Effects, State, Before) ->
+    {State1, Effects1} =
+        case lists:member(send_on, Effects) of
+            true -> sent_on(State, Effects);
+            false -> {State, Effects}
+        end,
+    Armed = lists:foldl(
+        fun
+            ({arm_timer, Kind, At}, _) -> {Kind, At};
+            (_Effect, Last) -> Last
+        end,
+        Before,
+        Effects1
+    ),
+    case ?M:phase(State1) of
+        closed ->
+            closed;
+        draining ->
+            ?assertMatch({drain, _}, Armed, {Phase, Ask}),
+            {State1, Armed};
+        _ ->
+            ?assertMatch({_, _}, Armed, {Phase, Ask}),
+            {State1, Armed}
+    end.
+
+%% A send pass that is to go on goes on at once.
+sent_on(State, Effects) ->
+    {State1, More} = ?M:send_on(?NOW, State),
+    case lists:member(send_on, More) of
+        true -> sent_on(State1, Effects ++ More);
+        false -> {State1, Effects ++ More}
+    end.
+
+random_ask(PN, Sent, Secret) ->
+    Sid = 4 * (rand:uniform(4) - 1),
+    Bytes = binary:copy(~"x", rand:uniform(3000)),
+    case rand:uniform(20) of
+        N when N =< 8 ->
+            {Frames, Sent1} = random_frames(rand:uniform(3), Sid, Sent),
+            From = one_of([?PEER2, ?PEER3 | lists:duplicate(10, ?PEER)]),
+            {client, From, app_datagram(Frames, PN, Secret), Sent1};
+        N when N =< 12 ->
+            timer;
+        13 ->
+            {handle_send, [self(), make_ref(), Sid, Bytes, rand:uniform(2) =:= 1]};
+        14 ->
+            {handle_send_finals, [[{Sid, Bytes}]]};
+        15 ->
+            {handle_send_later, [3, ~"later"]};
+        16 ->
+            {handle_consumed, [Sid, rand:uniform(1 bsl 20)]};
+        N ->
+            Requests =
+                case N of
+                    20 ->
+                        [{close, 16#0100}, {close_when_done, 16#0100, ~""}, {shutdown, 16#0100}];
+                    _ ->
+                        [
+                            {reset_stream, Sid, 7},
+                            {stop_sending, Sid, 8},
+                            {release_stream, Sid},
+                            open_uni,
+                            {queue_data, 3, Bytes}
+                        ]
+                end,
+            {call, lists:nth(rand:uniform(length(Requests)), Requests)}
+    end.
+
+%% Frames that a client may send, with what it has sent of each stream so far.
+random_frames(0, _Sid, Sent) ->
+    {[], Sent};
+random_frames(N, Sid, Sent) ->
+    {Offset, Ended} = maps:get(Sid, Sent, {0, false}),
+    {Frame, Sent1} =
+        case rand:uniform(16) of
+            K when K =< 6, not Ended ->
+                Fin = K =< 3,
+                {{stream, Sid, Offset, ~"request", Fin}, Sent#{Sid => {Offset + 7, Fin}}};
+            7 when not Ended ->
+                {{reset_stream, Sid, 7, Offset}, Sent#{Sid => {Offset, true}}};
+            8 when is_map_key(Sid, Sent) ->
+                {{stop_sending, Sid, 7}, Sent};
+            9 ->
+                {{ack, rand:uniform(20), 0, rand:uniform(5), [], undefined}, Sent};
+            10 ->
+                {{max_data, rand:uniform(1 bsl 22)}, Sent};
+            11 ->
+                {{path_challenge, <<N:64>>}, Sent};
+            12 ->
+                Application = {connection_close, application, 16#0100, undefined, <<>>},
+                {Application, Sent};
+            13 ->
+                %% An error: this id was never given.
+                {{retire_connection_id, 99}, Sent};
+            _ ->
+                {ping, Sent}
+        end,
+    {Frames, Sent2} = random_frames(N - 1, Sid, Sent1),
+    {[Frame | Frames], Sent2}.
+
 shutdown_sends_application_close_before_replying_test() ->
     %% The listener's shutdown call sends one application CONNECTION_CLOSE
     %% with the given code and lingers in draining, as an owner close does,
@@ -4577,7 +4849,8 @@ ack_timeout_while_draining_sends_nothing_test() ->
     Close = app_datagram([{connection_close, application, 0, undefined, <<>>}], 1, ClientApSecret),
     {State2, _} = ?M:handle_datagram(?NOW, ?PEER, Close, State1),
     ?assertEqual(draining, ?M:phase(State2)),
-    ?assertEqual({State2, []}, ?M:handle_timeout(?NOW + 20, ack, State2)).
+    {State3, Effects} = ?M:handle_timeout(?NOW + 20, ack, State2),
+    ?assertEqual({closed, []}, {?M:phase(State3), Effects}).
 
 %% RFC 9002 §7: ACK-only packets are not congestion controlled. With the window
 %% full of unacknowledged data, a due ACK still goes out on its own instead of
@@ -5393,7 +5666,8 @@ own_stream_without_credit_is_left_alone_test() ->
 stall_timer_after_the_close_test() ->
     #client{state = State} = respond(0, 100, 0, client(10, 100000, [0])),
     {Draining, _} = ?M:handle_call(self(), make_ref(), {close, 0}, ?NOW, State),
-    ?assertEqual({Draining, []}, ?M:handle_timeout(?NOW + ?STALL, stall, Draining)).
+    {Closed, AtDraining} = ?M:handle_timeout(?NOW + ?STALL, stall, Draining),
+    ?assertEqual({closed, []}, {?M:phase(Closed), AtDraining}).
 
 %% --- a client that acknowledges nothing (`send_timeout`) ---
 
@@ -5513,9 +5787,8 @@ handshake_is_left_to_its_own_timeout_test() ->
 unacked_timer_after_the_close_test() ->
     #client{state = State} = respond(0, 100, 0, silent(?SEND_TIMEOUT, [0])),
     {Draining, _} = ?M:handle_call(self(), make_ref(), {close, 0}, ?NOW, State),
-    ?assertEqual(
-        {Draining, []}, ?M:handle_timeout(?NOW + ?SEND_TIMEOUT, unacked, Draining)
-    ).
+    {Closed, AtDraining} = ?M:handle_timeout(?NOW + ?SEND_TIMEOUT, unacked, Draining),
+    ?assertEqual({closed, []}, {?M:phase(Closed), AtDraining}).
 
 %% Once the connection is closing the bytes are dropped.
 queued_data_dropped_while_draining_test() ->
