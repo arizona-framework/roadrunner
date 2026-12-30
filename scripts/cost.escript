@@ -103,8 +103,11 @@
 -define(MAX_KB_MORE, 3.0).
 %% The connections that `memory` opens for each case.
 -define(HELD_CONNS, 200).
-%% A count that does not gate, as it differs by 4.5% in the same build.
--define(VARY, [{h1_json, reductions}]).
+%% Counts that do not gate, as they differ in the same build: the first by 4.5%, the
+%% words by 11%. What a request still holds at its end is not counted, and whether a
+%% streamed response over HTTP/1.1 holds something then depends on when a
+%% collection comes.
+-define(VARY, [{h1_json, reductions}, {h1_pieces, words}, {h1_events, words}]).
 
 main(["growth" | Args]) ->
     #{runs := Runs, names := Names} = opts(Args, #{runs => 3, names => []}),
@@ -270,6 +273,9 @@ growth_cases() ->
             {"40 batches of 500", h1_pipelined(40, 500)}},
         {h2_body, h2c, #{}, {"2048 bodies of 64 KB", h2_bodies(2048, 65536)},
             {"64 bodies of 2 MB", h2_bodies(64, 2 * MB)}},
+        {h2_shared_window, h2c, #{},
+            {"400 answers of 256 KB, 2 at once", h2_large(400, 2)},
+            {"the same, 40 at once", h2_large(400, 40)}},
         {static_depth, h1, static(), {"4000 files 2 levels down", static_gets(4000, 2)},
             {"500 files 16 levels down", static_gets(500, 16)}},
         {h1_large_chunk, h1, #{}, {"512 chunks of 64 KB", h1_chunked(512, 65536)},
@@ -346,6 +352,12 @@ count_cases() ->
         {h2c_many_large, h2c, #{}, 400, h2_mix(65535, each_frame, many(20, ~"/large"))},
         {h2c_small_windows, h2c, #{}, 1600, h2_mix(1000, used_up, many(16, ~"/json"))},
         {h2c_pieces, h2c, #{}, 1600, h2_mix(65535, half, many(16, ~"/pieces"))},
+        %% A page among small answers, as an app has them. One worker in ten needs a
+        %% large heap, so the connection has to find out how large the next ones
+        %% start (`roadrunner_stream_worker`), and at some sizes it finds a worse one.
+        {h2c_page_4k, h2c, #{}, 9000, h2_mix(65535, half, pages(~"/page/105"))},
+        {h2c_page_8k, h2c, #{}, 9000, h2_mix(65535, half, pages(~"/page/210"))},
+        {h2c_page_16k, h2c, #{}, 9000, h2_mix(65535, half, pages(~"/page/420"))},
         {h2c_events, h2c, #{}, 1600, h2_mix(65535, half, many(16, ~"/events"))},
         {h3_large_and_small, h3, #{}, 640, h3_mix([~"/large" | many(31, ~"/")])},
         {h3_pieces, h3, #{}, 800, h3_mix(many(16, ~"/pieces"))},
@@ -539,6 +551,8 @@ counts(Dir, Proto, Opts, N, Work) ->
     true = peer:call(Server, roadrunner_event, enabled, []),
     ok = peer:call(Server, roadrunner_event, put_handler, [roadrunner_event_noop]),
     %% The memory in a pass of its own as well: so would the sampler's work.
+    %% The code server may still hold the files of modules it has loaded, up to 0.8 MB.
+    true = peer:call(Server, erlang, garbage_collect, [peer:call(Server, erlang, whereis, [code_server])]),
     Sampler = peer:call(Server, roadrunner_cost_handler, start_sampler, []),
     ok = Work(Port, min(N, max(?WARM_UP, N div 4))),
     {Binary, Total} = peer:call(Server, roadrunner_cost_handler, stop_sampler, [Sampler]),
@@ -1116,7 +1130,12 @@ h2_streams(Port, N) ->
     end),
     roadrunner_bench_client:close(Last).
 
+h2_large(N, AtOnce) ->
+    fun(Port) -> (h2_mix(65535, each_frame, many(AtOnce, ~"/large")))(Port, N) end.
+
 many(N, Path) -> lists:duplicate(N, Path).
+
+pages(Path) -> lists:append(many(3, [Path | many(9, ~"/")])).
 
 %% Requests that are answered in chunks, after which the server closes.
 h1_streams(Path) ->
@@ -1469,7 +1488,8 @@ test_dir() ->
 
 docroot() -> filename:join(work_dir(), "files").
 
-work_dir() -> filename:join([project_dir(), "_build", "cost"]).
+%% Of this run alone: another one beside it writes a certificate too.
+work_dir() -> filename:join([project_dir(), "_build", "cost", os:getpid()]).
 
 project_dir() ->
     filename:dirname(filename:dirname(filename:absname(escript:script_name()))).

@@ -15,3 +15,4 @@
 {"0.18.5", h2c_1k, words, 4.0, 826, "the connection keeps the credit that it holds back"}.
 {"0.18.5", grpc_10_messages, words, 6.5, 818, "what waits for the connection is written at once"}.
 {"0.18.5", h2c_pieces, words, 5.0, 818, "what waits for the connection is written at once"}.
+{"0.18.5", grpc_10_messages, reductions, 4.0, 818, "what waits for the connection is written at once"}.

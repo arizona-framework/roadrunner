@@ -25,6 +25,8 @@ handle(#{path := ~"/json"} = Req) ->
 handle(#{path := ~"/encode"} = Req) ->
     Items = [#{id => Id, name => ~"abc", tags => [~"a", ~"b"]} || Id <- lists:seq(1, 60)],
     {roadrunner_resp:json(200, Items), Req};
+handle(#{path := <<"/page/", Rows/binary>>} = Req) ->
+    {roadrunner_resp:json(200, page(Rows)), Req};
 handle(#{path := ~"/upload", body := Body} = Req) ->
     {answer(integer_to_binary(iolist_size(Body))), Req};
 handle(#{path := <<"/garbage/", Words/binary>>} = Req) ->
@@ -37,7 +39,15 @@ size(~"/") -> 5;
 size(~"/json") -> 60 * 22;
 size(~"/large") -> 262144;
 size(~"/pieces") -> 20 * 200;
-size(~"/events") -> roadrunner_cost_loop_handler:size().
+size(~"/events") -> roadrunner_cost_loop_handler:size();
+size(<<"/page/", Rows/binary>>) -> iolist_size(json:encode(page(Rows))).
+
+%% About 39 bytes of JSON a row.
+page(Rows) ->
+    [
+        #{id => Id, name => ~"abc", tags => [~"a", ~"b"]}
+     || Id <- lists:seq(1, binary_to_integer(Rows))
+    ].
 
 %% 20 pieces of 200 bytes, each a write of its own.
 pieces(Send) ->
