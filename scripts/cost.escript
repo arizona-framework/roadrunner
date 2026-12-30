@@ -349,6 +349,12 @@ count_cases() ->
         {h2c_many_large, h2c, #{}, 400, h2_mix(65535, each_frame, many(20, ~"/large"))},
         {h2c_small_windows, h2c, #{}, 1600, h2_mix(1000, used_up, many(16, ~"/json"))},
         {h2c_pieces, h2c, #{}, 1600, h2_mix(65535, half, many(16, ~"/pieces"))},
+        %% A page among small answers, as an app has them. One worker in ten needs a
+        %% large heap, so the connection has to find out how large the next ones
+        %% start (`roadrunner_stream_worker`), and at some sizes it finds a worse one.
+        {h2c_page_4k, h2c, #{}, 9000, h2_mix(65535, half, pages(~"/page/105"))},
+        {h2c_page_8k, h2c, #{}, 9000, h2_mix(65535, half, pages(~"/page/210"))},
+        {h2c_page_16k, h2c, #{}, 9000, h2_mix(65535, half, pages(~"/page/420"))},
         {h2c_events, h2c, #{}, 1600, h2_mix(65535, half, many(16, ~"/events"))},
         {h3_large_and_small, h3, #{}, 640, h3_mix([~"/large" | many(31, ~"/")])},
         {h3_pieces, h3, #{}, 800, h3_mix(many(16, ~"/pieces"))},
@@ -1123,6 +1129,8 @@ h2_large(N, AtOnce) ->
     fun(Port) -> (h2_mix(65535, each_frame, many(AtOnce, ~"/large")))(Port, N) end.
 
 many(N, Path) -> lists:duplicate(N, Path).
+
+pages(Path) -> lists:append(many(3, [Path | many(9, ~"/")])).
 
 %% Requests that are answered in chunks, after which the server closes.
 h1_streams(Path) ->
