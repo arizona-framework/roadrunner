@@ -427,7 +427,8 @@ jobs:
   # the pull request is merged with, and fails when a request needs clearly
   # more work than there. For a pull request that costs more on purpose, set
   # the label "costs more" and re-run the job: it still prints what costs
-  # more, but passes. Elsewhere the numbers are only for the reader.
+  # more, but passes. A push to main is compared with the last release in the
+  # same way, where `test/cost/accepted.eterm` lists what is meant.
   cost:
     name: Cost
 
@@ -465,8 +466,21 @@ jobs:
         run: ./scripts/cost.escript turns
 
       - name: Count the work per request
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && github.event_name != 'push'
         run: ./scripts/cost.escript count
+
+      # Many small steps, each within what a pull request may cost, add up.
+      - name: Check that no request needs more work than in the last release
+        if: github.event_name == 'push'
+        run: |
+          release="$(git ls-remote --tags --refs origin | sed 's|.*refs/tags/||' |
+            grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"
+          git fetch --depth 1 origin "refs/tags/${release}:refs/tags/${release}"
+          git worktree add --detach ../release "${release}"
+          (cd ../release && rebar3 as test compile)
+          echo "Compared with ${release}"
+          ./scripts/cost.escript count --runs 3 --base ../release --gate --since "${release}" ||
+            { echo "::error::A request costs more than in ${release}, see which above. Make it cheaper, or, if the cost is meant, give it a line in test/cost/accepted.eterm"; exit 1; }
 
       - name: Build the base branch
         if: github.event_name == 'pull_request'

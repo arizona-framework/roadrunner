@@ -28,6 +28,9 @@
 %%       in a module. `--gate` fails the run (exit 1) when a request needs
 %%       more than ?MAX_MORE allows, for which three runs are meant.
 %%
+%%       `--since RELEASE` adds what test/cost/accepted.eterm allows against
+%%       that release, for a base that is one.
+%%
 %%   ./scripts/cost.escript turns
 %%       How often a connection of a busy server goes to the end of its
 %%       scheduler's run queue for an HTTP/1.1 request or a WebSocket
@@ -119,6 +122,8 @@ main(["count" | Args]) ->
             halt(2)
     end,
     Cases = pick(Names, count_cases()),
+    %% Read in any case, so that a wrong line fails the pull request it comes with.
+    Accepted = accepted(maps:get(since, Opts, none)),
     io:format("~-19s ~-6s ~s~n", [
         'case',
         arm,
@@ -150,7 +155,8 @@ main(["count" | Args]) ->
             end,
             gate([
                 Result
-             || {Name, Count, _, _} = Result <- Again,
+             || {Name, Count, A, B} = Result <- Again,
+                B > A * (1 + maps:get({Name, Count}, Accepted, 0) / 100),
                 [] =/= [twice || {Before, Same, _, _} <- More, Before =:= Name, Same =:= Count]
             ]);
         #{gate := true} ->
@@ -160,13 +166,14 @@ main(["count" | Args]) ->
     end;
 main(_) ->
     io:format(
-        "usage: cost.escript growth|count [--runs N] [--base DIR [--gate]] [case...]~n"
+        "usage: cost.escript growth|count [--runs N] [--base DIR [--gate [--since RELEASE]]] [case...]~n"
         "       cost.escript turns~n"
     ),
     halt(2).
 
 opts(["--runs", N | Rest], Opts) -> opts(Rest, Opts#{runs := list_to_integer(N)});
 opts(["--base", Dir | Rest], Opts) -> opts(Rest, Opts#{base => filename:absname(Dir)});
+opts(["--since", Release | Rest], #{base := _} = Opts) -> opts(Rest, Opts#{since => Release});
 opts(["--gate" | Rest], #{base := _} = Opts) -> opts(Rest, Opts#{gate => true});
 opts(["--" ++ _ | _], _Opts) -> main([]);
 opts(Names, Opts) -> Opts#{names := [list_to_atom(Name) || Name <- Names]}.
@@ -381,6 +388,31 @@ can_run(Case, Arm) ->
 %% What stands for all runs of a count: the lowest, and of the words the highest.
 of_the_runs([Reductions, Words | Others]) ->
     [lists:min(Reductions), lists:max(Words) | [lists:min(Values) || Values <- Others]].
+
+%% What may cost more than in the release that is the base, in percent in all.
+accepted(Release) ->
+    {ok, Lines} = file:consult(filename:join([project_dir(), "test", "cost", "accepted.eterm"])),
+    Known = [element(1, Case) || Case <- count_cases()],
+    maps:from_list(lists:append([accepted(Line, Release, Known) || Line <- Lines])).
+
+%% A line of another form, or without a pull request and a reason, ends the script.
+accepted({Of, Case, Count, Percent, PullRequest, [_ | _]} = Line, Release, Known) when
+    is_number(Percent), is_integer(PullRequest)
+->
+    lists:member(Case, Known) andalso lists:keymember(Count, 1, ?MAX_MORE) orelse
+        accepted({wrong, Line}, Release, Known),
+    case Of of
+        Release -> [{{Case, Count}, Percent}];
+        _ when Release =:= none -> [];
+        _ -> left_over(Of, Case)
+    end;
+accepted(Line, _Release, _Known) ->
+    io:format("test/cost/accepted.eterm: this line is wrong: ~0tp~n", [Line]),
+    halt(2).
+
+left_over(Release, Case) ->
+    io:format("take out of test/cost/accepted.eterm: ~s, as it is about ~s~n", [Case, Release]),
+    [].
 
 %% The counts come in the order of ?MAX_MORE, then those that do not gate.
 more(Name, Base, This) ->
