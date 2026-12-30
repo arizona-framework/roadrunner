@@ -713,7 +713,7 @@ request_stop(Span, Status, Kind, HeapFloor) ->
     heap_floor()
 ) -> ok.
 run_send(Worker, Protocol, Conn, StreamId, Handler, Req, Headers, Fun, Emit, Span, HeapFloor) ->
-    case run_sender(Handler, Fun, Headers, Req, Emit) of
+    case roadrunner_send_writer:run(Handler, Fun, Headers, Req, Emit) of
         {closed, {Kind, Status, _SentHeaders}} ->
             %% The fun stopped on purpose (`{shutdown, _}`): only its stream
             %% ends.
@@ -749,22 +749,6 @@ client_left(Span) ->
             Sending -> Sending
         end,
     roadrunner_event:request_stop(Span, Status, Kind).
-
-%% Run a `{send, ...}` fun. One that caught a crash of the writer is a crash of
-%% the handler too, and what went out is unknown then.
--spec run_sender(
-    module(),
-    roadrunner_send:sender(),
-    roadrunner_http:headers(),
-    roadrunner_req:request(),
-    roadrunner_send_writer:emit()
-) -> roadrunner_send_writer:outcome().
-run_sender(Handler, Fun, Headers, Req, Emit) ->
-    try
-        roadrunner_send_writer:run(Handler, Fun, Headers, Req, Emit)
-    catch
-        Class:Reason:Stack when Class =/= exit -> {crashed, Class, Reason, Stack, open}
-    end.
 
 %% Whether the floor learns from a request as it ends. From a complete
 %% response it does; a streamed or file one was sampled as it started

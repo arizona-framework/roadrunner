@@ -2376,23 +2376,6 @@ checked_result(S, Handler, Method, {Response0, Req}) when ?IS_REQUEST(Req) ->
 checked_result(_S, _Handler, _Method, Returned) ->
     error({bad_return, Returned}).
 
-%% Run a `{send, ...}` fun. One that caught a crash of the writer is a crash of
-%% the handler too, and what went out is unknown then, so the connection only
-%% closes.
--spec run_sender(
-    module(),
-    roadrunner_send:sender(),
-    roadrunner_http:headers(),
-    roadrunner_req:request(),
-    roadrunner_send_writer:emit()
-) -> roadrunner_send_writer:outcome().
-run_sender(Handler, Fun, Headers, Req, Emit) ->
-    try
-        roadrunner_send_writer:run(Handler, Fun, Headers, Req, Emit)
-    catch
-        Class:Reason:Stack -> {crashed, Class, Reason, Stack, open}
-    end.
-
 %% A `{send, Headers, Fun}` response: the fun writes the wire itself, as
 %% it runs, through `send_emit/3`; this process then finishes the
 %% request on what it sent, as it does for the shape that was sent. The fun
@@ -2411,7 +2394,7 @@ run_sender(Handler, Fun, Headers, Req, Emit) ->
 send_phase(S0, Handler, Method, Req, Headers, Fun, Span) ->
     %% Queued pipelined responses go out ahead of anything the fun sends.
     #loop_state{cfg = #h1_cfg{socket = Socket}} = S = flush_out(S0),
-    case run_sender(Handler, Fun, Headers, Req, send_emit(S, Handler, Method)) of
+    case roadrunner_send_writer:run(Handler, Fun, Headers, Req, send_emit(S, Handler, Method)) of
         {done, {websocket, _Status, {session, Upgrade, Run}}, _Req2} ->
             %% The fun answered with an upgrade: run the session here, as
             %% for a returned one; `request_stop` fires when it ends.

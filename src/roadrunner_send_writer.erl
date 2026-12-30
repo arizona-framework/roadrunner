@@ -130,8 +130,10 @@ monitor_connection(#{}) ->
 %% The final response, with the tuple's headers added: sent, or answered
 %% 500 when it cannot be (`check/1`). A protocol's writer can crash once
 %% part of the response is on the wire (a file read failing after its
-%% head), so the response counts as started while the writer runs: a crash
-%% then cuts it, as one in an open stream does, and no 500 follows a head.
+%% head), so a stream or a file counts as started while the writer runs: a
+%% crash then cuts it, as one in an open stream does, and no 500 follows a
+%% head. A whole response goes out in one write, after all that can raise, such
+%% as measuring a body that is no iodata. Its crash is answered 500.
 -spec final(kind(), op(), roadrunner_req:request()) -> result().
 final(websocket, Op, #{send := #writer{emit = Emit, owner = Owner}} = Req) when
     Owner =:= self()
@@ -152,7 +154,7 @@ final(Kind, Op0, #{send := #writer{emit = Emit, headers = Extra, owner = Owner}}
     Op = with_headers(Op0, Extra),
     case check(Op) of
         ok ->
-            _ = put(?KEY, emitting),
+            _ = Kind =:= buffered orelse put(?KEY, emitting),
             case Emit(Op, Req) of
                 {{unread, Reason}, _Status, _Headers} ->
                     %% The file was there when it was checked, and cannot be
@@ -288,8 +290,7 @@ run(Handler, Fun, Headers, Req, Emit) ->
         {wrong, Returned2} ->
             {crashed, error, {bad_return, Returned2}, [], wrong_return_state(erase(?KEY))};
         Req2 ->
-            Req3 = maps:remove(send, Req2),
-            {done, finish(Handler, Emit, Req3), Req3}
+            finish(Handler, Emit, maps:remove(send, Req2))
     catch
         exit:{shutdown, _} = Reason:Stack ->
             %% The OTP way to stop on purpose: the response is finished as
@@ -325,18 +326,18 @@ closed(undefined, Emit, Req) ->
     {buffered, Status, Headers}.
 
 %% What the fun left: an open stream is ended, no response answered 500.
--spec finish(module(), emit(), roadrunner_req:request()) -> sent().
+-spec finish(module(), emit(), roadrunner_req:request()) -> outcome().
 finish(Handler, Emit, Req) ->
     case erase(?KEY) of
         {sent, Kind, Status, Headers} ->
-            {Kind, Status, Headers};
+            {done, {Kind, Status, Headers}, Req};
         {open, Status, Headers, Send} ->
             _ = Send(<<>>, fin),
-            {stream, Status, Headers};
+            {done, {stream, Status, Headers}, Req};
         emitting ->
-            %% The fun caught a crash of the protocol's writer: what went
-            %% out is unknown, so the response is cut.
-            error(unfinished_response);
+            %% The fun caught a crash of the protocol's writer, which is one of
+            %% the handler too. What went out is unknown, so the response is cut.
+            {crashed, error, unfinished_response, [], open};
         undefined ->
             logger:error(#{
                 msg => "roadrunner send fun returned without a response",
@@ -344,7 +345,7 @@ finish(Handler, Emit, Req) ->
             }),
             ok = internal_error(Emit, Req),
             {sent, buffered, Status, Headers} = erase(?KEY),
-            {buffered, Status, Headers}
+            {done, {buffered, Status, Headers}, Req}
     end.
 
 %% A streamed response's head write turned into `stream/3`'s return.

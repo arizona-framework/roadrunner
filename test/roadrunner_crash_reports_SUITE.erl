@@ -141,8 +141,8 @@ crashes_after_the_head_end_the_stream(Config) ->
     crashes(Config, cut, [~"/stream", ~"/stream_call", ~"/trailers", ~"/bad_trailer", ~"/loop"]).
 
 crashes_of_send_funs(Config) ->
-    crashes(Config, 500, [~"/send", ~"/send_return"]),
-    crashes(Config, cut, [~"/send_stream", ~"/send_caught"]),
+    crashes(Config, 500, [~"/send", ~"/send_return", ~"/send_bad_body"]),
+    crashes(Config, cut, [~"/send_stream"]),
     %% The fun came to its end, so its body is whole. Only what it returned is wrong.
     crashes(Config, 200, [~"/send_stream_return"]).
 
@@ -534,16 +534,9 @@ handle(#{path := ~"/gleam_assert"} = Req) ->
     });
 handle(#{path := ~"/bad_trailer"} = Req) ->
     {{stream, 200, [], fun(Send) -> Send(~"some", {fin, [{~"x-a", secrets(Req)}]}) end}, Req};
-handle(#{path := ~"/send_caught"} = Req) ->
+handle(#{path := ~"/send_bad_body"} = Req) ->
     %% The crash of the response's writer, with a body that is none.
-    Fun = fun(Req1) ->
-        try
-            roadrunner_send:reply(200, [], Req1, Req1)
-        catch
-            error:_ -> Req1
-        end
-    end,
-    {{send, [], Fun}, Req};
+    {{send, [], fun(Req1) -> roadrunner_send:reply(200, [], Req1, Req1) end}, Req};
 handle(#{path := ~"/send_stream"} = Req) ->
     {{send, [], fun(Req1) -> only_a({begun(Req1), Req1}) end}, Req};
 handle(#{path := ~"/send_stream_return"} = Req) ->
