@@ -39,7 +39,9 @@ name: Erlang
   merge_group:
 
 concurrency:
-  group: ${{github.workflow}}-${{github.ref}}
+  # By the branch and not by the pull request, so that a new pull request for a branch takes
+  # the place of the runs of the one before. `label` has the owner in it, for forks.
+  group: ${{github.workflow}}-${{github.event.pull_request.head.label || github.ref}}
   cancel-in-progress: true
 
 permissions:
