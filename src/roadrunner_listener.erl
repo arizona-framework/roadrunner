@@ -2237,19 +2237,23 @@ init_opts(#{port := Port} = Opts) ->
     %% has no TCP socket (`none`), and a TCP-only listener no QUIC pid.
     QuicAcceptGate = new_quic_accept_gate(Protocols),
     DroppedDatagrams = atomics:new(1, [{signed, false}]),
-    case start_tcp(Port, Opts, Protocols, ProtoOpts) of
-        {ok, LSockets, Acceptors} ->
+    case start_tcp(Port, Opts, Protocols) of
+        {ok, LSockets, NumAcceptors} ->
             UnixFile = unix_socket_file(Opts),
             case start_quic(Port, QuicCert, Opts, ProtoOpts, QuicAcceptGate, DroppedDatagrams) of
                 {ok, QuicListener} ->
                     ok = setup_rate_limit_sweep(ProtoOpts),
                     ok = warn_unknown(ListenerName, roadrunner_unknown_opts:find(Opts)),
+                    BoundPort = bound_port(Opts, LSockets, QuicListener),
+                    %% Last, as nothing can fail any more: until then clients wait in the
+                    %% queue of the sockets, and a start that fails has served none.
+                    Acceptors = spawn_acceptors(LSockets, ProtoOpts, NumAcceptors),
                     {ok, #state{
                         listen_sockets = roadrunner_secret:new(LSockets),
                         acceptors = Acceptors,
                         unix_socket_file = UnixFile,
                         quic_listener = QuicListener,
-                        port = bound_port(Opts, LSockets, QuicListener),
+                        port = BoundPort,
                         proto_opts = ProtoOpts,
                         reconciliation = Reconciliation,
                         route_buckets = RouteBuckets,
@@ -2335,18 +2339,16 @@ ssl_runs() ->
         exit:_ -> false
     end.
 
-%% Open the TCP listen sockets + acceptor pool when the listener serves
-%% any TCP protocol (`http1`/`http2`). An HTTP/3-only listener skips
-%% the TCP socket entirely and returns `none`.
--spec start_tcp(
-    inet:port_number(), opts(), [protocol(), ...], roadrunner_conn:proto_opts()
-) ->
-    {ok, [roadrunner_transport:socket(), ...] | none, #{pid() => pos_integer()}}
+%% Open the TCP listen sockets when the listener serves any TCP protocol
+%% (`http1`/`http2`), and say how many acceptors they get. An HTTP/3-only
+%% listener skips the TCP socket entirely and returns `none`.
+-spec start_tcp(inet:port_number(), opts(), [protocol(), ...]) ->
+    {ok, [roadrunner_transport:socket(), ...] | none, NumAcceptors :: non_neg_integer()}
     | {error, term()}.
-start_tcp(Port, Opts, Protocols, ProtoOpts) ->
+start_tcp(Port, Opts, Protocols) ->
     case [P || P <- Protocols, P =/= http3] of
         [] ->
-            {ok, none, #{}};
+            {ok, none, 0};
         TcpProtocols ->
             Acceptors =
                 case Opts of
@@ -2374,8 +2376,7 @@ start_tcp(Port, Opts, Protocols, ProtoOpts) ->
                 {ok, LSockets} ->
                     %% Every socket needs an acceptor, or the connections the
                     %% kernel gives it would never be taken.
-                    Pids = spawn_acceptors(LSockets, ProtoOpts, max(Acceptors, length(LSockets))),
-                    {ok, LSockets, Pids};
+                    {ok, LSockets, max(Acceptors, length(LSockets))};
                 {error, _} = Error ->
                     Error
             end
@@ -3491,7 +3492,7 @@ default_num_acceptors() ->
 %% socket all call accept on it; the kernel hands each pending connection
 %% to one of them.
 -spec spawn_acceptors(
-    [roadrunner_transport:socket(), ...], roadrunner_conn:proto_opts(), pos_integer()
+    [roadrunner_transport:socket(), ...] | none, roadrunner_conn:proto_opts(), non_neg_integer()
 ) -> #{pid() => pos_integer()}.
 spawn_acceptors(LSockets, ProtoOpts, N) ->
     maps:from_list([
