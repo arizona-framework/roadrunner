@@ -5181,7 +5181,11 @@ told(undefined) -> false.
 %% A linked process other than a route keeper ended: an acceptor, the
 %% overload queue or the QUIC pool.
 -spec linked_exit(pid(), term(), #state{}) -> {noreply, #state{}} | {stop, term(), #state{}}.
-linked_exit(Pid, Reason, #state{phase = Phase, acceptors = Acceptors} = State) ->
+linked_exit(
+    Pid,
+    Reason,
+    #state{phase = Phase, acceptors = Acceptors, quic_listener = QuicPool} = State
+) ->
     case maps:take(Pid, Acceptors) of
         {_Number, Left} when Phase =:= draining ->
             %% Its listen socket is closed, so it was to end, however it did.
@@ -5197,6 +5201,11 @@ linked_exit(Pid, Reason, #state{phase = Phase, acceptors = Acceptors} = State) -
             replace_acceptor(Number, Reason, State#state{acceptors = Left});
         error when Reason =:= normal ->
             {noreply, State};
+        error when Reason =:= shutdown, Pid =:= QuicPool, Phase =:= accepting ->
+            %% The pool is a supervisor, and one that has restarted its children too
+            %% often gives up with `shutdown`. As the reason of the listener that
+            %% would say that it was told to stop, and it would stay down.
+            {stop, {quic_pool_ended, shutdown}, State};
         error ->
             %% The listener goes down with it, as it would without trapping
             %% exits, but through `terminate/2`, and its supervisor restarts
