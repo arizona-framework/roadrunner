@@ -39,6 +39,7 @@
     on_pto_expired/1,
     oldest_ack_eliciting/1,
     unacked_since/1,
+    in_flight_data/1,
     unacked_ack_eliciting/1,
     map_data/2,
     smoothed_rtt/1,
@@ -522,6 +523,11 @@ oldest_ack_eliciting(Loss) ->
 -spec oldest_sent(t()) -> {value, #sent{}} | false.
 oldest_sent(#loss{sent = Sent}) ->
     lists:search(fun(#sent{ack_eliciting = Eliciting}) -> Eliciting end, queue:to_list(Sent)).
+
+-doc "What `on_packet_sent/6` was given of each ack-eliciting packet in flight.".
+-spec in_flight_data(t()) -> [term()].
+in_flight_data(#loss{sent = Sent}) ->
+    [Data || #sent{ack_eliciting = true, data = Data} <- queue:to_list(Sent)].
 
 -doc """
 Since when the peer has acknowledged nothing of what is in flight, or

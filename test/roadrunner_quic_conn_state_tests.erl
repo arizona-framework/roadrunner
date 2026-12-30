@@ -5840,6 +5840,76 @@ client_whose_address_is_spent_is_dropped_without_a_word_test() ->
     ?assertEqual([{3 * ?SEND_TIMEOUT, {closed, {local, send_timeout}}}], Heard),
     ?assertEqual([], sends(Closed#client.effects)).
 
+%% --- a graceful close whose client is gone ---
+
+%% The owner's GOAWAY on its control stream, and its graceful close.
+wind_down(After, Client) ->
+    step(
+        After,
+        fun(Now, State) ->
+            ?M:handle_call(self(), make_ref(), {close_when_done, 16#0100, ~"bye"}, Now, State)
+        end,
+        write(3, 10, After, Client)
+    ).
+
+%% It is owed nothing, and never acknowledges the GOAWAY. With a limit of its own on
+%% that or without.
+graceful_close_does_not_wait_for_a_client_that_is_gone_test() ->
+    [
+        begin
+            Client = (client(Settings, 100000, 100000, []))#client{acks = false},
+            {Heard, Closed} = run_timers(20000, wind_down(100, Client)),
+            ?assertEqual([{1100, {closed, drained}}], Heard),
+            ?assertEqual(
+                [{connection_close, application, 16#0100, undefined, ~"bye"}],
+                close_frames(Closed#client.effects, Closed#client.server_secret)
+            )
+        end
+     || Settings <- [#{}, #{send_timeout => 30000}]
+    ].
+
+%% Its word that some of it arrived starts the wait over, and as that took 500 ms, it is
+%% taken for one far away: three probe timeouts are longer than the second then.
+graceful_close_waits_for_a_client_that_still_acknowledges_test() ->
+    Client = (client(#{}, 100000, 100000, []))#client{acks = false},
+    First = write(3, 10, 0, Client),
+    Some = largest_app_pn(First#client.effects, First#client.server_secret),
+    {[], Closing} = run_timers(500, wind_down(0, First)),
+    Late = packet([{ack, Some, 0, 0, [], undefined}], 500, Closing),
+    ?assertMatch({[], _}, run_timers(1500, Late)),
+    ?assertMatch({[{_, {closed, drained}}], _}, run_timers(500 + 3 * 1000, Late)).
+
+%% A response that is not acknowledged whole can yet arrive, so it is sent again, for
+%% as long as the listener lets it. A limit of the listener's own on that still holds.
+graceful_close_waits_for_a_response_to_arrive_test() ->
+    Sent = fun(Settings) ->
+        Client = (client(Settings, 100000, 100000, [0]))#client{acks = false},
+        wind_down(0, respond(0, 100, 0, Client))
+    end,
+    {[], Waiting} = run_timers(20000, Sent(#{})),
+    ?assertEqual(connected, ?M:phase(Waiting#client.state)),
+    ?assertMatch(
+        {[{3000, {closed, {local, send_timeout}}}], _},
+        run_timers(20000, Sent(#{send_timeout => 3000}))
+    ).
+
+%% Nor is it gone while its request is not answered.
+graceful_close_waits_for_a_response_to_come_test() ->
+    Client = (client(#{}, 100000, 100000, [0]))#client{acks = false},
+    {[], Waiting} = run_timers(20000, wind_down(0, Client)),
+    ?assertEqual(connected, ?M:phase(Waiting#client.state)).
+
+%% At an address that is not validated and has been sent all it may be, it cannot be told.
+%% Once that address has not proved itself, the one before counts again.
+graceful_close_says_nothing_to_an_address_that_is_spent_test() ->
+    Client = (client(#{}, 100000, 100000, []))#client{acks = false},
+    Moved = packet([ping], 0, Client#client{peer = ?PEER2}),
+    {Heard, Waiting} = run_timers(3000, wind_down(0, Moved)),
+    ?assertEqual({[], connected}, {Heard, ?M:phase(Waiting#client.state)}),
+    ?assertMatch(
+        {[{_, {peer_changed, ?PEER}}, {_, {closed, drained}}], _}, run_timers(20000, Waiting)
+    ).
+
 %% The handshake has a timeout of its own. One that needs a second
 %% ClientHello has nowhere to look yet when this timer comes by.
 handshake_is_left_to_its_own_timeout_test() ->
