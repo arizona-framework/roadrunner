@@ -61,6 +61,7 @@
 %% may accept a token once more within its lifetime.
 
 -export([new/0, new/1, register_pair/5, add/4, remove/3, remove_all/3, lookup/2, delete_pid/2]).
+-export([delete_dead/1]).
 -export([reset_key/1, reset_token/2]).
 -export([add_reset/4, remove_resets/3, lookup_reset/2]).
 -export([token_key/1, spend_token/3]).
@@ -178,6 +179,27 @@ removing its own): a scan of the whole table.
 -spec delete_pid(t(), pid()) -> ok.
 delete_pid(#registry{table = Table}, Pid) ->
     true = ets:match_delete(Table, {'_', Pid, '_'}),
+    ok.
+
+-doc """
+Drop the ids of every connection that has ended without removing its own, as
+the connections of a listener that crashed: one scan of the whole table.
+""".
+-spec delete_dead(t()) -> ok.
+delete_dead(#registry{table = Table}) ->
+    _ = ets:foldl(
+        fun({_Key, Pid, _Backlog} = Row, Seen) ->
+            Alive =
+                case Seen of
+                    #{Pid := Known} -> Known;
+                    #{} -> is_process_alive(Pid)
+                end,
+            _ = Alive orelse ets:delete_object(Table, Row),
+            Seen#{Pid => Alive}
+        end,
+        #{},
+        Table
+    ),
     ok.
 
 -doc """
