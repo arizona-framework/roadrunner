@@ -133,6 +133,13 @@ An error, throw or exit of your own, as in `error({not_found, Req})`, and
 the message of an Elixir exception or a Gleam error are logged as they are.
 What you put in them stands in the log, so leave the request out.
 
+A client that leaves is no crash. A handler that writes with `ok = Send(...)`
+ends with the error of that write, and so with `{badmatch, {error, closed}}`. That is
+logged in one line at level `info`, which Erlang's logger does not show by
+default. Any other error is logged as a crash, also when the client is gone by
+then, and so is the one of a write after the response's end. The events don't
+change: such a request ends with `request_exception`.
+
 The log of a crash takes about 50 KB at most. Where it is cut, it says `'...'`,
 or `...` at the end of a text. The listener option `log` sets another size with
 `max_crash_size`, and for development its `redact => false` logs all values as
@@ -186,7 +193,7 @@ ticks(Send) ->
 
 One that goes on runs without a client, and over HTTP/1.1 it keeps its
 place in `max_clients`. `ok = Send(...)` stops it too, but over HTTP/1.1
-and HTTP/3 with a crash in the log each time a client leaves. One that
+and HTTP/3 the request ends with `request_exception` then. One that
 waits long for something to send notices nothing, over any protocol: use
 `{loop, ...}` for that, which is told, or write a heartbeat now and
 then.
