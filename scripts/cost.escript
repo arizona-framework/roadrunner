@@ -103,8 +103,11 @@
 -define(MAX_KB_MORE, 3.0).
 %% The connections that `memory` opens for each case.
 -define(HELD_CONNS, 200).
-%% A count that does not gate, as it differs by 4.5% in the same build.
--define(VARY, [{h1_json, reductions}]).
+%% Counts that do not gate, as they differ in the same build: the first by 4.5%, the
+%% words by 11%. What a request still holds at its end is not counted, and whether a
+%% streamed response over HTTP/1.1 holds something then depends on when a
+%% collection comes.
+-define(VARY, [{h1_json, reductions}, {h1_pieces, words}, {h1_events, words}]).
 
 main(["growth" | Args]) ->
     #{runs := Runs, names := Names} = opts(Args, #{runs => 3, names => []}),
@@ -548,6 +551,8 @@ counts(Dir, Proto, Opts, N, Work) ->
     true = peer:call(Server, roadrunner_event, enabled, []),
     ok = peer:call(Server, roadrunner_event, put_handler, [roadrunner_event_noop]),
     %% The memory in a pass of its own as well: so would the sampler's work.
+    %% The code server may still hold the files of modules it has loaded, up to 0.8 MB.
+    true = peer:call(Server, erlang, garbage_collect, [peer:call(Server, erlang, whereis, [code_server])]),
     Sampler = peer:call(Server, roadrunner_cost_handler, start_sampler, []),
     ok = Work(Port, min(N, max(?WARM_UP, N div 4))),
     {Binary, Total} = peer:call(Server, roadrunner_cost_handler, stop_sampler, [Sampler]),
@@ -1483,7 +1488,8 @@ test_dir() ->
 
 docroot() -> filename:join(work_dir(), "files").
 
-work_dir() -> filename:join([project_dir(), "_build", "cost"]).
+%% Of this run alone: another one beside it writes a certificate too.
+work_dir() -> filename:join([project_dir(), "_build", "cost", os:getpid()]).
 
 project_dir() ->
     filename:dirname(filename:dirname(filename:absname(escript:script_name()))).
