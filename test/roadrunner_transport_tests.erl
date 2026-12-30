@@ -430,6 +430,26 @@ tcp_socket_by_otp_release_test() ->
 tcp_socket(SslSocket) ->
     roadrunner_transport:tcp_socket({ssl, SslSocket}).
 
+%% =============================================================================
+%% What has arrived and was not read
+%% =============================================================================
+
+take_arrived_reads_no_more_than_so_often_test() ->
+    %% A peer that sends without a pause would keep the reader there for ever. One read gives
+    %% ten bytes here at most, and all of them have come once the first one can be read.
+    {Client, S} = pair(),
+    Sock = {gen_tcp, S},
+    ok = inet:setopts(S, [{active, false}, {buffer, 10}]),
+    ok = gen_tcp:send(Client, binary:copy(~"x", 1000)),
+    {ok, ~"x"} = gen_tcp:recv(S, 1, 5000),
+    {First, open} = roadrunner_transport:take_arrived(Sock),
+    {Second, open} = roadrunner_transport:take_arrived(Sock),
+    ?assert(byte_size(First) > 0),
+    ?assert(byte_size(Second) > 0),
+    ?assert(byte_size(First) + byte_size(Second) < 999),
+    ok = gen_tcp:close(S),
+    ok = gen_tcp:close(Client).
+
 %% A client and the server's end of its connection, which this process owns.
 pair() ->
     {ok, LSock} = gen_tcp:listen(0, [binary, {active, true}]),
