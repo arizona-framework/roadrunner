@@ -489,7 +489,7 @@ jobs:
             echo "::warning::Costs more, which the label \"costs more\" allows"
             exit 0
           fi
-          echo "::error::If the cost is meant, a maintainer can set the label \"costs more\" and re-run this job"
+          echo "::error::A request costs more, see which above. Make it cheaper, or, if the cost is meant, say why in the description; a maintainer then sets the label \"costs more\" and re-runs this job"
           exit "${status}"
 
   # Known attacks, each on a Roadrunner of its own with little memory: it has
