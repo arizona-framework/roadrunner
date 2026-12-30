@@ -62,6 +62,23 @@ delete_pid_drops_added_ids_test() ->
     ok = ?M:delete_pid(Table, Gone),
     ?assertEqual(error, ?M:lookup(Table, ~"spare-cid")).
 
+delete_dead_drops_the_ids_of_ended_processes_test() ->
+    Registry = ?M:new(),
+    Backlog = roadrunner_quic_backlog:new(),
+    {Ended, Ref} = spawn_monitor(fun() -> ok end),
+    receive
+        {'DOWN', Ref, process, Ended, normal} -> ok
+    end,
+    ok = ?M:register_pair(Registry, ~"dcid-1", ~"scid-1", Ended, Backlog),
+    ok = ?M:add_reset(Registry, <<1:128>>, Ended, Backlog),
+    ok = ?M:register_pair(Registry, ~"dcid-2", ~"scid-2", self(), Backlog),
+    ok = ?M:delete_dead(Registry),
+    ?assertEqual(error, ?M:lookup(Registry, ~"dcid-1")),
+    ?assertEqual(error, ?M:lookup(Registry, ~"scid-1")),
+    ?assertEqual(error, ?M:lookup_reset(Registry, <<1:128>>)),
+    ?assertMatch({ok, Self, _} when Self =:= self(), ?M:lookup(Registry, ~"dcid-2")),
+    ?assertMatch({ok, Self, _} when Self =:= self(), ?M:lookup(Registry, ~"scid-2")).
+
 reset_token_test() ->
     %% RFC 9000 §10.3.2: a 16-byte token, the same for an id under one key
     %% (every listener of a pool derives it alike), different for another id

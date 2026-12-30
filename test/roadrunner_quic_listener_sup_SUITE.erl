@@ -19,7 +19,8 @@ processes. The pure pool-options translation is unit-tested in
     every_listener_answers_get_port/1,
     bind_failure_is_reported/1,
     stop_brings_the_pool_down/1,
-    stop_of_a_pool_already_gone_returns/1
+    stop_of_a_pool_already_gone_returns/1,
+    a_crashed_listener_leaves_no_ids_behind/1
 ]).
 
 suite() ->
@@ -32,7 +33,8 @@ all() ->
         every_listener_answers_get_port,
         bind_failure_is_reported,
         stop_brings_the_pool_down,
-        stop_of_a_pool_already_gone_returns
+        stop_of_a_pool_already_gone_returns,
+        a_crashed_listener_leaves_no_ids_behind
     ].
 
 init_per_suite(Config) ->
@@ -128,6 +130,69 @@ stop_of_a_pool_already_gone_returns(_Config) ->
         {'DOWN', Mon, process, Sup, killed} -> ok
     end,
     ?assertEqual(ok, roadrunner_quic_listener_sup:stop(Sup)).
+
+%% The connections of a listener end with it, before they can take their ids out
+%% of the table that the pool shares. The listener that comes in its place does
+%% it, so the next packet of such a client draws a stateless reset. The
+%% connections of the other listener stay.
+a_crashed_listener_leaves_no_ids_behind(_Config) ->
+    {Sup, Port} = start_pool(1, drain_handler()),
+    Listeners = roadrunner_quic_listener_sup:get_listeners(Sup),
+    Clients = [client(Port) || _ <- lists:seq(1, 12)],
+    [Table] = [
+        T
+     || T <- ets:all(),
+        ets:info(T, owner) =:= Sup,
+        ets:info(T, name) =:= roadrunner_quic_cid_registry,
+        ets:info(T, type) =:= set
+    ],
+    Routed = fun() -> lists:usort([Pid || {_Id, Pid, _Backlog} <- ets:tab2list(Table)]) end,
+    Connections = [
+        begin
+            #{0 := Id} = roadrunner_quic_test_conn:server_cids(Client),
+            {Client, ets:lookup_element(Table, Id, 2)}
+        end
+     || Client <- Clients
+    ],
+    %% The kernel spreads the clients. The listener of the first one crashes.
+    [{Client1, Connection1} | _] = Connections,
+    [Crashes] = [Listener || Listener <- Listeners, is_linked(Listener, Connection1)],
+    {Ended, Kept} = lists:partition(fun({_, Pid}) -> is_linked(Crashes, Pid) end, Connections),
+    Refs = [monitor(process, Pid) || {_, Pid} <- Ended],
+    true = exit(Crashes, kill),
+    [
+        receive
+            {'DOWN', Ref, process, _, _} -> ok
+        end
+     || Ref <- Refs
+    ],
+    ok = until(fun() -> Routed() =:= lists:usort([Pid || {_, Pid} <- Kept]) end),
+    ?assertEqual(2, length(roadrunner_quic_listener_sup:get_listeners(Sup))),
+    Sid = roadrunner_quic_test_conn:open_bidi(Client1),
+    ok = roadrunner_quic_test_conn:send(Client1, Sid, ~"anyone there?", false),
+    receive
+        {quic_test_stateless_reset, Client1} -> ok
+    end,
+    [ok = roadrunner_quic_test_conn:close(Client) || Client <- Clients],
+    stop_pool(Sup).
+
+client(Port) ->
+    {ok, Conn} = roadrunner_quic_test_conn:connect({127, 0, 0, 1}, Port),
+    Conn.
+
+is_linked(Listener, Pid) ->
+    {links, Links} = process_info(Listener, links),
+    lists:member(Pid, Links).
+
+until(True) ->
+    case True() of
+        true ->
+            ok;
+        false ->
+            receive
+            after 20 -> until(True)
+            end
+    end.
 
 %% =============================================================================
 %% Helpers
