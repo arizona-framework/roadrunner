@@ -2131,7 +2131,7 @@ trailer_limits(#loop_state{
 %% request_exception telemetry. The 5 returned response shapes (buffered,
 %% stream, loop, sendfile, websocket) dispatch to their respective
 %% writers via `dispatch_response/4`; a `{send, ...}` fun writes its
-%% own response (`send_phase/6`).
+%% own response (`send_phase/7`).
 -spec dispatch_phase(#loop_state{}, roadrunner_req:request(), roadrunner_conn:resolved()) ->
     no_return().
 dispatch_phase(#loop_state{cfg = #h1_cfg{socket = Socket}} = S, Req, Resolved) ->
@@ -2162,14 +2162,14 @@ dispatch_phase(#loop_state{cfg = #h1_cfg{socket = Socket}} = S, Req, Resolved) -
     roadrunner_req:request(),
     roadrunner_middleware:next()
 ) -> no_return().
-run_pipeline(S, Handler, Req, Pipeline) ->
+run_pipeline(S, Handler, #{method := Method} = Req, Pipeline) ->
     Span = roadrunner_event:request_start(Req),
     try checked_result(S, Handler, Pipeline(Req)) of
         {{send, Headers, Fun}, Req2} ->
-            send_phase(raise_heap_floor(S), Handler, Req2, Headers, Fun, Span);
+            send_phase(raise_heap_floor(S), Handler, Method, Req2, Headers, Fun, Span);
         {Response, Req2} ->
             S2 = raise_heap_floor(S),
-            case dispatch_response(S2, Handler, Req2, Response) of
+            case dispatch_response(S2, Handler, asked_with(Method, Req2), Response) of
                 {ws_upgrade, Run, S3} ->
                     %% The 101 is out: the WebSocket session now runs in
                     %% this process until it ends and calls the close path
@@ -2226,6 +2226,12 @@ run_pipeline(S, Handler, Req, Pipeline) ->
         Class:Reason:Stack ->
             handler_crashed(S, Handler, Span, Class, Reason, Stack)
     end.
+
+%% The request with the method that its client sent. A middleware may give the handler
+%% another one, but the client reads the response as one to its own.
+-spec asked_with(binary(), roadrunner_req:request()) -> roadrunner_req:request().
+asked_with(Method, #{method := Method} = Req) -> Req;
+asked_with(Method, Req) -> Req#{method := Method}.
 
 %% A handler crash: `request_exception`, the crash logged, then a 500
 %% after any queued pipelined responses, and the connection closes.
@@ -2318,7 +2324,7 @@ checked_outcome({closed, _Sent} = Outcome) -> Outcome;
 checked_outcome({crashed, _, _, _, _} = Outcome) -> Outcome.
 
 %% A `{send, Headers, Fun}` response: the fun writes the wire itself, as
-%% it runs, through `send_emit/2`; this process then finishes the
+%% it runs, through `send_emit/3`; this process then finishes the
 %% request on what it sent, as it does for the shape that was sent. The fun
 %% runs under its own `try` (`roadrunner_send_writer:run/5`): a crash before a
 %% final response is answered 500, as a handler crash is, and one after it
@@ -2326,15 +2332,16 @@ checked_outcome({crashed, _, _, _, _} = Outcome) -> Outcome.
 -spec send_phase(
     #loop_state{},
     module(),
+    Method :: binary(),
     roadrunner_req:request(),
     roadrunner_http:headers(),
     roadrunner_send:sender(),
     roadrunner_event_handler:span()
 ) -> no_return().
-send_phase(S0, Handler, Req, Headers, Fun, Span) ->
+send_phase(S0, Handler, Method, Req, Headers, Fun, Span) ->
     %% Queued pipelined responses go out ahead of anything the fun sends.
     #loop_state{cfg = #h1_cfg{socket = Socket}} = S = flush_out(S0),
-    case run_sender(Handler, Fun, Headers, Req, send_emit(S, Handler)) of
+    case run_sender(Handler, Fun, Headers, Req, send_emit(S, Handler, Method)) of
         {done, {websocket, _Status, {session, Upgrade, Run}}, _Req2} ->
             %% The fun answered with an upgrade: run the session here, as
             %% for a returned one; `request_stop` fires when it ends.
@@ -2386,13 +2393,13 @@ send_finish(S, Req, _Kind, Headers) ->
 %% reports the headers it went out with for the keep-alive decision. A
 %% complete one answers the client, so a 100 Continue still owed is not
 %% sent after it (`roadrunner_conn:skip_continue/1`); a stream sends it
-%% first.
--spec send_emit(#loop_state{}, module()) -> roadrunner_send_writer:emit().
-send_emit(#loop_state{cfg = #h1_cfg{socket = Socket, alt_svc = AltSvc}} = S, Handler) ->
+%% first. `Method` is the one that the client sent (`asked_with/2`).
+-spec send_emit(#loop_state{}, module(), Method :: binary()) -> roadrunner_send_writer:emit().
+send_emit(#loop_state{cfg = #h1_cfg{socket = Socket, alt_svc = AltSvc}} = S, Handler, Method) ->
     fun
         ({inform, Status, Headers}, Req) ->
             send_interim(Socket, Status, Headers, AltSvc, Req);
-        ({reply, Status, Headers0, Body}, #{method := Method} = Req) ->
+        ({reply, Status, Headers0, Body}, Req) ->
             ok = roadrunner_conn:skip_continue(Req),
             Headers = with_close_if_closing(S, Req, Headers0),
             {Framed, Size} = framed(Status, Headers, Body),
@@ -2410,13 +2417,14 @@ send_emit(#loop_state{cfg = #h1_cfg{socket = Socket, alt_svc = AltSvc}} = S, Han
             %% state it leaves is never read again.
             #loop_state{} = disarm(reset_heap_floor(S)),
             ok = roadrunner_conn:continue_before_stream(Req),
-            {Framing, Head} = stream_head(Status, Headers, AltSvc, Req),
+            {Framing, Head} = stream_head(Status, Headers, AltSvc, asked_with(Method, Req)),
             {Result, Send} = roadrunner_stream_response:start(Socket, Head, Framing),
             {roadrunner_send_writer:started(Result, Send), Status, Headers};
         ({sendfile, Status, Headers0, Spec}, Req) ->
             ok = roadrunner_conn:skip_continue(Req),
             Headers = with_close_if_closing(S, Req, Headers0),
-            case dispatch_response(S, Handler, Req, {sendfile, Status, Headers, Spec}) of
+            File = {sendfile, Status, Headers, Spec},
+            case dispatch_response(S, Handler, asked_with(Method, Req), File) of
                 #loop_state{} ->
                     {ok, Status, Headers};
                 {cut, _S} ->
@@ -2430,7 +2438,7 @@ send_emit(#loop_state{cfg = #h1_cfg{socket = Socket, alt_svc = AltSvc}} = S, Han
                     {ok, Status, with_close(Headers)}
             end;
         ({websocket, Mod, State, Opts} = Upgrade, Req) ->
-            case dispatch_websocket(S, Req, Mod, State, Opts) of
+            case dispatch_websocket(S, asked_with(Method, Req), Mod, State, Opts) of
                 {ws_upgrade, Run, _S} ->
                     {ok, 101, {session, Upgrade, Run}};
                 {ws_rejected, Status, _S} ->

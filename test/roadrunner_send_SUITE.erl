@@ -24,6 +24,7 @@ fun does.
     sendfile_sends_the_range/1,
     head_reply_has_no_body/1,
     head_sendfile_has_no_body/1,
+    head_has_no_body_whatever_the_handler_sees/1,
     no_response_is_500/1,
     shutdown_after_the_reply_is_quiet/1,
     shutdown_before_a_response_is_500/1,
@@ -91,6 +92,7 @@ common() ->
         sendfile_sends_the_range,
         head_reply_has_no_body,
         head_sendfile_has_no_body,
+        head_has_no_body_whatever_the_handler_sees,
         no_response_is_500,
         shutdown_after_the_reply_is_quiet,
         shutdown_before_a_response_is_500,
@@ -185,11 +187,19 @@ listener_opts(http2) ->
 listener_opts(http3) ->
     #{protocols => [http3], tls => roadrunner_test_certs:server_opts()}.
 
-extra(signals_close_at_the_keep_alive_ceiling) -> #{max_keep_alive_requests => 1};
-extra(reply_before_reading_sends_no_continue) -> #{body_buffering => manual};
-extra(continue_goes_before_a_reply_after_reading) -> #{body_buffering => manual};
-extra(caught_invalid_upgrade_keeps_the_connection) -> #{protocols => [{http1, #{active => 4}}]};
-extra(_Case) -> #{}.
+extra(signals_close_at_the_keep_alive_ceiling) ->
+    #{max_keep_alive_requests => 1};
+extra(reply_before_reading_sends_no_continue) ->
+    #{body_buffering => manual};
+extra(continue_goes_before_a_reply_after_reading) ->
+    #{body_buffering => manual};
+extra(caught_invalid_upgrade_keeps_the_connection) ->
+    #{protocols => [{http1, #{active => 4}}]};
+extra(head_has_no_body_whatever_the_handler_sees) ->
+    AsGet = fun(Req, Next, _State) -> Next(Req#{method := ~"GET"}) end,
+    #{middlewares => [{AsGet, undefined}]};
+extra(_Case) ->
+    #{}.
 
 routes(TestPid, File) ->
     [
@@ -279,6 +289,11 @@ head_reply_has_no_body(Config) ->
 
 head_sendfile_has_no_body(Config) ->
     ?assertMatch({[200], _, <<>>, complete}, request(Config, ~"HEAD", ~"/file", <<>>)).
+
+head_has_no_body_whatever_the_handler_sees(Config) ->
+    %% A middleware gives it another method.
+    ok = head_reply_has_no_body(Config),
+    ok = head_sendfile_has_no_body(Config).
 
 no_response_is_500(Config) ->
     ?assertMatch({[500], _, _, complete}, get(Config, ~"/nothing")),
