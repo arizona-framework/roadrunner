@@ -913,7 +913,8 @@ init(Owner, Host, Port, Secret) ->
     case Opened of
         {ok, Socket} ->
             Settings = [{2, 0}, {4, ?STREAM_WINDOW}, {6, MaxList}],
-            ok = roadrunner_transport:send(Socket, [
+            %% When the server is gone already, the read in `handshake/6` says why.
+            _ = roadrunner_transport:send(Socket, [
                 ?PREFACE,
                 roadrunner_http2_frame:encode({settings, 0, Settings}),
                 roadrunner_http2_frame:encode({window_update, 0, ?CONN_WINDOW - ?DEFAULT_WINDOW})
@@ -1008,15 +1009,22 @@ handshake(Socket, Owner, Guard, Opts, MaxList, Buf) ->
             case roadrunner_transport:recv(Socket, 0, infinity) of
                 {ok, Data} ->
                     handshake(Socket, Owner, Guard, Opts, MaxList, <<Buf/binary, Data/binary>>);
-                {error, _} ->
+                {error, Reason} ->
                     ok = roadrunner_transport:close(Socket),
-                    proc_lib:init_ack({error, closed})
+                    proc_lib:init_ack({error, refused(Reason)})
             end;
         _NotSettings ->
             _ = roadrunner_transport:send(Socket, goaway(protocol_error)),
             ok = roadrunner_transport:close(Socket),
             proc_lib:init_ack({error, {connection_error, protocol_error}})
     end.
+
+%% A server that says why it ends the connection does so by an alert: under
+%% TLS 1.3 one that refuses the client's certificate, after the client's own
+%% handshake is done.
+-spec refused(term()) -> term().
+refused({tls_alert, _} = Alert) -> Alert;
+refused(_Reason) -> closed.
 
 %% A hand-written receive loop, as roadrunner's connection processes are.
 %% It ends once the socket is closed and every call on it has been read to
