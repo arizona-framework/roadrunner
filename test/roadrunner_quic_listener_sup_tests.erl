@@ -22,7 +22,7 @@ listener_opts_maps_pool_opts_test() ->
         connection_handler => Handler,
         pool_size => 2
     },
-    Opts = ?M:listener_opts(4433, PoolOpts, Registry, true),
+    Opts = ?M:listener_opts(1, 4433, PoolOpts, Registry, true),
     ?assertEqual(4433, maps:get(port, Opts)),
     %% The leaf is prepended to the intermediate chain (the listener takes the
     %% full chain leaf-first; pool_opts keeps them split).
@@ -52,7 +52,7 @@ listener_opts_maps_pool_opts_test() ->
 %% chain yields a one-element (leaf-only) chain.
 listener_opts_single_listener_test() ->
     Registry = ?REG:new(),
-    Opts = ?M:listener_opts(0, pool_opts(0), Registry, false),
+    Opts = ?M:listener_opts(1, 0, pool_opts(0), Registry, false),
     ?assertEqual(false, maps:get(reuseport, Opts)),
     ?assertEqual([<<"leaf">>], maps:get(cert_chain, Opts)).
 
@@ -94,17 +94,32 @@ pool_opts(PoolSize) ->
         pool_size => PoolSize
     }.
 
+%% How many clients not validated a pool may start is shared out among its
+%% listeners, all of it and as evenly as it goes, each with the whole period.
+init_shares_out_the_unvalidated_clients_test() ->
+    Shares = fun(PoolSize, Max) ->
+        Opts = (pool_opts(PoolSize))#{max_unvalidated => {Max, 5000}},
+        {ok, {_SupFlags, Specs}} = ?M:init({4433, Opts}),
+        [Share || Spec <- Specs, {Share, 5000} <- [maps:get(max_unvalidated, opts_of(Spec))]]
+    end,
+    ?assertEqual([16, 16, 16, 16, 16, 16, 16, 16], Shares(7, 128)),
+    ?assertEqual([4, 3, 3, 3, 3, 3, 3, 3], Shares(7, 25)),
+    ?assertEqual([1, 1, 0, 0], Shares(3, 2)),
+    ?assertEqual([1], Shares(0, 1)),
+    {ok, {_, [Spec]}} = ?M:init({0, pool_opts(0)}),
+    ?assertNot(is_map_key(max_unvalidated, opts_of(Spec))).
+
 %% `stream_credit` reaches the listener only when the pool was given one.
 listener_opts_stream_credit_test() ->
     Registry = ?REG:new(),
-    ?assertNot(maps:is_key(stream_credit, ?M:listener_opts(0, pool_opts(0), Registry, false))),
-    Opts = ?M:listener_opts(0, (pool_opts(0))#{stream_credit => on_read}, Registry, false),
+    ?assertNot(maps:is_key(stream_credit, ?M:listener_opts(1, 0, pool_opts(0), Registry, false))),
+    Opts = ?M:listener_opts(1, 0, (pool_opts(0))#{stream_credit => on_read}, Registry, false),
     ?assertEqual(on_read, maps:get(stream_credit, Opts)).
 
 %% As do the options of its connections' processes.
 listener_opts_conn_opts_test() ->
     Registry = ?REG:new(),
-    ?assertNot(maps:is_key(conn_opts, ?M:listener_opts(0, pool_opts(0), Registry, false))),
+    ?assertNot(maps:is_key(conn_opts, ?M:listener_opts(1, 0, pool_opts(0), Registry, false))),
     ConnOpts = #{busy_heap => 1000},
-    Opts = ?M:listener_opts(0, (pool_opts(0))#{conn_opts => ConnOpts}, Registry, false),
+    Opts = ?M:listener_opts(1, 0, (pool_opts(0))#{conn_opts => ConnOpts}, Registry, false),
     ?assertEqual(ConnOpts, maps:get(conn_opts, Opts)).

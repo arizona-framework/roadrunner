@@ -33,7 +33,7 @@
 -export([start_link/2, get_listeners/1, stop/1]).
 -export([init/1]).
 %% Exported for eunit coverage of the pure pool-options translation.
--export([listener_opts/4]).
+-export([listener_opts/5]).
 
 -export_type([pool_opts/0]).
 
@@ -78,8 +78,9 @@
     %% Shared by every listener in the pool (see
     %% `roadrunner_quic_listener:accept_gate()`).
     accept_gate => roadrunner_quic_listener:accept_gate(),
-    %% Shared like the gate (see `t:roadrunner_quic_listener:opts/0`).
-    unvalidated_budget => roadrunner_quic_listener:unvalidated_budget(),
+    %% How many handshakes the listeners may start together in a period for clients
+    %% whose address is not validated (`t:roadrunner_quic_listener:opts/0`).
+    max_unvalidated => {non_neg_integer(), Period :: pos_integer()},
     dropped_datagrams => atomics:atomics_ref(),
     %% See `t:roadrunner_quic_listener:opts/0`.
     conn_opts => roadrunner_quic_connection:opts(),
@@ -182,7 +183,7 @@ listener_spec(N, Port, PoolOpts, Registry, ReusePort) ->
         id => {listener, N},
         start =>
             {roadrunner_quic_listener, start_link, [
-                listener_opts(Port, PoolOpts, Registry, ReusePort)
+                listener_opts(N, Port, PoolOpts, Registry, ReusePort)
             ]},
         type => worker,
         restart => permanent,
@@ -192,9 +193,9 @@ listener_spec(N, Port, PoolOpts, Registry, ReusePort) ->
 
 -doc false.
 -spec listener_opts(
-    inet:port_number(), pool_opts(), roadrunner_quic_cid_registry:t(), boolean()
+    pos_integer(), inet:port_number(), pool_opts(), roadrunner_quic_cid_registry:t(), boolean()
 ) -> roadrunner_quic_listener:opts().
-listener_opts(Port, PoolOpts, Registry, ReusePort) ->
+listener_opts(N, Port, PoolOpts, Registry, ReusePort) ->
     #{
         cert := Cert,
         signer := Signer,
@@ -229,11 +230,22 @@ listener_opts(Port, PoolOpts, Registry, ReusePort) ->
         send_stall,
         send_timeout,
         accept_gate,
-        unvalidated_budget,
         dropped_datagrams,
         conn_opts
     ],
-    maps:merge(Base, maps:with(Optional, PoolOpts)).
+    Opts = maps:merge(Base, maps:with(Optional, PoolOpts)),
+    case PoolOpts of
+        #{max_unvalidated := {Max, Period}} ->
+            Opts#{max_unvalidated => {share(N, PoolSize + 1, Max), Period}};
+        #{} ->
+            Opts
+    end.
+
+%% Listener `N`'s part of what `Count` of them may have together: the parts add up
+%% to `Max`, and none is more than one larger than another.
+-spec share(pos_integer(), pos_integer(), non_neg_integer()) -> non_neg_integer().
+share(N, Count, Max) ->
+    (Max + Count - N) div Count.
 
 -spec transport_params(non_neg_integer(), pos_integer()) ->
     roadrunner_quic_transport_params:params().
