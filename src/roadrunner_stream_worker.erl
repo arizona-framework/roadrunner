@@ -86,12 +86,12 @@
 
 %% Send the handler's response, returning the status actually sent (which
 %% differs from the handler's when the worker overrides a response it
-%% cannot send, e.g. 500 for a returned 1xx). An error that it raises (a
-%% stream fun that fails, a sendfile that cannot open its file) is reported
-%% as a crash of the handler (`run_response/10`).
+%% cannot send, e.g. 500 for a returned 1xx), or `{unread, Reason}` with nothing
+%% sent when a file cannot be read. An error that it raises (a stream fun that
+%% fails) is reported as a crash of the handler (`run_response/10`).
 -callback emit_handler_response(
     pid(), non_neg_integer(), module(), roadrunner_handler:response()
-) -> roadrunner_http:status().
+) -> roadrunner_http:status() | {unread, term()}.
 
 %% Send a complete response with trailers, whose body is not empty, for a
 %% `{send, ...}` fun that has all of it at once, returning the status
@@ -600,7 +600,12 @@ run_response(Worker, Protocol, Conn, StreamId, Handler, Req, Kind, Final, Span, 
         ok = body_ahead(Kind, HeapFloor),
         Worker:emit_handler_response(Conn, StreamId, Handler, Final)
     of
-        Status -> request_stop(Span, Status, Kind, HeapFloor)
+        {unread, Unread} ->
+            Error = {unreadable_file, Unread},
+            ok = report_crash(Protocol, Req, Handler, Span, error, Error, []),
+            crash_answer(none, Worker, Conn, StreamId);
+        Status ->
+            request_stop(Span, Status, Kind, HeapFloor)
     catch
         exit:Reason:Stack when
             Reason =:= header_list_too_large; Reason =:= field_section_too_large
@@ -873,9 +878,10 @@ cancel_after(Protocol, Conn, StreamId, Ms) ->
 
 %% A complete response's result: `ok` when its status went out, the
 %% header-limit error `start_stream/5` returns when a 500 did instead.
--spec sent(h2 | h3, roadrunner_http:status(), roadrunner_http:status()) ->
-    ok | {error, header_list_too_large | field_section_too_large}.
+-spec sent(h2 | h3, roadrunner_http:status(), roadrunner_http:status() | {unread, term()}) ->
+    ok | {unread, term()} | {error, header_list_too_large | field_section_too_large}.
 sent(_Protocol, Status, Status) -> ok;
+sent(_Protocol, _Status, {unread, _} = Unread) -> Unread;
 sent(h2, _Status, _Sent) -> {error, header_list_too_large};
 sent(h3, _Status, _Sent) -> {error, field_section_too_large}.
 

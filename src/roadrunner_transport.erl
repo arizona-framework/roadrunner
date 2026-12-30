@@ -110,7 +110,7 @@
     port/1,
     listen_queue/2,
     listen_drops/2,
-    sendfile/4,
+    sendfile/5,
     send_file/5,
     small_part/3,
     open_at/2,
@@ -814,8 +814,9 @@ listen_drops_told(_NotTold) ->
     undefined.
 
 -doc """
-Send `Length` bytes of `Filename` starting at `Offset` over the
-socket.
+Send `Head` and, behind it, `Length` bytes of `Filename` starting at `Offset`
+over the socket. The file is opened first: `{unread, Reason}` when that fails,
+with nothing sent.
 
 For `{gen_tcp, _}`: dispatches `file:sendfile/5` for kernel-space
 zero-copy on Linux/BSD/macOS. For `{ssl, _}`: TLS hides the
@@ -824,16 +825,21 @@ chunked read+send loop (64 KiB per chunk). For `{fake, _}`:
 reads the slice and forwards it as a single `roadrunner_fake_send`
 message so unit tests see one bytes payload.
 """.
--spec sendfile(socket(), source(), non_neg_integer(), non_neg_integer()) ->
-    ok | {error, term()}.
-sendfile(Sock, Source, Offset, Length) ->
-    maybe
-        {ok, File} ?= file:open(filename(Source), [read, raw, binary]),
-        try
-            do_sendfile(Sock, File, Offset, Length)
-        after
-            ok = file:close(File)
-        end
+-spec sendfile(socket(), Head :: iodata(), source(), non_neg_integer(), non_neg_integer()) ->
+    ok | {error, term()} | {unread, term()}.
+sendfile(Sock, Head, Source, Offset, Length) ->
+    case file:open(filename(Source), [read, raw, binary]) of
+        {ok, File} ->
+            try
+                maybe
+                    ok ?= send(Sock, Head, 0),
+                    do_sendfile(Sock, File, Offset, Length)
+                end
+            after
+                ok = file:close(File)
+            end;
+        {error, Reason} ->
+            {unread, Reason}
     end.
 
 -spec do_sendfile(
@@ -858,33 +864,22 @@ Send a response's `Head` and, behind it, `Length` bytes of a file from
 
 A small part, or one of a file held in memory, goes out with the head in one
 write, so the client has both at once and the server makes fewer calls. A
-larger one follows the head through `sendfile/4`.
+larger one follows the head through `sendfile/5`.
 
-A file that cannot be read or ends too early is an error, as it is there:
-the client has the head and whatever the file held.
+`{unread, Reason}` when the file cannot be read, or when a small part ends too
+early: nothing is sent then, so the client can still be told. A larger one that
+ends too early is an error, with the head and whatever the file held sent.
 """.
 -spec send_file(
     socket(), Head :: iodata(), source(), non_neg_integer(), non_neg_integer()
-) -> ok | {error, term()}.
+) -> ok | {error, term()} | {unread, term()}.
 send_file(Sock, Head, _Filename, _Offset, 0) ->
     send(Sock, Head, 0);
-send_file(Sock, Head, {cached, _Filename, Bytes}, Offset, Length) ->
-    send(Sock, [Head, binary:part(Bytes, Offset, Length)], Length);
-send_file(Sock, Head, Filename, Offset, Length) when Length =< ?SMALL_FILE ->
-    case read_part(Filename, Offset, Length) of
-        {ok, Part} when byte_size(Part) =:= Length ->
-            send(Sock, [Head, Part], Length);
-        {ok, Part} ->
-            _ = send(Sock, [Head, Part], Length),
-            {error, short_write};
-        {error, _} = Error ->
-            _ = send(Sock, Head, 0),
-            Error
-    end;
 send_file(Sock, Head, Filename, Offset, Length) ->
-    maybe
-        ok ?= send(Sock, Head, 0),
-        sendfile(Sock, Filename, Offset, Length)
+    case small_part(Filename, Offset, Length) of
+        {ok, Part} -> send(Sock, [Head, Part], Length);
+        large -> sendfile(Sock, Head, Filename, Offset, Length);
+        {error, Reason} -> {unread, Reason}
     end.
 
 -doc """

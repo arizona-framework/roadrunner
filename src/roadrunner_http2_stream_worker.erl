@@ -185,7 +185,7 @@ set_peer_limit(PeerLimit) ->
 %% Returns the status actually sent.
 -doc false.
 -spec emit_handler_response(pid(), pos_integer(), module(), roadrunner_handler:response()) ->
-    roadrunner_http:status().
+    roadrunner_http:status() | {unread, term()}.
 emit_handler_response(ConnPid, StreamId, _Handler, {websocket, _, _}) ->
     ok = emit_501(ConnPid, StreamId),
     501;
@@ -316,7 +316,7 @@ status_headers({Status, Headers, _Body}) -> {Status, Headers}.
 
 %% Send a handler response whose headers are within the client's limit.
 -spec emit(pid(), pos_integer(), module(), roadrunner_handler:response()) ->
-    roadrunner_http:status().
+    roadrunner_http:status() | {unread, term()}.
 emit(ConnPid, StreamId, _Handler, {Status, Headers, Body}) when
     is_integer(Status), Status >= 200, Status =< 599
 ->
@@ -343,36 +343,41 @@ emit(ConnPid, StreamId, _Handler, {sendfile, Status, Headers, {File, Offset, Len
     is_integer(Status), Status >= 100, Status =< 599
 ->
     %% A small part goes out as any whole response does: one message for the
-    %% headers and the data, and nothing to wait for. A file that cannot be
-    %% read crashes the worker with nothing sent, and the conn process
-    %% RST_STREAM-s the stream.
-    ok =
-        case roadrunner_transport:small_part(File, Offset, Length) of
-            {ok, Part} -> send_response(ConnPid, StreamId, Status, Headers, Part, []);
-            large -> send_large_part(ConnPid, StreamId, Status, Headers, {File, Offset, Length})
-        end,
-    Status.
+    %% headers and the data, and nothing to wait for.
+    case roadrunner_transport:small_part(File, Offset, Length) of
+        {ok, Part} ->
+            ok = send_response(ConnPid, StreamId, Status, Headers, Part, []),
+            Status;
+        large ->
+            send_large_part(ConnPid, StreamId, Status, Headers, {File, Offset, Length});
+        {error, Reason} ->
+            {unread, Reason}
+    end.
 
 %% h2 has no kernel sendfile path. Wrap the file-read loop in a stream_fun so
 %% the existing streaming machinery handles HEADERS, DATA framing,
 %% MAX_FRAME_SIZE chunking, and per-stream / conn-level flow control. The file
-%% is opened and positioned before the HEADERS, so a failure there crashes the
-%% worker with nothing sent as well; a read failing after them crashes it the
-%% same way, mid-response.
+%% is opened and positioned before the HEADERS, so nothing is sent when that
+%% fails; a read failing after them crashes the worker, mid-response.
 -spec send_large_part(
     pid(),
     pos_integer(),
     roadrunner_http:status(),
     roadrunner_http:headers(),
     roadrunner_handler:sendfile_spec()
-) -> ok.
+) -> roadrunner_http:status() | {unread, term()}.
 send_large_part(ConnPid, StreamId, Status, Headers, {File, Offset, Length}) ->
-    {ok, IoDev} = roadrunner_transport:open_at(File, Offset),
-    try
-        Fun = fun(Send) -> sendfile_loop(IoDev, Length, Send) end,
-        ok = roadrunner_http2_stream_response:run(ConnPid, StreamId, Status, Headers, Fun)
-    after
-        _ = file:close(IoDev)
+    case roadrunner_transport:open_at(File, Offset) of
+        {ok, IoDev} ->
+            try
+                Fun = fun(Send) -> sendfile_loop(IoDev, Length, Send) end,
+                ok = roadrunner_http2_stream_response:run(ConnPid, StreamId, Status, Headers, Fun),
+                Status
+            after
+                _ = file:close(IoDev)
+            end;
+        {error, Reason} ->
+            {unread, Reason}
     end.
 
 %% File-read block per worker->conn round-trip. Decoupled from the

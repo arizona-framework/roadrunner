@@ -64,7 +64,7 @@ all_test_() ->
         fun sendfile_small_file_waiting_for_the_client_holds_no_slot/0,
         fun sendfile_multi_frame_chunks_at_max_frame_size/0,
         fun sendfile_offset_and_length_window/0,
-        fun sendfile_missing_file_resets_stream/0,
+        fun sendfile_missing_file_returns_500/0,
         fun websocket_response_returns_501/0,
         fun handler_crash_returns_500/0,
         fun interim_buffered_response_returns_500/0,
@@ -1515,15 +1515,13 @@ sendfile_offset_and_length_window() ->
         _ = file:delete(Path)
     end.
 
-sendfile_missing_file_resets_stream() ->
-    %% File open fails inside the StreamFun before any HEADERS are
-    %% sent. The worker crashes; the conn RST_STREAMs the stream and
-    %% the loop continues. The conn process must still be alive
-    %% afterwards.
+sendfile_missing_file_returns_500() ->
+    %% The file is read before any HEADERS are sent.
     _ = file:delete("/tmp/rr_h2_sf_does_not_exist.bin"),
-    {Pid, Ref, _} = run_h2_request_with_handler(
+    {Pid, Ref, Resp} = run_h2_request_with_handler(
         roadrunner_h2_test_handler, ~"/sendfile/missing"
     ),
+    ?assertEqual(~"500", h2_response_status(Resp)),
     cleanup(Pid, Ref).
 
 websocket_response_returns_501() ->

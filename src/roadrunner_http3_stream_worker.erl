@@ -147,7 +147,7 @@ set_peer_limit(MaxFieldSection) ->
 
 -doc false.
 -spec emit_handler_response(pid(), non_neg_integer(), module(), roadrunner_handler:response()) ->
-    roadrunner_http:status().
+    roadrunner_http:status() | {unread, term()}.
 emit_handler_response(Conn, StreamId, _Handler, {websocket, _, _}) ->
     emit_501(Conn, StreamId);
 emit_handler_response(Conn, StreamId, _Handler, {websocket, _, _, _}) ->
@@ -157,8 +157,10 @@ emit_handler_response(Conn, StreamId, Handler, Response) ->
     Fields = field_section(Status, Headers),
     case fits_peer_limit(Fields, get(?PEER_LIMIT_KEY)) of
         true ->
-            ok = emit(Conn, StreamId, Handler, Response, Fields),
-            Status;
+            case emit(Conn, StreamId, Handler, Response, Fields) of
+                ok -> Status;
+                {unread, _} = Unread -> Unread
+            end;
         false ->
             over_peer_limit(Conn, StreamId, Handler, Fields)
     end.
@@ -257,7 +259,7 @@ status_headers({Status, Headers, _Body}) -> {Status, Headers}.
 %% within the client's limit.
 -spec emit(
     pid(), non_neg_integer(), module(), roadrunner_handler:response(), roadrunner_http:headers()
-) -> ok.
+) -> ok | {unread, term()}.
 emit(Conn, StreamId, _Handler, {stream, _Status, _Headers, Fun}, Fields) ->
     send_stream(Conn, StreamId, Fields, Fun);
 emit(Conn, StreamId, _Handler, {sendfile, _Status, _Headers, Spec}, Fields) ->
@@ -459,33 +461,39 @@ stream_send(Conn, StreamId, Data, {fin, Trailers}) ->
     ).
 
 %% `{sendfile, ...}` response. A small part goes out as any whole response
-%% does: one message for the headers and the data, and nothing to wait for. A
-%% file that cannot be read crashes the worker with nothing sent, and the
-%% conn loop resets the stream.
+%% does: one message for the headers and the data, and nothing to wait for. When
+%% the file cannot be read, nothing is sent.
 -doc false.
 -spec send_sendfile(
     pid(), non_neg_integer(), roadrunner_http:headers(), roadrunner_handler:sendfile_spec()
-) -> ok.
+) -> ok | {unread, term()}.
 send_sendfile(Conn, StreamId, Fields, {File, Offset, Length} = Spec) ->
     case roadrunner_transport:small_part(File, Offset, Length) of
         {ok, Part} -> send_fields(Conn, StreamId, Fields, Part);
-        large -> send_large_part(Conn, StreamId, Fields, Spec)
+        large -> send_large_part(Conn, StreamId, Fields, Spec);
+        {error, Reason} -> {unread, Reason}
     end.
 
 %% There is no kernel sendfile over QUIC (the stream bytes are encrypted), so
 %% read the file in chunks and feed the streaming machinery, mirroring the h2
-%% sendfile path. The file is opened and positioned before the HEADERS, so a
-%% failure there crashes the worker with nothing sent as well; a read failing
-%% after them crashes it the same way, mid-response.
+%% sendfile path. The file is opened and positioned before the HEADERS, so
+%% nothing is sent when that fails; a read failing after them crashes the
+%% worker, mid-response.
 -spec send_large_part(
     pid(), non_neg_integer(), roadrunner_http:headers(), roadrunner_handler:sendfile_spec()
-) -> ok.
+) -> ok | {unread, term()}.
 send_large_part(Conn, StreamId, Fields, {File, Offset, Length}) ->
-    {ok, IoDev} = roadrunner_transport:open_at(File, Offset),
-    try
-        send_stream(Conn, StreamId, Fields, fun(Send) -> sendfile_loop(IoDev, Length, Send) end)
-    after
-        _ = file:close(IoDev)
+    case roadrunner_transport:open_at(File, Offset) of
+        {ok, IoDev} ->
+            try
+                send_stream(Conn, StreamId, Fields, fun(Send) ->
+                    sendfile_loop(IoDev, Length, Send)
+                end)
+            after
+                _ = file:close(IoDev)
+            end;
+        {error, Reason} ->
+            {unread, Reason}
     end.
 
 %% Stream `Length` bytes from the open file as DATA chunks, FIN on the
