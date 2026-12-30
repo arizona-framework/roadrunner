@@ -1065,6 +1065,12 @@ recv_more(
             recv_more(run_queued(maybe_exit_when_drained(handle_slot(State, StreamId, Outcome))));
         {roadrunner_drain, Deadline} ->
             recv_more(start_drain(State, Deadline));
+        {timeout, _TRef, {?MODULE, Timer}} when
+            Timer =:= send_stall; Timer =:= unfinished_request
+        ->
+            frame_loop(read_first(State, Timer));
+        {?MODULE, judge, Timer} ->
+            recv_more(judge(State, Timer));
         {timeout, TRef, {?MODULE, Timer}} ->
             recv_more(handle_timer(State, TRef, Timer));
         roadrunner_check_heap ->
@@ -1423,9 +1429,7 @@ peer_goaway(State) ->
     goaway_ping
     | {connection_age, timeout()}
     | connection_age_grace
-    | send_stall
     | settings
-    | unfinished_request
 ) -> #loop{}.
 handle_timer(#loop{goaway = {announced, TRef, Reason}} = State, TRef, goaway_ping) ->
     final_goaway(State, Reason);
@@ -1434,22 +1438,41 @@ handle_timer(State, _TRef, {connection_age, Grace}) ->
     announce_goaway(State, connection_age);
 handle_timer(State, _TRef, connection_age_grace) ->
     grace_expired(State);
-handle_timer(State, _TRef, send_stall) ->
-    %% Credit that a SETTINGS has just given goes out first. The streams reset
-    %% held their responses back, which leaves room for queued streams
-    %% (`has_room/1`).
-    State1 = flush_settled(State),
-    run_queued(maybe_exit_when_drained(reset_stalled(State1#loop{stall_timer = undefined})));
 handle_timer(#loop{settings_timer = {TRef, Looks, true}} = State, TRef, settings) ->
     run_queued(flush_moved(arm_settings_timer(State, Looks)));
 handle_timer(#loop{settings_timer = {TRef, 1, false}} = State, TRef, settings) ->
     State#loop{settings_timer = undefined};
 handle_timer(#loop{settings_timer = {TRef, Looks, false}} = State, TRef, settings) ->
     arm_settings_timer(State, Looks - 1);
-handle_timer(State, _TRef, unfinished_request) ->
-    run_queued(maybe_exit_when_drained(refuse_unfinished(State#loop{arrival_timer = undefined})));
 handle_timer(State, _TRef, goaway_ping) ->
     State.
+
+%% A client's time is up, for a request that it has not sent whole or for credit that it has
+%% not given. This process may be far behind by then, as it waited in a write or had much to
+%% do, so what the client sent in time may not be read yet. All that has come by now is
+%% dealt with first, once, and what the client has still not done then ends its stream
+%% (`judge/2`).
+-spec read_first(#loop{}, send_stall | unfinished_request) -> #loop{}.
+read_first(
+    #loop{cfg = #h2_cfg{socket = Socket, msg_closed = MClosed}, buffer = Buffer} = State, Timer
+) ->
+    {Bytes, End} = roadrunner_transport:take_arrived(Socket),
+    _ =
+        case End of
+            open -> self() ! {?MODULE, judge, Timer};
+            closed -> self() ! {MClosed, roadrunner_transport:message_socket(Socket)}
+        end,
+    State#loop{armed = false, buffer = roadrunner_bin:append(Buffer, Bytes)}.
+
+-spec judge(#loop{}, send_stall | unfinished_request) -> #loop{}.
+judge(State, send_stall) ->
+    %% Credit that a SETTINGS has just given goes out first. The streams reset
+    %% held their responses back, which leaves room for queued streams
+    %% (`has_room/1`).
+    State1 = flush_settled(State),
+    run_queued(maybe_exit_when_drained(reset_stalled(State1#loop{stall_timer = undefined})));
+judge(State, unfinished_request) ->
+    run_queued(maybe_exit_when_drained(refuse_unfinished(State#loop{arrival_timer = undefined}))).
 
 %% One timer for the conn, armed as a request starts to wait for the rest
 %% of its header block or body unless one is already: it checks them all
