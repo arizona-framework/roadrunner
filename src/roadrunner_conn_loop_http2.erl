@@ -568,9 +568,9 @@
     answered = nobody :: nobody | stream_id() | {several, pos_integer()},
     %% The streams that hold DATA back for the connection's send window alone,
     %% each of which could send with more of it (`hold_back/4`). An update of
-    %% that window serves these, one after the other until it is spent
+    %% that window serves these, in turns until it is spent
     %% (`flush_conn_held/1`), so its cost does not grow with what is held.
-    conn_held = #{} :: #{stream_id() => []},
+    conn_held = roadrunner_turns:new() :: roadrunner_turns:turns(),
     conn_recv_window = 65535 :: non_neg_integer(),
     %% The stream limit in force: `max_concurrent_streams` once the client
     %% has acknowledged our SETTINGS, and until then at least
@@ -3965,7 +3965,7 @@ hold_back(
                 update_stream(
                     State#loop{
                         conn_stalled_at = stalled_since(ConnStalledAt),
-                        conn_held = ConnHeld#{StreamId => []}
+                        conn_held = roadrunner_turns:add(StreamId, ConnHeld)
                     },
                     StreamId,
                     Held
@@ -4093,7 +4093,7 @@ drain_and_retire(State, StreamId, Stream) ->
 wait_for_conn(#loop{conn_send_window = Window, conn_held = Held} = State, StreamId, Enough) when
     Window < Enough
 ->
-    State#loop{conn_held = Held#{StreamId => []}};
+    State#loop{conn_held = roadrunner_turns:add(StreamId, Held)};
 wait_for_conn(State, _StreamId, _Enough) ->
     State.
 
@@ -4124,18 +4124,59 @@ spend_credit(#loop{conn_send_window = Before} = State) ->
 
 %% Send of the DATA that waits what the windows take, however little.
 -spec send_held(#loop{}) -> #loop{}.
-send_held(#loop{streams = Streams} = State) ->
+send_held(State) ->
     lists:foldl(
-        fun(StreamId, #loop{streams = Current} = Acc) ->
-            #{StreamId := #stream{pending_sends = Pending} = Stream} = Current,
-            case queue:is_empty(Pending) of
-                true -> Acc;
-                false -> drain_and_retire(Acc, StreamId, Stream)
+        fun(StreamId, #loop{streams = Streams, conn_send_window = Window} = Acc) ->
+            #{StreamId := #stream{pending_sends = Pending} = Stream} = Streams,
+            case
+                queue:is_empty(Pending) orelse
+                    Window =< 0 andalso
+                        roadrunner_turns:is_member(StreamId, Acc#loop.conn_held)
+            of
+                true ->
+                    Acc;
+                false ->
+                    in_its_turn(
+                        fun(Acc1) -> drain_and_retire(Acc1, StreamId, Stream) end, StreamId, Acc
+                    )
             end
         end,
-        State#loop{conn_held = #{}},
-        maps:keys(Streams)
+        State,
+        waiting_first(State)
     ).
+
+%% All streams, those that wait for the connection in the order of their turns first.
+-spec waiting_first(#loop{}) -> [stream_id()].
+waiting_first(#loop{streams = Streams, conn_held = Held}) ->
+    case roadrunner_turns:is_empty(Held) of
+        true ->
+            maps:keys(Streams);
+        false ->
+            roadrunner_turns:to_list(Held) ++
+                [Id || Id := _ <- Streams, not roadrunner_turns:is_member(Id, Held)]
+    end.
+
+%% Let a stream send with `Fun`, which has it wait again if it holds more back. It waits
+%% behind the others then, or where it stood if nothing went out.
+-spec in_its_turn(fun((#loop{}) -> #loop{}), stream_id(), #loop{}) -> #loop{}.
+in_its_turn(Fun, StreamId, #loop{conn_held = Held} = State) ->
+    case roadrunner_turns:take(StreamId, Held) of
+        none -> Fun(State);
+        {Turn, Others} -> put_back(StreamId, Turn, State, Fun(State#loop{conn_held = Others}))
+    end.
+
+-spec put_back(stream_id(), roadrunner_turns:turn(), Before :: #loop{}, After :: #loop{}) ->
+    #loop{}.
+put_back(
+    StreamId, Turn, #loop{conn_send_window = Window}, #loop{conn_send_window = Window} = State
+) ->
+    #loop{conn_held = Held} = State,
+    case roadrunner_turns:is_member(StreamId, Held) of
+        true -> State#loop{conn_held = roadrunner_turns:put_back(StreamId, Turn, Held)};
+        false -> State
+    end;
+put_back(_StreamId, _Turn, _Before, State) ->
+    State.
 
 %% Drop a stream whose worker already exited (`finish_stream/2`) once its
 %% queued body is fully sent: nothing else will retire it, since the
@@ -4167,20 +4208,36 @@ retire_drained(#loop{streams = Streams} = State, StreamId) ->
     end.
 
 %% After the connection's send window grew, drain the streams that wait for it,
-%% until it is spent or not worth a frame for the next of them. That one is in
-%% `conn_held` again then (`hold_back/4`, `wait_for_conn/3`), so each is taken
-%% out before.
+%% until it is spent or not worth a frame for the next of them. They take turns,
+%% so a small response does not wait for the end of a large one. The one it is
+%% not worth a frame for stays the next, and the credit adds up for it.
 -spec flush_conn_held(#loop{}) -> #loop{}.
-flush_conn_held(#loop{conn_held = Held} = State) when map_size(Held) =:= 0 ->
-    State;
-flush_conn_held(#loop{conn_send_window = Window} = State) when Window =< 0 ->
-    still_conn_held(State);
-flush_conn_held(#loop{conn_held = Held} = State) ->
-    {StreamId, [], _} = maps:next(maps:iterator(Held)),
-    case flush_pending_data(State#loop{conn_held = maps:remove(StreamId, Held)}, StreamId) of
-        #loop{conn_held = #{StreamId := []}} = State1 -> still_conn_held(State1);
-        State1 -> flush_conn_held(State1)
+flush_conn_held(#loop{conn_held = Held, conn_send_window = Window} = State) ->
+    case roadrunner_turns:is_empty(Held) of
+        true ->
+            State;
+        false when Window =< 0 ->
+            still_conn_held(State);
+        false ->
+            {StreamId, Turn, Others} = roadrunner_turns:take(Held),
+            Share = turn_share(Window, Others),
+            Before = State#loop{conn_held = Others, conn_send_window = Share},
+            After = flush_pending_data(Before, StreamId),
+            #loop{conn_send_window = Left} = State1 = put_back(StreamId, Turn, Before, After),
+            State2 = State1#loop{conn_send_window = Left + Window - Share},
+            case
+                Left =:= Share andalso roadrunner_turns:is_member(StreamId, State1#loop.conn_held)
+            of
+                true -> still_conn_held(State2);
+                false -> flush_conn_held(State2)
+            end
     end.
+
+%% What of the connection's window a stream may take in one turn: all of it if no
+%% other waits, else an equal part, but a whole frame at least.
+-spec turn_share(pos_integer(), roadrunner_turns:turns()) -> pos_integer().
+turn_share(Window, Others) ->
+    min(Window, max(?MAX_FRAME_SIZE, Window div (roadrunner_turns:size(Others) + 1))).
 
 %% Streams go on waiting for the connection. The last to be served may have
 %% ended without holding anything back again: those left wait anew from here
@@ -4231,11 +4288,13 @@ arm_settings_timer(State, Looks) ->
 %% After SETTINGS moved the send window of every stream, drain them all. We
 %% iterate keys (not values): `flush_pending_data` re-fetches the stream from
 %% the state, which a prior drain may have changed.
-flush_all_pending_data(#loop{streams = Streams} = State) ->
+flush_all_pending_data(State) ->
     lists:foldl(
-        fun(StreamId, AccState) -> flush_pending_data(AccState, StreamId) end,
-        State#loop{conn_held = #{}},
-        maps:keys(Streams)
+        fun(StreamId, Acc) ->
+            in_its_turn(fun(Acc1) -> flush_pending_data(Acc1, StreamId) end, StreamId, Acc)
+        end,
+        State,
+        waiting_first(State)
     ).
 
 %% Drain queued sends on a single stream until either the queue is
@@ -4369,7 +4428,7 @@ drop_reset_stream(#loop{streams = Streams0} = State0, StreamId, Why) ->
     withdraw_parked(
         State#loop{
             streams = Streams1,
-            conn_held = conn_let_go(StreamId, State),
+            conn_held = roadrunner_turns:remove(StreamId, State#loop.conn_held),
             reset_workers = Reset,
             idle_deadline = idle_deadline(Streams1, State#loop.workers, State)
         },
@@ -4396,7 +4455,7 @@ abort_stream(State0, StreamId, ErrorCode) ->
     withdraw_parked(
         State#loop{
             streams = Streams1,
-            conn_held = conn_let_go(StreamId, State),
+            conn_held = roadrunner_turns:remove(StreamId, State#loop.conn_held),
             idle_deadline = idle_deadline(Streams1, State#loop.workers, State)
         },
         StreamId
@@ -4442,15 +4501,10 @@ remove_stream(State0, StreamId, Workers) ->
     Streams1 = forget_stream(State, StreamId, Streams),
     State#loop{
         streams = Streams1,
-        conn_held = conn_let_go(StreamId, State),
+        conn_held = roadrunner_turns:remove(StreamId, State#loop.conn_held),
         workers = Workers,
         idle_deadline = idle_deadline(Streams1, Workers, State)
     }.
-
-%% `conn_held` without the stream. Mostly it is empty.
--spec conn_let_go(stream_id(), #loop{}) -> #{stream_id() => []}.
-conn_let_go(_StreamId, #loop{conn_held = Held}) when map_size(Held) =:= 0 -> Held;
-conn_let_go(StreamId, #loop{conn_held = Held}) -> maps:remove(StreamId, Held).
 
 %% Drop a stream's entry, unless its header block (trailers) is still
 %% arriving in CONTINUATION frames: then the entry stays, as a closed
