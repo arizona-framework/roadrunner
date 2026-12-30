@@ -27,6 +27,8 @@ frames.
 
 %% Internal types that `-doc false` exported functions take: hidden from
 %% the docs like those functions.
+%% The compiler warns of a hidden type even when only hidden functions use it, on
+%% OTP 27 to 29, though its own comment in `beam_doc` says otherwise.
 -compile({nowarn_hidden_doc, [{compress_config, 0}, {frame_error, 0}]}).
 
 -export_type([

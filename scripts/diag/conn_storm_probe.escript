@@ -20,7 +20,7 @@
 %%%   --mode local  (default): listener + driver in the SAME BEAM.
 %%%   --mode peer            : listener in a peer BEAM (mirrors bench.escript).
 %%%
-%%% Stays in tree as a permanent diagnostic, like h2_probe.escript.
+%%% Stays in tree as a permanent diagnostic.
 %%%
 %%% First run requires `mise exec -- rebar3 as test compile` so the
 %%% non-roadrunner deps (cowboy, elli) and bench fixtures land in
