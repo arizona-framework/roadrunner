@@ -411,7 +411,8 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
 ```
 
 For a real domain, ask your certificate authority for an ECDSA key (most ACME
-clients, such as certbot, can request one).
+clients, such as certbot, can request one). When its files are written anew, as at a
+renewal, new connections get the new one within two minutes, without a restart.
 
 A listener with `tls` starts the `ssl` application itself, so plain HTTP nodes
 never load it. If you build a release that serves TLS, add `ssl` to your

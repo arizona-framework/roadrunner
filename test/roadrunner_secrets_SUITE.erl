@@ -804,7 +804,8 @@ grpc_client(Config) ->
 
 %% `roadrunner_redact:with_secret/2` keeps a secret out of an error of the call that
 %% needs it. So nothing else opens one, but for two places that see to it themselves:
-%% `roadrunner_listener:init/1` guards all it does, and a signer names only its scheme.
+%% `roadrunner_listener:init/1` guards all it does, and a signer names only its scheme, or
+%% nothing where it is tried on a certificate.
 opened_in_few_places(_Config) ->
     {ok, Xref} = xref:start([]),
     ok = xref:set_default(Xref, [{verbose, false}, {warnings, false}]),
@@ -817,6 +818,7 @@ opened_in_few_places(_Config) ->
             {roadrunner_listener, reveal_opts, 1},
             {roadrunner_quic_tls_auth, is_key_in, 2},
             {roadrunner_quic_tls_auth, sign, 2},
+            {roadrunner_quic_tls_auth, signs_for, 2},
             {roadrunner_redact, with_secret, 2}
         ],
         lists:sort(Callers)

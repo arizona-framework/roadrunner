@@ -11,13 +11,28 @@
 %% what the file or the option holds: errors end in crash reports and logs.
 %% So whatever `public_key` raises is replaced, as its reasons can hold the
 %% bytes it could not decode.
+%%
+%% A certificate is renewed while the listener runs. `ssl` reads the files again
+%% for TCP, two minutes after they changed at the latest. So the listener has them
+%% looked at as often here (`renew/3`), and each new connection takes the
+%% certificate from the store (`current/1`).
 
--export([load/1]).
--export_type([cert/0]).
+-include_lib("kernel/include/file.hrl").
+
+-export([load/1, look/1, new_store/1, current/1, renew/3]).
+-export_type([cert/0, store/0, seen/0]).
 
 -type cert() :: {Leaf :: binary(), Chain :: [binary()], roadrunner_quic_tls_auth:signer()}.
 
 -type source() :: #{atom() => term()}.
+
+%% Belongs to the listener's process, and the listeners of its QUIC pool read it.
+-type store() :: ets:table().
+
+%% The files that the options name, and how each one looked.
+-opaque seen() :: [{file:name_all(), looks()}].
+-type looks() ::
+    {Size :: integer(), Changed :: integer(), Inode :: integer()} | file:posix() | badarg.
 
 %% `ssl` takes the last of an option given twice, and `certs_keys` over the
 %% options for one certificate. One that is `undefined` is as good as none.
@@ -26,6 +41,96 @@ load(TlsOpts) ->
     case maps:from_list([Opt || {_, Value} = Opt <- TlsOpts, Value =/= undefined]) of
         #{certs_keys := Confs} -> first_that_signs(Confs);
         #{} = Opts -> cert(Opts)
+    end.
+
+%% How the files look now, or `none` if the options hold the certificate and the
+%% key themselves. Taken before they are read, so a change in between is seen later.
+-spec look([ssl:tls_server_option()]) -> seen() | none.
+look(TlsOpts) ->
+    Confs =
+        case maps:from_list([Opt || {_, Value} = Opt <- TlsOpts, Value =/= undefined]) of
+            #{certs_keys := Several} -> Several;
+            #{} = Opts -> [Opts]
+        end,
+    case [{File, looks(File)} || #{} = Conf <- Confs, File <- files(Conf)] of
+        [] -> none;
+        Seen -> Seen
+    end.
+
+-spec files(source()) -> [file:name_all()].
+files(Conf) ->
+    [
+        File
+     || {Instead, Option} <- [{cert, certfile}, {key, keyfile}],
+        not is_map_key(Instead, Conf),
+        #{Option := File} <- [Conf]
+    ].
+
+%% One that is replaced has another inode, also behind a link, which is how ACME
+%% clients do it.
+-spec looks(file:name_all()) -> looks().
+looks(File) ->
+    case file:read_file_info(File, [raw, {time, posix}]) of
+        {ok, #file_info{size = Size, mtime = Changed, inode = Inode}} -> {Size, Changed, Inode};
+        {error, Reason} -> Reason
+    end.
+
+-spec new_store(cert()) -> store().
+new_store(Cert) ->
+    Store = ets:new(?MODULE, [set, protected, {read_concurrency, true}]),
+    true = ets:insert(Store, {cert, Cert}),
+    Store.
+
+-spec current(store()) -> cert().
+current(Store) ->
+    ets:lookup_element(Store, cert, 2).
+
+%% Load the certificate again if a file changed since. While the files do not fit
+%% together, as one is replaced after the other, the one from before stays: a
+%% change of the other one is seen as well. Each change is tried once.
+-spec renew(store(), [ssl:tls_server_option()], seen()) -> seen().
+renew(Store, TlsOpts, Before) ->
+    case look(TlsOpts) of
+        Before ->
+            Before;
+        Seen ->
+            ok = load_again(Store, TlsOpts),
+            Seen
+    end.
+
+-spec load_again(store(), [ssl:tls_server_option()]) -> ok.
+load_again(Store, TlsOpts) ->
+    try load(TlsOpts) of
+        {Leaf, _Chain, Signer} = Cert ->
+            case roadrunner_quic_tls_auth:signs_for(public_key_in(Leaf), Signer) of
+                true ->
+                    true = ets:insert(Store, {cert, Cert}),
+                    ok;
+                false ->
+                    not_used(key_of_another_certificate)
+            end
+    catch
+        error:{invalid_listener_opt, tls, Fault} -> not_used(Fault)
+    end.
+
+-spec not_used(term()) -> ok.
+not_used(Why) ->
+    logger:warning(#{
+        msg =>
+            "roadrunner cannot use the changed certificate for HTTP/3, the one from before stays",
+        reason => Why
+    }).
+
+%% The bits of the subject's public key (RFC 5280 §4.1), the only field that is an algorithm
+%% and a bit string. Taken apart as in `is_certificate/1`, which lets some through that are
+%% none. Without such a field no key fits.
+-spec public_key_in(binary()) -> binary().
+public_key_in(Der) ->
+    case asn1rt_nif:decode_ber_tlv(Der) of
+        {{16, [{16, Fields} | _]}, <<>>} when is_list(Fields) ->
+            iolist_to_binary([Key || {16, [{16, _Algorithm}, {3, <<0, Key/binary>>}]} <- Fields]);
+        _ ->
+            <<>>
     end.
 
 %% QUIC serves one certificate: the first whose key signs with HTTP/3.

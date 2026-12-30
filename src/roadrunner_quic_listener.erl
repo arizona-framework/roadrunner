@@ -112,6 +112,8 @@
     port := inet:port_number(),
     cert_chain := [binary()],
     signer := roadrunner_quic_tls_auth:signer(),
+    %% Where each new connection finds the certificate instead, as it can be renewed.
+    cert_store => roadrunner_quic_cert:store(),
     alpn := binary(),
     transport_params := roadrunner_quic_transport_params:params(),
     connection_handler := fun((pid()) -> {ok, pid()} | {error, term()}),
@@ -169,6 +171,7 @@
     %% What every connection shares (the certificate, ALPN, base transport
     %% parameters, the registry's keys and the stream credit mode).
     settings :: roadrunner_quic_conn_state:settings(),
+    cert_store :: roadrunner_quic_cert:store() | undefined,
     handler :: fun((pid()) -> {ok, pid()} | {error, term()}),
     accept_gate :: accept_gate() | undefined,
     %% The second (monotonic) the Stateless Resets counted were sent in, and
@@ -317,6 +320,7 @@ start(
                 parent = Parent,
                 registry = Registry,
                 settings = Settings,
+                cert_store = maps:get(cert_store, Opts, undefined),
                 handler = Handler,
                 accept_gate = maps:get(accept_gate, Opts, undefined),
                 max_unvalidated = maps:get(max_unvalidated, Opts, undefined),
@@ -825,6 +829,14 @@ is_v1_initial(<<1:1, _Fixed:1, 0:2, _TypeSpecific:4, Version:32, _/binary>>) ->
 is_v1_initial(_Datagram) ->
     false.
 
+%% What the connections share, with the certificate as it is now.
+-spec settings(#listener{}) -> roadrunner_quic_conn_state:settings().
+settings(#listener{settings = Settings, cert_store = undefined}) ->
+    Settings;
+settings(#listener{settings = Settings, cert_store = Store}) ->
+    {Leaf, Chain, Signer} = roadrunner_quic_cert:current(Store),
+    roadrunner_quic_conn_state:with_certificate([Leaf | Chain], Signer, Settings).
+
 %% Spawn a connection for a new client and feed it its first Initial, in the
 %% order the handshake depends on: spawn -> link -> register both connection
 %% ids -> run the handler for the owner -> install the owner synchronously ->
@@ -846,8 +858,9 @@ spawn_connection(
     ClientDCID,
     ClientSCID,
     Validated,
-    #listener{socket = Socket, registry = Registry, settings = Settings, handler = Handler} = State
+    #listener{socket = Socket, registry = Registry, handler = Handler} = State
 ) ->
+    Settings = settings(State),
     ServerSCID = crypto:strong_rand_bytes(?SCID_LEN),
     Backlog = roadrunner_quic_backlog:new(),
     Start = fun() ->
