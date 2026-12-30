@@ -1,0 +1,17 @@
+%% What a request may cost more on main than in the last release, on purpose. The
+%% Cost job compares each push to main with that release, so that many small steps
+%% do not add up unseen.
+%%
+%% {Release, Case, Count, Percent, PullRequest, Why}, such as
+%% {"0.18.3", h1_hello, reductions, 3.0, 900, "checks the host field"}.
+%%
+%% A line counts only against the release it names. After a release the lines are
+%% taken out, and the job says which ones are left over.
+
+{"0.18.5", h2c_small_windows, reductions, 5.0, 826, "credit for held DATA adds up before it is sent"}.
+{"0.18.5", h2c_small_windows, words, 5.0, 826, "credit for held DATA adds up before it is sent"}.
+{"0.18.5", h2c_upload_4k, words, 4.0, 826, "credit for held DATA adds up before it is sent"}.
+{"0.18.5", h2c_hello, words, 4.0, 826, "the connection keeps the credit that it holds back"}.
+{"0.18.5", h2c_1k, words, 4.0, 826, "the connection keeps the credit that it holds back"}.
+{"0.18.5", grpc_10_messages, words, 6.5, 818, "what waits for the connection is written at once"}.
+{"0.18.5", h2c_pieces, words, 5.0, 818, "what waits for the connection is written at once"}.
