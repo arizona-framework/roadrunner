@@ -41,6 +41,11 @@ an outer guard. The pure routing decision (`classify/2`) is unit-tested in
     invalid_retry_token_is_refused/1,
     token_too_long_to_be_ours_is_none/1,
     second_half_of_a_retried_hello_starts_nothing/1,
+    unfinished_handshakes_have_new_clients_validated_first/1,
+    no_end_of_a_handshake_makes_room/1,
+    the_period_makes_room/1,
+    a_finished_handshake_makes_room/1,
+    a_validated_client_takes_no_room/1,
     first_initial_is_not_decoded_by_the_listener/1,
     uses_injected_registry/1,
     what_waits_for_a_connection_is_limited/1,
@@ -52,6 +57,7 @@ an outer guard. The pure routing decision (`classify/2`) is unit-tested in
 
 -define(LOOPBACK, {127, 0, 0, 1}).
 -define(QUIC_V1, 16#00000001).
+-define(HOUR, 3600000).
 
 suite() ->
     [{timetrap, {seconds, 30}}].
@@ -84,6 +90,11 @@ all() ->
         invalid_retry_token_is_refused,
         token_too_long_to_be_ours_is_none,
         second_half_of_a_retried_hello_starts_nothing,
+        unfinished_handshakes_have_new_clients_validated_first,
+        no_end_of_a_handshake_makes_room,
+        the_period_makes_room,
+        a_finished_handshake_makes_room,
+        a_validated_client_takes_no_room,
         first_initial_is_not_decoded_by_the_listener,
         uses_injected_registry,
         what_waits_for_a_connection_is_limited,
@@ -788,8 +799,8 @@ malformed_initial_starts_a_connection(_Config) ->
     ok = roadrunner_quic_socket:close(Client),
     ok = roadrunner_quic_listener:stop(Listener).
 
-%% RFC 9000 §8.1.2: past the listener's rate for unvalidated clients (here
-%% none is allowed) an Initial is answered with a Retry and starts nothing.
+%% RFC 9000 §8.1.2: with no room for a client that is not validated (here there
+%% never is) an Initial is answered with a Retry and starts nothing.
 %% The client's second Initial, with the Retry's token, starts the one
 %% connection, whose handshake completes: the client checks the Retry's tag
 %% and the ids the server's transport parameters name (§7.3).
@@ -800,7 +811,7 @@ retry_validates_the_client_first(_Config) ->
         {ok, spawn(fun drain/0)}
     end,
     {ok, Listener} = roadrunner_quic_listener:start_link(
-        (listener_opts(0, Handler))#{unvalidated_budget => spent_budget()}
+        (listener_opts(0, Handler))#{max_unvalidated => {0, ?HOUR}}
     ),
     Port = roadrunner_quic_listener:get_port(Listener),
     {ok, Conn} = roadrunner_quic_test_conn:connect(?LOOPBACK, Port),
@@ -810,11 +821,11 @@ retry_validates_the_client_first(_Config) ->
     ok = roadrunner_quic_test_conn:close(Conn),
     ok = roadrunner_quic_listener:stop(Listener).
 
-%% A client back with a NEW_TOKEN token is validated already, whatever the
-%% rate; and below the rate no client is asked to retry.
+%% A client back with a NEW_TOKEN token is validated already, whatever room there
+%% is; and with room left no client is asked to retry.
 client_with_a_token_gets_no_retry(_Config) ->
     {ok, Listener} = roadrunner_quic_listener:start_link(
-        (listener_opts(0, drain_handler()))#{unvalidated_budget => spent_budget()}
+        (listener_opts(0, drain_handler()))#{max_unvalidated => {0, ?HOUR}}
     ),
     Port = roadrunner_quic_listener:get_port(Listener),
     {ok, First} = roadrunner_quic_test_conn:connect(?LOOPBACK, Port),
@@ -826,9 +837,7 @@ client_with_a_token_gets_no_retry(_Config) ->
     ok = roadrunner_quic_listener:stop(Listener),
 
     {ok, Calm} = roadrunner_quic_listener:start_link(
-        (listener_opts(0, drain_handler()))#{
-            unvalidated_budget => roadrunner_quic_listener:new_unvalidated_budget(1000, 5000)
-        }
+        (listener_opts(0, drain_handler()))#{max_unvalidated => {1, ?HOUR}}
     ),
     {ok, Conn} = roadrunner_quic_test_conn:connect(
         ?LOOPBACK, roadrunner_quic_listener:get_port(Calm)
@@ -837,20 +846,13 @@ client_with_a_token_gets_no_retry(_Config) ->
     ok = roadrunner_quic_test_conn:close(Conn),
     ok = roadrunner_quic_listener:stop(Calm).
 
-%% A ClientHello in two datagrams, the budget spent at the first and not at
-%% the second: both draw a Retry. The second half alone would start a
-%% connection the client left with the first Retry.
+%% A ClientHello in two datagrams, with no room for its handshake at the first
+%% and room at the second: both draw a Retry. The second half alone would start
+%% a connection the client left with the first Retry.
 second_half_of_a_retried_hello_starts_nothing(_Config) ->
-    Test = self(),
-    Handler = fun(ConnPid) ->
-        Test ! {server_conn, ConnPid},
-        {ok, spawn(fun drain/0)}
-    end,
-    {Ref, _Interval, _Burst} = Budget = spent_budget(),
-    {ok, Listener} = roadrunner_quic_listener:start_link(
-        (listener_opts(0, Handler))#{unvalidated_budget => Budget}
-    ),
-    Port = roadrunner_quic_listener:get_port(Listener),
+    {Listener, Port} = start_listener_with_room(1, ?HOUR),
+    {ok, Silent} = roadrunner_quic_socket:open(0),
+    Open = open_handshake(Silent, Port),
     {ok, Client} = roadrunner_quic_socket:open(0),
     DCID = ~"splithel",
     Half = fun(PN, Offset) ->
@@ -866,10 +868,165 @@ second_half_of_a_retried_hello_starts_nothing(_Config) ->
         receive_datagram(Client)
     end,
     ?assertMatch(<<2#1111:4, _:4, _/binary>>, Half(0, 0)),
-    ok = atomics:put(Ref, 1, erlang:monotonic_time(microsecond)),
+    %% As the connection says once its client has finished the handshake.
+    Listener ! {quic_connected, Open},
+    ok = until_no_retry(Port),
+    _ = flushed_conns(),
     ?assertMatch(<<2#1111:4, _:4, _/binary>>, Half(1, 1000)),
     ?assertEqual([], flushed_conns()),
     ok = roadrunner_quic_socket:close(Client),
+    ok = roadrunner_quic_socket:close(Silent),
+    ok = roadrunner_quic_listener:stop(Listener).
+
+%% With no room for another client that has not proven its address, a new one does
+%% so first (RFC 9000 §8.1.2, §21.1.1.2), and is served then.
+unfinished_handshakes_have_new_clients_validated_first(_Config) ->
+    {Listener, Port} = start_listener_with_room(1, ?HOUR),
+    {ok, Silent} = roadrunner_quic_socket:open(0),
+    _ = open_handshake(Silent, Port),
+    {ok, Next} = roadrunner_quic_test_conn:connect(?LOOPBACK, Port),
+    ?assert(roadrunner_quic_test_conn:retried(Next)),
+    ok = roadrunner_quic_test_conn:close(Next),
+    ok = roadrunner_quic_socket:close(Silent),
+    ok = roadrunner_quic_listener:stop(Listener).
+
+%% However a handshake ends that its client does not finish, it was computed: of
+%% twenty clients at a time no more than there is room for have one.
+no_end_of_a_handshake_makes_room(_Config) ->
+    [
+        ?assertEqual({How, 3, 3}, {How, Started, Signed})
+     || {How, Hello, Later} <- unfinished_handshakes(),
+        {Started, Signed} <- [handshakes_of(20, 3, Hello, Later)]
+    ].
+
+%% What the first datagram of such a client holds, and what comes in a second one.
+unfinished_handshakes() ->
+    Close = {connection_close, transport, 0, 0, <<>>},
+    [
+        {silent, {[], []}, []},
+        {closed_at_once, {[], [Close]}, []},
+        {closed_next, {[], []}, [Close]},
+        {broken_at_once, {[], [{stream, 0, 0, ~"x", true}]}, []},
+        {broken_next, {[], []}, [handshake_done]},
+        {acknowledged, {[{max_idle_timeout, 1}], []}, [{ack, 0, 0, 0, [], undefined}]}
+    ].
+
+%% How many connections `Count` such clients start where there is room for `Max`, and
+%% how many times the server signs for them.
+handshakes_of(Count, Max, {Params, Frames}, Later) ->
+    {Listener, Port} = start_listener_with_room(Max, ?HOUR),
+    Sign = {roadrunner_quic_tls_auth, build_certificate_verify, 2},
+    1 = erlang:trace(Listener, true, [call, set_on_spawn]),
+    1 = erlang:trace_pattern(Sign, true, [global]),
+    {ok, Client} = roadrunner_quic_socket:open(0),
+    Send = fun(DCID, PN, Sent) ->
+        Keys = roadrunner_quic_keys:initial_client(DCID),
+        Datagram = roadrunner_quic_test_client:seal(initial, PN, Keys, Sent, DCID, ~"client01"),
+        ok = roadrunner_quic_socket:send(Client, ?LOOPBACK, Port, Datagram)
+    end,
+    {Pub, _Priv} = roadrunner_quic_test_client:gen_keypair(),
+    Hello = roadrunner_quic_test_client:client_hello_framed(#{
+        scheme => 16#0804,
+        key_shares => [{16#001D, Pub}],
+        client_scid => ~"client01",
+        transport_params => Params
+    }),
+    Started = lists:append([
+        begin
+            DCID = crypto:strong_rand_bytes(8),
+            Send(DCID, 0, [{crypto, 0, Hello} | Frames]),
+            Conns = started_or_retried(Client),
+            [Send(DCID, 1, Later) || _ <- Conns, Later =/= []],
+            Conns
+        end
+     || _ <- lists:seq(1, Count)
+    ]),
+    Signed = length(Started) - length(lists:filter(fun(Conn) -> not signed(Conn) end, Started)),
+    1 = erlang:trace_pattern(Sign, false, [global]),
+    ok = roadrunner_quic_socket:close(Client),
+    ok = roadrunner_quic_listener:stop(Listener),
+    {length(Started), Signed}.
+
+%% The connection that a first Initial starts, or none when a Retry answers it.
+started_or_retried(Client) ->
+    receive
+        {server_conn, Conn} -> [Conn]
+    after 0 ->
+        case roadrunner_quic_socket:recv(Client, 10) of
+            {ok, _Peer, <<2#1111:4, _:4, _/binary>>} -> [];
+            _ -> started_or_retried(Client)
+        end
+    end.
+
+signed(Conn) ->
+    receive
+        {trace, Conn, call, {roadrunner_quic_tls_auth, build_certificate_verify, _}} -> true
+    after 5000 -> false
+    end.
+
+%% A client that did not finish its handshake makes room once its time is over.
+the_period_makes_room(_Config) ->
+    {Listener, Port} = start_listener_with_room(1, 300),
+    {ok, Silent} = roadrunner_quic_socket:open(0),
+    _ = open_handshake(Silent, Port),
+    ok = until_no_retry(Port),
+    ok = roadrunner_quic_socket:close(Silent),
+    ok = roadrunner_quic_listener:stop(Listener).
+
+%% A client that is connected keeps nobody else from starting at once, however
+%% long it stays.
+a_finished_handshake_makes_room(_Config) ->
+    Test = self(),
+    {ok, Listener} = roadrunner_quic_listener:start_link(
+        (listener_opts(0, fun(_ConnPid) -> {ok, spawn_link(fun() -> forward(Test) end)} end))#{
+            max_unvalidated => {1, ?HOUR}
+        }
+    ),
+    Port = roadrunner_quic_listener:get_port(Listener),
+    Conns = [
+        begin
+            {ok, Conn} = roadrunner_quic_test_conn:connect(?LOOPBACK, Port),
+            %% The connection tells its listener first, then its owner.
+            receive
+                {forwarded, {quic, _ConnPid, {connected, _}}} -> Conn
+            end
+        end
+     || _ <- [1, 2, 3]
+    ],
+    ?assertEqual(
+        [false, false, false], [roadrunner_quic_test_conn:retried(Conn) || Conn <- Conns]
+    ),
+    [ok = roadrunner_quic_test_conn:close(Conn) || Conn <- Conns],
+    ok = roadrunner_quic_listener:stop(Listener).
+
+%% A client that has proven its address and then says no more is at its address, so
+%% it keeps nobody else from starting at once. It gets its token from a listener that
+%% asks everybody, and shows it to one that has room for one client not validated.
+a_validated_client_takes_no_room(_Config) ->
+    Registry = roadrunner_quic_cid_registry:new(),
+    {Asking, AskingPort} = start_listener_with_room(0, ?HOUR, #{registry => Registry}),
+    {Listener, Port} = start_listener_with_room(1, ?HOUR, #{registry => Registry}),
+    {ok, Client} = roadrunner_quic_socket:open(0),
+    ok = roadrunner_quic_socket:send(Client, ?LOOPBACK, AskingPort, crafted_initial(~"original")),
+    Datagram = receive_datagram(Client),
+    Retry = binary:part(Datagram, 0, byte_size(Datagram) - 16),
+    {ok, ?QUIC_V1, SCID, RetrySCID} = roadrunner_quic_packet:long_header_info(Retry),
+    HeaderLen = 7 + byte_size(SCID) + byte_size(RetrySCID),
+    <<_:HeaderLen/binary, Token/binary>> = Retry,
+    ok = roadrunner_quic_socket:send(
+        Client,
+        ?LOOPBACK,
+        Port,
+        roadrunner_quic_test_client:seal_initial(
+            1, roadrunner_quic_keys:initial_client(RetrySCID), [ping], RetrySCID, SCID, Token
+        )
+    ),
+    _ = receive_server_conn(),
+    {ok, Next} = roadrunner_quic_test_conn:connect(?LOOPBACK, Port),
+    ?assertNot(roadrunner_quic_test_conn:retried(Next)),
+    ok = roadrunner_quic_test_conn:close(Next),
+    ok = roadrunner_quic_socket:close(Client),
+    ok = roadrunner_quic_listener:stop(Asking),
     ok = roadrunner_quic_listener:stop(Listener).
 
 %% The listener serves every client, so it only checks that a first Initial
@@ -945,7 +1102,7 @@ token_too_long_to_be_ours_is_none(_Config) ->
         {ok, spawn(fun drain/0)}
     end,
     {ok, Listener} = roadrunner_quic_listener:start_link(
-        (listener_opts(0, Handler))#{unvalidated_budget => spent_budget()}
+        (listener_opts(0, Handler))#{max_unvalidated => {0, ?HOUR}}
     ),
     Port = roadrunner_quic_listener:get_port(Listener),
     {ok, Client} = roadrunner_quic_socket:open(0),
@@ -1165,13 +1322,40 @@ until_nothing_waits(Conn, Backlog) ->
         _ -> until_nothing_waits(Conn, Backlog)
     end.
 
-%% A budget with nothing left for an hour, so every client not validated is
-%% sent a Retry.
-spent_budget() ->
-    {Ref, _Interval, _Burst} = Budget = roadrunner_quic_listener:new_unvalidated_budget(1, 3600000),
-    Now = atomics:get(Ref, 1),
-    true = roadrunner_quic_listener:take_unvalidated(Budget, Now, Now),
-    Budget.
+%% A listener where so many clients not validated may start in so many milliseconds
+%% without finishing. It reports its connections.
+start_listener_with_room(Max, Period) ->
+    start_listener_with_room(Max, Period, #{}).
+
+start_listener_with_room(Max, Period, Opts) ->
+    Test = self(),
+    Handler = fun(ConnPid) ->
+        Test ! {server_conn, ConnPid},
+        {ok, spawn(fun drain/0)}
+    end,
+    {ok, Listener} = roadrunner_quic_listener:start_link(
+        maps:merge((listener_opts(0, Handler))#{max_unvalidated => {Max, Period}}, Opts)
+    ),
+    {Listener, roadrunner_quic_listener:get_port(Listener)}.
+
+%% The connection of a client that says no more after its first Initial.
+open_handshake(Socket, Port) ->
+    ok = roadrunner_quic_socket:send(Socket, ?LOOPBACK, Port, crafted_initial()),
+    receive_server_conn().
+
+%% Waits until a new client starts at once. The suite's time limit ends this if
+%% none ever does.
+until_no_retry(Port) ->
+    {ok, Conn} = roadrunner_quic_test_conn:connect(?LOOPBACK, Port),
+    Retried = roadrunner_quic_test_conn:retried(Conn),
+    ok = roadrunner_quic_test_conn:close(Conn),
+    case Retried of
+        false ->
+            ok;
+        true ->
+            timer:sleep(20),
+            until_no_retry(Port)
+    end.
 
 start_listener(Handler) ->
     {ok, Listener} = roadrunner_quic_listener:start_link(listener_opts(0, Handler)),
