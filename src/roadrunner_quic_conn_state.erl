@@ -1486,7 +1486,9 @@ send_owner_close(
     Entry = #{application => entry(application, [Frame], PN, State)},
     {Datagram, _Sent} = roadrunner_quic_send:datagram(Entry, DCID, SCID),
     State1 = put_space(
-        application, Space#space{next_pn = PN + 1}, State#state{phase = draining}
+        application,
+        Space#space{next_pn = PN + 1},
+        State#state{phase = draining, close_resend = {Datagram, 0, 1}}
     ),
     %% Release any parked send reply: a streaming worker can be mid-Push when
     %% the owner closes, and this path skips the send pass.
