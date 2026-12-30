@@ -76,7 +76,8 @@ inform(Status, Headers, #{send := #writer{emit = Emit, owner = Owner}} = Req) wh
     ok = unsent(),
     case roadrunner_http:unsafe_header(Headers) of
         none ->
-            Emit({inform, Status, Headers}, Req);
+            %% It has no content, and says nothing of any (RFC 9110 §8.6, RFC 9112 §6.1).
+            Emit({inform, Status, roadrunner_http:without_framing(Headers)}, Req);
         Kind ->
             ok = log_unsafe(Kind),
             {error, unsafe_header}

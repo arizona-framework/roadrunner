@@ -26,6 +26,35 @@ no_tuple_headers_leaves_the_call_headers_test() ->
         end
     ).
 
+interim_response_says_nothing_of_content_test() ->
+    %% The headers of the final response may be sent ahead with it as they are.
+    Self = self(),
+    Emit = fun
+        ({inform, 103, Headers}, _Req) ->
+            Self ! {interim, Headers},
+            ok;
+        ({reply, Status, Headers, _Body}, _Req) ->
+            {ok, Status, Headers}
+    end,
+    Link = {~"link", ~"</app.css>; rel=preload"},
+    Headers = [{~"content-length", ~"1"}, Link, {~"Transfer-Encoding", ~"chunked"}],
+    Fun = fun(Req) ->
+        ok = roadrunner_send:inform(103, Headers, Req),
+        ok = roadrunner_send:reply(200, Headers, ~"b", Req),
+        Req
+    end,
+    ?assertMatch(
+        {done, {buffered, 200, Headers}, #{}},
+        roadrunner_send_writer:run(?MODULE, Fun, [], request(), Emit)
+    ),
+    ?assertEqual(
+        [Link],
+        receive
+            {interim, Interim} -> Interim
+        after 0 -> none
+        end
+    ).
+
 vary_from_both_is_combined_test() ->
     Emit = fun({reply, Status, Headers, _Body}, _Req) -> {ok, Status, Headers} end,
     Fun = fun(Req) ->
