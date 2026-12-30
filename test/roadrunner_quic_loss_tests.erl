@@ -482,6 +482,20 @@ send_run(First, Last, Loss) ->
 %% RFC 9002 §3: the round trip is the path's, so one space takes another's
 %% estimate, its first sample's time with it, and nothing else: the probe
 %% timeout still counts from its own packets, with its own max_ack_delay.
+map_data_test() ->
+    %% Of the packets still on their way, in their order, and of nothing else.
+    L0 = ?M:on_packet_sent(1, 100, true, [a, b], 0, ?M:new(false)),
+    L1 = ?M:on_packet_sent(2, 40, false, 7, 0, L0),
+    L2 = ?M:on_packet_sent(3, 100, true, [b], 0, L1),
+    Without = fun
+        (Kept) when is_list(Kept) -> lists:delete(b, Kept);
+        (Kept) -> Kept
+    end,
+    L3 = ?M:map_data(Without, L2),
+    ?assertEqual([[a], []], ?M:unacked_ack_eliciting(L3)),
+    ?assertEqual(?M:bytes_in_flight(L2), ?M:bytes_in_flight(L3)),
+    ?assertEqual(L2, ?M:map_data(fun(Kept) -> Kept end, L2)).
+
 share_rtt_test() ->
     Initial = ?M:on_packet_sent(0, 100, true, d0, 0, ?M:new(true)),
     {Known, _, _} = ?M:on_ack_received({ack, 0, 0, 0, []}, 40, Initial),
