@@ -232,8 +232,9 @@ that ends the loop normally.
 -doc """
 The `{Filename, Offset, Length}` triple for a `{sendfile, _, _, _}`
 response. Bytes `[Offset, Offset+Length)` of the file are emitted
-verbatim — the handler is responsible for setting `Content-Length`
-and `Content-Type` headers on the response.
+verbatim. The handler sets the `Content-Type`. Over HTTP/1.1 the server
+states `Length` as the `Content-Length`; over HTTP/2 and HTTP/3 the
+handler may set it.
 
 `{fresh, Filename}` says that `Length` is the size of the file, looked up
 just now. A small file is then read in one step instead of being opened, read
