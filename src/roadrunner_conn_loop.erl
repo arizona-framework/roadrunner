@@ -2167,6 +2167,8 @@ run_pipeline(S, Handler, #{method := Method} = Req, Pipeline) ->
     try checked_result(S, Handler, Method, Pipeline(Req)) of
         {{send, Headers, Fun}, Req2} ->
             send_phase(raise_heap_floor(S), Handler, Method, Req2, Headers, Fun, Span);
+        {Response, Req2} when element(1, Response) =:= stream; element(1, Response) =:= loop ->
+            writer_phase(raise_heap_floor(S), Handler, Method, Req2, Response, Span);
         {Response, Req2} ->
             S2 = raise_heap_floor(S),
             case dispatch_response(S2, Handler, asked_with(Method, Req2), Response) of
@@ -2198,12 +2200,6 @@ run_pipeline(S, Handler, #{method := Method} = Req, Pipeline) ->
                     %% that is not there): a handler bug, found before any of
                     %% it was sent.
                     handler_crashed(S3, Handler, Span, Class, Reason, Stack);
-                {writer_crashed, Class, Reason, Stack, S3} ->
-                    %% A stream fun or a loop's `handle_info/3` raised with
-                    %% the head already sent, often on a write to a client
-                    %% that is gone: the connection only closes.
-                    ok = report_crash(S3, Handler, Span, Class, Reason, Stack),
-                    exit_unread(S3);
                 {cut, S3} ->
                     %% The file could not be sent to its end (it is shorter
                     %% than its length, or the socket failed): the client was
@@ -2226,6 +2222,36 @@ run_pipeline(S, Handler, #{method := Method} = Req, Pipeline) ->
     catch
         Class:Reason:Stack ->
             handler_crashed(S, Handler, Span, Class, Reason, Stack)
+    end.
+
+%% A `{stream, ...}` or `{loop, ...}` response, which can last for as long as the client
+%% stays. Nothing here may keep the request, its body or the response alive until then,
+%% so what the end needs of them is taken out before.
+-spec writer_phase(
+    #loop_state{},
+    module(),
+    binary(),
+    roadrunner_req:request(),
+    roadrunner_handler:response(),
+    roadrunner_event_handler:span()
+) -> no_return().
+writer_phase(S, Handler, Method, Req, Response, Span) ->
+    Status = roadrunner_conn:response_status(Response),
+    Kind = roadrunner_conn:response_kind(Response),
+    Unread = maps:with([body_reader], Req),
+    case dispatch_response(S, Handler, asked_with(Method, Req), Response) of
+        #loop_state{} = S1 ->
+            ok = roadrunner_event:request_stop(Span, Status, Kind),
+            writer_finish(S1, Unread);
+        {response_crashed, Class, Reason, Stack, S1} ->
+            %% As for the other shapes: found before any of it was sent.
+            handler_crashed(S1, Handler, Span, Class, Reason, Stack);
+        {writer_crashed, Class, Reason, Stack, S1} ->
+            %% A stream fun or a loop's `handle_info/3` raised with
+            %% the head already sent, often on a write to a client
+            %% that is gone: the connection only closes.
+            ok = report_crash(S1, Handler, Span, Class, Reason, Stack),
+            exit_unread(S1)
     end.
 
 %% The request with the method that its client sent. A middleware may give the handler
