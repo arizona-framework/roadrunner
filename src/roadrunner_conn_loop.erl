@@ -2,6 +2,7 @@
 -moduledoc false.
 
 -include("roadrunner_proto_opts.hrl").
+-include("roadrunner_request.hrl").
 -include("roadrunner_crash.hrl").
 -include("roadrunner_body_reader.hrl").
 
@@ -2271,12 +2272,6 @@ report_crash(
         stacktrace => ShownStack
     }).
 
-%% What every request map holds. A handler gives back the request it was
-%% called with; the conn reads it once more after the response.
--define(IS_REQUEST(Req),
-    (is_map_key(method, Req) andalso is_map_key(version, Req) andalso is_map_key(headers, Req))
-).
-
 %% The handler's return, its response ready to be sent. It runs under the
 %% handler's `try`, so a return of another shape is answered as a crash of
 %% the handler, before any of it is sent.
@@ -2300,9 +2295,9 @@ checked_result(S, Handler, Method, {Response0, Req}) when ?IS_REQUEST(Req) ->
 checked_result(_S, _Handler, _Method, Returned) ->
     error({bad_return, Returned}).
 
-%% Run a `{send, ...}` fun. One that does not return the request, or that
-%% caught a crash of the writer, is a crash of the handler too, and what went
-%% out is unknown then, so the connection only closes.
+%% Run a `{send, ...}` fun. One that caught a crash of the writer is a crash of
+%% the handler too, and what went out is unknown then, so the connection only
+%% closes.
 -spec run_sender(
     module(),
     roadrunner_send:sender(),
@@ -2312,15 +2307,10 @@ checked_result(_S, _Handler, _Method, Returned) ->
 ) -> roadrunner_send_writer:outcome().
 run_sender(Handler, Fun, Headers, Req, Emit) ->
     try
-        checked_outcome(roadrunner_send_writer:run(Handler, Fun, Headers, Req, Emit))
+        roadrunner_send_writer:run(Handler, Fun, Headers, Req, Emit)
     catch
         Class:Reason:Stack -> {crashed, Class, Reason, Stack, open}
     end.
-
--spec checked_outcome(roadrunner_send_writer:outcome()) -> roadrunner_send_writer:outcome().
-checked_outcome({done, _Sent, Req} = Outcome) when ?IS_REQUEST(Req) -> Outcome;
-checked_outcome({closed, _Sent} = Outcome) -> Outcome;
-checked_outcome({crashed, _, _, _, _} = Outcome) -> Outcome.
 
 %% A `{send, Headers, Fun}` response: the fun writes the wire itself, as
 %% it runs, through `send_emit/3`; this process then finishes the

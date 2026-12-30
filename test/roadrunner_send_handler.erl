@@ -91,6 +91,19 @@ send_fun(crash_after) ->
         ok = roadrunner_send:reply(200, [], ~"sent", Req),
         error(boom)
     end;
+send_fun({returns, Wrong}) ->
+    fun(_Req) -> Wrong end;
+send_fun(replies_and_returns_a_part) ->
+    fun(Req) ->
+        ok = roadrunner_send:reply(200, [], ~"sent", Req),
+        maps:with([method, version], Req)
+    end;
+send_fun(leaves_a_stream_open_and_returns_no_request) ->
+    fun(Req) ->
+        {ok, Send} = roadrunner_send:stream(200, [], Req),
+        ok = Send(~"all of it", nofin),
+        #{}
+    end;
 send_fun(crash_open) ->
     fun(Req) ->
         {ok, Send} = roadrunner_send:stream(200, [], Req),

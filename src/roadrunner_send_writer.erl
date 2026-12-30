@@ -12,6 +12,7 @@
 %% the wire behind that dictionary's back.
 
 -include_lib("kernel/include/file.hrl").
+-include("roadrunner_request.hrl").
 
 -export([inform/3, final/3, status/1, cancel_after/2, monitor_connection/1, run/5, started/2]).
 
@@ -258,8 +259,10 @@ log_unsafe(Kind) ->
     logger:error(#{msg => "roadrunner send call had a header with CR/LF/NUL", kind => Kind}).
 
 %% Run the fun under its own `try`, so a crash is reported with what had
-%% gone out by then. Its return is the request; anything else is a handler
-%% bug that crashes the caller, as a bad `handle/1` return does.
+%% gone out by then. Its return is the request; anything else is a crash of
+%% the handler, as a bad `handle/1` return is: a 500 when nothing has gone out.
+%% The fun came to its end, so a stream that it left open is ended as after a
+%% right return.
 -spec run(
     module(),
     roadrunner_send:sender(),
@@ -271,10 +274,12 @@ run(Handler, Fun, Headers, Req, Emit) ->
     _ = erase(?KEY),
     try
         case Fun(Req#{send => #writer{emit = Emit, headers = Headers, owner = self()}}) of
-            #{} = Returned -> Returned;
-            Other -> error({bad_return, Other})
+            Returned when ?IS_REQUEST(Returned) -> Returned;
+            Other -> {wrong, Other}
         end
     of
+        {wrong, Returned2} ->
+            {crashed, error, {bad_return, Returned2}, [], wrong_return_state(erase(?KEY))};
         Req2 ->
             Req3 = maps:remove(send, Req2),
             {done, finish(Handler, Emit, Req3), Req3}
@@ -291,6 +296,13 @@ run(Handler, Fun, Headers, Req, Emit) ->
         Class:Reason:Stack ->
             {crashed, Class, Reason, Stack, crashed_state(erase(?KEY))}
     end.
+
+-spec wrong_return_state(term()) -> none | complete | open.
+wrong_return_state({open, _Status, _Headers, Send}) ->
+    _ = Send(<<>>, fin),
+    complete;
+wrong_return_state(Sent) ->
+    crashed_state(Sent).
 
 %% The response a `{shutdown, _}` exit leaves: as sent, an open stream
 %% ended, a 500 for none.
