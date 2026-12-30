@@ -1,8 +1,8 @@
 -module(roadrunner_long_answer_SUITE).
 -moduledoc """
 What the process that answers keeps alive while an answer lasts, over each protocol:
-neither the request's body nor the first state of a loop. The process is made to
-collect, so what it still holds then is alive. The handler is
+neither the request's body nor the first state of a loop or of a WebSocket session. The
+process is made to collect, so what it still holds then is alive. The handler is
 `roadrunner_long_answer_handler`.
 """.
 
@@ -21,7 +21,8 @@ collect, so what it still holds then is alive. The handler is
 ]).
 -export([
     loop_keeps_neither_the_request_nor_its_first_state/1,
-    stream_does_not_keep_the_request/1
+    stream_does_not_keep_the_request/1,
+    websocket_session_does_not_keep_its_first_state/1
 ]).
 
 -define(H, roadrunner_long_answer_handler).
@@ -38,7 +39,7 @@ groups() ->
         stream_does_not_keep_the_request
     ],
     [
-        {http1, [], Each},
+        {http1, [], [websocket_session_does_not_keep_its_first_state | Each]},
         {http2, [], Each},
         {http3, [], Each}
     ].
@@ -62,7 +63,8 @@ init_per_testcase(_Case, Config) ->
         protocols => [Protocol],
         routes => [
             {~"/loop", ?H, {loop, self()}},
-            {~"/stream", ?H, {stream, self()}}
+            {~"/stream", ?H, {stream, self()}},
+            {~"/ws", ?H, {ws, self()}}
         ]
     }),
     [{port, roadrunner_listener:port(?MODULE)} | Config].
@@ -75,6 +77,15 @@ loop_keeps_neither_the_request_nor_its_first_state(Config) ->
 
 stream_does_not_keep_the_request(Config) ->
     keeps_little(Config, ~"/stream").
+
+websocket_session_does_not_keep_its_first_state(Config) ->
+    Sock = connect(Config),
+    ok = gen_tcp:send(Sock, [
+        ~"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n",
+        ~"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    ]),
+    {ok, <<"HTTP/1.1 101", _/binary>>} = gen_tcp:recv(Sock, 0, 5000),
+    ?assert(held(begun()) < ?LARGE).
 
 %% =============================================================================
 %% Helpers
@@ -147,6 +158,7 @@ data_frame(Flags, Data) ->
 
 begun() ->
     receive
+        {begun, Pid} -> Pid;
         {begun, Pid, Size} -> {Pid, Size}
     after 5000 -> ct:fail(not_begun)
     end.
