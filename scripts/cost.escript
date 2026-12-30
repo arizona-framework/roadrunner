@@ -270,6 +270,9 @@ growth_cases() ->
             {"40 batches of 500", h1_pipelined(40, 500)}},
         {h2_body, h2c, #{}, {"2048 bodies of 64 KB", h2_bodies(2048, 65536)},
             {"64 bodies of 2 MB", h2_bodies(64, 2 * MB)}},
+        {h2_shared_window, h2c, #{},
+            {"400 answers of 256 KB, 2 at once", h2_large(400, 2)},
+            {"the same, 40 at once", h2_large(400, 40)}},
         {static_depth, h1, static(), {"4000 files 2 levels down", static_gets(4000, 2)},
             {"500 files 16 levels down", static_gets(500, 16)}},
         {h1_large_chunk, h1, #{}, {"512 chunks of 64 KB", h1_chunked(512, 65536)},
@@ -1115,6 +1118,9 @@ h2_streams(Port, N) ->
         Conn1
     end),
     roadrunner_bench_client:close(Last).
+
+h2_large(N, AtOnce) ->
+    fun(Port) -> (h2_mix(65535, each_frame, many(AtOnce, ~"/large")))(Port, N) end.
 
 many(N, Path) -> lists:duplicate(N, Path).
 
