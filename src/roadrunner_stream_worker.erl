@@ -536,7 +536,8 @@ invoke(
             )
     catch
         Class:Reason:Stack ->
-            ok = report_crash(Protocol, Req, Handler, Span, Class, Reason, Stack),
+            Listener = roadrunner_req:listener_name(Req),
+            ok = report_crash(Protocol, Listener, Handler, Span, Class, Reason, Stack),
             crash_answer(none, Worker, Conn, StreamId)
     end.
 
@@ -595,6 +596,11 @@ checked_result(Protocol, Handler, Method, {Response0, Req}) ->
     heap_floor()
 ) -> ok.
 run_response(Worker, Protocol, Conn, StreamId, Handler, Req, Kind, Final, Span, HeapFloor) ->
+    %% A stream or a loop can last for as long as the client stays. What the
+    %% end needs is taken out here, or it would keep the request, its body
+    %% and the response alive until then.
+    Listener = roadrunner_req:listener_name(Req),
+    Status = roadrunner_conn:response_status(Final),
     try
         ok = continue_before(Final, Req),
         ok = body_ahead(Kind, HeapFloor),
@@ -602,10 +608,10 @@ run_response(Worker, Protocol, Conn, StreamId, Handler, Req, Kind, Final, Span, 
     of
         {unread, Unread} ->
             Error = {unreadable_file, Unread},
-            ok = report_crash(Protocol, Req, Handler, Span, error, Error, []),
+            ok = report_crash(Protocol, Listener, Handler, Span, error, Error, []),
             crash_answer(none, Worker, Conn, StreamId);
-        Status ->
-            request_stop(Span, Status, Kind, HeapFloor)
+        Sent ->
+            request_stop(Span, Sent, Kind, HeapFloor)
     catch
         exit:Reason:Stack when
             Reason =:= header_list_too_large; Reason =:= field_section_too_large
@@ -625,31 +631,29 @@ run_response(Worker, Protocol, Conn, StreamId, Handler, Req, Kind, Final, Span, 
         ->
             %% The request ends here as well, with the response as far as it
             %% went, as over HTTP/1.1 when a write fails.
-            ok = roadrunner_event:request_stop(Span, roadrunner_conn:response_status(Final), Kind),
+            ok = roadrunner_event:request_stop(Span, Status, Kind),
             exit(Reason);
         Class:Reason:Stack ->
-            ok = report_crash(Protocol, Req, Handler, Span, Class, Reason, Stack),
-            Sent =
+            ok = report_crash(Protocol, Listener, Handler, Span, Class, Reason, Stack),
+            Begun =
                 case Kind of
                     buffered -> none;
                     _ -> open
                 end,
-            crash_answer(Sent, Worker, Conn, StreamId)
+            crash_answer(Begun, Worker, Conn, StreamId)
     end.
 
 -spec report_crash(
     h2 | h3,
-    roadrunner_req:request(),
+    atom(),
     module(),
     roadrunner_event_handler:span(),
     error | exit | throw,
     term(),
     erlang:stacktrace()
 ) -> ok.
-report_crash(Protocol, Req, Handler, Span, Class, Reason, Stack) ->
-    {Shown, ShownStack} = roadrunner_crash_log:shown(
-        roadrunner_req:listener_name(Req), Reason, Stack
-    ),
+report_crash(Protocol, Listener, Handler, Span, Class, Reason, Stack) ->
+    {Shown, ShownStack} = roadrunner_crash_log:shown(Listener, Reason, Stack),
     ok = roadrunner_event:request_exception(Span, Class, Reason, Stack),
     logger:error(#{
         msg => crash_message(Protocol),
@@ -727,7 +731,8 @@ run_send(Worker, Protocol, Conn, StreamId, Handler, Req, Headers, Fun, Emit, Spa
             ok = roadrunner_event:request_exception(Span, exit, Reason, Stack),
             exit(Reason);
         {crashed, Class, Reason, Stack, Sent} ->
-            ok = report_crash(Protocol, Req, Handler, Span, Class, Reason, Stack),
+            Listener = roadrunner_req:listener_name(Req),
+            ok = report_crash(Protocol, Listener, Handler, Span, Class, Reason, Stack),
             crash_answer(Sent, Worker, Conn, StreamId)
     end.
 
