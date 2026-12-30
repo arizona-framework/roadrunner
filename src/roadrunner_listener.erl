@@ -217,6 +217,8 @@ least one must have needed to raise it (`min`).
 %% The longest a drain waits at its deadline for the processes it killed to end.
 %% They do at once, unless native code keeps a scheduler.
 -define(KILLED_END_MS, 500).
+%% How often a drain looks for connections that died without giving their slot back.
+-define(DRAIN_RECONCILE_MS, 1000).
 %% How long after an acceptor ended the listener looks whether to start a new one,
 %% how many processes the node should have to spare then, and after how many looks
 %% it makes do with `?FEW_PROCESSES`. With fewer than those it starts none: a TLS
@@ -5248,6 +5250,7 @@ tell_draining(
     } = State
 ) ->
     ok = notify_conns(Table, Deadline),
+    self() ! drain_reconcile,
     self() ! drain_check,
     State#state{drain = Drain#{told := true}};
 tell_draining(State) ->
@@ -5443,45 +5446,20 @@ handle_info(acceptors_late, #state{phase = draining} = State) ->
     {noreply, tell_draining(State)};
 handle_info(drain_check, #state{phase = draining} = State) ->
     check_drain(State);
+handle_info(drain_reconcile, #state{phase = draining} = State) ->
+    %% A connection that died without its exit path still has its slot, and the drain would
+    %% wait for it to its deadline: the next `reconcile_slots` can be a minute away, or none
+    %% comes.
+    ok = reconcile_slots(State),
+    _ = erlang:send_after(?DRAIN_RECONCILE_MS, self(), drain_reconcile),
+    {noreply, State};
 handle_info(reconcile_slots, #state{reconciliation = disabled} = State) ->
     %% Race: a `slot_reconciliation` opt change between scheduling and
     %% receipt would surface as the timer firing in disabled state.
     %% Just drop it; the new config is the source of truth.
     {noreply, State};
-handle_info(
-    reconcile_slots,
-    #state{
-        proto_opts = #proto_opts{
-            client_counter = Counter,
-            listener_name = Name,
-            drain_table = Table,
-            linger_budget = LingerBudget,
-            ws_unfinished = Unfinished
-        },
-        reconciliation = #{interval := Interval}
-    } = State
-) ->
-    %% A conn killed while it lingers left its row in the linger budget,
-    %% and a WebSocket session killed while it held part of a message left
-    %% its bytes counted in the budget for unfinished messages.
-    ok = roadrunner_conn:prune_lingering(LingerBudget),
-    ok = roadrunner_ws_session:prune_unfinished(Unfinished),
-    CounterWas = counters:get(Counter, 1),
-    case reap_dead(Table, State#state.proto_opts) of
-        {_Live, 0} ->
-            ok;
-        {Live, Dead} ->
-            ok = counters:sub(Counter, 1, Dead),
-            LiveBounded = min(Live, CounterWas),
-            logger:notice(#{
-                msg => "roadrunner_listener reconciled orphan slots",
-                listener_name => Name,
-                released => Dead,
-                counter_was => CounterWas,
-                live_conns_bounded => LiveBounded
-            }),
-            ok = roadrunner_event:slots_reconciled(Name, Dead, CounterWas, LiveBounded)
-    end,
+handle_info(reconcile_slots, #state{reconciliation = #{interval := Interval}} = State) ->
+    ok = reconcile_slots(State),
     _ = erlang:send_after(Interval, self(), reconcile_slots),
     {noreply, State};
 handle_info(
@@ -5564,6 +5542,40 @@ handle_info(_Msg, State) ->
     %% A `start_acceptor` once the listener drains among them: its sockets are
     %% closed.
     {noreply, State}.
+
+%% Give back what the connections held that died without their exit path.
+-spec reconcile_slots(#state{}) -> ok.
+reconcile_slots(#state{
+    proto_opts =
+        #proto_opts{
+            client_counter = Counter,
+            listener_name = Name,
+            drain_table = Table,
+            linger_budget = LingerBudget,
+            ws_unfinished = Unfinished
+        } = ProtoOpts
+}) ->
+    %% A conn killed while it lingers left its row in the linger budget,
+    %% and a WebSocket session killed while it held part of a message left
+    %% its bytes counted in the budget for unfinished messages.
+    ok = roadrunner_conn:prune_lingering(LingerBudget),
+    ok = roadrunner_ws_session:prune_unfinished(Unfinished),
+    CounterWas = counters:get(Counter, 1),
+    case reap_dead(Table, ProtoOpts) of
+        {_Live, 0} ->
+            ok;
+        {Live, Dead} ->
+            ok = counters:sub(Counter, 1, Dead),
+            LiveBounded = min(Live, CounterWas),
+            logger:notice(#{
+                msg => "roadrunner_listener reconciled orphan slots",
+                listener_name => Name,
+                released => Dead,
+                counter_was => CounterWas,
+                live_conns_bounded => LiveBounded
+            }),
+            ok = roadrunner_event:slots_reconciled(Name, Dead, CounterWas, LiveBounded)
+    end.
 
 %% Remove the rows of the processes that died registered, and count the
 %% conns: those alive, and those whose row went, each of which left its

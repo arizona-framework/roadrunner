@@ -3,10 +3,12 @@
 Who `roadrunner_listener:drain/2` tells. A process added with
 `roadrunner_listener:register_for_drain/2` is told, killed if it is still
 alive at the deadline, and never waited on. A connection that an acceptor
-had in hand as the drain began is told like the others.
+had in hand as the drain began is told like the others, and one that died is
+not waited for.
 """.
 
 -behaviour(ct_suite).
+-behaviour(roadrunner_handler).
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
@@ -15,6 +17,7 @@ had in hand as the drain began is told like the others.
 -export([
     registered_process_is_killed_at_the_deadline/1,
     registered_process_outlives_a_drain_that_ends_early/1,
+    a_drain_does_not_wait_for_the_dead/1,
     a_drain_waits_for_its_acceptors/1,
     a_drain_without_time_waits_for_them_too/1,
     a_stop_waits_for_its_acceptors/1,
@@ -26,6 +29,7 @@ had in hand as the drain began is told like the others.
     a_listen_socket_closed_from_outside_ends_the_listener/1,
     a_listener_ends_quietly_as_the_node_stops/1
 ]).
+-export([handle/1]).
 
 suite() ->
     [{timetrap, {seconds, 30}}].
@@ -34,6 +38,7 @@ all() ->
     [
         registered_process_is_killed_at_the_deadline,
         registered_process_outlives_a_drain_that_ends_early,
+        a_drain_does_not_wait_for_the_dead,
         a_drain_waits_for_its_acceptors,
         a_drain_without_time_waits_for_them_too,
         a_stop_waits_for_its_acceptors,
@@ -91,6 +96,47 @@ registered_process_outlives_a_drain_that_ends_early(_Config) ->
     Pid ! stop,
     receive
         {'DOWN', Mon, process, Pid, Reason} -> ?assertEqual(normal, Reason)
+    end.
+
+a_drain_does_not_wait_for_the_dead(_Config) ->
+    %% A connection killed by a signal gives its slot back only when the listener looks for
+    %% it, which it does by itself once a minute, and here never. One dies before the drain
+    %% and one in it.
+    Name = drain_registry_dead,
+    true = register(drain_registry_test, self()),
+    {ok, _} = roadrunner:start_listener(Name, #{
+        port => 0, routes => ?MODULE, slot_reconciliation => disabled
+    }),
+    {_, Before} = open_request(Name),
+    {_, During} = open_request(Name),
+    ok = kill(Before),
+    Drain = in_background(fun() -> roadrunner_listener:drain(Name, 600_000) end),
+    ok = draining(Name),
+    ok = kill(During),
+    ?assertEqual({ok, drained}, result(Drain)),
+    true = unregister(drain_registry_test).
+
+%% Says which process serves it, and never answers.
+handle(_Req) ->
+    drain_registry_test ! {serves, self()},
+    receive
+    after infinity -> ok
+    end.
+
+open_request(Name) ->
+    {ok, Sock} = gen_tcp:connect(
+        {127, 0, 0, 1}, roadrunner_listener:port(Name), [binary, {active, false}], 1000
+    ),
+    ok = gen_tcp:send(Sock, ~"GET / HTTP/1.1\r\nHost: x\r\n\r\n"),
+    receive
+        {serves, Pid} -> {Sock, Pid}
+    end.
+
+kill(Pid) ->
+    Mon = monitor(process, Pid),
+    true = exit(Pid, kill),
+    receive
+        {'DOWN', Mon, process, Pid, killed} -> ok
     end.
 
 a_drain_waits_for_its_acceptors(_Config) ->
