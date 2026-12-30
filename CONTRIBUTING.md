@@ -42,6 +42,19 @@ Diagnostic / conformance scripts under `scripts/` (`bench.escript`,
 `h2spec.sh`, `h3spec.sh`, `h3interop.sh`, `http11probe.escript`, `autobahn.escript`, `redbot.escript`, `wrk2_bench.sh`)
 are run directly; each script's header documents its requirements.
 
+### A fix for an older version
+
+A version that still gets fixes has a branch, such as `0.18.x`. The fix goes into `main` first,
+then onto that branch:
+
+```bash
+git switch -c fix/empty-host-0.18.x origin/0.18.x
+git cherry-pick -x COMMIT_ON_MAIN
+```
+
+Open the pull request against `0.18.x`, and keep the number from `main` in its title, such as
+"Ignore an empty Host (#770)": it is all that the merge keeps. A breaking change is not carried over.
+
 ### Test surface
 
 **PropEr properties** via `ct_property_test` cover the surfaces where
