@@ -514,6 +514,9 @@ reason({unreachable_route, _Position, _Path, _ShadowedBy} = Reason) ->
     Reason;
 reason({invalid_route_path, _Path, _Fault} = Reason) ->
     Reason;
+reason({unknown_listener_opts, _Count, _Unknown} = Reason) ->
+    %% Names and our own words, no values.
+    Reason;
 reason({listener_opts_failed, Met}) ->
     {listener_opts_failed, met(Met)};
 reason({invalid_route, Route}) ->

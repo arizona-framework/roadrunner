@@ -8,8 +8,9 @@
 %%
 %% Most maps inside the options are checked, and refused, where they are read:
 %% `log`, `ws`, `rate_limit`, `real_ip` and those in `protocols`. This has the
-%% others. It runs at the start and when routes are reloaded, after all else has
-%% been found right.
+%% others. It runs at the start and when routes are reloaded. At the start the
+%% routes and middlewares have not been checked yet: what is wrong with them is
+%% left to those that do.
 
 -export([find/1, in_routes/1]).
 -export([known/1]).
@@ -78,7 +79,7 @@ told(Unknown0) ->
     {length(Unknown), lists:sublist(Hinted ++ Others, ?MAX_TOLD)}.
 
 -spec routes(term()) -> [unknown()].
-routes(Routes) when is_list(Routes) ->
+routes(Routes) when length(Routes) >= 0 ->
     lists:append([in_route(Route) || #{} = Route <- Routes]);
 routes(#{} = Handler) ->
     unknown(routes, handler, Handler) ++ in_middlewares(Handler);
@@ -86,11 +87,13 @@ routes(_Handler) ->
     [].
 
 -spec in_route(map()) -> [unknown()].
-in_route(#{path := Path} = Route) ->
+in_route(#{path := Path} = Route) when is_binary(Path) ->
     Place = {route, Path},
     lists:append([
         unknown(Place, route, Route), in_overload_mode(Place, Route), in_middlewares(Route)
-    ]).
+    ]);
+in_route(#{}) ->
+    [].
 
 -spec in_handler_spawn(map()) -> [unknown()].
 in_handler_spawn(#{handler_spawn := Spawn}) ->
@@ -105,18 +108,22 @@ in_reconciliation(#{}) ->
     [].
 
 -spec in_overload_mode(place(), map()) -> [unknown()].
-in_overload_mode(Place, #{overload_mode := {Mode, #{} = Config}}) ->
+in_overload_mode(Place, #{overload_mode := {Mode, #{} = Config}}) when
+    Mode =:= queue; Mode =:= shed
+->
     unknown(Place, Mode, Config);
 in_overload_mode(_Place, #{}) ->
     [].
 
 %% Only our own ones: what others take is theirs to check.
 -spec in_middlewares(map()) -> [unknown()].
-in_middlewares(Opts) ->
+in_middlewares(#{middlewares := Middlewares}) when length(Middlewares) >= 0 ->
     lists:append([
         in_middleware(Middleware, Config)
-     || {Middleware, #{} = Config} <- maps:get(middlewares, Opts, [])
-    ]).
+     || {Middleware, #{} = Config} <- Middlewares
+    ]);
+in_middlewares(#{}) ->
+    [].
 
 -spec in_middleware(term(), map()) -> [unknown()].
 in_middleware(roadrunner_cors, Config) ->
