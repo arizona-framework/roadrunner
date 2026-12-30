@@ -6504,13 +6504,30 @@ late_packet_during_draining_is_absorbed_test() ->
     ?assertEqual([], emits(Effects)),
     ?assertEqual([], [E || {arm_timer, _, _} = E <- Effects]).
 
-%% RFC 9000 §10.2.1: after our own CONNECTION_CLOSE, a late packet means the
-%% peer may not have seen it, so the same close goes out again, at packet
-%% counts 1, 2, 4, 8, ... so the answers stay rate-limited.
-late_packet_after_local_close_resends_close_test() ->
+%% RFC 9000 §10.2.1: after our own CONNECTION_CLOSE, whoever asked for it, a
+%% late packet means the peer may not have seen it, so the same close goes out
+%% again, at packet counts 1, 2, 4, 8, ... so the answers stay rate-limited.
+late_packet_after_local_close_resends_close_test_() ->
+    Call = fun(Request) ->
+        fun(State, _ApSecret) ->
+            ?M:handle_call(self(), make_ref(), Request, ?NOW, State)
+        end
+    end,
+    [
+        {"after a close for " ++ Why, ?_test(assert_close_is_repeated(Close))}
+     || {Why, Close} <- [
+            {"an error of the peer", fun(State, ApSecret) ->
+                Bad = app_datagram([{retire_connection_id, 9}], 0, ApSecret),
+                ?M:handle_datagram(?NOW, ?PEER, Bad, State)
+            end},
+            {"its owner", Call({close, 16#0100, ~"bye"})},
+            {"its listener", Call({shutdown, 16#0100})}
+        ]
+    ].
+
+assert_close_is_repeated(Close) ->
     {State, ApSecret} = connected_with_owner(),
-    Bad = app_datagram([{retire_connection_id, 9}], 0, ApSecret),
-    {Closing, CloseEffects} = ?M:handle_datagram(?NOW, ?PEER, Bad, State),
+    {Closing, CloseEffects} = Close(State, ApSecret),
     ?assertEqual(draining, ?M:phase(Closing)),
     [CloseDatagram] = sends(CloseEffects),
     Late = fun(PN, S) ->
