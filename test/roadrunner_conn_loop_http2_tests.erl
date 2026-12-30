@@ -150,6 +150,17 @@ all_test_() ->
         fun other_messages_wait_for_the_shared_write/0,
         fun client_gone_after_its_requests_still_gets_its_answers/0,
         fun no_continue_follows_a_held_response/0,
+        fun waiting_pieces_share_a_write/0,
+        fun all_kinds_of_writes_share_one/0,
+        fun writers_of_a_stream_keep_their_order/0,
+        fun empty_end_waits_behind_held_data/0,
+        fun nothing_follows_the_end_of_a_stream/0,
+        fun shared_write_ends_at_a_piece_the_window_holds/0,
+        fun large_piece_ends_the_shared_write/0,
+        fun shared_write_of_pieces_ends_at_its_count/0,
+        fun conn_gives_way_to_those_it_answered/0,
+        fun head_waits_for_the_continue_asked_for/0,
+        fun final_head_ends_the_continue_still_owed/0,
         fun synthetic_send_data_to_closed_stream/0,
         fun handler_returning_invalid_shape_resets_stream/0,
         fun unrelated_down_ignored/0,
@@ -3531,7 +3542,7 @@ queued_write_answered_before_linger() ->
 synthetic_send_data_after_reset() ->
     %% Open a stream, then RST it. Stream is removed from the
     %% map. Sending a synthetic `h2_send_data` for that stream id
-    %% takes the not_open branch in `handle_send_data/7` and
+    %% takes the not_open branch in `frames/2` and
     %% returns `{h2_send_reset, DRef, _, _}` to the would-be worker.
     {ok, _} = roadrunner_test_event_handler:start(),
     drain_mailbox(),
@@ -3801,6 +3812,376 @@ no_continue_follows_a_held_response() ->
     ?assertMatch([{headers, 3, false}], parse_frames(expect_send())),
     ok = nothing_else_sent(ConnPid),
     cleanup(Pid, Ref).
+
+waiting_pieces_share_a_write() ->
+    %% The pieces of several responses that wait in the mailbox go out in one
+    %% write, in the order they came, and their writers are answered after it.
+    %% One whose stream is gone is told so, and the others go on.
+    {Pid, Ref, ConnPid} = responding_conn([1, 3, 5, 7], #{}),
+    serve_recv(ConnPid, roadrunner_http2_frame:encode({rst_stream, 5, cancel})),
+    ok = ping_roundtrip(ConnPid, 1),
+    [A, B, C, D] = refs(4),
+    ok = queue_up(ConnPid, [
+        piece(1, A, ~"one", false),
+        piece(3, B, [~"th", ~"ree"], true),
+        piece(5, C, ~"gone", false),
+        piece(7, D, ~"seven", false)
+    ]),
+    ?assertEqual(
+        [
+            {reset, C},
+            {sent, [
+                {data, 1, false, ~"one"}, {data, 3, true, ~"three"}, {data, 7, false, ~"seven"}
+            ]},
+            {ack, A},
+            {ack, B},
+            {ack, D}
+        ],
+        next_steps(5)
+    ),
+    cleanup(Pid, Ref).
+
+all_kinds_of_writes_share_one() ->
+    %% Each header block refers to what the ones before it left in the table.
+    {Pid, Ref, ConnPid} = responding_conn([1, 3, 5, 7], #{}),
+    [A, B, C, D, E] = refs(5),
+    ok = queue_up(ConnPid, [head(5, A, 200), head(7, B, 200)]),
+    First = expect_send(),
+    ?assertEqual([{ack, A}, {ack, B}], next_steps(2)),
+    ok = queue_up(ConnPid, [
+        {h2_send_headers, self(), C, 1, 201, [{~"x-a", ~"1"}], false},
+        piece(5, D, ~"piece", false),
+        {h2_send_trailers, self(), E, 7, [{~"x-b", ~"2"}]},
+        {h2_send_response, 3, 202, [{~"x-a", ~"1"}, {~"x-b", ~"2"}], ~"whole", 5, []}
+    ]),
+    Second = expect_send(),
+    ?assertEqual([{ack, C}, {ack, D}, {ack, E}], next_steps(3)),
+    ?assertMatch(
+        [
+            {headers, 5, false, [{~":status", ~"200"} | _]},
+            {headers, 7, false, [{~":status", ~"200"} | _]},
+            {headers, 1, false, [{~":status", ~"201"}, {~"date", _}, {~"x-a", ~"1"}]},
+            {data, 5, false, ~"piece"},
+            {headers, 7, true, [{~"x-b", ~"2"}]},
+            {headers, 3, false, [
+                {~":status", ~"202"}, {~"date", _}, {~"x-a", ~"1"}, {~"x-b", ~"2"}
+            ]},
+            {data, 3, true, ~"whole"}
+        ],
+        decoded(
+            parse_full_frames(<<First/binary, Second/binary>>),
+            roadrunner_http2_hpack:new_decoder(4096)
+        )
+    ),
+    cleanup(Pid, Ref).
+
+writers_of_a_stream_keep_their_order() ->
+    %% More than one process of a handler may write: what the one wrote before
+    %% goes out before what the other did, also behind DATA that waits for the
+    %% window.
+    {Pid, Ref, ConnPid} = responding_conn([1, 3], #{}),
+    [A, B, C, D, E, F] = refs(6),
+    ok = queue_up(ConnPid, [
+        piece(1, A, ~"a", false), piece(3, B, ~"x", false), piece(1, C, ~"b", false)
+    ]),
+    ?assertEqual(
+        [
+            {sent, [{data, 1, false, ~"a"}, {data, 3, false, ~"x"}, {data, 1, false, ~"b"}]},
+            {ack, A},
+            {ack, B},
+            {ack, C}
+        ],
+        next_steps(4)
+    ),
+    %% One byte of window for each stream from here on.
+    serve_recv(ConnPid, roadrunner_http2_frame:encode({settings, 0, [{4, 2}]})),
+    _ = expect_send(),
+    serve_recv(ConnPid, roadrunner_http2_frame:encode({window_update, 1, 1})),
+    ok = ping_roundtrip(ConnPid, 1),
+    ok = queue_up(ConnPid, [
+        piece(1, D, ~"cd", false),
+        piece(1, E, ~"ef", false),
+        {h2_send_trailers, self(), F, 1, []}
+    ]),
+    ?assertEqual([{sent, [{data, 1, false, ~"c"}]}], next_steps(1)),
+    serve_recv(ConnPid, roadrunner_http2_frame:encode({window_update, 1, 10})),
+    ?assertEqual(
+        [
+            {sent, [{data, 1, false, ~"d"}]},
+            {ack, D},
+            {sent, [{data, 1, false, ~"ef"}]},
+            {ack, E},
+            {ack, F},
+            {sent, [{headers, 1, true}]}
+        ],
+        next_steps(6)
+    ),
+    cleanup(Pid, Ref).
+
+empty_end_waits_behind_held_data() ->
+    %% The one process ends the response while the window holds back what the
+    %% other wrote.
+    {Pid, Ref, ConnPid} = responding_conn([1, 3], #{}),
+    serve_recv(ConnPid, roadrunner_http2_frame:encode({settings, 0, [{4, 1}]})),
+    _ = expect_send(),
+    [A, B, C] = refs(3),
+    ok = queue_up(ConnPid, [
+        piece(1, A, ~"ab", false), piece(1, B, ~"", true), piece(3, C, ~"x", false)
+    ]),
+    ?assertEqual(
+        [
+            {sent, [{data, 1, false, ~"a"}]},
+            {sent, [{data, 3, false, ~"x"}]},
+            {ack, C}
+        ],
+        next_steps(3)
+    ),
+    serve_recv(ConnPid, roadrunner_http2_frame:encode({window_update, 1, 10})),
+    ?assertEqual(
+        [{sent, [{data, 1, false, ~"b"}]}, {ack, A}, {sent, [{data, 1, true, ~""}]}, {ack, B}],
+        next_steps(4)
+    ),
+    cleanup(Pid, Ref).
+
+nothing_follows_the_end_of_a_stream() ->
+    %% The end is in the write that is still being put together.
+    {Pid, Ref, ConnPid} = responding_conn([1, 3], #{}),
+    [A, B, C, D] = refs(4),
+    ok = queue_up(ConnPid, [
+        piece(1, A, ~"end", true),
+        piece(1, B, ~"late", false),
+        {h2_send_trailers, self(), C, 1, []},
+        piece(3, D, ~"x", false)
+    ]),
+    ?assertEqual(
+        [
+            {reset, B},
+            {reset, C},
+            {sent, [{data, 1, true, ~"end"}, {data, 3, false, ~"x"}]},
+            {ack, A},
+            {ack, D}
+        ],
+        next_steps(5)
+    ),
+    cleanup(Pid, Ref).
+
+shared_write_ends_at_a_piece_the_window_holds() ->
+    {Pid, Ref, ConnPid} = responding_conn([1, 3, 5], #{}),
+    serve_recv(ConnPid, roadrunner_http2_frame:encode({settings, 0, [{4, 4}]})),
+    _ = expect_send(),
+    [A, B, C] = refs(3),
+    ok = queue_up(ConnPid, [
+        piece(1, A, ~"ok", false), piece(3, B, ~"longer", true), piece(5, C, ~"ok", false)
+    ]),
+    ?assertEqual(
+        [
+            {sent, [{data, 1, false, ~"ok"}]},
+            {ack, A},
+            {sent, [{data, 3, false, ~"long"}]},
+            {sent, [{data, 5, false, ~"ok"}]},
+            {ack, C}
+        ],
+        next_steps(5)
+    ),
+    serve_recv(ConnPid, roadrunner_http2_frame:encode({window_update, 3, 10})),
+    ?assertEqual([{sent, [{data, 3, true, ~"er"}]}, {ack, B}], next_steps(2)),
+    cleanup(Pid, Ref).
+
+large_piece_ends_the_shared_write() ->
+    %% A piece over one DATA frame has a write of its own. Nothing passes it, as another
+    %% process may have written behind it on its stream.
+    {Pid, Ref, ConnPid} = responding_conn([1, 3], #{}),
+    [A, B, C] = refs(3),
+    Large = binary:copy(~"b", 20_000),
+    ok = queue_up(ConnPid, [
+        piece(1, A, ~"ok", false), piece(3, B, Large, false), piece(3, C, ~"end", true)
+    ]),
+    ?assertMatch(
+        [
+            {sent, [{data, 1, false, ~"ok"}]},
+            {ack, A},
+            {sent, [{data, 3, false, _}, {data, 3, false, _}]},
+            {ack, B},
+            {sent, [{data, 3, true, ~"end"}]},
+            {ack, C}
+        ],
+        next_steps(6)
+    ),
+    cleanup(Pid, Ref).
+
+shared_write_of_pieces_ends_at_its_count() ->
+    Ids = lists:seq(1, 139, 2),
+    {Pid, Ref, ConnPid} = responding_conn(Ids, #{}),
+    ok = queue_up(ConnPid, [piece(Id, make_ref(), ~"x", false) || Id <- Ids]),
+    [First, Rest] = [Frames || {sent, Frames} <- next_steps(length(Ids) + 2)],
+    ?assertEqual(64, length(First)),
+    ?assertEqual(Ids, [Id || {data, Id, false, ~"x"} <- First ++ Rest]),
+    cleanup(Pid, Ref).
+
+conn_gives_way_to_those_it_answered() ->
+    %% Before a write the conn lets others go first, once, if it answered them
+    %% with the last one: they may be about to write again. It does not for a
+    %% writer that goes on alone.
+    {Pid, Ref, ConnPid} = responding_conn([1, 3], #{}),
+    1 = erlang:trace(ConnPid, true, [running]),
+    Together = [piece(1, make_ref(), ~"x", false), piece(3, make_ref(), ~"x", false)],
+    ?assertEqual({0, 1}, gave_way(ConnPid, Together)),
+    %% The one of stream 3 was answered as well.
+    ?assertEqual({1, 1}, gave_way(ConnPid, [piece(1, make_ref(), ~"x", false)])),
+    ?assertEqual({0, 1}, gave_way(ConnPid, [piece(1, make_ref(), ~"x", false)])),
+    ?assertEqual({1, 1}, gave_way(ConnPid, [piece(3, make_ref(), ~"x", false)])),
+    %% The one that was answered is among them.
+    ?assertEqual({0, 1}, gave_way(ConnPid, Together)),
+    ?assertEqual({0, 1}, gave_way(ConnPid, Together)),
+    cleanup(Pid, Ref).
+
+%% How often the conn gave way for these writes, and in how many it wrote them. It
+%% leaves its scheduler in `gather_more/5` for nothing else.
+gave_way(ConnPid, Writes) ->
+    ok = queue_up(ConnPid, Writes),
+    ok = ping_behind(ConnPid),
+    Steps = steps_until_ping(),
+    Delivered = erlang:trace_delivered(ConnPid),
+    receive
+        {trace_delivered, ConnPid, Delivered} -> ok
+    end,
+    {length(ways_given()), length([sent || {sent, _} <- Steps])}.
+
+ways_given() ->
+    receive
+        {trace, _ConnPid, out, {roadrunner_conn_loop_http2, gather_more, 5}} ->
+            [way | ways_given()];
+        {trace, _ConnPid, _InOrOut, _Where} ->
+            ways_given()
+    after 0 -> []
+    end.
+
+head_waits_for_the_continue_asked_for() ->
+    %% The client gets the 100 Continue that a worker asked for before its head, though
+    %% another stream's response is being gathered as both wait. Were the read
+    %% behind the head, from another process, the 100 would go first all the same.
+    [
+        ?assertEqual(
+            [{sent, [~"204"]}, {sent, [~"100"]}, {sent, [Status]}, ack],
+            heads_sent(Order, binary_to_integer(Status))
+        )
+     || Status <- [~"200", ~"103"], Order <- [[read, head], [head, read]]
+    ].
+
+final_head_ends_the_continue_still_owed() ->
+    %% Nobody asked for the body before the final head, so the client is not asked for it
+    %% after. An interim head changes nothing.
+    ?assertEqual(
+        [{sent, [~"204"]}, {sent, [~"200"]}, ack],
+        heads_sent([head, ping, read], 200)
+    ),
+    ?assertEqual(
+        [{sent, [~"204"]}, {sent, [~"103"]}, ack, {sent, [~"100"]}],
+        heads_sent([head, ping, read], 103)
+    ).
+
+%% What the conn writes, by status, where a body read and a head of `Status` for a client that
+%% waits for a 100 Continue come behind another stream's response, in this
+%% order, some of it only once the conn is through with what came before.
+heads_sent(Order, Status) ->
+    Idle = fun(_Req) ->
+        receive
+            never -> ok
+        end
+    end,
+    {Pid, Ref, ConnPid} = post_handshake_conn(#{
+        body_buffering => manual,
+        dispatch => {handler, roadrunner_hello_handler, Idle, undefined}
+    }),
+    serve_recv(ConnPid, open_headers(1, ~"/")),
+    serve_recv(ConnPid, post_headers(3, ~"3", ~"100-continue")),
+    ok = ping_roundtrip(ConnPid, 1),
+    Message = fun
+        (read) -> {roadrunner_body_demand, self(), 3};
+        (head) -> head(3, make_ref(), Status)
+    end,
+    {Together, Later} = lists:splitwith(fun(What) -> What =/= ping end, Order),
+    ok = queue_up(ConnPid, [
+        {h2_send_response, 1, 204, [], ~"", 0, []} | [Message(What) || What <- Together]
+    ]),
+    ok = ping_behind(ConnPid),
+    First = raw_steps_until_ping(),
+    _ = [ConnPid ! Message(What) || What <- Later, What =/= ping],
+    ok = ping_behind(ConnPid),
+    Steps = First ++ raw_steps_until_ping(),
+    cleanup(Pid, Ref),
+    statuses(Steps, roadrunner_http2_hpack:new_decoder(4096)).
+
+%% The header blocks of all writes decoded in turn.
+statuses([], _Dec) ->
+    [];
+statuses([{ack, _Ref} | Rest], Dec) ->
+    [ack | statuses(Rest, Dec)];
+statuses([{sent, Write} | Rest], Dec) ->
+    {Statuses, Dec1} = lists:mapfoldl(
+        fun({headers, _Id, _End, Block}, Acc) ->
+            {ok, [{~":status", Status} | _], Acc1} = roadrunner_http2_hpack:decode(Block, Acc),
+            {Status, Acc1}
+        end,
+        Dec,
+        parse_full_frames(Write)
+    ),
+    [{sent, Statuses} | statuses(Rest, Dec1)].
+
+%% The frames of a conn from its first one on, with the header blocks decoded.
+decoded([], _Dec) ->
+    [];
+decoded([{headers, Id, End, Block} | Rest], Dec) ->
+    {ok, Headers, Dec1} = roadrunner_http2_hpack:decode(Block, Dec),
+    [{headers, Id, End, Headers} | decoded(Rest, Dec1)];
+decoded([Data | Rest], Dec) ->
+    [Data | decoded(Rest, Dec)].
+
+refs(N) ->
+    [make_ref() || _ <- lists:seq(1, N)].
+
+piece(StreamId, Ref, Data, EndStream) ->
+    {h2_send_data, self(), Ref, StreamId, Data, iolist_size(Data), EndStream}.
+
+head(StreamId, Ref, Status) ->
+    {h2_send_headers, self(), Ref, StreamId, Status, [], false}.
+
+%% The next `N` things the conn does for its writers: a write, or an answer.
+next_steps(N) ->
+    [next_step() || _ <- lists:seq(1, N)].
+
+next_step() ->
+    case raw_step() of
+        {sent, Write} -> {sent, parse_frames(Write)};
+        Answer -> Answer
+    end.
+
+raw_step() ->
+    receive
+        {roadrunner_fake_send, _Pid, Data} -> {sent, iolist_to_binary(Data)};
+        {h2_send_ack, Ref} -> {ack, Ref};
+        {h2_send_reset, Ref, _StreamId, _Why} -> {reset, Ref}
+    after 1_000 -> error(no_step)
+    end.
+
+ping_behind(ConnPid) ->
+    serve_recv(ConnPid, roadrunner_http2_frame:encode({ping, 0, <<98:64>>})).
+
+%% All steps up to the answer to `ping_behind/1`.
+steps_until_ping() ->
+    [
+        case Step of
+            {sent, Write} -> {sent, parse_frames(Write)};
+            Answer -> Answer
+        end
+     || Step <- raw_steps_until_ping()
+    ].
+
+raw_steps_until_ping() ->
+    case raw_step() of
+        {sent, <<8:24, 6, 1, 0:32, _:64>>} -> [];
+        Step -> [Step | raw_steps_until_ping()]
+    end.
 
 %% A conn with a request open on each of `Ids`, whose body may still come:
 %% no worker runs, so the test sends the responses itself.

@@ -33,6 +33,7 @@ Add a new property:
     http1_parse_chunk_incremental/1,
     loop_terminates_normal_on_random_inputs/1,
     loop_request_start_and_stop_share_request_id/1,
+    http2_writes_together_as_one_by_one/1,
     router_param_bindings_round_trip/1,
     router_path_segments/1,
     router_path_is_one_spelling/1,
@@ -82,6 +83,7 @@ all() ->
         http1_parse_chunk_incremental,
         loop_terminates_normal_on_random_inputs,
         loop_request_start_and_stop_share_request_id,
+        http2_writes_together_as_one_by_one,
         router_param_bindings_round_trip,
         router_path_segments,
         router_path_is_one_spelling,
@@ -280,6 +282,11 @@ quic_flow_invariants(Config) ->
 
 quic_flow_marks(Config) ->
     ct_property_test:quickcheck(roadrunner_quic_flow_props:prop_marks(), Config).
+
+http2_writes_together_as_one_by_one(Config) ->
+    ct_property_test:quickcheck(
+        roadrunner_http2_writes_props:prop_together_as_one_by_one(), Config
+    ).
 
 quic_backlog_limits(Config) ->
     ct_property_test:quickcheck(roadrunner_quic_backlog_props:prop_limits(), Config).
