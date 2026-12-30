@@ -342,10 +342,11 @@ updates_that_open_a_window_data_waits_on_are_not_counted(Config) ->
     #{sock := Sock} = C2 = allowed(C1, lists:duplicate(2 * ?MAX, ?UNKNOWN)),
     ok = gen_tcp:send(Sock, roadrunner_http2_frame:encode({window_update, 1, 10})),
     {_, C3} = until(C2, fun(F) -> is_goaway(F) orelse element(1, F) =:= data end),
-    %% That DATA took 4 off the count: 4 more are allowed, then the
-    %% connection window, which nothing waits on, closes it.
+    %% That DATA took 4 off the count: 4 more are allowed, then an update of
+    %% the connection window closes it, which nothing waits on, and which gives
+    %% more than the DATA took.
     C4 = allowed(C3, lists:duplicate(4, ?UNKNOWN)),
-    flood_frames(C4, [], roadrunner_http2_frame:encode({window_update, 0, 1})).
+    flood_frames(C4, [], roadrunner_http2_frame:encode({window_update, 0, 1000})).
 
 byte_sized_data_on_a_reset_stream_is_charged_a_frame(Config) ->
     %% On a stream the server reset, each DATA frame is charged at least a

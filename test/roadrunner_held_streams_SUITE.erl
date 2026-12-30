@@ -369,21 +369,22 @@ settings_that_let_a_byte_out_of_each_stream_count(Config) ->
     _ = cost(Config, 1, lists:sublist(Settings, 9), ?HELD, 0, open),
     ok.
 
-%% The updates of one stream bring DATA frames, which take the SETTINGS off the
+%% The updates of one stream, each just enough for a frame with windows as small
+%% as these, bring DATA frames, which take the SETTINGS off the
 %% count. All streams still get a frame for ten SETTINGS at once at most, and
 %% for one more in 100 ms.
 many_settings_bring_few_frames(Config) ->
     Socket = connect(Config, 0),
     ok = gen_tcp:send(Socket, [
         frame({window_update, 0, 100 * ?MB}),
-        request(1, ~"/100000"),
+        request(1, ~"/4000000"),
         [request(1 + 2 * N, ~"/1000") || N <- lists:seq(1, ?HELD)]
     ]),
     Buffer = until_answered(Socket, ~"", 1 + ?HELD),
     Start = erlang:monotonic_time(millisecond),
     ok = gen_tcp:send(Socket, [
         [
-            [lists:duplicate(30, frame({window_update, 1, 1})), frame({settings, 0, [{4, N}]})]
+            [lists:duplicate(30, frame({window_update, 1, 256})), frame({settings, 0, [{4, N}]})]
          || N <- lists:seq(1, 300)
         ],
         frame({ping, 0, ~"all read"})
@@ -420,7 +421,7 @@ windows_opened_by_settings_alone_bring_every_response(Config) ->
 %% behind it.
 eight_larger_windows_work_at_once(Config) ->
     Socket = connect(Config, 0),
-    ok = gen_tcp:send(Socket, [frame({window_update, 0, 100 * ?MB}), request(1, ~"/1000000")]),
+    ok = gen_tcp:send(Socket, [frame({window_update, 0, 100 * ?MB}), request(1, ~"/20000000")]),
     Buffer = until_answered(Socket, ~"", 1),
     Grow = fun(Factor, Buffer0) ->
         lists:foldl(
@@ -437,15 +438,15 @@ eight_larger_windows_work_at_once(Config) ->
             lists:seq(1, 8)
         )
     end,
-    Buffer1 = Grow(10, Buffer),
+    Buffer1 = Grow(256, Buffer),
     receive
     after 1100 -> ok
     end,
-    _ = Grow(2560, Buffer1),
+    _ = Grow(65536, Buffer1),
     ok = gen_tcp:close(Socket).
 
 %% The window that was there before `Window`, and that is used up.
-before(20, 10) -> 0;
+before(512, 256) -> 0;
 before(Window, _Factor) -> Window div 2.
 
 %% More of them than work at once, two times, so the last of each has to wait.
@@ -594,7 +595,9 @@ same_cost(Config, Updates, Bytes, Held, Window) ->
     None = cost(Config, Updates, Update, 0, Window, used_up),
     Many = cost(Config, Updates, Update, Held, Window, used_up),
     told(Updates, None, Many),
-    ?assert(Many < 2 * None).
+    %% An update that lets nothing out costs next to nothing, so not twice as
+    %% much, but a little more.
+    ?assert((Many - None) div Updates < 150).
 
 told(Updates, None, Many) ->
     ct:pal("reductions for each update: ~b with none held, ~b with many", [
