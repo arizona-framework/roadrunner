@@ -455,6 +455,89 @@ drops_the_length_of_a_stream_it_compresses_test() ->
     ?assertEqual(undefined, Length(req([{~"accept-encoding", ~"gzip"}]))),
     ?assertEqual(~"1280", Length(req([]))).
 
+ends_a_stream_whose_fun_did_not_test_() ->
+    Writes = fun(Encoding, Pieces) ->
+        Self = self(),
+        Fun = fun(Send) -> [ok = Send(Data, Flag) || {Data, Flag} <- Pieces] end,
+        {stream, 200, _, Wrapped} = middleware(
+            req([{~"accept-encoding", Encoding}]), {stream, 200, [], Fun}
+        ),
+        Wrapped(fun(Data, Flag) ->
+            Self ! {write, iolist_to_binary(Data), Flag},
+            ok
+        end),
+        writes()
+    end,
+    Body = fun(Sent) -> iolist_to_binary([Data || {Data, _} <- Sent]) end,
+    [
+        fun() ->
+            Sent = Writes(~"gzip", [{~"hello ", nofin}, {~"world", nofin}]),
+            ?assertMatch([{_, nofin}, {_, nofin}, {_, fin}], Sent),
+            ?assertEqual(~"hello world", zlib:gunzip(Body(Sent)))
+        end,
+        fun() ->
+            Sent = Writes(~"deflate", [{~"hello", nofin}]),
+            ?assertMatch([{_, nofin}, {_, fin}], Sent),
+            ?assertEqual(~"hello", zlib:uncompress(Body(Sent)))
+        end,
+        fun() ->
+            Sent = Writes(~"gzip", []),
+            ?assertMatch([{_, fin}], Sent),
+            ?assertEqual(~"", zlib:gunzip(Body(Sent)))
+        end,
+        %% One that did is not ended twice.
+        ?_assertMatch([{_, nofin}, {_, fin}], Writes(~"gzip", [{~"a", nofin}, {~"", fin}])),
+        ?_assertMatch([{_, {fin, [_]}}], Writes(~"gzip", [{~"a", {fin, [{~"x", ~"y"}]}}]))
+    ].
+
+writes_no_end_to_a_response_without_content_test_() ->
+    %% To HEAD and with a 204 or a 304, a fun that writes nothing sends nothing.
+    [
+        fun() ->
+            Self = self(),
+            Req = (req([{~"accept-encoding", ~"gzip"}]))#{method := Method},
+            Response = {stream, Status, [], fun(_Send) -> ok end},
+            {stream, Status, _, Wrapped} = middleware(Req, Response),
+            _ = Wrapped(fun(Data, Flag) -> Self ! {write, iolist_to_binary(Data), Flag} end),
+            ?assertEqual([], writes())
+        end
+     || {Method, Status} <- [{~"HEAD", 200}, {~"GET", 204}, {~"GET", 304}]
+    ].
+
+a_write_after_the_end_changes_nothing_test() ->
+    %% It fails, and a fun that goes on all the same has a whole body, not a crash.
+    Self = self(),
+    Fun = fun(Send) ->
+        ok = Send(~"all", fin),
+        ?assertError(_, Send(~"more", nofin))
+    end,
+    {stream, 200, _, Wrapped} = middleware(
+        req([{~"accept-encoding", ~"gzip"}]), {stream, 200, [], Fun}
+    ),
+    Wrapped(fun(Data, Flag) ->
+        Self ! {write, iolist_to_binary(Data), Flag},
+        ok
+    end),
+    [{Body, fin}] = writes(),
+    ?assertEqual(~"all", zlib:gunzip(Body)).
+
+does_not_end_a_stream_whose_fun_crashed_test() ->
+    %% The client has to see that something is missing.
+    Self = self(),
+    Fun = fun(Send) ->
+        ok = Send(~"half", nofin),
+        error(crashed)
+    end,
+    {stream, 200, _, Wrapped} = middleware(
+        req([{~"accept-encoding", ~"gzip"}]), {stream, 200, [], Fun}
+    ),
+    Send = fun(Data, Flag) ->
+        Self ! {write, iolist_to_binary(Data), Flag},
+        ok
+    end,
+    ?assertError(crashed, Wrapped(Send)),
+    ?assertMatch([{_, nofin}], writes()).
+
 stream_response_passes_through_when_client_does_not_accept_gzip_test() ->
     Req = req([]),
     Fun = fun(_Send) -> ok end,
@@ -712,6 +795,12 @@ stream_headers_without_an_encoding_test() ->
         {Encoded, none},
         roadrunner_compress:stream_headers(req([{~"accept-encoding", ~"gzip"}]), Encoded)
     ).
+
+writes() ->
+    receive
+        {write, Data, Flag} -> [{Data, Flag} | writes()]
+    after 0 -> []
+    end.
 
 middleware(Req, Response) ->
     {Result, _} = roadrunner_compress:call(Req, fun(R) -> {Response, R} end, undefined),

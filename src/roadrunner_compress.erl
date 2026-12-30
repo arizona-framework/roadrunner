@@ -105,6 +105,8 @@ end.
 -define(THRESHOLD, 860).
 -define(COMMA_CP_KEY, {?MODULE, comma_cp}).
 -define(SEMI_CP_KEY, {?MODULE, semi_cp}).
+%% In the process dictionary while a stream fun runs: its body has its end.
+-define(ENDED_KEY, {?MODULE, ended}).
 
 -type encoding() :: gzip | deflate | none.
 
@@ -231,8 +233,11 @@ buffered(Req, Headers, Body) ->
 ) -> roadrunner_handler:response().
 transform_stream(Req, Status, Headers, Fun) ->
     case stream_headers(Req, Headers) of
-        {Headers1, none} -> {stream, Status, Headers1, Fun};
-        {Headers1, Encoding} -> wrap_stream(Status, Headers1, Fun, Encoding)
+        {Headers1, none} ->
+            {stream, Status, Headers1, Fun};
+        {Headers1, Encoding} ->
+            HasContent = roadrunner_conn:has_content(roadrunner_req:method(Req), Status),
+            wrap_stream(Status, Headers1, Fun, Encoding, HasContent)
     end.
 
 -doc """
@@ -314,17 +319,28 @@ stream_deflate(Encoding) ->
     roadrunner_http:status(),
     roadrunner_http:headers(),
     roadrunner_handler:stream_fun(),
-    gzip | deflate
+    gzip | deflate,
+    HasContent :: boolean()
 ) ->
     roadrunner_handler:response().
-wrap_stream(Status, Headers, Fun, Encoding) ->
+wrap_stream(Status, Headers, Fun, Encoding, HasContent) ->
     %% Vary and Content-Encoding are already on `Headers` — added by
     %% `stream_headers/2` before this wrap fires.
     WrappedFun = fun(Send) ->
         Z = stream_deflate(Encoding),
+        _ = erase(?ENDED_KEY),
         try
-            Send2 = fun(Data, FinFlag) -> Send(deflated(Z, Data, FinFlag), FinFlag) end,
-            Fun(Send2)
+            Send2 = fun(Data, FinFlag) ->
+                Out = deflated(Z, Data, FinFlag),
+                _ = FinFlag =:= nofin orelse put(?ENDED_KEY, true),
+                Send(Out, FinFlag)
+            end,
+            _ = Fun(Send2),
+            %% Without a `fin` the stream is ended for the fun, and a body without
+            %% zlib's own end is a broken one. A response that has no content gets none:
+            %% a fun that writes nothing for it is right.
+            erase(?ENDED_KEY) =:= true orelse not HasContent orelse
+                Send(zlib:deflate(Z, ~"", finish), fin)
         after
             zlib:close(Z)
         end
