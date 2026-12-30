@@ -30,6 +30,8 @@ name: Erlang
   push:
     branches:
       - main
+      # A version that still gets fixes, such as 0.18.x
+      - "*.x"
   pull_request:
     branches:
       - "**"
