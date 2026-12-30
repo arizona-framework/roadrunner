@@ -56,7 +56,7 @@
     | eddsa_ed448.
 
 %% A private key, as `crypto` takes it, and the scheme it signs with.
--opaque signer() :: {scheme(), roadrunner_secret:t([integer() | binary() | atom()])}.
+-opaque signer() :: {scheme(), roadrunner_secret:t([binary() | atom()])}.
 
 %% =============================================================================
 %% signer/1 + scheme_code/1
@@ -130,7 +130,7 @@ is_key_in(Bytes, {_Scheme, Key}) ->
     Private =
         case roadrunner_secret:reveal(Key) of
             [Number, _Curve] -> Number;
-            [_E, _N, D] -> binary:encode_unsigned(D)
+            [_E, _N, D | _Primes] -> D
         end,
     binary:match(Bytes, Private) =/= nomatch.
 
@@ -159,9 +159,31 @@ signs_for(PublicKey, {Scheme, Key} = Signer) ->
         _:_ -> false
     end.
 
+%% With its primes a key signs in about a third of the time (RFC 8017 §5.1.2).
+%% OpenSSL checks what it makes with them, and signs without them where they do not
+%% fit the key. A key that comes with 0 in their place signs only without them.
 -spec rsa_signer(scheme(), #'RSAPrivateKey'{}) -> signer().
-rsa_signer(Scheme, #'RSAPrivateKey'{publicExponent = E, modulus = N, privateExponent = D}) ->
-    {Scheme, roadrunner_secret:new([E, N, D])}.
+rsa_signer(Scheme, #'RSAPrivateKey'{
+    publicExponent = E,
+    modulus = N,
+    privateExponent = D,
+    prime1 = P1,
+    prime2 = P2,
+    exponent1 = E1,
+    exponent2 = E2,
+    coefficient = C
+}) ->
+    Signer = rsa_signer_of(Scheme, [E, N, D, P1, P2, E1, E2, C]),
+    case try_out(Signer) of
+        ok -> Signer;
+        {error, cannot_sign} -> rsa_signer_of(Scheme, [E, N, D])
+    end.
+
+%% Every connection holds the signer: as binaries the numbers are shared by all of
+%% them, not copied to each.
+-spec rsa_signer_of(scheme(), [non_neg_integer()]) -> signer().
+rsa_signer_of(Scheme, Numbers) ->
+    {Scheme, roadrunner_secret:new([binary:encode_unsigned(Number) || Number <- Numbers])}.
 
 -spec ec_signer(scheme(), binary(), atom()) -> signer().
 ec_signer(Scheme, Private, Curve) ->

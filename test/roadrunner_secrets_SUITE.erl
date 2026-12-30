@@ -1202,8 +1202,24 @@ files(Config, Name, Key) ->
             {{Name, private}, private(Key)},
             {{Name, encrypted}, LockedDer},
             {{Name, as_text}, pem_line(Der)}
+            | rsa_numbers(Name, Key)
         ]
     }.
+
+%% The numbers of an RSA key that nobody else may know, as bytes too: that is how
+%% what signs keeps them.
+rsa_numbers(Name, #'RSAPrivateKey'{privateExponent = Exponent, prime1 = P1, prime2 = P2}) ->
+    [
+        {{Name, private_bytes}, binary:encode_unsigned(Exponent)}
+        | [
+            {{Name, prime}, Prime}
+         || Number <- [P1, P2], Prime <- [Number, binary:encode_unsigned(Number)]
+        ]
+    ];
+rsa_numbers(Name, {#'RSAPrivateKey'{} = Key, _PssParams}) ->
+    rsa_numbers(Name, Key);
+rsa_numbers(_Name, #'ECPrivateKey'{}) ->
+    [].
 
 %% A line of the key as PEM has it.
 pem_line(Der) ->
