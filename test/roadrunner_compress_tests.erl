@@ -443,6 +443,18 @@ weakens_a_strong_etag_when_it_compresses_test_() ->
         ?_assertEqual(~"\"v1\"", Etag(req([]), ~"\"v1\""))
     ].
 
+drops_the_length_of_a_stream_it_compresses_test() ->
+    %% It counts the uncompressed body. HTTP/2 and HTTP/3 take a body of another length
+    %% for a broken response (RFC 9113 §8.1.1, RFC 9114 §4.1.2).
+    Length = fun(Request) ->
+        Fun = fun(Send) -> Send(big_body(), fin) end,
+        Sized = {stream, 200, [{~"content-length", ~"1280"}], Fun},
+        {stream, 200, Headers, _} = middleware(Request, Sized),
+        header(~"content-length", Headers)
+    end,
+    ?assertEqual(undefined, Length(req([{~"accept-encoding", ~"gzip"}]))),
+    ?assertEqual(~"1280", Length(req([]))).
+
 stream_response_passes_through_when_client_does_not_accept_gzip_test() ->
     Req = req([]),
     Fun = fun(_Send) -> ok end,

@@ -40,7 +40,8 @@ sent uncompressed.
 
 A `{stream, ...}` response is compressed chunk by chunk whenever an
 encoding is negotiated, it has no `Content-Encoding` yet and it is not part
-of a representation, whatever its size. Trailers pass through unchanged.
+of a representation, whatever its size. A `Content-Length` it has is left out
+then, as it counts the uncompressed body. Trailers pass through unchanged.
 
 Each write to such a stream goes out at once, so an event or a heartbeat
 arrives as it is written. Short writes compress worse for it: next to a body
@@ -240,7 +241,8 @@ encoding to compress the chunks with (`stream_deflate/1`), or `none`.
 Headers that already carry a `Content-Encoding` come back as they are,
 with `none`. Otherwise they get `Vary: Accept-Encoding`, and, when the
 request accepts `gzip` or `deflate` and they carry no `Content-Range`,
-`Content-Encoding`, with a strong `ETag` made weak. A chunked body
+`Content-Encoding`, with a strong `ETag` made weak and without the
+`Content-Length`, which counts the uncompressed body. A chunked body
 is compressed whatever its size, as the middleware does.
 """.
 -spec stream_headers(roadrunner_req:request(), roadrunner_http:headers()) ->
@@ -256,7 +258,8 @@ stream_headers(Req, Headers) ->
                 none ->
                     {HeadersWithVary, none};
                 Encoding ->
-                    {encoded(Encoding, HeadersWithVary), Encoding}
+                    Unsized = lists:keydelete(~"content-length", 1, HeadersWithVary),
+                    {encoded(Encoding, Unsized), Encoding}
             end
     end.
 
