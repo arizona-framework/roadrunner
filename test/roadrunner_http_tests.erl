@@ -551,3 +551,50 @@ bad_method_is_malformed_test_() ->
         )
      || Method <- [~"", ~"GE T", ~"GET /admin HTTP/1.1"]
     ].
+
+%% --- where the content ends ---
+
+framing_field_knows_names_in_any_letters_test() ->
+    [
+        ?assertEqual(Field, roadrunner_http:framing_field(Name), Name)
+     || {Field, Names} <- [
+            {length, [~"content-length", ~"Content-Length", ~"CONTENT-LENGTH"]},
+            {coding, [~"transfer-encoding", ~"Transfer-Encoding", ~"tRANSFER-eNCODING"]},
+            {unclear, [
+                ~"content-length ",
+                ~" Content-Length",
+                ~"\ttransfer-encoding",
+                ~"Transfer-Encoding \t"
+            ]},
+            {none, [~"", ~"te", ~"content-type", ~"content-lengths", ~"content length", ~"etag"]}
+        ],
+        Name <- Names
+    ].
+
+without_framing_drops_what_says_where_the_content_ends_test() ->
+    Kept = [
+        {~"content-type", ~"text/plain"},
+        {~"content-language", ~"en"},
+        {~"Timing-Allow-Origin", ~"*"},
+        {~"x-content-length", ~"5"},
+        {~"content-length-of", ~"5"},
+        {~"te", ~"trailers"},
+        {~"trailer", ~"content-length"}
+    ],
+    Dropped = [
+        ~"content-length",
+        ~"Content-Length",
+        ~"CONTENT-LENGTH",
+        ~"content-length ",
+        ~" \tContent-Length\t ",
+        ~"transfer-encoding",
+        ~"Transfer-Encoding",
+        ~"\ttransfer-encoding "
+    ],
+    ?assertEqual(Kept, roadrunner_http:without_framing(Kept)),
+    ?assertEqual(
+        Kept,
+        roadrunner_http:without_framing(
+            [{Name, ~"5"} || Name <- Dropped] ++ Kept ++ [{Name, ~"5"} || Name <- Dropped]
+        )
+    ).

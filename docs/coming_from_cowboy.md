@@ -432,7 +432,8 @@ the default `graceful_drain`), so a long-lived response can end cleanly.
 
 Cowboy takes a `{sendfile, Offset, Length, Filename}` body. Roadrunner has a
 `{sendfile, Status, Headers, {Filename, Offset, Length}}` response. Set
-`content-length` and `content-type` yourself:
+`content-type` yourself, and `content-length` for HTTP/2 and HTTP/3 clients,
+which HTTP/1.1 ones get from the server:
 
 ```erlang
 handle(Req) ->

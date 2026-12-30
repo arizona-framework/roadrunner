@@ -223,7 +223,8 @@ time, and `roadrunner_req:set_body_timeout/2` gives a long upload more time.
 {{200, [{~"content-type", ~"text/plain"}], ~"hi"}, Req}
 ```
 
-A plain tuple without `content-length` gets one from its body.
+Over HTTP/1.1 the `content-length` is always that of the body, also for a plain
+tuple without one.
 
 Set a cookie on any buffered response:
 

@@ -141,8 +141,9 @@ stream(Status, Headers, Req) when
 
 -doc """
 Send bytes `[Offset, Offset + Length)` of a file as the response body, as a
-`{sendfile, ...}` response does: the headers must carry its `content-length`
-and `content-type`. Returns `ok` once it is sent, or `{error, Reason}` when
+`{sendfile, ...}` response does: the headers must carry its `content-type`,
+and over HTTP/2 and HTTP/3 they may carry its `content-length`, which HTTP/1.1
+gets from the server. Returns `ok` once it is sent, or `{error, Reason}` when
 it could not be. For up to 16 KB over HTTP/2 and HTTP/3 `ok` means that the
 connection has it, as for `reply/4`. A file that is not there, or is shorter
 than the range, is answered `500` before anything is sent, and the call
