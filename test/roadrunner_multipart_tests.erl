@@ -647,6 +647,39 @@ params_reads_on_after_a_quoted_semicolon_test() ->
     ),
     ?assertEqual(#{~"a" => ~"x;y"}, roadrunner_multipart:params(~"t; a=\"x;y\"")).
 
+params_reads_an_escaped_quote_test_() ->
+    [
+        ?_assertEqual(Expected, roadrunner_multipart:params(<<"form-data; ", Params/binary>>))
+     || {Params, Expected} <- [
+            {~"filename=\"a\\\"b.txt\"", #{~"filename" => ~"a\"b.txt"}},
+            {~"filename=\"\\\"a\\\" b\"; name=\"f\"", #{
+                ~"filename" => ~"\"a\" b", ~"name" => ~"f"
+            }},
+            {~"filename=\"a;\\\"b;c\"; name=\"f\"", #{
+                ~"filename" => ~"a;\"b;c", ~"name" => ~"f"
+            }},
+            %% Browsers write a backslash as it is, and never a quote. So one
+            %% before the closing quote belongs to the value.
+            {~"filename=\"C:\\dir\\a.txt\"", #{~"filename" => ~"C:\\dir\\a.txt"}},
+            {~"filename=\"a\\\"", #{~"filename" => ~"a\\"}},
+            {~"filename=\"a\\\" ; name=\"f\"", #{~"filename" => ~"a\\", ~"name" => ~"f"}},
+            {~"filename=\"a\\\"b", #{~"filename" => ~"a\"b"}},
+            %% Two backslashes escape no quote, and stay two.
+            {~"filename=\"a\\\\\" junk; name=\"f\"", #{
+                ~"filename" => ~"a\\\\", ~"name" => ~"f"
+            }},
+            {~"filename=\"\\\\server\\a.txt\"", #{~"filename" => ~"\\\\server\\a.txt"}}
+        ]
+    ].
+
+%% Many escaped quotes, each before white space: still one pass.
+params_reads_many_escaped_quotes_in_one_pass_test_() ->
+    Quotes = binary:copy(~"\\\" ", 300_000),
+    {timeout, 20, fun() ->
+        #{~"a" := Value} = roadrunner_multipart:params(<<"t; a=\"", Quotes/binary, "x\"">>),
+        ?assertEqual(600_001, byte_size(Value))
+    end}.
+
 params_takes_an_unclosed_quote_to_the_end_test() ->
     ?assertEqual(
         #{~"a" => ~"x; b=1"}, roadrunner_multipart:params(~"t; a=\"x; b=1")
